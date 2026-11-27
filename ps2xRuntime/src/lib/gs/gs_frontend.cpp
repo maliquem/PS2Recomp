@@ -634,6 +634,19 @@ const GSHostGpuContext *GS::hostGpuContext() const
     return m_backend ? m_backend->HostGpuContext() : nullptr;
 }
 
+void GS::setRenderScale(uint32_t scale, GSScaleMode mode)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (m_backend)
+        m_backend->SetRenderScale(scale < 1u ? 1u : (scale > 8u ? 8u : scale), mode);
+}
+
+uint32_t GS::renderScale() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_backend ? m_backend->RenderScale() : 1u;
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,

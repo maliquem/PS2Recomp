@@ -105,6 +105,9 @@ public:
     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
     void reset();
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
+    // Etapa C2: forwards to the backend (1..8, mode A or B); 1 when the backend has no scaled planes.
+    void setRenderScale(uint32_t scale, GSScaleMode mode);
+    uint32_t renderScale() const;
     // Game option, see GSDrawState::spriteFieldBlend. Set it before the game starts drawing.
     void setSpriteFieldBlend(bool on) { m_spriteFieldBlend = on; }
 

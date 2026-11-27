@@ -10,9 +10,21 @@ namespace ps2x::state
     class Archive;
 }
 
+// Render scale (etapa C2). Replicate = mode A: every 1x pixel lands S×S times in the scaled planes (the oracle).
+// Sample = mode B: every subpixel is sampled on its own. The 1x eDRAM stays the authority in both.
+enum class GSScaleMode : uint8_t
+{
+    Replicate = 0,
+    Sample = 1,
+};
+
 class GSRasterBackend
 {
 public:
+    // scale 1..8, safe to call between frames from any thread; backends without scaled planes stay at 1x.
+    virtual void SetRenderScale(uint32_t scale, GSScaleMode mode) { (void)scale; (void)mode; }
+    virtual uint32_t RenderScale() const { return 1u; }
+
     virtual ~GSRasterBackend() = default;
 
     virtual void Initialize(uint8_t *vram, uint32_t vramSize) = 0;

@@ -18,7 +18,7 @@ namespace
     using Value = toml::ordered_value;
 
     constexpr const char *kTemplate = R"(# PS2Recomp player settings. Delete this file to get the defaults back.
-# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_GS_BACKEND, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
+# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
 # The pause menu (Esc, or Guide / Back+Start on a controller) changes most of these and saves them here.
 
 [display]
@@ -38,6 +38,10 @@ fmv_scale = "lanczos"
 fmv_deband = false
 # Sharpen movies after scaling: "off", "light" or "medium". Medium also brings out compression blocks. Not with "pixel".
 fmv_sharpen = "off"
+# Internal resolution of the game's render, 1 (original) to 8 times.
+gs_scale = 1
+# "replicate" copies each original pixel (same image, bigger); "sample" draws every new pixel for real (sharper edges).
+gs_scale_mode = "replicate"
 
 [gs]
 # "vulkan" (default) or "cpu".

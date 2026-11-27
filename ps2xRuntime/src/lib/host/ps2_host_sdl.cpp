@@ -177,6 +177,14 @@ namespace ps2host
         ps2fmv::deband = ps2cfg::envBool("PS2X_FMV_DEBAND", "video.fmv_deband", false);
         pick("fmv_sharpen", ps2cfg::envString("PS2X_FMV_SHARPEN", "video.fmv_sharpen", "off"), ps2fmv::kSharpenNames,
              static_cast<int>(std::size(ps2fmv::kSharpenNames)), ps2fmv::sharpen);
+        {
+            // Etapa C2: render scale (the pause menu changes it live through GS::setRenderScale).
+            const char *scaleEnv = std::getenv("PS2X_GS_SCALE");
+            const int scale = (scaleEnv && *scaleEnv) ? std::atoi(scaleEnv) : ps2cfg::getInt("video.gs_scale", 1);
+            const bool sample = ps2cfg::envString("PS2X_GS_SCALE_MODE", "video.gs_scale_mode", "replicate") == "sample";
+            gs.setRenderScale(static_cast<uint32_t>(std::clamp(scale, 1, 8)),
+                              sample ? GSScaleMode::Sample : GSScaleMode::Replicate);
+        }
         g_baseTitle = title;
         const GSHostGpuContext *ctx = gs.hostGpuContext();
         const bool tryVulkan = ctx && ctx->swapchainEnabled;
