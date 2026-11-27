@@ -43,8 +43,6 @@ uint readCircuitColor(Circuit c, uvec2 pos, uint k, bool preserveAlpha)
     if (c.psm == PSM_CT32 || c.psm == PSM_CT24)
     {
         uint color = fetchWord(addrWord32(c.baseBlock, fbw, x, y, 0u), k);
-        if (c.psm == PSM_CT24)
-            color &= 0x00FFFFFFu;
         uint a = (preserveAlpha && c.psm != PSM_CT24) ? (color & 0xFF000000u) : 0xFF000000u;
         return (color & 0x00FFFFFFu) | a;
     }

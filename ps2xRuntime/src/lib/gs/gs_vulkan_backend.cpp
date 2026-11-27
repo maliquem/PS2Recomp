@@ -576,8 +576,8 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
         m_hostContext.queueLock = &m_mutex;
     }
 
-    constexpr ps2vk::VkFlags kHostVisCoh = ps2vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | ps2vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    constexpr ps2vk::VkFlags kHostCached = kHostVisCoh | ps2vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    constexpr ps2vk::VkFlags kHostVisCoh = kHostVisibleCoherent;
+    constexpr ps2vk::VkFlags kHostCached = kHostVisibleCached;
 
     if (!createBuffer(m_vramGpu, kVramBytes,
                       ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -784,9 +784,12 @@ void GSVulkanBackend::destroyVulkan()
         if (m_expandLayout) m_vk.vkDestroyPipelineLayout(m_device, m_expandLayout, nullptr);
         if (m_descLayout9) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout9, nullptr);
         if (m_descLayout5) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout5, nullptr);
-        for (GpuBuffer &b : m_presentGarbage)
-            destroyBuffer(b);
-        m_presentGarbage.clear();
+        for (std::vector<GpuBuffer> *list : {&m_presentGarbage, &m_presentGarbagePrev})
+        {
+            for (GpuBuffer &b : *list)
+                destroyBuffer(b);
+            list->clear();
+        }
         if (m_descPool) m_vk.vkDestroyDescriptorPool(m_device, m_descPool, nullptr);
         if (m_presentPipeline) m_vk.vkDestroyPipeline(m_device, m_presentPipeline, nullptr);
         if (m_presentLayout) m_vk.vkDestroyPipelineLayout(m_device, m_presentLayout, nullptr);
@@ -1703,7 +1706,7 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     m_scaleGarbage.clear();
     destroyBuffer(m_scalePool);
     destroyBuffer(m_scaleTable);
-    // The host may still be copying the last scaled frame; the outputs go when the next present starts.
+    // The host may still be copying the last scaled frame; the outputs go after the next present (presentImpl).
     for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback})
         if (b->buffer)
             m_presentGarbage.push_back(*b);
@@ -1769,7 +1772,7 @@ void GSVulkanBackend::noteScaledTargetUnlocked(uint32_t firstPage, uint32_t last
         ScalePage &sp = m_scalePages[page];
         if (sp.valid && sp.key == key)
             continue;
-        sp.key = key; // reinterpretation (invariant 5): a new psm/fbw/color-Z use rebuilds the plane
+        sp.pendingKey = key; // reinterpretation (invariant 5): a new psm/fbw/color-Z use rebuilds the plane
         m_batchScaleExpand[page >> 6u] |= 1ull << (page & 63u);
     }
 }
@@ -1805,6 +1808,7 @@ bool GSVulkanBackend::pushScaleExpandsUnlocked() const
             cmd.firstTile = page;
             cmd.tileCount = sp.slot;
             m_cmds.push_back(cmd);
+            sp.key = sp.pendingKey;
             sp.valid = true;
             pushed = true;
         }
@@ -1845,18 +1849,13 @@ void GSVulkanBackend::invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t
     // The page masks stay as they are: the caller's write is still pending for presentImpl's flush check.
 }
 
-void GSVulkanBackend::invalidateAllScaledCpuUnlocked() const
-{
-    for (ScalePage &sp : m_scalePages)
-        sp.valid = false;
-}
-
 void GSVulkanBackend::markCpuVramDirtyUnlocked() const
 {
     m_cpuVramDirtyForGpu = true;
     if (m_scale.load(std::memory_order_relaxed) > 1u)
     {
-        invalidateAllScaledCpuUnlocked();
+        for (ScalePage &sp : m_scalePages)
+            sp.valid = false;
         m_scaleFillAllPending = true;
     }
 }
@@ -1909,10 +1908,36 @@ uint32_t GSVulkanBackend::ScaledPagesForTests() const
     return m_scaleSlotsUsed;
 }
 
-uint64_t GSVulkanBackend::ScaledPoolBytesForTests() const
+// Every valid scaled page must hold the 1x page in all S*S subsamples (mode A). Returns the mismatched words.
+uint32_t GSVulkanBackend::ScaledPlaneMismatchesForTests()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_scalePool.size;
+    const uint32_t scale = m_scale.load(std::memory_order_relaxed);
+    if (scale <= 1u || !m_scalePool.buffer || !m_vram)
+        return 0u;
+    syncGpuToCpuUnlocked();
+    GpuBuffer copy{};
+    if (!createBuffer(copy, m_scalePool.size, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, kHostVisibleCoherent, kHostVisibleCached))
+    {
+        destroyBuffer(copy);
+        return 0xFFFFFFFFu;
+    }
+    submitBufferCopyUnlocked(m_scalePool.buffer, copy.buffer, m_scalePool.size);
+    const uint32_t *pool = static_cast<const uint32_t *>(copy.mapped);
+    const uint32_t *vram = reinterpret_cast<const uint32_t *>(m_vram);
+    const uint32_t n = scale * scale;
+    uint32_t bad = 0u;
+    for (uint32_t page = 0u; page < kScalePageCount; ++page)
+    {
+        const ScalePage &sp = m_scalePages[page];
+        if (!sp.valid || sp.slot >= m_scalePoolSlots)
+            continue;
+        for (uint32_t k = 0u; k < n; ++k)
+            for (uint32_t w = 0u; w < kPageWords; ++w)
+                bad += pool[(static_cast<size_t>(sp.slot) * n + k) * kPageWords + w] != vram[static_cast<size_t>(page) * kPageWords + w];
+    }
+    destroyBuffer(copy);
+    return bad;
 }
 
 void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
@@ -2948,12 +2973,13 @@ const GSHostGpuContext *GSVulkanBackend::HostGpuContext() const
     return m_device ? &m_hostContext : nullptr;
 }
 
-// Movies and frames past the device's image limit present at 1x.
+// Movies and frames past the device's image or storage-buffer limit present at 1x.
 uint32_t GSVulkanBackend::presentScaleUnlocked(const GSPresentationRequest &request, uint32_t width, uint32_t height) const
 {
     const uint32_t scale = m_scale.load(std::memory_order_relaxed);
     if (scale > 1u && (request.movie || !m_presentScaledPipeline ||
-                       width * scale > m_maxImageDim2D || height * scale > m_maxImageDim2D))
+                       width * scale > m_maxImageDim2D || height * scale > m_maxImageDim2D ||
+                       uint64_t(width * scale) * (height * scale) * 4u > m_maxStorageBufferRange))
         return 1u;
     return scale;
 }
@@ -2965,35 +2991,51 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
     // At S > 1 the output keeps its S x size from one field to the next: each 1x pixel becomes an SxS block.
     // shortcut: mode A only (every subsample is the 1x pixel); mode B must read the scaled planes here instead.
     const uint32_t scale = presentScaleUnlocked(request, frame.width, frame.height);
-    if (frame && scale > 1u)
+    if (!frame)
+        return frame;
+    const uint32_t bigW = frame.width * scale;
+    const size_t bigBytes = frame.pixels.size() * scale * scale;
+    auto expandInto = [&](uint8_t *out)
     {
-        const uint32_t bigW = frame.width * scale;
-        std::vector<uint8_t> big(frame.pixels.size() * scale * scale);
+        if (scale == 1u)
+        {
+            std::memcpy(out, frame.pixels.data(), frame.pixels.size());
+            return;
+        }
         for (uint32_t y = 0u; y < frame.height; ++y)
         {
             const uint32_t *src = reinterpret_cast<const uint32_t *>(frame.pixels.data()) + static_cast<size_t>(y) * frame.width;
-            uint32_t *row = reinterpret_cast<uint32_t *>(big.data()) + static_cast<size_t>(y) * scale * bigW;
+            uint32_t *row = reinterpret_cast<uint32_t *>(out) + static_cast<size_t>(y) * scale * bigW;
             for (uint32_t x = 0u; x < frame.width; ++x)
                 std::fill_n(row + static_cast<size_t>(x) * scale, scale, src[x]);
             for (uint32_t k = 1u; k < scale; ++k)
                 std::memcpy(row + static_cast<size_t>(k) * bigW, row, static_cast<size_t>(bigW) * 4u);
         }
-        frame.pixels.swap(big);
-        frame.width = bigW;
-        frame.height *= scale;
-    }
+    };
     // Stage the CPU-composed field (packed) where the GPU present leaves its output so the host draws both alike.
-    if (gpuOut && frame && ensurePresentOutUnlocked(frame.pixels.size()))
+    // PresentGpu ignores the returned pixels, so the expansion goes straight into the mapped output.
+    if (gpuOut)
     {
-        std::memcpy(m_presentOut.mapped, frame.pixels.data(), frame.pixels.size());
+        if (!ensurePresentOutUnlocked(bigBytes))
+            return frame;
+        expandInto(static_cast<uint8_t *>(m_presentOut.mapped));
         gpuOut->buffer = handleBits(m_presentOut.buffer);
         gpuOut->mapped = static_cast<const uint8_t *>(m_presentOut.mapped);
-        gpuOut->rowPixels = frame.width;
-        gpuOut->width = frame.width;
-        gpuOut->height = frame.height;
+        gpuOut->rowPixels = bigW;
+        gpuOut->width = bigW;
+        gpuOut->height = frame.height * scale;
         gpuOut->displayFbp = frame.displayFbp;
         gpuOut->sourceFbp = frame.sourceFbp;
         gpuOut->usedPreferred = frame.usedPreferred;
+        return frame;
+    }
+    if (scale > 1u)
+    {
+        std::vector<uint8_t> big(bigBytes);
+        expandInto(big.data());
+        frame.pixels.swap(big);
+        frame.width = bigW;
+        frame.height *= scale;
     }
     return frame;
 }
@@ -3156,9 +3198,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
     const size_t bytesScaled = bytes1x * scale * scale;
-    // The previous present (and the host's copy of it) finished before this call, so replaced outputs are free.
-    for (GpuBuffer &b : m_presentGarbage)
+    // Outputs replaced or dropped (scale change) before the previous present may still be read by the host's copy
+    // of the field before last, which it waits for only after this latch; they go one present later.
+    for (GpuBuffer &b : m_presentGarbagePrev)
         destroyBuffer(b);
+    m_presentGarbagePrev.swap(m_presentGarbage);
     m_presentGarbage.clear();
     const ps2vk::VkBuffer oldScaledOut = m_presentScaled.buffer;
     const bool also1x = mayFallback || scaleCheck;

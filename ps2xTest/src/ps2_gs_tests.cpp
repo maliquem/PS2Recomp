@@ -5555,6 +5555,8 @@ void register_ps2_gs_tests()
                 t.Equals(big.height, cpuFrame.height * run.scale, "scaled present height");
                 t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, cpuFrame),
                          "scaled present must reduce to the 1x present (" + std::to_string(run.scale) + "x)");
+                t.Equals(run.backend->ScaledPlaneMismatchesForTests(), 0u,
+                         "every scaled plane (color, Z, off screen) must equal its 1x page (" + std::to_string(run.scale) + "x)");
             }
 
             cpuBackend.SnapshotVram(snapCpu);
@@ -5581,6 +5583,27 @@ void register_ps2_gs_tests()
             stagedReq.dispfb2 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
             stagedReq.display2 = req.display1;
             t.IsTrue(gpuMatchesCpu(stagedReq), "PresentGpu must stage the CPU fallback field row by row");
+
+            // An upload over the displayed framebuffer page (which has a plane by now) must leave it stale and re-expand it.
+            runOnBoth([&](GSRasterBackend &b)
+            {
+                GSTransferCommand tr{};
+                tr.direction = 0u;
+                tr.bitbltbuf = {0u, 0u, 0u, 10u * 32u, 10u, GS_PSM_CT32};
+                tr.trxpos = {0u, 0u, 8u, 8u, 0u};
+                tr.trxreg = {16u, 16u};
+                b.BeginTransfer(tr);
+                b.UploadImage(ct32Data.data(), static_cast<uint32_t>(ct32Data.size()));
+            });
+            {
+                const PresentationFrame one = cpuBackend.Present(req);
+                for (ScaledRun &run : scaled)
+                {
+                    const PresentationFrame big = run.backend->Present(req);
+                    t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, one), "scaled present must follow an upload over its page");
+                    t.Equals(run.backend->ScaledPlaneMismatchesForTests(), 0u, "scaled planes must follow an upload over their page");
+                }
+            }
 
             // Scaled planes stay consistent after a CPU-side write (WriteVram -> whole-VRAM copy -> all stale) and
             // after going back to 1x.

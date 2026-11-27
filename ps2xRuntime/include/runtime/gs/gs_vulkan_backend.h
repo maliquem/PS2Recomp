@@ -62,7 +62,7 @@ public:
     uint32_t RenderScale() const override { return m_scale.load(std::memory_order_relaxed); }
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
     uint32_t ScaledPagesForTests() const;
-    uint64_t ScaledPoolBytesForTests() const;
+    uint32_t ScaledPlaneMismatchesForTests();
 
 private:
     struct GpuBuffer
@@ -168,6 +168,7 @@ private:
     {
         uint32_t slot = 0xFFFFFFFFu;
         uint32_t key = 0xFFFFFFFFu;
+        uint32_t pendingKey = 0xFFFFFFFFu; // noted by the open batch, taken when its expansion is pushed
         bool valid = false;
     };
 
@@ -246,7 +247,6 @@ private:
     void submitFillUnlocked(ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize offset, ps2vk::VkDeviceSize size, uint32_t value) const;
     void noteScaledTargetUnlocked(uint32_t firstPage, uint32_t lastPage, uint32_t key) const;
     void invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
-    void invalidateAllScaledCpuUnlocked() const;
     // Every CPU-side write to m_vram goes through this: the whole-VRAM copy to the GPU that follows also marks
     // every scaled plane stale (invariant 4).
     void markCpuVramDirtyUnlocked() const;
@@ -368,6 +368,7 @@ private:
     mutable uint64_t m_submitSerial = 0u;
     mutable uint64_t m_scaleGarbageSerial = 0u;
     std::vector<GpuBuffer> m_presentGarbage;
+    std::vector<GpuBuffer> m_presentGarbagePrev;
     mutable std::array<ScalePage, 512> m_scalePages{};
     mutable PageMask m_batchScaleExpand{};
     mutable uint32_t m_scaleSlotsUsed = 0u;
