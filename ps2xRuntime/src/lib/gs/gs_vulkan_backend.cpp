@@ -2687,14 +2687,14 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     setPageRange(m_batchWritePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask)
         setPageRange(m_batchWritePages, zFirst, zLast);
+    else if (((ctx.test >> 17u) & 3u) >= 2u)
+        setPageRange(m_batchReadPages, zFirst, zLast);
     if (m_scale.load(std::memory_order_relaxed) > 1u)
     {
         noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));
         if (!ctx.zbuf.zmask)
             noteScaledTargetUnlocked(zFirst, zLast, (ctx.zbuf.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u) | (1u << 12u));
     }
-    else if (((ctx.test >> 17u) & 3u) >= 2u)
-        setPageRange(m_batchReadPages, zFirst, zLast);
     if (usesVramTex)
     {
         setPageRange(m_batchReadPages, texFirst, texLast);
@@ -2866,14 +2866,14 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     setPageRange(m_batchWritePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask)
         setPageRange(m_batchWritePages, zFirst, zLast);
+    else if (((ctx.test >> 17u) & 3u) >= 2u)
+        setPageRange(m_batchReadPages, zFirst, zLast);
     if (m_scale.load(std::memory_order_relaxed) > 1u)
     {
         noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));
         if (!ctx.zbuf.zmask)
             noteScaledTargetUnlocked(zFirst, zLast, (ctx.zbuf.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u) | (1u << 12u));
     }
-    else if (((ctx.test >> 17u) & 3u) >= 2u)
-        setPageRange(m_batchReadPages, zFirst, zLast);
     if (state.prim.tme)
     {
         setPageRange(m_batchReadPages, texFirst, texLast);
