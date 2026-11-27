@@ -220,7 +220,98 @@ namespace gsdump
         return static_cast<bool>(in.read(reinterpret_cast<char *>(out.data()), size));
     }
 
-    Result replay(const std::vector<uint8_t> &file, std::unique_ptr<GSRasterBackend> backend)
+    uint64_t hashBytes(const std::vector<uint8_t> &bytes)
+    {
+        uint64_t h = 0xcbf29ce484222325ull;
+        for (const uint8_t b : bytes)
+            h = (h ^ b) * 0x100000001b3ull;
+        return h;
+    }
+
+    std::string compareReplicated(const Frame &one, const Frame &scaled, uint32_t scale)
+    {
+        char buf[320];
+        if (one.rgba.empty() || scaled.rgba.empty())
+        {
+            if (one.rgba.empty() == scaled.rgba.empty())
+                return {};
+            std::snprintf(buf, sizeof(buf), "frame on display only in the %s replay", one.rgba.empty() ? "scaled" : "1x");
+            return buf;
+        }
+        if (scaled.width != one.width * scale || scaled.height != one.height * scale ||
+            scaled.rgba.size() != static_cast<size_t>(scaled.width) * scaled.height * 4u)
+        {
+            std::snprintf(buf, sizeof(buf), "scaled frame is %ux%u, expected %ux%u (1x %ux%u times %u)", scaled.width,
+                          scaled.height, one.width * scale, one.height * scale, one.width, one.height, scale);
+            return buf;
+        }
+        uint64_t badSub = 0, badPix = 0;
+        uint32_t fx = 0, fy = 0;
+        for (uint32_t y = 0; y < one.height; ++y)
+            for (uint32_t x = 0; x < one.width; ++x)
+            {
+                const uint8_t *ref = one.rgba.data() + (static_cast<size_t>(y) * one.width + x) * 4u;
+                uint32_t bad = 0;
+                for (uint32_t j = 0; j < scale; ++j)
+                    for (uint32_t i = 0; i < scale; ++i)
+                    {
+                        const uint32_t sx = x * scale + i, sy = y * scale + j;
+                        const uint8_t *px = scaled.rgba.data() + (static_cast<size_t>(sy) * scaled.width + sx) * 4u;
+                        if (std::memcmp(px, ref, 4) == 0)
+                            continue;
+                        if (badSub == 0)
+                        {
+                            fx = sx;
+                            fy = sy;
+                        }
+                        ++bad;
+                        ++badSub;
+                    }
+                badPix += bad != 0u;
+            }
+        if (badSub == 0)
+            return {};
+        const uint8_t *ref = one.rgba.data() + (static_cast<size_t>(fy / scale) * one.width + fx / scale) * 4u;
+        const uint8_t *got = scaled.rgba.data() + (static_cast<size_t>(fy) * scaled.width + fx) * 4u;
+        std::snprintf(buf, sizeof(buf),
+                      "%llu subpixels in %llu pixels differ; first at %u,%u (1x pixel %u,%u, subpixel %u,%u): "
+                      "rgba %02x%02x%02x%02x, 1x %02x%02x%02x%02x",
+                      static_cast<unsigned long long>(badSub), static_cast<unsigned long long>(badPix), fx, fy,
+                      fx / scale, fy / scale, fx % scale, fy % scale, got[0], got[1], got[2], got[3], ref[0], ref[1],
+                      ref[2], ref[3]);
+        return buf;
+    }
+
+    std::string compareVram(const std::vector<uint8_t> &one, const std::vector<uint8_t> &scaled)
+    {
+        char buf[256];
+        if (one.size() != scaled.size() || one.empty())
+        {
+            std::snprintf(buf, sizeof(buf), "eDRAM snapshot is %zu bytes, 1x has %zu", scaled.size(), one.size());
+            return buf;
+        }
+        size_t first = one.size(), count = 0, pages = 0, lastPage = SIZE_MAX;
+        for (size_t i = 0; i < one.size(); ++i)
+            if (one[i] != scaled[i])
+            {
+                first = std::min(first, i);
+                ++count;
+                if (i / 8192u != lastPage)
+                {
+                    lastPage = i / 8192u;
+                    ++pages;
+                }
+            }
+        if (count == 0)
+            return {};
+        std::snprintf(buf, sizeof(buf),
+                      "eDRAM differs in %zu bytes over %zu pages; first at 0x%06zx (page %zu, block %zu, byte %zu): "
+                      "%02x, 1x %02x",
+                      count, pages, first, first / 8192u, (first % 8192u) / 256u, first % 256u, scaled[first], one[first]);
+        return buf;
+    }
+
+    Result replay(const std::vector<uint8_t> &file, std::unique_ptr<GSRasterBackend> backend, const ReplayOptions &options)
     {
         Result r;
         Cursor cur{file.data(), 0u, file.size()};
@@ -336,8 +427,12 @@ namespace gsdump
         auto gsOwner = std::make_unique<GS>(); // large object (debug history): keep it off the stack
         GS &gs = *gsOwner;
         gs.init(vram.data(), kVramBytes, &regs);
+        GSRasterBackend *const raster = backend.get(); // GS keeps it alive until the end of this function
         if (backend)
             gs.setRasterBackend(std::move(backend));
+        if (options.scale != 0u)
+            gs.setRenderScale(options.scale, options.mode);
+        r.renderScale = gs.renderScale();
         applyEnv(gs, env);
 
         std::vector<uint8_t> fifo;
@@ -379,6 +474,12 @@ namespace gsdump
                 const uint64_t dispfb = (regs.pmode & 1u) ? regs.dispfb1 : regs.dispfb2;
                 f.displayPsm = static_cast<uint32_t>((dispfb >> 15) & 0x1Fu);
                 f.field = ffmdField(regs);
+                if (options.onFrame)
+                {
+                    options.onFrame(f);
+                    f.rgba.clear();
+                    f.rgba.shrink_to_fit();
+                }
                 r.frames.push_back(std::move(f));
                 break;
             }
@@ -418,6 +519,12 @@ namespace gsdump
         for (uint32_t i = 0; i < 4u; ++i)
             if (!paths[i].pending.empty())
                 addWarning(r, "path %llu ended with %llu bytes of an incomplete GIF packet", i, paths[i].pending.size());
+        if (raster) // the final 1x eDRAM, read as GS::snapshotVRAM does (that one is private)
+        {
+            raster->Flush();
+            raster->Sync(GSSyncReason::DebugReadback);
+            raster->SnapshotVram(r.vram);
+        }
         r.ok = true;
         return r;
     }
