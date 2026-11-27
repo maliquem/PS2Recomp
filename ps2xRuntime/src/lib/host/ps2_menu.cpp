@@ -336,21 +336,23 @@ namespace
     // Render scale (plan 3.4). The GS only reaches the menu when the window opens, so this fills the built-in row.
     void bindRenderScale(GS &gs)
     {
-        for (Item &row : findSection("display")->items)
+        std::vector<Item> &items = findSection("display")->items;
+        for (Item &row : items)
         {
             if (row.label.en != "Internal resolution")
                 continue;
-            if (!gs.hostGpuContext()) // CPU backend: always 1x
+            if (!gs.hostGpuContext()) // CPU backend: always 1x, so no GPU warning either
             {
                 row.value = {"1x (needs Vulkan)", "1x (exige Vulkan)"};
+                std::erase_if(items, [](const Item &it) { return it.label.en == "High scales need a strong GPU"; });
                 return;
             }
             // Same source as ps2host::openWindow. The menu keeps the requested value: renderScale() is what the
             // backend applied.
             static int scale = 1;
-            const char *env = std::getenv("PS2X_GS_SCALE");
-            scale = std::clamp(env && *env ? std::atoi(env) : ps2cfg::getInt("video.gs_scale", 1), 1, 8);
+            scale = std::clamp(ps2cfg::envInt("PS2X_GS_SCALE", "video.gs_scale", 1), 1, 8);
             row.kind = Kind::Choice;
+            row.choices.clear();
             for (int s = 1; s <= 8; ++s)
                 row.choices.push_back({std::to_string(s) + "x (" + std::to_string(640 * s) + "x" + std::to_string(512 * s) + ")", ""});
             row.getIndex = [] { return scale - 1; };

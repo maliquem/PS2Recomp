@@ -348,4 +348,11 @@ namespace ps2cfg
             return std::getenv(env);
         return getString(key, def);
     }
+
+    int envInt(const char *env, const char *key, int def)
+    {
+        if (envSet(env))
+            return std::atoi(std::getenv(env));
+        return getInt(key, def);
+    }
 }
