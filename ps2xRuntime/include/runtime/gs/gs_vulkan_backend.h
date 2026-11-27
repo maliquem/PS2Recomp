@@ -234,6 +234,7 @@ private:
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
     PresentationFrame presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
+    uint32_t presentScaleUnlocked(const GSPresentationRequest &request, uint32_t width, uint32_t height) const;
     PresentationFrame presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
 
     // Etapa C2 (render scale) helpers.

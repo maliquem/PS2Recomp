@@ -2948,11 +2948,41 @@ const GSHostGpuContext *GSVulkanBackend::HostGpuContext() const
     return m_device ? &m_hostContext : nullptr;
 }
 
+// Movies and frames past the device's image limit present at 1x.
+uint32_t GSVulkanBackend::presentScaleUnlocked(const GSPresentationRequest &request, uint32_t width, uint32_t height) const
+{
+    const uint32_t scale = m_scale.load(std::memory_order_relaxed);
+    if (scale > 1u && (request.movie || !m_presentScaledPipeline ||
+                       width * scale > m_maxImageDim2D || height * scale > m_maxImageDim2D))
+        return 1u;
+    return scale;
+}
+
 PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut)
 {
     syncGpuToCpuUnlocked();
     PresentationFrame frame = m_cpuFallback.Present(request);
-    // Stage the CPU-composed field (1x, packed) where the GPU present leaves its output so the host draws both alike.
+    // At S > 1 the output keeps its S x size from one field to the next: each 1x pixel becomes an SxS block.
+    // shortcut: mode A only (every subsample is the 1x pixel); mode B must read the scaled planes here instead.
+    const uint32_t scale = presentScaleUnlocked(request, frame.width, frame.height);
+    if (frame && scale > 1u)
+    {
+        const uint32_t bigW = frame.width * scale;
+        std::vector<uint8_t> big(frame.pixels.size() * scale * scale);
+        for (uint32_t y = 0u; y < frame.height; ++y)
+        {
+            const uint32_t *src = reinterpret_cast<const uint32_t *>(frame.pixels.data()) + static_cast<size_t>(y) * frame.width;
+            uint32_t *row = reinterpret_cast<uint32_t *>(big.data()) + static_cast<size_t>(y) * scale * bigW;
+            for (uint32_t x = 0u; x < frame.width; ++x)
+                std::fill_n(row + static_cast<size_t>(x) * scale, scale, src[x]);
+            for (uint32_t k = 1u; k < scale; ++k)
+                std::memcpy(row + static_cast<size_t>(k) * bigW, row, static_cast<size_t>(bigW) * 4u);
+        }
+        frame.pixels.swap(big);
+        frame.width = bigW;
+        frame.height *= scale;
+    }
+    // Stage the CPU-composed field (packed) where the GPU present leaves its output so the host draws both alike.
     if (gpuOut && frame && ensurePresentOutUnlocked(frame.pixels.size()))
     {
         std::memcpy(m_presentOut.mapped, frame.pixels.data(), frame.pixels.size());
@@ -3081,11 +3111,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
 
     const uint32_t presentWidth = std::clamp(result.width, 1u, kMaxDisplayWidth);
     const uint32_t presentHeight = std::clamp(result.height, 1u, kMaxDisplayHeight);
-    // Movies and frames past the device's image limit present at 1x.
-    uint32_t scale = m_scale.load(std::memory_order_relaxed);
-    if (scale > 1u && (request.movie || !m_presentScaledPipeline ||
-                       presentWidth * scale > m_maxImageDim2D || presentHeight * scale > m_maxImageDim2D))
-        scale = 1u;
+    const uint32_t scale = presentScaleUnlocked(request, presentWidth, presentHeight);
     // PS2X_GS_SCALE_CHECK=1 (tests): each scaled present also runs the 1x pass, and every SxS block must equal its 1x pixel.
     static const bool scaleCheckEnv = []
     {

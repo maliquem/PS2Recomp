@@ -5586,6 +5586,18 @@ void register_ps2_gs_tests()
             // after going back to 1x.
             for (ScaledRun &run : scaled)
             {
+                // The CPU-composed field (one circuit at fbp 0) keeps the S x size too, on both present paths.
+                const PresentationFrame stagedOne = cpuBackend.Present(stagedReq);
+                const PresentationFrame stagedBig = run.backend->Present(stagedReq);
+                t.IsTrue(stagedBig.width == stagedOne.width * run.scale && stagedBig.height == stagedOne.height * run.scale &&
+                             reducesTo1x(stagedBig.pixels, stagedBig.width, run.scale, stagedOne),
+                         "the CPU fallback present must come out scaled (" + std::to_string(run.scale) + "x)");
+                GSGpuFrame stagedGpu{};
+                t.IsTrue(run.backend->PresentGpu(stagedReq, stagedGpu) && stagedGpu.width == stagedBig.width &&
+                             stagedGpu.height == stagedBig.height && stagedGpu.rowPixels == stagedBig.width && stagedGpu.mapped &&
+                             std::memcmp(stagedGpu.mapped, stagedBig.pixels.data(), stagedBig.pixels.size()) == 0,
+                         "PresentGpu must stage the scaled CPU fallback field");
+
                 runOnBoth([&](GSRasterBackend &b) { b.WriteVram(GS_PSM_CT32, 10u * 32u, 10u, 5u, 5u, 0xFF00FF00u); });
                 const PresentationFrame one = cpuBackend.Present(req);
                 const PresentationFrame big = run.backend->Present(req);
