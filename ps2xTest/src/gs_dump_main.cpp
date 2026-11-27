@@ -132,6 +132,11 @@ int main(int argc, char **argv)
         std::cerr << "backend must be cpu, vulkan or both\n";
         return 1;
     }
+    if (scale != 0u && which == "cpu")
+    {
+        std::cerr << "--scale needs the vulkan backend (the CPU backend stays at 1x)\n";
+        return 1;
+    }
 
     std::vector<uint8_t> file;
     if (!gsdump::readFile(dumpPath, file))
