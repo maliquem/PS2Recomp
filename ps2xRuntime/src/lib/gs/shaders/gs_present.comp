@@ -6,6 +6,10 @@ layout(local_size_x = 16, local_size_y = 8) in;
 layout(binding = 0, std430) buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 2, std430) writeonly buffer Frame { uint rgba[]; };
+#ifdef GS_PRESENT_SCALED
+layout(binding = 3, std430) readonly buffer ScalePages { uint scalePages[]; };
+layout(binding = 4, std430) readonly buffer ScalePool { uint scalePool[]; };
+#endif
 
 #include "gs_common.glsl"
 
@@ -17,23 +21,37 @@ struct Circuit
 layout(push_constant, std430) uniform Presentation
 {
     Circuit crt1, crt2;
-    uint pmode, background, field, parity;
+    uint pmode, background, field, parity, scale;
 } gs;
 
-uint readCircuitColor(Circuit c, uvec2 pos, bool preserveAlpha)
+// Word of eDRAM as seen by subsample k: the scaled plane when its page has one, the 1x word otherwise.
+uint fetchWord(uint wordIdx, uint k)
+{
+#ifdef GS_PRESENT_SCALED
+    uint slot = scalePages[wordIdx >> 11u];
+    if (slot != 0xFFFFFFFFu)
+        return scalePool[(slot * gs.scale * gs.scale + k) * 2048u + (wordIdx & 2047u)];
+#endif
+    return vram[wordIdx];
+}
+
+uint readCircuitColor(Circuit c, uvec2 pos, uint k, bool preserveAlpha)
 {
     uint x = pos.x + c.originX;
     uint y = pos.y + c.originY;
     uint fbw = c.pitch != 0u ? c.pitch : 10u;
     if (c.psm == PSM_CT32 || c.psm == PSM_CT24)
     {
-        uint color = readVram(c.psm, c.baseBlock, fbw, x, y);
+        uint color = fetchWord(addrWord32(c.baseBlock, fbw, x, y, 0u), k);
+        if (c.psm == PSM_CT24)
+            color &= 0x00FFFFFFu;
         uint a = (preserveAlpha && c.psm != PSM_CT24) ? (color & 0xFF000000u) : 0xFF000000u;
         return (color & 0x00FFFFFFu) | a;
     }
     if (c.psm == PSM_CT16 || c.psm == PSM_CT16S)
     {
-        uint raw = readVram(c.psm, c.baseBlock, fbw, x, y);
+        uint h = addrHalf16(c.baseBlock, fbw, x, y, c.psm);
+        uint raw = (fetchWord(h >> 1u, k) >> ((h & 1u) * 16u)) & 0xFFFFu;
         uint r = raw & 31u;
         uint g = (raw >> 5u) & 31u;
         uint b = (raw >> 10u) & 31u;
@@ -53,17 +71,18 @@ ivec3 unpackRgb(uint color)
 
 void main()
 {
-    uvec2 position = gl_GlobalInvocationID.xy;
-    if (position.x >= 640u || position.y >= 512u)
-        return;
-    uint outputIndex = position.y * 640u + position.x;
+    uvec2 outPos = gl_GlobalInvocationID.xy;
+    uint scale = max(gs.scale, 1u);
     uint width = max(gs.crt1.width, gs.crt2.width);
     uint height = max(gs.crt1.height, gs.crt2.height);
-    if (position.x >= width || position.y >= height)
-    {
-        rgba[outputIndex] = 0u;
+    uint outWidth = width * scale;
+    if (outPos.x >= outWidth || outPos.y >= height * scale)
         return;
-    }
+    uint outputIndex = outPos.y * outWidth + outPos.x;
+    // Output is packed (pitch = width * scale). Each output pixel is subsample k of 1x pixel outPos / scale; field
+    // bob stays in 1x rows so a scaled frame reduces to the 1x one.
+    uvec2 position = outPos / scale;
+    uint k = (outPos.y % scale) * scale + (outPos.x % scale);
 
     if (gs.field != 0u && height >= 2u)
         position.y = min(height - 1u, (position.y & ~1u) + gs.parity);
@@ -71,16 +90,16 @@ void main()
     if (gs.crt1.width == 0u || gs.crt2.width == 0u)
     {
         Circuit source = gs.crt1.width != 0u ? gs.crt1 : gs.crt2;
-        rgba[outputIndex] = readCircuitColor(source, position, false) | 0xFF000000u;
+        rgba[outputIndex] = readCircuitColor(source, position, k, false) | 0xFF000000u;
         return;
     }
 
     uint color = gs.background;
     if ((gs.pmode & 128u) == 0u && position.x < gs.crt2.width && position.y < gs.crt2.height)
-        color = readCircuitColor(gs.crt2, position, true);
+        color = readCircuitColor(gs.crt2, position, k, true);
     if (position.x < gs.crt1.width && position.y < gs.crt1.height)
     {
-        uint src = readCircuitColor(gs.crt1, position, true);
+        uint src = readCircuitColor(gs.crt1, position, k, true);
         uint factor = (gs.pmode & 32u) != 0u ? ((gs.pmode >> 8u) & 255u) : min(255u, (src >> 24u) * 2u);
         ivec3 dst = unpackRgb(color);
         uvec3 rgb = uvec3(clamp(dst + ((unpackRgb(src) - dst) * int(factor)) / 255, 0, 255));

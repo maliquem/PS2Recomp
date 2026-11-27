@@ -380,8 +380,9 @@ struct VkPresenter::Impl
             return true;
         destroyImage(scene, sceneMemory, sceneView);
         fmvSetStale = true;
-        sceneCapW = std::max(w, 640u);
-        sceneCapH = std::max(h, 512u);
+        // Sized by the frames the GS hands over (render scale S: (w*S)x(h*S)); grows, never shrinks.
+        sceneCapW = std::max(w, sceneCapW);
+        sceneCapH = std::max(h, sceneCapH);
         sceneInitialized = false;
         if (createImage(sceneCapW, sceneCapH,
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
@@ -898,7 +899,7 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
         (ci.commandPool = p.pool, ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ci.commandBufferCount = 1,
          p.vk.vkAllocateCommandBuffers(p.device, &ci, &p.cmd) != VK_SUCCESS) ||
         p.vk.vkCreateSemaphore(p.device, &si, nullptr, &p.acquired) != VK_SUCCESS ||
-        p.vk.vkCreateFence(p.device, &fi, nullptr, &p.fence) != VK_SUCCESS || !p.ensureScene(640, 512))
+        p.vk.vkCreateFence(p.device, &fi, nullptr, &p.fence) != VK_SUCCESS)
     {
         error = "presenter command/sync objects failed";
         return false;

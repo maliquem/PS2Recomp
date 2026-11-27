@@ -1,0 +1,24 @@
+#version 450
+
+// Etapa C2 (mode A): expands one 1x eDRAM page into its scaled plane, copying the page's 2048 words into each of the
+// S*S subsamples, and publishes the slot in the page table so the raster mirror and Present start using it.
+layout(local_size_x = 256) in;
+
+layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
+layout(binding = 1, std430) buffer ScalePages { uint scalePages[]; };
+layout(binding = 2, std430) writeonly buffer ScalePool { uint scalePool[]; };
+
+layout(push_constant, std430) uniform ScaleExpandPush
+{
+    uint page, slot, samples;
+} pc;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i == 0u)
+        scalePages[pc.page] = pc.slot;
+    if (i >= pc.samples * 2048u)
+        return;
+    scalePool[pc.slot * pc.samples * 2048u + i] = vram[pc.page * 2048u + (i & 2047u)];
+}

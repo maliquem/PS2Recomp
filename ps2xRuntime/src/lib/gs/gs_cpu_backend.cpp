@@ -308,10 +308,12 @@ namespace
 
 namespace
 {
+    // Guest default when DISPLAY is unset. Output frames are packed (row stride = width) and only bounded by the
+    // GS coordinate range; the Vulkan backend uses the same bounds so both present the same pixels.
     static constexpr uint32_t kDefaultDisplayWidth = 640u;
     static constexpr uint32_t kDefaultDisplayHeight = 448u;
-    static constexpr uint32_t kHostFrameWidth = 640u;
-    static constexpr uint32_t kHostFrameHeight = 512u;
+    static constexpr uint32_t kMaxDisplayWidth = 2048u;
+    static constexpr uint32_t kMaxDisplayHeight = 2048u;
 
     uint16_t encodeFramePixelPSMCT16(uint8_t r, uint8_t g, uint8_t b, uint8_t a)
     {
@@ -334,8 +336,8 @@ namespace
             outWidth = kDefaultDisplayWidth;
             outHeight = kDefaultDisplayHeight;
         }
-        outWidth = std::min<uint32_t>(outWidth, kHostFrameWidth);
-        outHeight = std::min<uint32_t>(outHeight, kHostFrameHeight);
+        outWidth = std::min<uint32_t>(outWidth, kMaxDisplayWidth);
+        outHeight = std::min<uint32_t>(outHeight, kMaxDisplayHeight);
     }
 
     GSFrameReg decodeDisplayFrame(uint64_t dispfb64)
@@ -410,8 +412,8 @@ namespace
             uint32_t sourceY = ((y >> 1u) << 1u) + (oddField ? 1u : 0u);
             if (sourceY >= height)
                 sourceY = height - 1u;
-            std::memcpy(pixels.data() + y * kHostFrameWidth * 4u,
-                        source.data() + sourceY * kHostFrameWidth * 4u,
+            std::memcpy(pixels.data() + y * width * 4u,
+                        source.data() + sourceY * width * 4u,
                         width * 4u);
         }
     }
@@ -420,7 +422,7 @@ namespace
     {
         for (uint32_t y = 0; y < height; ++y)
         {
-            uint8_t *row = pixels.data() + y * kHostFrameWidth * 4u;
+            uint8_t *row = pixels.data() + y * width * 4u;
             for (uint32_t x = 0; x < width; ++x)
                 row[x * 4u + 3u] = 255u;
         }
@@ -437,7 +439,7 @@ namespace
         uint32_t count = 0u;
         for (uint32_t y = 0; y < height; ++y)
         {
-            const uint8_t *row = pixels.data() + y * kHostFrameWidth * 4u;
+            const uint8_t *row = pixels.data() + y * width * 4u;
             for (uint32_t x = 0; x < width; ++x)
             {
                 if (row[x * 4u] != 0u || row[x * 4u + 1u] != 0u || row[x * 4u + 2u] != 0u)
@@ -2278,16 +2280,16 @@ bool GSCpuBackend::CopyFrameToHostRgba(const GSFrameReg &frame,
     if (!m_vram || m_vramSize == 0u)
         return false;
 
-    outPixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
+    outPixels.assign(static_cast<size_t>(width) * height * 4u, 0u);
     const uint32_t baseBytes = frameBaseIsPages ? frame.fbp * 8192u : frame.fbp * 256u;
     const uint32_t basePtr = frameBaseIsPages ? GSInternal::framePageBaseToBlock(frame.fbp) : frame.fbp;
-    const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
+    const uint32_t fbw = frame.fbw ? frame.fbw : 10u;
     const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
     const uint32_t stride = fbw * 64u * bytesPerPixel;
 
     for (uint32_t y = 0; y < height; ++y)
     {
-        uint8_t *dst = outPixels.data() + y * kHostFrameWidth * 4u;
+        uint8_t *dst = outPixels.data() + static_cast<size_t>(y) * width * 4u;
         for (uint32_t x = 0; x < width; ++x)
         {
             const uint32_t sx = sourceOriginX + x;
@@ -2428,14 +2430,15 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
         {
             result.width = std::max(width1, width2);
             result.height = std::max(height1, height2);
-            result.pixels.assign(kHostFrameWidth * kHostFrameHeight * 4u, 0u);
+            const size_t stride = result.width;
+            result.pixels.assign(stride * result.height * 4u, 0u);
             const uint8_t bgR = static_cast<uint8_t>(request.bgcolor);
             const uint8_t bgG = static_cast<uint8_t>(request.bgcolor >> 8u);
             const uint8_t bgB = static_cast<uint8_t>(request.bgcolor >> 16u);
             for (uint32_t y = 0; y < result.height; ++y)
                 for (uint32_t x = 0; x < result.width; ++x)
                 {
-                    uint8_t *dst = result.pixels.data() + (y * kHostFrameWidth + x) * 4u;
+                    uint8_t *dst = result.pixels.data() + (y * stride + x) * 4u;
                     dst[0] = bgR;
                     dst[1] = bgG;
                     dst[2] = bgB;
@@ -2443,12 +2446,12 @@ PresentationFrame GSCpuBackend::PresentFromLocalMemory(const GSPresentationReque
                 }
             if (!pmode.slbg)
                 for (uint32_t y = 0; y < height2; ++y)
-                    std::memcpy(result.pixels.data() + y * kHostFrameWidth * 4u, crt2.data() + y * kHostFrameWidth * 4u, width2 * 4u);
+                    std::memcpy(result.pixels.data() + y * stride * 4u, crt2.data() + static_cast<size_t>(y) * width2 * 4u, width2 * 4u);
             for (uint32_t y = 0; y < height1; ++y)
                 for (uint32_t x = 0; x < width1; ++x)
                 {
-                    const uint8_t *src = crt1.data() + (y * kHostFrameWidth + x) * 4u;
-                    uint8_t *dst = result.pixels.data() + (y * kHostFrameWidth + x) * 4u;
+                    const uint8_t *src = crt1.data() + (static_cast<size_t>(y) * width1 + x) * 4u;
+                    uint8_t *dst = result.pixels.data() + (y * stride + x) * 4u;
                     const uint32_t factor = pmode.mmod ? pmode.alp : std::min<uint32_t>(255u, static_cast<uint32_t>(src[3]) * 2u);
                     dst[0] = blendPresentationChannel(src[0], dst[0], factor);
                     dst[1] = blendPresentationChannel(src[1], dst[1], factor);

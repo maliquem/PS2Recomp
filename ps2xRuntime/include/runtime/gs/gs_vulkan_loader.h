@@ -239,7 +239,8 @@ struct VkPhysicalDeviceFeatures
 
 struct VkPhysicalDeviceLimits
 {
-    uint8_t raw[504];
+    // VkDeviceSize members give the real struct 8-byte alignment (offset 296 in VkPhysicalDeviceProperties).
+    alignas(8) uint8_t raw[504];
 };
 
 struct VkPhysicalDeviceSparseProperties
@@ -263,6 +264,8 @@ struct VkPhysicalDeviceProperties
     VkPhysicalDeviceLimits limits;
     VkPhysicalDeviceSparseProperties sparseProperties;
 };
+static_assert(offsetof(VkPhysicalDeviceProperties, limits) == 296 && sizeof(VkPhysicalDeviceProperties) == 824,
+              "VkPhysicalDeviceProperties must match the Vulkan ABI");
 
 struct VkExtent3D
 {
@@ -583,6 +586,7 @@ using PFN_vkCmdPushConstants = void(PS2_VKAPI_PTR *)(VkCommandBuffer, VkPipeline
 using PFN_vkCmdDispatch = void(PS2_VKAPI_PTR *)(VkCommandBuffer, uint32_t, uint32_t, uint32_t);
 using PFN_vkCmdPipelineBarrier = void(PS2_VKAPI_PTR *)(VkCommandBuffer, VkFlags, VkFlags, VkFlags, uint32_t, const VkMemoryBarrier *, uint32_t, const VkBufferMemoryBarrier *, uint32_t, const void *);
 using PFN_vkCmdCopyBuffer = void(PS2_VKAPI_PTR *)(VkCommandBuffer, VkBuffer, VkBuffer, uint32_t, const VkBufferCopy *);
+using PFN_vkCmdFillBuffer = void(PS2_VKAPI_PTR *)(VkCommandBuffer, VkBuffer, VkDeviceSize, VkDeviceSize, uint32_t);
 using PFN_vkCreateFence = VkResult(PS2_VKAPI_PTR *)(VkDevice, const VkFenceCreateInfo *, const void *, VkFence *);
 using PFN_vkDestroyFence = void(PS2_VKAPI_PTR *)(VkDevice, VkFence, const void *);
 using PFN_vkWaitForFences = VkResult(PS2_VKAPI_PTR *)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
@@ -637,6 +641,7 @@ struct Dispatch
     PFN_vkCmdDispatch vkCmdDispatch = nullptr;
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier = nullptr;
     PFN_vkCmdCopyBuffer vkCmdCopyBuffer = nullptr;
+    PFN_vkCmdFillBuffer vkCmdFillBuffer = nullptr;
     PFN_vkCreateFence vkCreateFence = nullptr;
     PFN_vkDestroyFence vkDestroyFence = nullptr;
     PFN_vkWaitForFences vkWaitForFences = nullptr;

@@ -69,9 +69,17 @@ layout(binding = 4, std430) readonly buffer TriangleList { TriangleDraw tris[]; 
 layout(binding = 5, std430) readonly buffer TileHeaders  { TileHeader tiles[]; };
 layout(binding = 6, std430) readonly buffer TileIndices  { uint drawIndices[]; };
 
+#ifdef GS_SCALED
+layout(binding = 7, std430) readonly buffer ScalePages { uint scalePages[]; };
+layout(binding = 8, std430) buffer ScalePool { uint scalePool[]; };
+#endif
+
 layout(push_constant, std430) uniform TileBatchPush
 {
     uint firstTile;
+#ifdef GS_SCALED
+    uint scale;
+#endif
 } pc;
 
 #include "gs_common.glsl"

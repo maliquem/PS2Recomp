@@ -24,6 +24,7 @@
 #include <map>
 #include <utility>
 #include <thread>
+#include <memory>
 #include <vector>
 
 using namespace ps2_syscalls;
@@ -5167,10 +5168,32 @@ void register_ps2_gs_tests()
             cpuBackend.Initialize(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()));
             vkBackend->Initialize(vkVram.data(), static_cast<uint32_t>(vkVram.size()));
 
+            // Etapa C2 mode A: the same stream at render scale 3 and 8 must leave the same 1x VRAM, and its scaled
+            // present must reduce (one sample per SxS block) to the 1x present.
+            struct ScaledRun
+            {
+                std::unique_ptr<GSVulkanBackend> backend;
+                std::vector<uint8_t> vram;
+                uint32_t scale = 1u;
+            };
+            std::vector<ScaledRun> scaled;
+            for (uint32_t s : {3u, 8u})
+            {
+                ScaledRun run{GSVulkanBackend::CreateIfAvailable(), std::vector<uint8_t>(PS2_GS_VRAM_SIZE, 0u), s};
+                if (!run.backend)
+                    continue;
+                run.backend->Initialize(run.vram.data(), static_cast<uint32_t>(run.vram.size()));
+                run.backend->SetRenderScale(s, GSScaleMode::Sample); // Sample runs as Replicate for now
+                t.Equals(run.backend->RenderScale(), s, "SetRenderScale must take effect");
+                scaled.push_back(std::move(run));
+            }
+
             auto runOnBoth = [&](auto &&fn)
             {
                 fn(cpuBackend);
                 fn(*vkBackend);
+                for (ScaledRun &run : scaled)
+                    fn(*run.backend);
             };
 
             // 1. Host->Local uploads across PSMCT32, PSMT8, PSMT4, PSMCT16 and PSMZ16S.
@@ -5508,6 +5531,32 @@ void register_ps2_gs_tests()
             t.Equals(vkFrame.height, cpuFrame.height, "Vulkan present height must match CPU");
             t.Equals(vkFrame.pixels == cpuFrame.pixels, true, "Vulkan 640x512 RGBA present output must match CPU byte-for-byte");
 
+            // A scaled frame is (w*S)x(h*S); every subsample of mode A equals its 1x pixel.
+            auto reducesTo1x = [](const std::vector<uint8_t> &big, uint32_t bigW, uint32_t s, const PresentationFrame &one)
+            {
+                if (big.size() != one.pixels.size() * s * s)
+                    return false;
+                for (uint32_t y = 0u; y < one.height * s; ++y)
+                    for (uint32_t x = 0u; x < one.width * s; ++x)
+                        if (std::memcmp(big.data() + (size_t(y) * bigW + x) * 4u,
+                                        one.pixels.data() + (size_t(y / s) * one.width + x / s) * 4u, 4u) != 0)
+                            return false;
+                return true;
+            };
+            for (ScaledRun &run : scaled)
+            {
+                std::vector<uint8_t> snapScaled;
+                run.backend->SnapshotVram(snapScaled);
+                cpuBackend.SnapshotVram(snapCpu);
+                t.Equals(snapScaled == snapCpu, true, "scaled run must leave the 1x VRAM unchanged (" + std::to_string(run.scale) + "x)");
+                t.IsTrue(run.backend->ScaledPagesForTests() > 0u, "scaled run must expand the pages it draws to");
+                const PresentationFrame big = run.backend->Present(req);
+                t.Equals(big.width, cpuFrame.width * run.scale, "scaled present width");
+                t.Equals(big.height, cpuFrame.height * run.scale, "scaled present height");
+                t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, cpuFrame),
+                         "scaled present must reduce to the 1x present (" + std::to_string(run.scale) + "x)");
+            }
+
             cpuBackend.SnapshotVram(snapCpu);
             vkBackend->SnapshotVram(snapVk);
             t.Equals(snapVk == snapCpu, true, "Pending unrelated buffer draw must survive non-intrusive Present");
@@ -5532,6 +5581,20 @@ void register_ps2_gs_tests()
             stagedReq.dispfb2 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
             stagedReq.display2 = req.display1;
             t.IsTrue(gpuMatchesCpu(stagedReq), "PresentGpu must stage the CPU fallback field row by row");
+
+            // Scaled planes stay consistent after a CPU-side write (WriteVram -> whole-VRAM copy -> all stale) and
+            // after going back to 1x.
+            for (ScaledRun &run : scaled)
+            {
+                runOnBoth([&](GSRasterBackend &b) { b.WriteVram(GS_PSM_CT32, 10u * 32u, 10u, 5u, 5u, 0xFF00FF00u); });
+                const PresentationFrame one = cpuBackend.Present(req);
+                const PresentationFrame big = run.backend->Present(req);
+                t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, one), "scaled present must follow a CPU VRAM write");
+                run.backend->SetRenderScale(1u, GSScaleMode::Replicate);
+                t.Equals(run.backend->RenderScale(), 1u, "SetRenderScale(1) must return to 1x");
+                t.Equals(run.backend->ScaledPagesForTests(), 0u, "1x must hold no scaled planes");
+                t.Equals(run.backend->Present(req).pixels == one.pixels, true, "1x present after scaling must match CPU");
+            }
         });
 
         tc.Run("GSVulkanBackend double-buffered slots keep order across async flushes, presents and overflow", [](TestCase &t)

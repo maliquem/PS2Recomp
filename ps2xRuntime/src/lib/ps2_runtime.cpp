@@ -515,11 +515,11 @@ namespace
         const uint32_t fullFrameHeight = useFullMpegFrame ? mpegHeight : 0u;
         if (ps2host::gpuPresent())
         {
-            rt->gs().latchHostPresentationFrameGpu(fullFrameHeight, s.gpu);
+            rt->gs().latchHostPresentationFrameGpu(fullFrameHeight, s.gpu, mpegHeight != 0u);
             s.gpu.movie = mpegHeight != 0u;
             return true;
         }
-        rt->gs().latchHostPresentationFrame(fullFrameHeight);
+        rt->gs().latchHostPresentationFrame(fullFrameHeight, mpegHeight != 0u);
         if (!rt->gs().copyLatchedHostPresentationFrame(s.pixels, s.width, s.height))
         {
             s.width = 0u;

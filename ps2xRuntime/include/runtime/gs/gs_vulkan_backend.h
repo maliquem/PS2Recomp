@@ -5,6 +5,7 @@
 #include "runtime/gs/gs_vulkan_loader.h"
 
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,14 @@ public:
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
     void stateIo(ps2x::state::Archive &ar) override;
+
+    // Etapa C2: render scale S (1..8). Changing it drains the GPU and drops the scaled planes; safe between frames
+    // from any thread. Sample mode is not implemented yet and runs as Replicate.
+    void SetRenderScale(uint32_t scale, GSScaleMode mode) override;
+    uint32_t RenderScale() const override { return m_scale.load(std::memory_order_relaxed); }
+    // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
+    uint32_t ScaledPagesForTests() const;
+    uint64_t ScaledPoolBytesForTests() const;
 
 private:
     struct GpuBuffer
@@ -142,13 +151,24 @@ private:
     struct PresentPush
     {
         PresentCircuitPush crt1, crt2;
-        uint32_t pmode, background, field, parity;
+        uint32_t pmode, background, field, parity, scale;
     };
 
     enum class CmdKind : uint8_t
     {
         Upload,
         TileBatch,
+        ScaleFill,   // marks scaled pages [firstTile, firstTile + tileCount) stale in the page table
+        ScaleExpand, // rebuilds page firstTile's scaled plane (slot tileCount) from the 1x page
+    };
+
+    // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
+    // as of the end of the recorded command stream; key is the last (psm, fbw, color/Z) the raster used it as.
+    struct ScalePage
+    {
+        uint32_t slot = 0xFFFFFFFFu;
+        uint32_t key = 0xFFFFFFFFu;
+        bool valid = false;
     };
 
     struct PendingCmd
@@ -190,6 +210,9 @@ private:
         ps2vk::VkFence fence = nullptr;
         ps2vk::VkDescriptorSet uploadDescSet = nullptr;
         ps2vk::VkDescriptorSet tileDescSet = nullptr;
+        ps2vk::VkDescriptorSet tileScaledDescSet = nullptr; // tile set + page table + pool
+        ps2vk::VkDescriptorSet expandDescSet = nullptr;     // vram, page table, pool
+        uint32_t scaleGen = 0u;                             // m_scaleGen its scaled sets point at
     };
 
     bool initVulkan(std::string *outReason);
@@ -205,12 +228,30 @@ private:
     bool beginCmdUnlocked(ps2vk::VkCommandBuffer cmd) const;
     void submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst, ps2vk::VkDeviceSize size) const;
     void submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const;
-    bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t presentHeight) const;
+    bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height, uint32_t scale,
+                               bool also1x, bool readbackScaled) const;
     void syncGpuToCpuUnlocked() const;
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
     PresentationFrame presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
     PresentationFrame presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
+
+    // Etapa C2 (render scale) helpers.
+    bool ensureScalePipelinesUnlocked();
+    bool createScaleResourcesUnlocked(uint32_t scale);
+    void releaseScaleResourcesUnlocked();
+    void updateScaledSlotSetsUnlocked(FrameSlot &slot) const;
+    void growScalePoolUnlocked(ps2vk::VkCommandBuffer cb) const;
+    void submitFillUnlocked(ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize offset, ps2vk::VkDeviceSize size, uint32_t value) const;
+    void noteScaledTargetUnlocked(uint32_t firstPage, uint32_t lastPage, uint32_t key) const;
+    void invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
+    void invalidateAllScaledCpuUnlocked() const;
+    // Every CPU-side write to m_vram goes through this: the whole-VRAM copy to the GPU that follows also marks
+    // every scaled plane stale (invariant 4).
+    void markCpuVramDirtyUnlocked() const;
+    bool pushScaleExpandsUnlocked() const;
+    bool ensureHostBuffer(GpuBuffer &buf, ps2vk::VkDeviceSize bytes, ps2vk::VkFlags usage, bool hostVisible);
+    bool ensurePresentOutUnlocked(size_t bytes);
 
     void flushPartialContiguousTransferUnlocked() const;
     void closeTileBatchUnlocked() const;
@@ -300,4 +341,39 @@ private:
     mutable uint32_t m_batchFrameKey = 0xFFFFFFFFu;
     mutable bool m_batchReadsClut = false;
     mutable uint32_t m_batchEstimatedIndices = 0;
+
+    // Etapa C2: scaled planes. Page p's plane is pool[(slot * S*S + sample) * 2048 + word] (S*S copies of the
+    // page's words); the GPU page table maps page -> slot or 0xFFFFFFFF (stale: Present reads the 1x page).
+    uint32_t m_maxImageDim2D = 4096u;
+    uint64_t m_maxStorageBufferRange = 1ull << 27u;
+    std::atomic<uint32_t> m_scale{1u};
+    ps2vk::VkDescriptorSetLayout m_descLayout9 = nullptr;
+    ps2vk::VkDescriptorSetLayout m_descLayout5 = nullptr;
+    ps2vk::VkDescriptorPool m_scaleDescPool = nullptr;
+    ps2vk::VkDescriptorSet m_presentScaledDescSet = nullptr;
+    ps2vk::VkPipelineLayout m_tileScaledLayout = nullptr;
+    ps2vk::VkPipeline m_tileScaledPipeline = nullptr;
+    ps2vk::VkPipelineLayout m_presentScaledLayout = nullptr;
+    ps2vk::VkPipeline m_presentScaledPipeline = nullptr;
+    ps2vk::VkPipelineLayout m_expandLayout = nullptr;
+    ps2vk::VkPipeline m_expandPipeline = nullptr;
+    GpuBuffer m_scaleTable{};
+    mutable GpuBuffer m_scalePool{};
+    GpuBuffer m_presentScaled{};
+    GpuBuffer m_presentScaledReadback{};
+    uint32_t m_presentScaledSetGen = 0xFFFFFFFFu;
+    // Buffers replaced while still referenced by recorded or in-flight work; freed once that work is done.
+    mutable std::vector<GpuBuffer> m_scaleGarbage;
+    mutable uint64_t m_submitSerial = 0u;
+    mutable uint64_t m_scaleGarbageSerial = 0u;
+    std::vector<GpuBuffer> m_presentGarbage;
+    mutable std::array<ScalePage, 512> m_scalePages{};
+    mutable PageMask m_batchScaleExpand{};
+    mutable uint32_t m_scaleSlotsUsed = 0u;
+    mutable uint32_t m_scalePoolSlots = 0u;
+    mutable uint32_t m_scaleMaxSlots = 0u;
+    mutable uint32_t m_scaleGen = 0u;
+    mutable uint32_t m_scaleLoggedSlots = 0u;
+    mutable bool m_scalePoolCapped = false;
+    mutable bool m_scaleFillAllPending = false; // next whole-VRAM copy also fills the page table with stale
 };

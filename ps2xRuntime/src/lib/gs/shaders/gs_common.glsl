@@ -137,26 +137,58 @@ void atomicWriteMasked(uint wordIdx, uint mask, uint shiftedVal)
     }
 }
 
+#ifdef GS_SCALED
+// Mode A (etapa C2): after the 1x write, the same bits land in all S*S subsamples of the word's scaled page, when
+// that page has a valid plane. Layout: pool[(slot * S*S + sample) * 2048 + wordInPage]. Masks are disjoint per
+// pixel (16-bit pairs, 24-bit), so and+or needs no compare-swap loop.
+void scaledMirror(uint wordIdx, uint mask, uint val)
+{
+    uint slot = scalePages[wordIdx >> 11u];
+    if (slot == 0xFFFFFFFFu)
+        return;
+    uint n = pc.scale * pc.scale;
+    uint idx = slot * n * 2048u + (wordIdx & 2047u);
+    if (mask == 0xFFFFFFFFu)
+    {
+        for (uint k = 0u; k < n; ++k)
+            scalePool[idx + k * 2048u] = val;
+        return;
+    }
+    for (uint k = 0u; k < n; ++k)
+    {
+        atomicAnd(scalePool[idx + k * 2048u], ~mask);
+        atomicOr(scalePool[idx + k * 2048u], val & mask);
+    }
+}
+#define GS_MIRROR(w, m, v) scaledMirror(w, m, v)
+#else
+#define GS_MIRROR(w, m, v)
+#endif
+
 void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
 {
     if (psm == PSM_CT32)
     {
         vram[addrWord32(bp, bw, x, y, 0u)] = value;
+        GS_MIRROR(addrWord32(bp, bw, x, y, 0u), 0xFFFFFFFFu, value);
         return;
     }
     if (psm == PSM_Z32)
     {
         vram[addrWord32(bp, bw, x, y, 24u)] = value;
+        GS_MIRROR(addrWord32(bp, bw, x, y, 24u), 0xFFFFFFFFu, value);
         return;
     }
     if (psm == PSM_CT24)
     {
         atomicWriteMasked(addrWord32(bp, bw, x, y, 0u), 0x00FFFFFFu, value);
+        GS_MIRROR(addrWord32(bp, bw, x, y, 0u), 0x00FFFFFFu, value);
         return;
     }
     if (psm == PSM_Z24)
     {
         atomicWriteMasked(addrWord32(bp, bw, x, y, 24u), 0x00FFFFFFu, value);
+        GS_MIRROR(addrWord32(bp, bw, x, y, 24u), 0x00FFFFFFu, value);
         return;
     }
     if (psm == PSM_CT16 || psm == PSM_CT16S || psm == PSM_Z16 || psm == PSM_Z16S)
@@ -164,6 +196,7 @@ void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
         uint h = addrHalf16(bp, bw, x, y, psm);
         uint shift = (h & 1u) * 16u;
         atomicWriteMasked(h >> 1u, 0xFFFFu << shift, (value & 0xFFFFu) << shift);
+        GS_MIRROR(h >> 1u, 0xFFFFu << shift, (value & 0xFFFFu) << shift);
         return;
     }
     if (psm == PSM_T8)
@@ -171,11 +204,13 @@ void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
         uint b = addrByteP8(bp, bw, x, y);
         uint shift = (b & 3u) * 8u;
         atomicWriteMasked(b >> 2u, 0xFFu << shift, (value & 0xFFu) << shift);
+        GS_MIRROR(b >> 2u, 0xFFu << shift, (value & 0xFFu) << shift);
         return;
     }
     if (psm == PSM_T8H)
     {
         atomicWriteMasked(addrWord32(bp, bw, x, y, 0u), 0xFF000000u, (value & 0xFFu) << 24u);
+        GS_MIRROR(addrWord32(bp, bw, x, y, 0u), 0xFF000000u, (value & 0xFFu) << 24u);
         return;
     }
     if (psm == PSM_T4)
@@ -183,16 +218,19 @@ void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
         uint n = addrNibbleP4(bp, bw, x, y);
         uint shift = (n & 7u) * 4u;
         atomicWriteMasked(n >> 3u, 0x0Fu << shift, (value & 0x0Fu) << shift);
+        GS_MIRROR(n >> 3u, 0x0Fu << shift, (value & 0x0Fu) << shift);
         return;
     }
     if (psm == PSM_T4HL)
     {
         atomicWriteMasked(addrWord32(bp, bw, x, y, 0u), 0x0F000000u, (value & 0x0Fu) << 24u);
+        GS_MIRROR(addrWord32(bp, bw, x, y, 0u), 0x0F000000u, (value & 0x0Fu) << 24u);
         return;
     }
     if (psm == PSM_T4HH)
     {
         atomicWriteMasked(addrWord32(bp, bw, x, y, 0u), 0xF0000000u, (value & 0x0Fu) << 28u);
+        GS_MIRROR(addrWord32(bp, bw, x, y, 0u), 0xF0000000u, (value & 0x0Fu) << 28u);
         return;
     }
 }

@@ -83,7 +83,8 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_batchReadsClut = false;
         m_batchEstimatedIndices = 0u;
         m_gpuVramDirtyForCpu = false;
-        m_cpuVramDirtyForGpu = true;
+        m_batchScaleExpand.fill(0ull);
+        markCpuVramDirtyUnlocked(); // the scaled planes are rebuilt from the loaded 1x VRAM
         syncCpuToGpuUnlocked();
         std::memcpy(m_cur.uploadStaging.mapped, clut.data(), kClutBytes);
         submitBufferCopyUnlocked(m_cur.uploadStaging.buffer, m_clutGpu.buffer, kClutBytes);

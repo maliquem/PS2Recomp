@@ -292,6 +292,7 @@ struct GSPresentationRequest
     GSFrameReg preferredSource{};
     uint32_t preferredDestFbp = 0;
     bool hasPreferredSource = false;
+    bool movie = false; // MPEG movie on screen: presented at 1x even when the render scale is above 1
 };
 
 struct PresentationFrame

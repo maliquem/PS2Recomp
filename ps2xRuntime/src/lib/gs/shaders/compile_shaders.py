@@ -13,6 +13,10 @@ SHADERS = (
     ('kGsTileRasterSpv', 'gs_tile_raster.comp'),
     ('kGsPresentSpv', 'gs_present.comp'),
     ('kFmvScaleSpv', 'fmv_scale.comp'),
+    # Etapa C2 (render scale): variants compiled with a #define after #version, so the 1x arrays above stay as they were.
+    ('kGsTileRasterScaledSpv', 'gs_tile_raster.comp', 'GS_SCALED'),
+    ('kGsPresentScaledSpv', 'gs_present.comp', 'GS_PRESENT_SCALED'),
+    ('kGsScaleExpandSpv', 'gs_scale.comp'),
 )
 
 
@@ -133,9 +137,13 @@ def compile_with_shaderc(source_bytes, name):
         s.shaderc_compiler_release(compiler)
 
 
-def compile_shader(filename):
+def compile_shader(filename, define=None):
     common = (SHADERS_DIR / 'gs_common.glsl').read_bytes()
     src = (SHADERS_DIR / filename).read_bytes()
+    if define:
+        head, sep, rest = src.partition(b'\n')
+        assert head.strip() == b'#version 450', filename
+        src = head + sep + b'#define ' + define.encode() + b'\n' + rest
     # Expand #include "gs_common.glsl" so both shaderc (without includer) and glslc work identically.
     expanded = src.replace(b'#extension GL_GOOGLE_include_directive : require\n', b'').replace(
         b'#extension GL_GOOGLE_include_directive : require\r\n', b'').replace(
@@ -159,11 +167,11 @@ def main():
         'namespace ps2vk_shaders',
         '{',
     ]
-    for sym, filename in SHADERS:
-        spv = compile_shader(filename)
+    for sym, filename, *define in SHADERS:
+        spv = compile_shader(filename, *define)
         assert len(spv) >= 20 and len(spv) % 4 == 0, filename
         words = [int.from_bytes(spv[i:i + 4], 'little') for i in range(0, len(spv), 4)]
-        print(f'Compiled {filename}: {len(spv)} bytes ({len(words)} SPIR-V words)')
+        print(f'Compiled {filename} {define}: {len(spv)} bytes ({len(words)} SPIR-V words)')
         lines.append(f'alignas(4) inline constexpr uint32_t {sym}[{len(words)}] = {{')
         for i in range(0, len(words), 8):
             chunk = ', '.join(f'0x{w:08X}u' for w in words[i:i + 8])

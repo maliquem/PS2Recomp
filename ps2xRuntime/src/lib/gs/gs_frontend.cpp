@@ -13,8 +13,6 @@
 
 namespace
 {
-    static constexpr uint32_t kHostFrameWidth = 640u;
-
     GSPrimReg decodePrimRegister(uint64_t value)
     {
         GSPrimReg prim{};
@@ -527,7 +525,7 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
     return request;
 }
 
-bool GS::buildHostPresentationRequest(uint32_t fullFrameHeight, GSPresentationRequest &request)
+bool GS::buildHostPresentationRequest(uint32_t fullFrameHeight, bool movie, GSPresentationRequest &request)
 {
     {
         std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
@@ -541,6 +539,7 @@ bool GS::buildHostPresentationRequest(uint32_t fullFrameHeight, GSPresentationRe
         }
         request = buildPresentationRequestUnlocked();
     }
+    request.movie = movie;
 
     if (fullFrameHeight != 0u && fullFrameHeight <= 2048u && (request.smode2 & 3u) == 1u)
     {
@@ -582,10 +581,10 @@ void GS::storeLatchedFrameInfo(std::vector<uint8_t> &&pixels, uint32_t width, ui
     }
 }
 
-void GS::latchHostPresentationFrame(uint32_t fullFrameHeight)
+void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie)
 {
     GSPresentationRequest request{};
-    if (!buildHostPresentationRequest(fullFrameHeight, request))
+    if (!buildHostPresentationRequest(fullFrameHeight, movie, request))
         return;
 
     PresentationFrame frame{};
@@ -604,11 +603,11 @@ void GS::latchHostPresentationFrame(uint32_t fullFrameHeight)
                           frame.displayFbp, frame.sourceFbp, frame.usedPreferred, hasFrame);
 }
 
-bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out)
+bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out, bool movie)
 {
     out = GSGpuFrame{};
     GSPresentationRequest request{};
-    if (!buildHostPresentationRequest(fullFrameHeight, request))
+    if (!buildHostPresentationRequest(fullFrameHeight, movie, request))
         return false;
 
     {
@@ -682,7 +681,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
     outPixels.resize(packedRowBytes * static_cast<size_t>(outHeight));
     if (outWidth != 0u && outHeight != 0u)
     {
-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
+        const size_t sourceRowBytes = packedRowBytes; // backends present packed rows (stride = width)
         for (uint32_t y = 0; y < outHeight; ++y)
         {
             const size_t srcOffset = static_cast<size_t>(y) * sourceRowBytes;

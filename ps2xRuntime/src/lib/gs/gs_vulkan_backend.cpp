@@ -4,8 +4,11 @@
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <limits>
@@ -34,11 +37,19 @@ constexpr uint32_t kTileSize = 1u << kTileShift;
 constexpr uint32_t kTileGridW = 128u;          // 2048 px: the whole scissor range, so no draw falls to the CPU
 constexpr uint32_t kTileGridH = 128u;
 constexpr uint32_t kTileGridSize = kTileGridW * kTileGridH;
-constexpr uint32_t kHostFrameWidth = 640u;
-constexpr uint32_t kHostFrameHeight = 512u;
+// Guest default when DISPLAY is unset; frames are packed (stride = width) and bounded only by the GS coordinate
+// range, as in the CPU backend.
 constexpr uint32_t kDefaultDisplayWidth = 640u;
 constexpr uint32_t kDefaultDisplayHeight = 448u;
-constexpr uint32_t kPresentBytes = kHostFrameWidth * kHostFrameHeight * 4u;
+constexpr uint32_t kMaxDisplayWidth = 2048u;
+constexpr uint32_t kMaxDisplayHeight = 2048u;
+constexpr uint32_t kInitialPresentBytes = 640u * 512u * 4u; // grows on demand
+// Etapa C2 (render scale): 512 pages of 2048 words; a page's scaled plane is S*S copies of its words.
+constexpr uint32_t kScalePageCount = 512u;
+constexpr uint32_t kPageWords = 2048u;
+constexpr uint64_t kPageBytes = kPageWords * 4u;
+constexpr uint32_t kNoScaleSlot = 0xFFFFFFFFu;
+constexpr uint32_t kInitialScaleSlots = 64u;
 
 float fabsQ(float q)
 {
@@ -147,8 +158,8 @@ void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeig
         outWidth = kDefaultDisplayWidth;
         outHeight = kDefaultDisplayHeight;
     }
-    outWidth = std::min<uint32_t>(outWidth, kHostFrameWidth);
-    outHeight = std::min<uint32_t>(outHeight, kHostFrameHeight);
+    outWidth = std::min<uint32_t>(outWidth, kMaxDisplayWidth);
+    outHeight = std::min<uint32_t>(outHeight, kMaxDisplayHeight);
 }
 
 GSFrameReg decodeDisplayFrame(uint64_t dispfb64)
@@ -234,6 +245,25 @@ void unloadVulkanLibrary(ps2vk::Dispatch &vk)
 #endif
     vk = {};
 }
+void writeDescriptorSet(const ps2vk::Dispatch &vk, ps2vk::VkDevice device, ps2vk::VkDescriptorSet ds,
+                        const ps2vk::VkDescriptorBufferInfo *infos, uint32_t count)
+{
+    ps2vk::VkWriteDescriptorSet writes[9]{};
+    for (uint32_t i = 0u; i < count; ++i)
+    {
+        writes[i].sType = ps2vk::VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[i].dstSet = ds;
+        writes[i].dstBinding = i;
+        writes[i].descriptorCount = 1u;
+        writes[i].descriptorType = ps2vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[i].pBufferInfo = &infos[i];
+    }
+    vk.vkUpdateDescriptorSets(device, count, writes, 0u, nullptr);
+}
+
+constexpr ps2vk::VkFlags kHostVisibleCoherent =
+    ps2vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | ps2vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+constexpr ps2vk::VkFlags kHostVisibleCached = kHostVisibleCoherent | ps2vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 } // namespace
 
 GSVulkanBackend::GSVulkanBackend()
@@ -244,7 +274,7 @@ GSVulkanBackend::GSVulkanBackend()
     static_assert(offsetof(GpuTriangleDraw, z0) == 128u);
     static_assert(offsetof(GpuTriangleDraw, rgba) == 160u);
     static_assert(sizeof(GpuTileHeader) == 16u);
-    static_assert(sizeof(PresentPush) == 72u);
+    static_assert(sizeof(PresentPush) == 76u);
     m_cmds.reserve(512u);
     m_batchDraws.reserve(4096u);
     m_deferredUploads.reserve(16u);
@@ -432,6 +462,16 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     m_physicalDevice = selected;
     m_queueFamily = selectedFamily;
     m_deviceName = selectedProps.deviceName;
+    // VkPhysicalDeviceLimits is raw bytes in the loader: maxImageDimension2D at 4, maxStorageBufferRange at 28.
+    {
+        uint32_t dim2D = 0u, storageRange = 0u;
+        std::memcpy(&dim2D, selectedProps.limits.raw + 4, sizeof(dim2D));
+        std::memcpy(&storageRange, selectedProps.limits.raw + 28, sizeof(storageRange));
+        if (dim2D != 0u)
+            m_maxImageDim2D = dim2D;
+        if (storageRange != 0u)
+            m_maxStorageBufferRange = storageRange;
+    }
     m_vk.vkGetPhysicalDeviceMemoryProperties(selected, &m_memProps);
 
     // A second queue in the family lets the host present without taking the GS lock.
@@ -509,6 +549,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     LOAD_DEV(vkCmdDispatch);
     LOAD_DEV(vkCmdPipelineBarrier);
     LOAD_DEV(vkCmdCopyBuffer);
+    LOAD_DEV(vkCmdFillBuffer);
     LOAD_DEV(vkCreateFence);
     LOAD_DEV(vkDestroyFence);
     LOAD_DEV(vkWaitForFences);
@@ -544,7 +585,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
         !createBuffer(m_clutGpu, kClutBytes,
                       ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
-        !createBuffer(m_presentOut, kPresentBytes,
+        !createBuffer(m_presentOut, kInitialPresentBytes,
                       ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                       kHostVisCoh, kHostCached) ||
         !createBuffer(m_vramReadback, kVramBytes,
@@ -733,6 +774,19 @@ void GSVulkanBackend::destroyVulkan()
             if (slot->fence) m_vk.vkDestroyFence(m_device, slot->fence, nullptr);
         if (m_presentFence) m_vk.vkDestroyFence(m_device, m_presentFence, nullptr);
         if (m_cmdPool) m_vk.vkDestroyCommandPool(m_device, m_cmdPool, nullptr);
+        releaseScaleResourcesUnlocked();
+        if (m_scaleDescPool) m_vk.vkDestroyDescriptorPool(m_device, m_scaleDescPool, nullptr);
+        if (m_presentScaledPipeline) m_vk.vkDestroyPipeline(m_device, m_presentScaledPipeline, nullptr);
+        if (m_presentScaledLayout) m_vk.vkDestroyPipelineLayout(m_device, m_presentScaledLayout, nullptr);
+        if (m_tileScaledPipeline) m_vk.vkDestroyPipeline(m_device, m_tileScaledPipeline, nullptr);
+        if (m_tileScaledLayout) m_vk.vkDestroyPipelineLayout(m_device, m_tileScaledLayout, nullptr);
+        if (m_expandPipeline) m_vk.vkDestroyPipeline(m_device, m_expandPipeline, nullptr);
+        if (m_expandLayout) m_vk.vkDestroyPipelineLayout(m_device, m_expandLayout, nullptr);
+        if (m_descLayout9) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout9, nullptr);
+        if (m_descLayout5) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout5, nullptr);
+        for (GpuBuffer &b : m_presentGarbage)
+            destroyBuffer(b);
+        m_presentGarbage.clear();
         if (m_descPool) m_vk.vkDestroyDescriptorPool(m_device, m_descPool, nullptr);
         if (m_presentPipeline) m_vk.vkDestroyPipeline(m_device, m_presentPipeline, nullptr);
         if (m_presentLayout) m_vk.vkDestroyPipelineLayout(m_device, m_presentLayout, nullptr);
@@ -773,6 +827,17 @@ void GSVulkanBackend::destroyVulkan()
     m_uploadLayout = nullptr;
     m_descLayout7 = nullptr;
     m_descLayout3 = nullptr;
+    m_scaleDescPool = nullptr;
+    m_presentScaledDescSet = nullptr;
+    m_presentScaledPipeline = nullptr;
+    m_presentScaledLayout = nullptr;
+    m_tileScaledPipeline = nullptr;
+    m_tileScaledLayout = nullptr;
+    m_expandPipeline = nullptr;
+    m_expandLayout = nullptr;
+    m_descLayout9 = nullptr;
+    m_descLayout5 = nullptr;
+    m_scale.store(1u, std::memory_order_relaxed);
     m_device = nullptr;
     m_instance = nullptr;
     m_physicalDevice = nullptr;
@@ -980,6 +1045,7 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
     cmd.transfer = tr;
     m_cmds.push_back(cmd);
     setPageRange(m_gpuWritePages, firstPage, lastPage);
+    invalidateScaledRangeUnlocked(firstPage, lastPage);
 }
 
 void GSVulkanBackend::materializeDeferredUploadsUnlocked(uint32_t firstPage, uint32_t lastPage, bool all) const
@@ -1076,6 +1142,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     if (activeTileCount == 0u)
     {
         m_batchDraws.clear();
+        m_batchScaleExpand.fill(0ull);
         m_batchWritePages.fill(0ull);
         m_batchReadPages.fill(0ull);
         m_batchFrameKey = 0xFFFFFFFFu;
@@ -1115,7 +1182,11 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         }
     }
 
+    // Scaled planes the batch writes that are stale or reinterpreted get rebuilt from 1x first; the expansions sit
+    // behind a barrier and the batch behind another, since it reads the page table they publish.
+    const bool expanded = m_scale.load(std::memory_order_relaxed) > 1u && pushScaleExpandsUnlocked();
     const bool needBarrier =
+        expanded ||
         (m_batchReadsClut && m_gpuClutDirty) ||
         masksOverlap(m_batchReadPages, m_gpuWritePages) ||
         masksOverlap(m_batchWritePages, m_gpuWritePages) ||
@@ -1147,31 +1218,64 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
 
 // Records and submits the present dispatch on its own command buffer and fence. Does not wait: the
 // caller waits on m_presentFence after releasing m_mutex. Caller holds m_presentMutex and m_mutex.
-bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint32_t presentHeight) const
+// scale > 1 writes the (width*scale)x(height*scale) frame into m_presentScaled (read back into
+// m_presentScaledReadback when readbackScaled); the 1x frame goes to m_presentOut when scale == 1 or also1x.
+bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height,
+                                            uint32_t scale, bool also1x, bool readbackScaled) const
 {
-    const uint32_t clampedH = std::clamp(presentHeight, 1u, kHostFrameHeight);
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
 
-    m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentPipeline);
-    m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentLayout, 0u, 1u, &m_presentDescSet, 0u, nullptr);
-    m_vk.vkCmdPushConstants(m_presentCmdBuf, m_presentLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &presentPush);
-    m_vk.vkCmdDispatch(m_presentCmdBuf, (kHostFrameWidth + 15u) / 16u, (clampedH + 7u) / 8u, 1u);
-    // Extension point: post-processing passes and an output image sized apart from VRAM/kHostFrame* go here, on this present-only command buffer.
+    auto hostBarrier = [&](ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize size, ps2vk::VkFlags srcStage, ps2vk::VkFlags srcAccess)
+    {
+        ps2vk::VkBufferMemoryBarrier b{};
+        b.sType = ps2vk::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        b.srcAccessMask = srcAccess;
+        b.dstAccessMask = ps2vk::VK_ACCESS_HOST_READ_BIT;
+        b.srcQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
+        b.dstQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
+        b.buffer = buffer;
+        b.offset = 0u;
+        b.size = size;
+        m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, srcStage, ps2vk::VK_PIPELINE_STAGE_HOST_BIT,
+                                  0u, 0u, nullptr, 1u, &b, 0u, nullptr);
+    };
 
-    ps2vk::VkBufferMemoryBarrier hostBarrier{};
-    hostBarrier.sType = ps2vk::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-    hostBarrier.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
-    hostBarrier.dstAccessMask = ps2vk::VK_ACCESS_HOST_READ_BIT;
-    hostBarrier.srcQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
-    hostBarrier.dstQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
-    hostBarrier.buffer = m_presentOut.buffer;
-    hostBarrier.offset = 0u;
-    hostBarrier.size = static_cast<ps2vk::VkDeviceSize>(clampedH) * kHostFrameWidth * 4u;
-    m_vk.vkCmdPipelineBarrier(m_presentCmdBuf,
-                              ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                              ps2vk::VK_PIPELINE_STAGE_HOST_BIT,
-                              0u, 0u, nullptr, 1u, &hostBarrier, 0u, nullptr);
+    if (scale <= 1u || also1x)
+    {
+        PresentPush push1 = presentPush;
+        push1.scale = 1u;
+        m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentPipeline);
+        m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentLayout, 0u, 1u, &m_presentDescSet, 0u, nullptr);
+        m_vk.vkCmdPushConstants(m_presentCmdBuf, m_presentLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &push1);
+        m_vk.vkCmdDispatch(m_presentCmdBuf, (width + 15u) / 16u, (height + 7u) / 8u, 1u);
+        hostBarrier(m_presentOut.buffer, static_cast<ps2vk::VkDeviceSize>(width) * height * 4u,
+                    ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ps2vk::VK_ACCESS_SHADER_WRITE_BIT);
+    }
+    if (scale > 1u)
+    {
+        PresentPush pushS = presentPush;
+        pushS.scale = scale;
+        const uint32_t outW = width * scale, outH = height * scale;
+        const ps2vk::VkDeviceSize outBytes = static_cast<ps2vk::VkDeviceSize>(outW) * outH * 4u;
+        m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentScaledPipeline);
+        m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentScaledLayout, 0u, 1u, &m_presentScaledDescSet, 0u, nullptr);
+        m_vk.vkCmdPushConstants(m_presentCmdBuf, m_presentScaledLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &pushS);
+        m_vk.vkCmdDispatch(m_presentCmdBuf, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
+        if (readbackScaled)
+        {
+            ps2vk::VkMemoryBarrier toCopy{};
+            toCopy.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            toCopy.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+            toCopy.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT;
+            m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      0u, 1u, &toCopy, 0u, nullptr, 0u, nullptr);
+            const ps2vk::VkBufferCopy copy{0u, 0u, outBytes};
+            m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_presentScaled.buffer, m_presentScaledReadback.buffer, 1u, &copy);
+            hostBarrier(m_presentScaledReadback.buffer, outBytes, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+    }
+    // Extension point: post-processing passes over the scaled output go here, on this present-only command buffer.
 
     if (m_vk.vkEndCommandBuffer(m_presentCmdBuf) != ps2vk::VK_SUCCESS)
         return false;
@@ -1201,15 +1305,31 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     if (!beginCmdUnlocked(cb))
         return;
 
+    const uint32_t scale = m_scale.load(std::memory_order_relaxed);
+    const bool scaled = scale > 1u && m_scaleTable.buffer != nullptr;
+    if (scaled)
+    {
+        growScalePoolUnlocked(cb);
+        if (m_cur.scaleGen != m_scaleGen)
+            updateScaledSlotSetsUnlocked(m_cur);
+    }
+
+    // At S > 1 the stream also has page-table fills (transfer), so barriers order transfer work too.
     auto emitComputeBarrier = [&]()
     {
         ps2vk::VkMemoryBarrier barrier{};
         barrier.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         barrier.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT | ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = ps2vk::VK_ACCESS_SHADER_READ_BIT | ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+        ps2vk::VkFlags dstStages = ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if (scaled)
+        {
+            barrier.dstAccessMask |= ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+            dstStages |= ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT;
+        }
         m_vk.vkCmdPipelineBarrier(cb,
                                   ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                  ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  dstStages,
                                   0u, 1u, &barrier, 0u, nullptr, 0u, nullptr);
     };
 
@@ -1219,6 +1339,9 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         std::memcpy(static_cast<uint8_t *>(m_cur.uploadStaging.mapped) + copyOffset, m_vram, kVramBytes);
         const ps2vk::VkBufferCopy copy{copyOffset, 0u, kVramBytes};
         m_vk.vkCmdCopyBuffer(cb, m_cur.uploadStaging.buffer, m_vramGpu.buffer, 1u, &copy);
+        if (scaled && m_scaleFillAllPending)
+            m_vk.vkCmdFillBuffer(cb, m_scaleTable.buffer, 0u, m_scaleTable.size, kNoScaleSlot);
+        m_scaleFillAllPending = false;
         emitComputeBarrier();
         m_cpuVramDirtyForGpu = false;
     }
@@ -1229,7 +1352,41 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         if (cmd.barrierBefore)
             emitComputeBarrier();
 
-        if (cmd.kind == CmdKind::Upload)
+        if (cmd.kind == CmdKind::ScaleFill)
+        {
+            if (scaled)
+                m_vk.vkCmdFillBuffer(cb, m_scaleTable.buffer, static_cast<ps2vk::VkDeviceSize>(cmd.firstTile) * 4u,
+                                     static_cast<ps2vk::VkDeviceSize>(cmd.tileCount) * 4u, kNoScaleSlot);
+        }
+        else if (cmd.kind == CmdKind::ScaleExpand)
+        {
+            // A slot past the pool (growth failed) keeps its page stale: Present then reads the 1x page.
+            if (scaled && cmd.tileCount < m_scalePoolSlots)
+            {
+                if (boundPipeline != m_expandPipeline)
+                {
+                    m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_expandPipeline);
+                    m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_expandLayout, 0u, 1u, &m_cur.expandDescSet, 0u, nullptr);
+                    boundPipeline = m_expandPipeline;
+                }
+                const uint32_t push[3] = {cmd.firstTile, cmd.tileCount, scale * scale};
+                m_vk.vkCmdPushConstants(cb, m_expandLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
+                m_vk.vkCmdDispatch(cb, (scale * scale * kPageWords) / 256u, 1u, 1u);
+            }
+        }
+        else if (cmd.kind == CmdKind::TileBatch && scaled)
+        {
+            if (boundPipeline != m_tileScaledPipeline)
+            {
+                m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileScaledPipeline);
+                m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileScaledLayout, 0u, 1u, &m_cur.tileScaledDescSet, 0u, nullptr);
+                boundPipeline = m_tileScaledPipeline;
+            }
+            const uint32_t push[2] = {cmd.firstTile, scale};
+            m_vk.vkCmdPushConstants(cb, m_tileScaledLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
+            m_vk.vkCmdDispatch(cb, cmd.tileCount, 1u, 1u);
+        }
+        else if (cmd.kind == CmdKind::Upload)
         {
             if (boundPipeline != m_uploadPipeline)
             {
@@ -1298,6 +1455,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     submitInfo.commandBufferCount = 1u;
     submitInfo.pCommandBuffers = &m_cur.cmdBuf;
     const ps2vk::VkResult submitRes = m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence);
+    ++m_submitSerial;
     m_cmds.clear();
     m_gpuWritePages.fill(0ull);
     m_gpuReadPages.fill(0ull);
@@ -1311,6 +1469,14 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         m_gpuInFlight = true;
         if (waitForCompletion)
             waitForInFlightUnlocked();
+        // Every submission before this one is done now; a pool retired while recording an earlier one is free.
+        if (!m_scaleGarbage.empty() && (m_scaleGarbageSerial < m_submitSerial || !m_gpuInFlight))
+        {
+            auto *self = const_cast<GSVulkanBackend *>(this);
+            for (GpuBuffer &b : m_scaleGarbage)
+                self->destroyBuffer(b);
+            m_scaleGarbage.clear();
+        }
     }
     m_stagingOffset = 0u;
     m_spriteCount = 0u;
@@ -1341,10 +1507,412 @@ void GSVulkanBackend::syncCpuToGpuUnlocked()
         submitPendingUnlocked(false, true);
     std::memcpy(m_cur.uploadStaging.mapped, m_vram, kVramBytes);
     submitBufferCopyUnlocked(m_cur.uploadStaging.buffer, m_vramGpu.buffer, kVramBytes);
+    if (m_scaleFillAllPending && m_scaleTable.buffer)
+        submitFillUnlocked(m_scaleTable.buffer, 0u, m_scaleTable.size, kNoScaleSlot);
+    m_scaleFillAllPending = false;
     m_cpuVramDirtyForGpu = false;
     m_gpuWritePages.fill(0ull);
     m_gpuReadPages.fill(0ull);
     m_gpuClutDirty = false;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Etapa C2 (render scale, mode A). See the header for the plane layout.
+
+bool GSVulkanBackend::ensureHostBuffer(GpuBuffer &buf, ps2vk::VkDeviceSize bytes, ps2vk::VkFlags usage, bool hostVisible)
+{
+    if (buf.buffer && buf.size >= bytes)
+        return true;
+    // The previous present and the host's copy of it are done; the old buffer goes when the next present starts.
+    if (buf.buffer)
+        m_presentGarbage.push_back(buf);
+    buf = {};
+    const bool ok = hostVisible ? createBuffer(buf, bytes, usage, kHostVisibleCoherent, kHostVisibleCached)
+                                : createBuffer(buf, bytes, usage, ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (!ok)
+    {
+        destroyBuffer(buf);
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            std::cerr << "[gs:vulkan] present output of " << bytes << " bytes could not be allocated" << std::endl;
+        }
+    }
+    return ok;
+}
+
+bool GSVulkanBackend::ensurePresentOutUnlocked(size_t bytes)
+{
+    const ps2vk::VkBuffer old = m_presentOut.buffer;
+    if (!ensureHostBuffer(m_presentOut, std::max<ps2vk::VkDeviceSize>(bytes, kInitialPresentBytes),
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true))
+        return false;
+    if (m_presentOut.buffer != old)
+    {
+        const ps2vk::VkDescriptorBufferInfo infos[3] = {
+            {m_vramGpu.buffer, 0u, m_vramGpu.size},
+            {m_clutGpu.buffer, 0u, m_clutGpu.size},
+            {m_presentOut.buffer, 0u, m_presentOut.size},
+        };
+        writeDescriptorSet(m_vk, m_device, m_presentDescSet, infos, 3u);
+    }
+    return true;
+}
+
+// Scaled pipelines, layouts and sets, built the first time S > 1 so a 1x run creates none of it.
+bool GSVulkanBackend::ensureScalePipelinesUnlocked()
+{
+    if (m_scaleDescPool)
+        return true;
+    auto fail = [](const char *what)
+    {
+        std::cerr << "[gs:scale] " << what << " failed" << std::endl;
+        return false;
+    };
+    ps2vk::VkDescriptorSetLayoutBinding bindings[9]{};
+    for (uint32_t i = 0u; i < 9u; ++i)
+        bindings[i] = {i, ps2vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    ps2vk::VkDescriptorSetLayoutCreateInfo dsl{};
+    dsl.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    dsl.pBindings = bindings;
+    dsl.bindingCount = 9u;
+    if (!m_descLayout9 && m_vk.vkCreateDescriptorSetLayout(m_device, &dsl, nullptr, &m_descLayout9) != ps2vk::VK_SUCCESS)
+        return fail("scaled descriptor layout");
+    dsl.bindingCount = 5u;
+    if (!m_descLayout5 && m_vk.vkCreateDescriptorSetLayout(m_device, &dsl, nullptr, &m_descLayout5) != ps2vk::VK_SUCCESS)
+        return fail("scaled present descriptor layout");
+    if (!m_tileScaledPipeline &&
+        !createComputePipeline(ps2vk_shaders::kGsTileRasterScaledSpv, std::size(ps2vk_shaders::kGsTileRasterScaledSpv),
+                               2u * sizeof(uint32_t), m_descLayout9, m_tileScaledLayout, m_tileScaledPipeline))
+        return fail("scaled raster pipeline");
+    if (!m_presentScaledPipeline &&
+        !createComputePipeline(ps2vk_shaders::kGsPresentScaledSpv, std::size(ps2vk_shaders::kGsPresentScaledSpv),
+                               sizeof(PresentPush), m_descLayout5, m_presentScaledLayout, m_presentScaledPipeline))
+        return fail("scaled present pipeline");
+    if (!m_expandPipeline &&
+        !createComputePipeline(ps2vk_shaders::kGsScaleExpandSpv, std::size(ps2vk_shaders::kGsScaleExpandSpv),
+                               3u * sizeof(uint32_t), m_descLayout3, m_expandLayout, m_expandPipeline))
+        return fail("scale expand pipeline");
+
+    // Per slot: scaled tile set (9) + expand set (3); plus the scaled present set (5).
+    const ps2vk::VkDescriptorPoolSize poolSize{ps2vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u * (9u + 3u) + 5u};
+    ps2vk::VkDescriptorPoolCreateInfo poolInfo{};
+    poolInfo.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = 5u;
+    poolInfo.poolSizeCount = 1u;
+    poolInfo.pPoolSizes = &poolSize;
+    ps2vk::VkDescriptorPool pool = nullptr;
+    if (m_vk.vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &pool) != ps2vk::VK_SUCCESS)
+        return fail("scaled descriptor pool");
+    const ps2vk::VkDescriptorSetLayout layouts[5] = {m_descLayout9, m_descLayout3, m_descLayout9, m_descLayout3, m_descLayout5};
+    ps2vk::VkDescriptorSet sets[5]{};
+    ps2vk::VkDescriptorSetAllocateInfo allocInfo{};
+    allocInfo.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    allocInfo.descriptorPool = pool;
+    allocInfo.descriptorSetCount = 5u;
+    allocInfo.pSetLayouts = layouts;
+    if (m_vk.vkAllocateDescriptorSets(m_device, &allocInfo, sets) != ps2vk::VK_SUCCESS)
+    {
+        m_vk.vkDestroyDescriptorPool(m_device, pool, nullptr);
+        return fail("scaled descriptor sets");
+    }
+    m_scaleDescPool = pool;
+    m_cur.tileScaledDescSet = sets[0];
+    m_cur.expandDescSet = sets[1];
+    m_spare.tileScaledDescSet = sets[2];
+    m_spare.expandDescSet = sets[3];
+    m_presentScaledDescSet = sets[4];
+    return true;
+}
+
+void GSVulkanBackend::updateScaledSlotSetsUnlocked(FrameSlot &slot) const
+{
+    const ps2vk::VkDescriptorBufferInfo tileInfos[9] = {
+        {m_vramGpu.buffer, 0u, m_vramGpu.size},
+        {m_clutGpu.buffer, 0u, m_clutGpu.size},
+        {slot.uploadStaging.buffer, 0u, slot.uploadStaging.size},
+        {slot.spriteBuf.buffer, 0u, slot.spriteBuf.size},
+        {slot.triangleBuf.buffer, 0u, slot.triangleBuf.size},
+        {slot.tileHeaderBuf.buffer, 0u, slot.tileHeaderBuf.size},
+        {slot.tileIndexBuf.buffer, 0u, slot.tileIndexBuf.size},
+        {m_scaleTable.buffer, 0u, m_scaleTable.size},
+        {m_scalePool.buffer, 0u, m_scalePool.size},
+    };
+    const ps2vk::VkDescriptorBufferInfo expandInfos[3] = {
+        {m_vramGpu.buffer, 0u, m_vramGpu.size},
+        {m_scaleTable.buffer, 0u, m_scaleTable.size},
+        {m_scalePool.buffer, 0u, m_scalePool.size},
+    };
+    writeDescriptorSet(m_vk, m_device, slot.tileScaledDescSet, tileInfos, 9u);
+    writeDescriptorSet(m_vk, m_device, slot.expandDescSet, expandInfos, 3u);
+    slot.scaleGen = m_scaleGen;
+}
+
+// One-shot fill on m_cur, synchronous like submitBufferCopyUnlocked (callers have drained the recorded stream).
+void GSVulkanBackend::submitFillUnlocked(ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize offset, ps2vk::VkDeviceSize size,
+                                         uint32_t value) const
+{
+    if (!beginCmdUnlocked(m_cur.cmdBuf))
+        return;
+    m_vk.vkCmdFillBuffer(m_cur.cmdBuf, buffer, offset, size, value);
+    if (m_vk.vkEndCommandBuffer(m_cur.cmdBuf) != ps2vk::VK_SUCCESS)
+        return;
+    ps2vk::VkSubmitInfo submitInfo{};
+    submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1u;
+    submitInfo.pCommandBuffers = &m_cur.cmdBuf;
+    if (m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence) == ps2vk::VK_SUCCESS &&
+        m_vk.vkWaitForFences(m_device, 1u, &m_cur.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
+        m_vk.vkResetFences(m_device, 1u, &m_cur.fence);
+}
+
+bool GSVulkanBackend::createScaleResourcesUnlocked(uint32_t scale)
+{
+    const uint64_t slotBytes = kPageBytes * scale * scale;
+    m_scaleMaxSlots = static_cast<uint32_t>(std::min<uint64_t>(kScalePageCount, m_maxStorageBufferRange / slotBytes));
+    if (m_scaleMaxSlots == 0u)
+        std::cerr << "[gs:scale] maxStorageBufferRange " << m_maxStorageBufferRange << " holds no " << scale << "x page" << std::endl;
+    if (m_scaleMaxSlots == 0u || !ensureScalePipelinesUnlocked())
+        return false;
+    const uint32_t slots = std::min(kInitialScaleSlots, m_scaleMaxSlots);
+    if (!createBuffer(m_scaleTable, kScalePageCount * 4u,
+                      ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
+        !createBuffer(m_scalePool, slotBytes * slots,
+                      ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+    {
+        std::cerr << "[gs:scale] page table or " << (slotBytes * slots) / (1024u * 1024u) << " MB pool allocation failed" << std::endl;
+        return false;
+    }
+    submitFillUnlocked(m_scaleTable.buffer, 0u, m_scaleTable.size, kNoScaleSlot);
+    m_scalePoolSlots = slots;
+    ++m_scaleGen;
+    updateScaledSlotSetsUnlocked(m_cur);
+    updateScaledSlotSetsUnlocked(m_spare);
+    return true;
+}
+
+// Caller has drained the GPU (or the device is idle).
+void GSVulkanBackend::releaseScaleResourcesUnlocked()
+{
+    for (GpuBuffer &b : m_scaleGarbage)
+        destroyBuffer(b);
+    m_scaleGarbage.clear();
+    destroyBuffer(m_scalePool);
+    destroyBuffer(m_scaleTable);
+    // The host may still be copying the last scaled frame; the outputs go when the next present starts.
+    for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback})
+        if (b->buffer)
+            m_presentGarbage.push_back(*b);
+    m_presentScaled = {};
+    m_presentScaledReadback = {};
+    m_scalePages.fill(ScalePage{});
+    m_batchScaleExpand.fill(0ull);
+    m_scaleSlotsUsed = 0u;
+    m_scalePoolSlots = 0u;
+    m_scaleMaxSlots = 0u;
+    m_scaleLoggedSlots = 0u;
+    m_scalePoolCapped = false;
+    m_scaleFillAllPending = false;
+    ++m_scaleGen;
+}
+
+// Grows the pool to hold every slot handed out so far, copying the old planes at the start of cb (the leading
+// barrier of beginCmdUnlocked orders the copy after all earlier work). The old pool is freed once cb is done.
+void GSVulkanBackend::growScalePoolUnlocked(ps2vk::VkCommandBuffer cb) const
+{
+    if (m_scaleSlotsUsed <= m_scalePoolSlots || m_scalePoolCapped)
+        return;
+    auto *self = const_cast<GSVulkanBackend *>(this);
+    const uint32_t scale = m_scale.load(std::memory_order_relaxed);
+    const uint64_t slotBytes = kPageBytes * scale * scale;
+    uint32_t slots = std::max(m_scalePoolSlots, 1u);
+    while (slots < m_scaleSlotsUsed)
+        slots *= 2u;
+    slots = std::min(slots, m_scaleMaxSlots);
+    GpuBuffer grown{};
+    if (!self->createBuffer(grown, slotBytes * slots,
+                            ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                            ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+    {
+        self->destroyBuffer(grown);
+        // Out of memory: slots past the pool stay stale (their Expand is skipped and Present reads 1x).
+        m_scalePoolCapped = true;
+        std::cerr << "[gs:scale] pool growth to " << slots << " pages failed; staying at " << m_scalePoolSlots
+                  << " pages, the rest present at 1x" << std::endl;
+        return;
+    }
+    const ps2vk::VkBufferCopy copy{0u, 0u, m_scalePool.size};
+    m_vk.vkCmdCopyBuffer(cb, m_scalePool.buffer, grown.buffer, 1u, &copy);
+    ps2vk::VkMemoryBarrier barrier{};
+    barrier.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    barrier.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = ps2vk::VK_ACCESS_SHADER_READ_BIT | ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+    m_vk.vkCmdPipelineBarrier(cb, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              0u, 1u, &barrier, 0u, nullptr, 0u, nullptr);
+    m_scaleGarbage.push_back(m_scalePool);
+    m_scaleGarbageSerial = m_submitSerial + 1u; // the submission being recorded
+    m_scalePool = grown;
+    m_scalePoolSlots = slots;
+    ++m_scaleGen;
+}
+
+void GSVulkanBackend::noteScaledTargetUnlocked(uint32_t firstPage, uint32_t lastPage, uint32_t key) const
+{
+    lastPage = std::min(lastPage, kScalePageCount - 1u);
+    for (uint32_t page = firstPage; page <= lastPage; ++page)
+    {
+        ScalePage &sp = m_scalePages[page];
+        if (sp.valid && sp.key == key)
+            continue;
+        sp.key = key; // reinterpretation (invariant 5): a new psm/fbw/color-Z use rebuilds the plane
+        m_batchScaleExpand[page >> 6u] |= 1ull << (page & 63u);
+    }
+}
+
+// Pushes one Expand per noted page (all behind one barrier); true when any was pushed.
+bool GSVulkanBackend::pushScaleExpandsUnlocked() const
+{
+    bool pushed = false;
+    for (uint32_t w = 0u; w < m_batchScaleExpand.size(); ++w)
+    {
+        uint64_t bits = m_batchScaleExpand[w];
+        while (bits)
+        {
+            const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+            bits &= bits - 1ull;
+            ScalePage &sp = m_scalePages[page];
+            if (sp.slot == kNoScaleSlot)
+            {
+                if (m_scaleSlotsUsed >= m_scaleMaxSlots)
+                    continue; // no room: this page keeps presenting from 1x
+                sp.slot = m_scaleSlotsUsed++;
+                if (m_scaleSlotsUsed >= m_scaleLoggedSlots + 32u || m_scaleSlotsUsed == m_scaleMaxSlots)
+                {
+                    m_scaleLoggedSlots = m_scaleSlotsUsed;
+                    const uint32_t scale = m_scale.load(std::memory_order_relaxed);
+                    std::cout << "[gs:scale] " << scale << "x planes: " << m_scaleSlotsUsed << " pages, "
+                              << (m_scaleSlotsUsed * kPageBytes * scale * scale) / (1024u * 1024u) << " MB" << std::endl;
+                }
+            }
+            PendingCmd cmd{};
+            cmd.kind = CmdKind::ScaleExpand;
+            cmd.barrierBefore = !pushed;
+            cmd.firstTile = page;
+            cmd.tileCount = sp.slot;
+            m_cmds.push_back(cmd);
+            sp.valid = true;
+            pushed = true;
+        }
+    }
+    m_batchScaleExpand.fill(0ull);
+    if (pushed)
+    {
+        m_gpuWritePages.fill(0ull);
+        m_gpuReadPages.fill(0ull);
+        m_gpuClutDirty = false;
+    }
+    return pushed;
+}
+
+// A writer outside the raster changed pages [first, last] in 1x: their planes go stale until re-expanded.
+void GSVulkanBackend::invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const
+{
+    if (m_scale.load(std::memory_order_relaxed) <= 1u)
+        return;
+    lastPage = std::min(lastPage, kScalePageCount - 1u);
+    uint32_t lo = kScalePageCount, hi = 0u;
+    for (uint32_t page = firstPage; page <= lastPage; ++page)
+    {
+        if (!m_scalePages[page].valid)
+            continue;
+        m_scalePages[page].valid = false;
+        lo = std::min(lo, page);
+        hi = page;
+    }
+    if (lo > hi)
+        return;
+    PendingCmd cmd{};
+    cmd.kind = CmdKind::ScaleFill;
+    cmd.barrierBefore = true; // ordered after earlier expands of these pages (write-after-write on the table)
+    cmd.firstTile = lo;
+    cmd.tileCount = hi - lo + 1u;
+    m_cmds.push_back(cmd);
+    // The page masks stay as they are: the caller's write is still pending for presentImpl's flush check.
+}
+
+void GSVulkanBackend::invalidateAllScaledCpuUnlocked() const
+{
+    for (ScalePage &sp : m_scalePages)
+        sp.valid = false;
+}
+
+void GSVulkanBackend::markCpuVramDirtyUnlocked() const
+{
+    m_cpuVramDirtyForGpu = true;
+    if (m_scale.load(std::memory_order_relaxed) > 1u)
+    {
+        invalidateAllScaledCpuUnlocked();
+        m_scaleFillAllPending = true;
+    }
+}
+
+void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
+{
+    if (mode == GSScaleMode::Sample)
+    {
+        static std::once_flag once;
+        std::call_once(once, []
+                       { std::cout << "[gs:scale] mode Sample is not implemented yet (etapa C2 mode B); using Replicate" << std::endl; });
+    }
+    scale = std::clamp(scale, 1u, 8u);
+    std::lock_guard<std::mutex> presentLock(m_presentMutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_device)
+        return;
+    // The scaled output of a 640x512 display must fit one image on the host.
+    while (scale > 1u && (640u * scale > m_maxImageDim2D || 512u * scale > m_maxImageDim2D))
+        --scale;
+    if (scale == m_scale.load(std::memory_order_relaxed))
+        return;
+
+    // Drain: everything recorded lands with the current planes, then they are dropped.
+    submitPendingUnlocked(false, true);
+    waitForInFlightUnlocked();
+    releaseScaleResourcesUnlocked();
+    m_scale.store(scale, std::memory_order_relaxed);
+    if (scale > 1u)
+    {
+        if (!createScaleResourcesUnlocked(scale))
+        {
+            std::cerr << "[gs:scale] could not set up " << scale << "x planes; staying at 1x" << std::endl;
+            releaseScaleResourcesUnlocked();
+            m_scale.store(1u, std::memory_order_relaxed);
+            return;
+        }
+        // Every page starts stale; the raster expands the ones it draws to.
+        std::cout << "[gs:scale] render scale " << scale << "x (mode A), up to " << m_scaleMaxSlots << " pages" << std::endl;
+    }
+    else
+    {
+        std::cout << "[gs:scale] render scale 1x" << std::endl;
+    }
+}
+
+uint32_t GSVulkanBackend::ScaledPagesForTests() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_scaleSlotsUsed;
+}
+
+uint64_t GSVulkanBackend::ScaledPoolBytesForTests() const
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_scalePool.size;
 }
 
 void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
@@ -1372,7 +1940,10 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_transferState.direction = 3u;
     m_activeTransferContiguous = false;
     m_gpuVramDirtyForCpu = false;
-    m_cpuVramDirtyForGpu = (vram != nullptr);
+    m_cpuVramDirtyForGpu = false;
+    m_batchScaleExpand.fill(0ull);
+    if (vram)
+        markCpuVramDirtyUnlocked();
     m_gpuWritePages.fill(0ull);
     m_gpuReadPages.fill(0ull);
     m_gpuClutDirty = false;
@@ -1567,7 +2138,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
             syncGpuToCpuUnlocked();
             m_cpuFallback.BeginTransfer(command);
             m_transferState = m_cpuFallback.GetTransferSnapshot();
-            m_cpuVramDirtyForGpu = true;
+            markCpuVramDirtyUnlocked();
             return;
         }
         if (m_cpuVramDirtyForGpu)
@@ -1615,6 +2186,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         m_cmds.push_back(cmd);
         setPageRange(m_gpuReadPages, srcFirst, srcLast);
         setPageRange(m_gpuWritePages, dstFirst, dstLast);
+        invalidateScaledRangeUnlocked(dstFirst, dstLast);
 
         m_transferState.copiedPixels = total;
         m_transferState.direction = 3u;
@@ -1842,7 +2414,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     default:
         syncGpuToCpuUnlocked();
         m_cpuFallback.Submit(batch);
-        m_cpuVramDirtyForGpu = true;
+        markCpuVramDirtyUnlocked();
         break;
     }
 }
@@ -1926,7 +2498,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     {
         syncGpuToCpuUnlocked();
         m_cpuFallback.Submit(batch);
-        m_cpuVramDirtyForGpu = true;
+        markCpuVramDirtyUnlocked();
         return;
     }
 
@@ -2115,6 +2687,12 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     setPageRange(m_batchWritePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask)
         setPageRange(m_batchWritePages, zFirst, zLast);
+    if (m_scale.load(std::memory_order_relaxed) > 1u)
+    {
+        noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));
+        if (!ctx.zbuf.zmask)
+            noteScaledTargetUnlocked(zFirst, zLast, (ctx.zbuf.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u) | (1u << 12u));
+    }
     else if (((ctx.test >> 17u) & 3u) >= 2u)
         setPageRange(m_batchReadPages, zFirst, zLast);
     if (usesVramTex)
@@ -2158,7 +2736,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     {
         syncGpuToCpuUnlocked();
         m_cpuFallback.Submit(batch);
-        m_cpuVramDirtyForGpu = true;
+        markCpuVramDirtyUnlocked();
         return;
     }
 
@@ -2288,6 +2866,12 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     setPageRange(m_batchWritePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask)
         setPageRange(m_batchWritePages, zFirst, zLast);
+    if (m_scale.load(std::memory_order_relaxed) > 1u)
+    {
+        noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));
+        if (!ctx.zbuf.zmask)
+            noteScaledTargetUnlocked(zFirst, zLast, (ctx.zbuf.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u) | (1u << 12u));
+    }
     else if (((ctx.test >> 17u) & 3u) >= 2u)
         setPageRange(m_batchReadPages, zFirst, zLast);
     if (state.prim.tme)
@@ -2368,15 +2952,15 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
 {
     syncGpuToCpuUnlocked();
     PresentationFrame frame = m_cpuFallback.Present(request);
-    if (gpuOut && frame)
+    // Stage the CPU-composed field (1x, packed) where the GPU present leaves its output so the host draws both alike.
+    if (gpuOut && frame && ensurePresentOutUnlocked(frame.pixels.size()))
     {
-        // Stage the CPU-composed field where the GPU present leaves its output so the host draws both alike.
-        std::memcpy(m_presentOut.mapped, frame.pixels.data(), std::min<size_t>(frame.pixels.size(), kPresentBytes));
+        std::memcpy(m_presentOut.mapped, frame.pixels.data(), frame.pixels.size());
         gpuOut->buffer = handleBits(m_presentOut.buffer);
         gpuOut->mapped = static_cast<const uint8_t *>(m_presentOut.mapped);
-        gpuOut->rowPixels = kHostFrameWidth;
-        gpuOut->width = std::min(frame.width, kHostFrameWidth);
-        gpuOut->height = std::min(frame.height, kHostFrameHeight);
+        gpuOut->rowPixels = frame.width;
+        gpuOut->width = frame.width;
+        gpuOut->height = frame.height;
         gpuOut->displayFbp = frame.displayFbp;
         gpuOut->sourceFbp = frame.sourceFbp;
         gpuOut->usedPreferred = frame.usedPreferred;
@@ -2482,10 +3066,6 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         }
     }
 
-    // Allocate/zero output buffer before locking m_mutex only when taking the GPU path.
-    if (!fallbackToCpu && !gpuOut)
-        result.pixels.resize(kPresentBytes);
-
     // The UI thread holds only m_presentMutex while the GPU runs the present dispatch, so the EE can
     // keep recording into m_cur meanwhile.
     std::lock_guard<std::mutex> presentLock(m_presentMutex);
@@ -2499,7 +3079,20 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (fallbackToCpu)
         return presentCpuFallbackUnlocked(request, gpuOut);
 
-    const uint32_t presentHeight = std::clamp(result.height, 1u, kHostFrameHeight);
+    const uint32_t presentWidth = std::clamp(result.width, 1u, kMaxDisplayWidth);
+    const uint32_t presentHeight = std::clamp(result.height, 1u, kMaxDisplayHeight);
+    // Movies and frames past the device's image limit present at 1x.
+    uint32_t scale = m_scale.load(std::memory_order_relaxed);
+    if (scale > 1u && (request.movie || !m_presentScaledPipeline ||
+                       presentWidth * scale > m_maxImageDim2D || presentHeight * scale > m_maxImageDim2D))
+        scale = 1u;
+    // PS2X_GS_SCALE_CHECK=1 (tests): each scaled present also runs the 1x pass, and every SxS block must equal its 1x pixel.
+    static const bool scaleCheckEnv = []
+    {
+        const char *v = std::getenv("PS2X_GS_SCALE_CHECK");
+        return v && *v == '1';
+    }();
+    const bool scaleCheck = scaleCheckEnv && scale > 1u;
     PageMask displayPages{};
     auto markCircuitPages = [&](const PresentCircuitPush &c)
     {
@@ -2533,9 +3126,39 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     // Pending work that touches the display goes first; queue order puts the present after it.
     if (displayDirtyInPending)
         submitPendingUnlocked(false, false);
-    const bool submitted = submitPresentUnlocked(push, presentHeight);
     // The black-output CPU fallback below must read this field's VRAM, so keep the EE out until it is decided.
     const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
+    const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
+    const size_t bytesScaled = bytes1x * scale * scale;
+    // The previous present (and the host's copy of it) finished before this call, so replaced outputs are free.
+    for (GpuBuffer &b : m_presentGarbage)
+        destroyBuffer(b);
+    m_presentGarbage.clear();
+    const ps2vk::VkBuffer oldScaledOut = m_presentScaled.buffer;
+    const bool also1x = mayFallback || scaleCheck;
+    const bool readbackScaled = !gpuOut || scaleCheck;
+    bool outputsReady = (scale > 1u && !also1x) || ensurePresentOutUnlocked(bytes1x);
+    if (scale > 1u)
+    {
+        outputsReady = outputsReady &&
+                       ensureHostBuffer(m_presentScaled, bytesScaled,
+                                        ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) &&
+                       (!readbackScaled || ensureHostBuffer(m_presentScaledReadback, bytesScaled, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true));
+        if (outputsReady && (m_presentScaledSetGen != m_scaleGen || m_presentScaled.buffer != oldScaledOut))
+        {
+            const ps2vk::VkDescriptorBufferInfo infos[5] = {
+                {m_vramGpu.buffer, 0u, m_vramGpu.size},
+                {m_clutGpu.buffer, 0u, m_clutGpu.size},
+                {m_presentScaled.buffer, 0u, m_presentScaled.size},
+                {m_scaleTable.buffer, 0u, m_scaleTable.size},
+                {m_scalePool.buffer, 0u, m_scalePool.size},
+            };
+            writeDescriptorSet(m_vk, m_device, m_presentScaledDescSet, infos, 5u);
+            m_presentScaledSetGen = m_scaleGen;
+        }
+    }
+    const bool submitted = outputsReady &&
+                           submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled);
     if (!mayFallback)
         lock.unlock();
 
@@ -2543,24 +3166,48 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_presentFence);
 
-    if (!gpuOut)
+    if (!gpuOut && submitted)
     {
-        const size_t copyBytes = static_cast<size_t>(presentHeight) * kHostFrameWidth * 4u;
-        std::memcpy(result.pixels.data(), m_presentOut.mapped, copyBytes);
+        const void *src = scale > 1u ? m_presentScaledReadback.mapped : m_presentOut.mapped;
+        const size_t copyBytes = scale > 1u ? bytesScaled : bytes1x;
+        result.pixels.resize(copyBytes);
+        std::memcpy(result.pixels.data(), src, copyBytes);
+    }
+    if (scaleCheck && submitted)
+    {
+        static uint64_t checked = 0u, mismatched = 0u;
+        const uint32_t *one = static_cast<const uint32_t *>(m_presentOut.mapped);
+        const uint32_t *big = static_cast<const uint32_t *>(m_presentScaledReadback.mapped);
+        const uint32_t bigW = presentWidth * scale;
+        bool same = true;
+        for (uint32_t y = 0u; y < presentHeight * scale && same; ++y)
+            for (uint32_t x = 0u; x < bigW; ++x)
+                if (big[static_cast<size_t>(y) * bigW + x] != one[static_cast<size_t>(y / scale) * presentWidth + x / scale])
+                {
+                    same = false;
+                    break;
+                }
+        ++checked;
+        if (!same && ++mismatched <= 5u)
+            std::fprintf(stderr, "[gs:scale] check: present %llu (%ux%u at %ux) does not reduce to 1x\n",
+                         static_cast<unsigned long long>(checked), presentWidth, presentHeight, scale);
+        if (checked % 600u == 0u)
+            std::fprintf(stderr, "[gs:scale] check: %llu presents, %llu mismatched\n",
+                         static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatched));
     }
     result.displayFbp = displayFbp;
     result.sourceFbp = sourceFbp;
     result.usedPreferred = usedPreferred;
 
-    if (mayFallback)
+    if (mayFallback && submitted)
     {
-        const uint32_t *px = reinterpret_cast<const uint32_t *>(
-            gpuOut ? static_cast<const uint8_t *>(m_presentOut.mapped) : result.pixels.data());
+        // The 1x output is always there when the fallback is possible (also1x above).
+        const uint32_t *px = static_cast<const uint32_t *>(m_presentOut.mapped);
         bool anyNonBlack = false;
-        for (uint32_t y = 0u; y < result.height && !anyNonBlack; ++y)
+        for (uint32_t y = 0u; y < presentHeight && !anyNonBlack; ++y)
         {
-            const uint32_t *row = px + y * kHostFrameWidth;
-            for (uint32_t x = 0u; x < result.width; ++x)
+            const uint32_t *row = px + static_cast<size_t>(y) * presentWidth;
+            for (uint32_t x = 0u; x < presentWidth; ++x)
             {
                 if ((row[x] & 0x00FFFFFFu) != 0u)
                 {
@@ -2573,13 +3220,19 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             return presentCpuFallbackUnlocked(request, gpuOut);
     }
 
+    if (scale > 1u)
+    {
+        result.width = presentWidth * scale;
+        result.height = presentHeight * scale;
+    }
     if (gpuOut && submitted)
     {
-        gpuOut->buffer = handleBits(m_presentOut.buffer);
-        gpuOut->mapped = static_cast<const uint8_t *>(m_presentOut.mapped);
-        gpuOut->rowPixels = kHostFrameWidth;
-        gpuOut->width = std::min(result.width, kHostFrameWidth);
-        gpuOut->height = presentHeight;
+        // Packed rows. The scaled frame stays device-local, so it has no mapped pointer.
+        gpuOut->buffer = handleBits(scale > 1u ? m_presentScaled.buffer : m_presentOut.buffer);
+        gpuOut->mapped = scale > 1u ? nullptr : static_cast<const uint8_t *>(m_presentOut.mapped);
+        gpuOut->rowPixels = presentWidth * scale;
+        gpuOut->width = presentWidth * scale;
+        gpuOut->height = presentHeight * scale;
         gpuOut->displayFbp = displayFbp;
         gpuOut->sourceFbp = sourceFbp;
         gpuOut->usedPreferred = usedPreferred;
@@ -2607,7 +3260,7 @@ void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
     std::lock_guard<std::mutex> lock(m_mutex);
     syncGpuToCpuUnlocked();
     m_cpuFallback.WriteVram(psm, base, bw, x, y, value);
-    m_cpuVramDirtyForGpu = true;
+    markCpuVramDirtyUnlocked();
 }
 
 void GSVulkanBackend::SnapshotVram(std::vector<uint8_t> &out) const
