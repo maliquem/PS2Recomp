@@ -28,4 +28,5 @@ namespace ps2cfg
     // An explicit, non-empty environment variable wins over the file ("0" = false).
     bool envBool(const char *env, const char *key, bool def);
     std::string envString(const char *env, const char *key, const std::string &def);
+    int envInt(const char *env, const char *key, int def); // a non-numeric variable reads as 0
 }

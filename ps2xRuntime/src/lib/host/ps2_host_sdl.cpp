@@ -179,8 +179,7 @@ namespace ps2host
              static_cast<int>(std::size(ps2fmv::kSharpenNames)), ps2fmv::sharpen);
         {
             // Etapa C2: render scale (the pause menu changes it live through GS::setRenderScale).
-            const char *scaleEnv = std::getenv("PS2X_GS_SCALE");
-            const int scale = (scaleEnv && *scaleEnv) ? std::atoi(scaleEnv) : ps2cfg::getInt("video.gs_scale", 1);
+            const int scale = ps2cfg::envInt("PS2X_GS_SCALE", "video.gs_scale", 1);
             const bool sample = ps2cfg::envString("PS2X_GS_SCALE_MODE", "video.gs_scale_mode", "replicate") == "sample";
             gs.setRenderScale(static_cast<uint32_t>(std::clamp(scale, 1, 8)),
                               sample ? GSScaleMode::Sample : GSScaleMode::Replicate);
@@ -221,7 +220,7 @@ namespace ps2host
         ps2input::init(g_window);
         // The pause menu draws through ImGui, so the host owns the ImGui context (with or without the debug panel).
         if (imguiInit())
-            ps2menu::host::init(g_window);
+            ps2menu::host::init(g_window, gs);
 
         g_windowReady.store(true, std::memory_order_relaxed);
         g_nextFrameNs = SDL_GetTicksNS();
