@@ -223,6 +223,74 @@ void register_ps2_gs_dump_tests()
                        false, true);
         });
 
+        tc.Run("scale oracle catches a planted subpixel and a planted eDRAM byte", [](TestCase &t)
+        {
+            gsdump::Frame one;
+            one.width = 5;
+            one.height = 3;
+            one.rgba.resize(5u * 3u * 4u);
+            for (size_t i = 0; i < one.rgba.size(); ++i)
+                one.rgba[i] = static_cast<uint8_t>(i * 37u + 11u);
+            for (const uint32_t s : {2u, 3u, 6u, 8u})
+            {
+                gsdump::Frame big;
+                big.width = one.width * s;
+                big.height = one.height * s;
+                big.rgba.resize(static_cast<size_t>(big.width) * big.height * 4u);
+                for (uint32_t y = 0; y < big.height; ++y)
+                    for (uint32_t x = 0; x < big.width; ++x)
+                        std::memcpy(&big.rgba[(static_cast<size_t>(y) * big.width + x) * 4u],
+                                    &one.rgba[(static_cast<size_t>(y / s) * one.width + x / s) * 4u], 4u);
+                const std::string tag = " at S=" + std::to_string(s);
+                t.IsTrue(gsdump::compareReplicated(one, big, s).empty(), "replicated frame passes" + tag);
+                // Last subpixel of 1x pixel (3,2): a point sample at phase (0,0) would not see it.
+                const uint32_t sx = 3u * s + s - 1u, sy = 2u * s + s - 1u;
+                big.rgba[(static_cast<size_t>(sy) * big.width + sx) * 4u + 1u] ^= 1u;
+                const std::string why = gsdump::compareReplicated(one, big, s);
+                const std::string sub = std::to_string(s - 1u);
+                t.IsTrue(why.find("1 subpixels in 1 pixels") != std::string::npos, "one subpixel reported" + tag + ": " + why);
+                t.IsTrue(why.find("1x pixel 3,2, subpixel " + sub + "," + sub) != std::string::npos,
+                         "the planted subpixel is located" + tag + ": " + why);
+            }
+            t.IsFalse(gsdump::compareReplicated(one, one, 2u).empty(), "a 1x-sized frame fails at S=2");
+            gsdump::Frame none;
+            t.IsFalse(gsdump::compareReplicated(one, none, 2u).empty(), "a frame missing in the scaled replay fails");
+            t.IsTrue(gsdump::compareReplicated(none, none, 2u).empty(), "no frame on either side passes");
+
+            std::vector<uint8_t> a(kVram), b(kVram);
+            for (size_t i = 0; i < a.size(); ++i)
+                a[i] = b[i] = static_cast<uint8_t>(i * 13u);
+            t.IsTrue(gsdump::compareVram(a, b).empty(), "equal eDRAM passes");
+            b[3u * 8192u + 5u * 256u + 7u] ^= 0x80u;
+            const std::string why = gsdump::compareVram(a, b);
+            t.IsTrue(why.find("1 bytes over 1 pages") != std::string::npos &&
+                         why.find("page 3, block 5, byte 7") != std::string::npos,
+                     "the planted eDRAM byte is located: " + why);
+            t.IsFalse(gsdump::compareVram(a, {}).empty(), "a missing eDRAM snapshot fails");
+        });
+
+        tc.Run("scale oracle at S=1 on the Vulkan backend: same frames and eDRAM as a plain replay", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk)
+                return;
+            const std::vector<uint8_t> dump = makeSyntheticDump();
+            const gsdump::Result plain = gsdump::replay(dump, std::move(vk));
+            std::vector<gsdump::Frame> seen;
+            gsdump::ReplayOptions opt;
+            opt.scale = 1u;
+            opt.onFrame = [&](const gsdump::Frame &f) { seen.push_back(f); };
+            const gsdump::Result scaled = gsdump::replay(dump, GSVulkanBackend::CreateIfAvailable(), opt);
+            t.IsTrue(plain.ok && scaled.ok, "both replays finish");
+            t.Equals(scaled.renderScale, 1u, "backend reports 1x");
+            t.IsTrue(plain.vram.size() == kVram, "final eDRAM is captured");
+            t.IsTrue(gsdump::compareVram(plain.vram, scaled.vram).empty(), "same final eDRAM");
+            t.Equals(seen.size(), plain.frames.size(), "every VSync reaches onFrame");
+            for (size_t i = 0; i < seen.size() && i < plain.frames.size(); ++i)
+                t.IsTrue(gsdump::compareReplicated(plain.frames[i], seen[i], 1u).empty(), "same frame at S=1");
+            t.IsTrue(scaled.frames.empty() || scaled.frames[0].rgba.empty(), "onFrame frames are not kept");
+        });
+
         tc.Run("GS dump reader rejects compressed and truncated dumps", [](TestCase &t)
         {
             const std::vector<uint8_t> zstd = {0x28, 0xB5, 0x2F, 0xFD, 0, 0, 0, 0};

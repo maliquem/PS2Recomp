@@ -1,8 +1,13 @@
 // ps2x_gsdump: replays a PCSX2 GS dump through our GS and writes the frame presented at each VSync.
-//   ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both]
+//   ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale S] [--mode replicate|sample]
 // Writes <out_dir>/<stem>.<backend>.<NNN>.ppm (RGB, one per VSync with a frame on display) and
 // <out_dir>/<stem>.<backend>.json (frames, warnings). tools/gs-dump/compare.py reads both.
-// Exit: 0 done, 1 bad arguments or unreadable dump, 2 Vulkan asked for and not available.
+// --scale S (1..8, etapa C2 oracle, Vulkan only): after the 1x replay, the dump is replayed again at render scale S
+// in the same process. replicate (mode A): every SxS block of each presented frame must equal the 1x pixel and the
+// final 1x eDRAM must be byte-identical; sample (mode B): the frames are S times the size and the eDRAM is identical.
+// Prints one "oracle ..." line; <out_dir>/<stem>.vulkan.oracle.txt holds every failing VSync. The files written are
+// those of the 1x replay. S=1 replays twice at 1x (determinism of the Vulkan replay).
+// Exit: 0 done, 1 bad arguments or unreadable dump, 2 Vulkan asked for and not available, 3 oracle failed.
 
 #include "gs_dump_replay.h"
 
@@ -10,6 +15,8 @@
 #include "runtime/gs/gs_vulkan_backend.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -91,14 +98,35 @@ namespace
 
 int main(int argc, char **argv)
 {
-    if (argc < 3 || argc > 4)
+    std::vector<std::string> pos;
+    uint32_t scale = 0;
+    GSScaleMode mode = GSScaleMode::Replicate;
+    bool badArgs = false;
+    for (int i = 1; i < argc; ++i)
     {
-        std::cerr << "usage: ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both]\n";
+        const std::string a = argv[i];
+        if (a == "--scale" && i + 1 < argc)
+        {
+            scale = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            badArgs = badArgs || scale < 1u || scale > 8u;
+        }
+        else if (a == "--mode" && i + 1 < argc)
+        {
+            const std::string m = argv[++i];
+            mode = (m == "sample") ? GSScaleMode::Sample : GSScaleMode::Replicate;
+            badArgs = badArgs || (m != "sample" && m != "replicate");
+        }
+        else
+            pos.push_back(a);
+    }
+    if (badArgs || pos.size() < 2 || pos.size() > 3)
+    {
+        std::cerr << "usage: ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale 1..8] [--mode replicate|sample]\n";
         return 1;
     }
-    const fs::path dumpPath = fs::u8path(argv[1]);
-    const fs::path outDir = fs::u8path(argv[2]);
-    const std::string which = (argc == 4) ? argv[3] : "both";
+    const fs::path dumpPath = fs::u8path(pos[0]);
+    const fs::path outDir = fs::u8path(pos[1]);
+    const std::string which = (pos.size() == 3) ? pos[2] : "both";
     if (which != "cpu" && which != "vulkan" && which != "both")
     {
         std::cerr << "backend must be cpu, vulkan or both\n";
@@ -116,9 +144,10 @@ int main(int argc, char **argv)
     const std::string stem = dumpPath.stem().string();
 
     int exitCode = 0;
+    gsdump::Result vulkan1x;
     const auto run = [&](const char *name, std::unique_ptr<GSRasterBackend> backend)
     {
-        const gsdump::Result r = gsdump::replay(file, std::move(backend));
+        gsdump::Result r = gsdump::replay(file, std::move(backend));
         if (!writeResult(outDir, stem, name, r))
         {
             std::cerr << "cannot write the output in " << outDir.string() << "\n";
@@ -128,6 +157,65 @@ int main(int argc, char **argv)
                   << " vsyncs, " << r.transfers << " transfers, " << r.warnings.size() << " warnings\n";
         if (!r.ok)
             exitCode = 1;
+        if (scale != 0u && std::strcmp(name, "vulkan") == 0)
+            vulkan1x = std::move(r);
+    };
+
+    // Etapa C2 oracle: the scaled replay against the 1x one, frame by frame as they come (no scaled frame is kept).
+    const auto oracle = [&](std::unique_ptr<GSRasterBackend> backend)
+    {
+        const char *modeName = (mode == GSScaleMode::Sample) ? "sample" : "replicate";
+        std::ofstream log(outDir / (stem + ".vulkan.oracle.txt"));
+        size_t vsync = 0, badFrames = 0;
+        std::string first;
+        gsdump::ReplayOptions opt;
+        opt.scale = scale;
+        opt.mode = mode;
+        opt.onFrame = [&](const gsdump::Frame &f)
+        {
+            const size_t i = vsync++;
+            if (i >= vulkan1x.frames.size())
+                return;
+            const gsdump::Frame &one = vulkan1x.frames[i];
+            std::string why;
+            if (mode == GSScaleMode::Replicate)
+                why = gsdump::compareReplicated(one, f, scale);
+            else if (!one.rgba.empty() && (f.width != one.width * scale || f.height != one.height * scale))
+                why = "scaled frame is " + std::to_string(f.width) + "x" + std::to_string(f.height) + ", expected " +
+                      std::to_string(one.width * scale) + "x" + std::to_string(one.height * scale);
+            if (why.empty())
+                return;
+            ++badFrames;
+            log << "vsync " << i << ": " << why << "\n";
+            if (first.empty())
+                first = "vsync " + std::to_string(i) + ": " + why;
+        };
+        const gsdump::Result r = gsdump::replay(file, std::move(backend), opt);
+        std::vector<std::string> fails;
+        if (!r.ok || !vulkan1x.ok)
+            fails.push_back("replay error: " + (r.ok ? vulkan1x.error : r.error));
+        if (r.renderScale != scale)
+            fails.push_back("backend stayed at " + std::to_string(r.renderScale) + "x (SetRenderScale ignored)");
+        if (r.frames.size() != vulkan1x.frames.size())
+            fails.push_back(std::to_string(r.frames.size()) + " vsyncs, 1x had " + std::to_string(vulkan1x.frames.size()));
+        if (badFrames)
+            fails.push_back(std::to_string(badFrames) + " frames differ, first " + first);
+        if (const std::string v = gsdump::compareVram(vulkan1x.vram, r.vram); !v.empty())
+            fails.push_back(v);
+        char hash[32];
+        std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(gsdump::hashBytes(r.vram)));
+        std::string line = "oracle vulkan x" + std::to_string(scale) + " " + modeName + ": ";
+        if (fails.empty())
+            line += "ok, " + std::to_string(r.frames.size()) + " vsyncs, eDRAM " + hash;
+        else
+        {
+            line += "FAIL";
+            for (const std::string &f : fails)
+                line += "; " + f;
+            exitCode = 3;
+        }
+        log << line << "\n";
+        std::cout << line << "\n";
     };
 
     if (which != "vulkan")
@@ -137,7 +225,19 @@ int main(int argc, char **argv)
         std::string reason;
         auto vk = GSVulkanBackend::CreateIfAvailable(&reason);
         if (vk)
+        {
             run("vulkan", std::move(vk));
+            if (scale != 0u)
+            {
+                if (auto vk2 = GSVulkanBackend::CreateIfAvailable(&reason))
+                    oracle(std::move(vk2));
+                else
+                {
+                    std::cout << "oracle vulkan x" << scale << ": FAIL; second Vulkan backend: " << reason << "\n";
+                    exitCode = 3;
+                }
+            }
+        }
         else
         {
             std::cerr << "Vulkan backend not available: " << reason << "\n";
