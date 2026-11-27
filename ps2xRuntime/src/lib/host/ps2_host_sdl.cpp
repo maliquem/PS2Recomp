@@ -221,7 +221,7 @@ namespace ps2host
         ps2input::init(g_window);
         // The pause menu draws through ImGui, so the host owns the ImGui context (with or without the debug panel).
         if (imguiInit())
-            ps2menu::host::init(g_window);
+            ps2menu::host::init(g_window, gs);
 
         g_windowReady.store(true, std::memory_order_relaxed);
         g_nextFrameNs = SDL_GetTicksNS();
