@@ -1313,7 +1313,19 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
     };
     auto crop = [&](const std::vector<uint32_t> &img) {
         const uint32_t cw = std::min<uint32_t>(W, 960), ch = std::min<uint32_t>(h1 * S, 540);
-        const uint32_t x0 = (W - cw) / 2, y0 = (h1 * S - ch) / 2;
+        uint32_t x0 = (W - cw) / 2, y0 = (h1 * S - ch) / 2;
+        if (const char *at = std::getenv("PS2X_HW_CROP")) // "frame:x,y;..." (1x center of the crop), for photos
+            for (std::string e = at; !e.empty();)
+            {
+                const size_t semi = e.find(';');
+                int f = -1, cx = 0, cy = 0;
+                if (std::sscanf(e.substr(0, semi).c_str(), "%d:%d,%d", &f, &cx, &cy) == 3 && f == frame)
+                {
+                    x0 = uint32_t(std::clamp<int>(cx * int(S) - int(cw) / 2, 0, int(W - cw)));
+                    y0 = uint32_t(std::clamp<int>(cy * int(S) - int(ch) / 2, 0, int(h1 * S - ch)));
+                }
+                e = semi == std::string::npos ? "" : e.substr(semi + 1);
+            }
         std::vector<uint8_t> o(size_t(cw) * ch * 3);
         for (uint32_t y = 0; y < ch; ++y)
             for (uint32_t x = 0; x < cw; ++x)
