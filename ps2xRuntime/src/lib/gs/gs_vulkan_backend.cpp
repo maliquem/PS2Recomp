@@ -2003,6 +2003,8 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         m_hwOpen.decodeCount = static_cast<uint32_t>(m_hwDecodes.size()) - m_hwOpen.firstDecode;
         cmd.hwBatch = static_cast<int32_t>(m_hwBatches.size());
         m_hwBatches.push_back(m_hwOpen);
+        ++m_hwBatchesTotal;
+        m_hwDrawsTotal += m_batchDraws.size();
         if (g_stats.on)
         {
             ++g_stats.hwBatches;

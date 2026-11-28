@@ -73,6 +73,9 @@ public:
     void SyncVramForTests(uint8_t *clutOut = nullptr);
     void KeepDrawRecordsForTests(bool on) { m_keepRecords = on; }
     std::vector<uint8_t> TakeDrawRecordsForTests() { return std::move(m_keptRecords); }
+    // GSScaleMode::Hardware: batches and draws that ran on the GPU raster since Initialize.
+    uint64_t RasterBatchesForTests() const { return m_hwBatchesTotal; }
+    uint64_t RasterDrawsForTests() const { return m_hwDrawsTotal; }
 
 private:
     struct GpuBuffer
@@ -431,4 +434,5 @@ private:
     mutable std::vector<gshw::Run> m_hwRuns;
     mutable std::vector<gshw::Decode> m_hwDecodes;
     mutable uint32_t m_hwEntryCount = 0u;
+    mutable uint64_t m_hwBatchesTotal = 0u, m_hwDrawsTotal = 0u;
 };

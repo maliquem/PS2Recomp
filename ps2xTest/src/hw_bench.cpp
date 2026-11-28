@@ -22,6 +22,7 @@
 #include <vulkan/vulkan.h>
 
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_hw_key.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "hw_bench_replay.h"
@@ -823,6 +824,7 @@ struct Opts
     int reps = 30;
     int every = 1;
     bool hw = false;
+    bool modos = false; // --modos 1: the whole frame in the backend's mode B and C (GSScaleMode::Hardware)
     std::vector<int> frames;
 };
 
@@ -2395,6 +2397,91 @@ void ropSweep(Gpu &g)
 
 } // namespace
 
+bool hwbenchMode(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t> &clutState,
+                 const std::vector<HwEvent> &events, const std::vector<GSPrimitiveBatch> &batches, uint32_t S,
+                 GSScaleMode mode, uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h,
+                 std::vector<uint32_t> &out);
+
+// --modos: the frame's most drawn target in mode B and C, compared per subsample (rule (c): identical, within 4
+// levels per channel); both images and their difference go to <out>/modos-<frame>-{b,c,dif}.png (and 8x crops).
+void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
+{
+    std::map<Target, uint64_t> byTarget;
+    for (const GSPrimitiveBatch &b : fr.batches)
+        byTarget[targetOf(b.state.context)] += batchCoverage(b, S);
+    if (byTarget.empty())
+        return;
+    const Target tgt = std::max_element(byTarget.begin(), byTarget.end(), [](const auto &a, const auto &b) {
+                           return a.second < b.second;
+                       })->first;
+    uint32_t w1 = 0, h1 = 0;
+    for (const GSPrimitiveBatch &b : fr.batches)
+        if (targetOf(b.state.context).fbp == tgt.fbp)
+        {
+            w1 = std::max<uint32_t>(w1, uint32_t(b.state.context.scissor.x1) + 1u);
+            h1 = std::max<uint32_t>(h1, uint32_t(b.state.context.scissor.y1) + 1u);
+        }
+    w1 = std::min<uint32_t>(w1, tgt.fbw * 64u);
+    h1 = std::min<uint32_t>(h1, 512u);
+    std::vector<uint32_t> b, c;
+    if (!hwbenchMode(fr.vram, fr.clutState, fr.events, fr.batches, S, GSScaleMode::Sample, tgt.fpsm, tgt.fbp << 5,
+                     tgt.fbw, w1, h1, b) ||
+        !hwbenchMode(fr.vram, fr.clutState, fr.events, fr.batches, S, GSScaleMode::Hardware, tgt.fpsm, tgt.fbp << 5,
+                     tgt.fbw, w1, h1, c) ||
+        b.size() != c.size())
+    {
+        std::printf("frame %d: modos falhou\n", fr.index);
+        return;
+    }
+    uint64_t same = 0, near4 = 0, far16 = 0;
+    int worst = 0;
+    std::vector<uint32_t> dif(b.size());
+    for (size_t i = 0; i < b.size(); ++i)
+    {
+        int m = 0;
+        for (int k = 0; k < 3; ++k)
+            m = std::max(m, std::abs(int((b[i] >> (8 * k)) & 255u) - int((c[i] >> (8 * k)) & 255u)));
+        same += m == 0;
+        near4 += m <= 4;
+        far16 += m > 16;
+        worst = std::max(worst, m);
+        dif[i] = m > 16 ? 0xFFFFFFu : m > 4 ? 0x0000FFu : m > 0 ? 0x003000u : 0u;
+    }
+    const double n = double(std::max<size_t>(b.size(), 1));
+    std::printf("frame %d: alvo fbp %x fbw %u psm %x %ux%u | B x C: iguais %.2f%%, <=4 %.2f%%, >16 %.3f%%, max %d\n",
+                fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, w1 * S, h1 * S, 100.0 * same / n, 100.0 * near4 / n,
+                100.0 * far16 / n, worst);
+    // PNGs at full resolution: the 1x crop of PS2X_HW_CROP's center (x,y) when set, else the top left 160x112.
+    int cx = 0, cy = 0;
+    if (const char *v = std::getenv("PS2X_HW_CROP"))
+        std::sscanf(v, "%d,%d", &cx, &cy);
+    const uint32_t cw = std::min<uint32_t>(160u, w1), ch = std::min<uint32_t>(112u, h1);
+    const uint32_t x0 = uint32_t(std::clamp<int>(cx - int(cw / 2), 0, int(w1 - cw))) * S;
+    const uint32_t y0 = uint32_t(std::clamp<int>(cy - int(ch / 2), 0, int(h1 - ch))) * S;
+    auto crop = [&](const std::vector<uint32_t> &img) {
+        std::vector<uint8_t> rgb(size_t(cw * S) * ch * S * 3);
+        for (uint32_t y = 0; y < ch * S; ++y)
+            for (uint32_t x = 0; x < cw * S; ++x)
+                for (int k = 0; k < 3; ++k)
+                    rgb[(size_t(y) * cw * S + x) * 3 + k] = uint8_t(img[size_t(y0 + y) * w1 * S + x0 + x] >> (8 * k));
+        return rgb;
+    };
+    auto whole = [&](const std::vector<uint32_t> &img) { // subsample 0 of every pixel
+        std::vector<uint8_t> rgb(size_t(w1) * h1 * 3);
+        for (uint32_t y = 0; y < h1; ++y)
+            for (uint32_t x = 0; x < w1; ++x)
+                for (int k = 0; k < 3; ++k)
+                    rgb[(size_t(y) * w1 + x) * 3 + k] = uint8_t(img[size_t(y * S) * w1 * S + x * S] >> (8 * k));
+        return rgb;
+    };
+    const std::string base = outDir + "/modos-" + std::to_string(fr.index);
+    writePng(base + "-b.png", w1, h1, whole(b));
+    writePng(base + "-c.png", w1, h1, whole(c));
+    writePng(base + "-dif.png", w1, h1, whole(dif));
+    writePng(base + "-b-crop.png", cw * S, ch * S, crop(b));
+    writePng(base + "-c-crop.png", cw * S, ch * S, crop(c));
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 3)
@@ -2418,6 +2505,8 @@ int main(int argc, char **argv)
             o.reps = std::atoi(argv[i + 1]);
         else if (k == "--hw")
             o.hw = std::atoi(argv[i + 1]) != 0;
+        else if (k == "--modos")
+            o.modos = std::atoi(argv[i + 1]) != 0;
         else if (k == "--todos")
             g_todos = std::atoi(argv[i + 1]) != 0;
         else if (k == "--every")
@@ -2450,6 +2539,11 @@ int main(int argc, char **argv)
                                              : std::find(o.frames.begin(), o.frames.end(), index) != o.frames.end();
         if (!wanted || fr.vram.size() != 4u * 1024u * 1024u)
             continue;
+        if (o.modos)
+        {
+            modesFrame(fr, S, outDir);
+            continue;
+        }
         if (o.hw)
         {
             hwFrame(g, HP, fr, S, o.reps, outDir);

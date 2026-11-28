@@ -125,3 +125,54 @@ bool hwbenchReplay(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t
     }
     return ref->ReadScaledForTests(psm, base, bw, w, h, out.refC);
 }
+
+// --modos (ficha gs-hibrido-b, C hybrid in the backend): the whole frame replayed into the backend in one mode, then
+// the target's subsamples. Every event goes in, so mode B and GSScaleMode::Hardware see the same stream.
+bool hwbenchMode(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t> &clutState,
+                 const std::vector<HwEvent> &events, const std::vector<GSPrimitiveBatch> &batches, uint32_t S,
+                 GSScaleMode mode, uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h,
+                 std::vector<uint32_t> &out)
+{
+    std::string reason;
+    auto ref = GSVulkanBackend::CreateIfAvailable(&reason);
+    if (!ref)
+    {
+        std::fprintf(stderr, "backend: %s\n", reason.c_str());
+        return false;
+    }
+    std::vector<uint8_t> vram = vram1x;
+    ref->Initialize(vram.data(), uint32_t(vram.size()));
+    if (clutState.size() >= 1032)
+    {
+        uint32_t cbp[2];
+        std::memcpy(cbp, clutState.data() + 1024, 8);
+        ref->SetClutStateForTests(clutState.data(), cbp[0], cbp[1]);
+    }
+    ref->SetRenderScale(S, mode);
+    for (const HwEvent &e : events)
+    {
+        if (e.tag == 'C' && e.data.size() == sizeof(GSTex0Reg) + sizeof(GSTexClutReg))
+        {
+            GSTex0Reg t0;
+            GSTexClutReg tc;
+            std::memcpy(&t0, e.data.data(), sizeof(t0));
+            std::memcpy(&tc, e.data.data() + sizeof(t0), sizeof(tc));
+            ref->LoadClut(t0, tc);
+        }
+        else if (e.tag == 'T' && e.data.size() == sizeof(GSTransferCommand))
+        {
+            GSTransferCommand c;
+            std::memcpy(&c, e.data.data(), sizeof(c));
+            ref->BeginTransfer(c);
+        }
+        else if (e.tag == 'U')
+            ref->UploadImage(e.data.data(), uint32_t(e.data.size()));
+        else if (e.tag == 'B' && e.batch < batches.size())
+            ref->Submit(batches[e.batch]);
+    }
+    const bool ok = ref->ReadScaledForTests(psm, base, bw, w, h, out);
+    if (mode == GSScaleMode::Hardware)
+        std::printf("  raster: %llu lotes, %llu draws de %zu\n", (unsigned long long)ref->RasterBatchesForTests(),
+                    (unsigned long long)ref->RasterDrawsForTests(), batches.size());
+    return ok;
+}
