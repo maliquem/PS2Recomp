@@ -228,7 +228,7 @@ namespace gsdump
         return h;
     }
 
-    std::string compareReplicated(const Frame &one, const Frame &scaled, uint32_t scale)
+    std::string compareReplicated(const Frame &one, const Frame &scaled, uint32_t scale, bool firstOnly)
     {
         char buf[320];
         if (one.rgba.empty() || scaled.rgba.empty())
@@ -252,8 +252,9 @@ namespace gsdump
             {
                 const uint8_t *ref = one.rgba.data() + (static_cast<size_t>(y) * one.width + x) * 4u;
                 uint32_t bad = 0;
-                for (uint32_t j = 0; j < scale; ++j)
-                    for (uint32_t i = 0; i < scale; ++i)
+                const uint32_t n = firstOnly ? 1u : scale;
+                for (uint32_t j = 0; j < n; ++j)
+                    for (uint32_t i = 0; i < n; ++i)
                     {
                         const uint32_t sx = x * scale + i, sy = y * scale + j;
                         const uint8_t *px = scaled.rgba.data() + (static_cast<size_t>(sy) * scaled.width + sx) * 4u;

@@ -69,7 +69,7 @@ layout(binding = 4, std430) readonly buffer TriangleList { TriangleDraw tris[]; 
 layout(binding = 5, std430) readonly buffer TileHeaders  { TileHeader tiles[]; };
 layout(binding = 6, std430) readonly buffer TileIndices  { uint drawIndices[]; };
 
-#ifdef GS_SCALED
+#if defined(GS_SCALED) || defined(GS_SAMPLE)
 layout(binding = 7, std430) readonly buffer ScalePages { uint scalePages[]; };
 layout(binding = 8, std430) buffer ScalePool { uint scalePool[]; };
 #endif
@@ -77,7 +77,7 @@ layout(binding = 8, std430) buffer ScalePool { uint scalePool[]; };
 layout(push_constant, std430) uniform TileBatchPush
 {
     uint firstTile;
-#ifdef GS_SCALED
+#if defined(GS_SCALED) || defined(GS_SAMPLE)
     uint scale;
 #endif
 } pc;
@@ -134,6 +134,14 @@ void main()
     int px = int(hdr.tileX * 16u + gl_LocalInvocationID.x);
     int py = int(hdr.tileY * 16u + gl_LocalInvocationID.y);
     uint end = hdr.offset + hdr.count;
+#ifdef GS_SAMPLE
+    // Mode B: workgroup row y shades subsample k = j*S + i of each pixel, at (px + i/S, py + j/S): sample 0 is the
+    // 1x sample point. Positions are exact in 1/(16*S) pixel units.
+    gsSampleK = gl_WorkGroupID.y;
+    int S = int(pc.scale);
+    int si = int(gsSampleK) % S;
+    int sj = int(gsSampleK) / S;
+#endif
 
     for (uint k = hdr.offset; k < end; ++k)
     {
@@ -162,8 +170,28 @@ void main()
         {
             int lx = px - sprites[drawIdx].drawX0;
             int ly = py - sprites[drawIdx].drawY0;
+#ifdef GS_SAMPLE
+            // Edge fractions (alphaLo bits 8..23, 1/16 px): f0 > 0 adds the pixel left/above the 1x span, which only
+            // its later subsamples reach; f1 > 0 trims the span's last pixel. Texture coordinates stay the 1x pixel's.
+            uint edges = sprites[drawIdx].alphaLo >> 8u;
+            int f0x = int(edges & 15u), f0y = int((edges >> 4u) & 15u);
+            int f1x = int((edges >> 8u) & 15u), f1y = int((edges >> 12u) & 15u);
+            int lastX = sprites[drawIdx].drawW - 1, lastY = sprites[drawIdx].drawH - 1;
+            bool inX = (lx >= 0 && lx < lastX) || (lx == lastX && (f1x == 0 || 16 * si < f1x * S)) ||
+                       (lx == -1 && f0x != 0 && f0x * S <= 16 * si);
+            bool inY = (ly >= 0 && ly < lastY) || (ly == lastY && (f1y == 0 || 16 * sj < f1y * S)) ||
+                       (ly == -1 && f0y != 0 && f0y * S <= 16 * sj);
+            if (!inX || !inY)
+                continue;
+            lx = clamp(lx, 0, lastX);
+            ly = clamp(ly, 0, lastY);
+            int tpy = sprites[drawIdx].drawY0 + ly;
+#define SPRITE_ROW tpy
+#else
             if (lx < 0 || ly < 0 || lx >= sprites[drawIdx].drawW || ly >= sprites[drawIdx].drawH)
                 continue;
+#define SPRITE_ROW py
+#endif
 
             SpriteDraw d = sprites[drawIdx];
             zVal = d.zVal;
@@ -191,7 +219,7 @@ void main()
                 stagingTexOff = d.stagingTexOff;
                 stagingTexRect = d.stagingTexRect;
 
-                float ty = (float(py - d.unclippedY0) + 0.5) * d.invH;
+                float ty = (float(SPRITE_ROW - d.unclippedY0) + 0.5) * d.invH;
                 float texVf = d.v0f + (d.v1f - d.v0f) * ty;
                 int vFixed = int((texVf - (linear ? 0.5 : 0.0)) * 65536.0);
                 int uCur = d.uBaseFixed + lx * d.uStepFixed;
@@ -204,7 +232,7 @@ void main()
                 // shows, half a line toward the lower v (a flipped sprite stays inside itself).
                 if (((texMeta >> 27u) & 1u) != 0u)
                 {
-                    float tyField = float(py - d.unclippedY0 + (d.v1f < d.v0f ? 1 : 0)) * d.invH;
+                    float tyField = float(SPRITE_ROW - d.unclippedY0 + (d.v1f < d.v0f ? 1 : 0)) * d.invH;
                     vField = int((d.v0f + (d.v1f - d.v0f) * tyField) * 65536.0) >> 16;
                     useFieldBlend = vField != v0;
                 }
@@ -213,16 +241,33 @@ void main()
         else
         {
             ivec4 bnd = tris[drawIdx].bounds;
+#ifdef GS_SAMPLE
+            // Subsamples reach one pixel further left/up than the 1x bounds (pad0/pad1); right and bottom are the same.
+            int sx0 = int(tris[drawIdx].pad0), sy0 = int(tris[drawIdx].pad1);
+            int lx = px - sx0;
+            int ly = py - sy0;
+            if (lx < 0 || ly < 0 || lx >= bnd.x + bnd.z - sx0 || ly >= bnd.y + bnd.w - sy0)
+                continue;
+#else
             int lx = px - bnd.x;
             int ly = py - bnd.y;
             if (lx < 0 || ly < 0 || lx >= bnd.z || ly >= bnd.w)
                 continue;
+#endif
 
             TriangleDraw d = tris[drawIdx];
+#ifdef GS_SAMPLE
+            ivec2 p = (ivec2(px, py) * S + ivec2(si, sj)) * 16;
+            ivec2 a = ivec2(d.vx.x, d.vy.x) * S;
+            ivec2 b = ivec2(d.vx.y, d.vy.y) * S;
+            ivec2 c = ivec2(d.vx.z, d.vy.z) * S;
+            d.invArea /= double(S * S); // edge values grow by S*S; exact for S = 2, 4, 8
+#else
             ivec2 p = ivec2(px, py) * 16;
             ivec2 a = ivec2(d.vx.x, d.vy.x);
             ivec2 b = ivec2(d.vx.y, d.vy.y);
             ivec2 c = ivec2(d.vx.z, d.vy.z);
+#endif
             int winding = d.vx.w;
 
             ivec2 d0 = (c - b) * winding;

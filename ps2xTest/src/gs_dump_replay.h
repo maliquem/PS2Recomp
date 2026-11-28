@@ -59,7 +59,8 @@ namespace gsdump
 
     // Scale oracle (etapa C2). Each returns "" when the check passes, otherwise where it first fails and how much.
     // Mode A: every SxS block of the scaled frame equals the 1x pixel, all 4 bytes of every subpixel.
-    std::string compareReplicated(const Frame &one, const Frame &scaled, uint32_t scale);
+    // firstOnly (mode B at a power-of-two S): only subpixel 0,0 of each block, which samples the 1x sample point.
+    std::string compareReplicated(const Frame &one, const Frame &scaled, uint32_t scale, bool firstOnly = false);
     // Final eDRAM of the scaled replay against the 1x one, byte for byte (page = 8 KB, block = 256 B).
     std::string compareVram(const std::vector<uint8_t> &one, const std::vector<uint8_t> &scaled);
     uint64_t hashBytes(const std::vector<uint8_t> &bytes); // FNV-1a 64, printed so runs can be matched by eye

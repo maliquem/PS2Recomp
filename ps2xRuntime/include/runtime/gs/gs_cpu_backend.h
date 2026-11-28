@@ -33,6 +33,8 @@ public:
     void SnapshotVram(std::vector<uint8_t> &out) const override;
     GSTransferSnapshot GetTransferSnapshot() const override;
     void stateIo(ps2x::state::Archive &ar) override;
+    // Present straight from the VRAM given to Initialize, without the snapshot (the caller owns that VRAM).
+    PresentationFrame PresentFromLocalMemory(const GSPresentationRequest &request);
 
 private:
     void ResetUnlocked();
@@ -51,7 +53,6 @@ private:
 
     void PerformLocalToLocalTransfer();
     void PerformLocalToHostTransfer();
-    PresentationFrame PresentFromLocalMemory(const GSPresentationRequest &request);
     bool CopyFrameToHostRgba(const GSFrameReg &frame,
                              uint32_t width,
                              uint32_t height,

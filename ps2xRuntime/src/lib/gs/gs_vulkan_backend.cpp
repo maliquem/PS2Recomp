@@ -780,6 +780,8 @@ void GSVulkanBackend::destroyVulkan()
         if (m_presentScaledLayout) m_vk.vkDestroyPipelineLayout(m_device, m_presentScaledLayout, nullptr);
         if (m_tileScaledPipeline) m_vk.vkDestroyPipeline(m_device, m_tileScaledPipeline, nullptr);
         if (m_tileScaledLayout) m_vk.vkDestroyPipelineLayout(m_device, m_tileScaledLayout, nullptr);
+        if (m_tileSamplePipeline) m_vk.vkDestroyPipeline(m_device, m_tileSamplePipeline, nullptr);
+        if (m_tileSampleLayout) m_vk.vkDestroyPipelineLayout(m_device, m_tileSampleLayout, nullptr);
         if (m_expandPipeline) m_vk.vkDestroyPipeline(m_device, m_expandPipeline, nullptr);
         if (m_expandLayout) m_vk.vkDestroyPipelineLayout(m_device, m_expandLayout, nullptr);
         if (m_descLayout9) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout9, nullptr);
@@ -836,6 +838,9 @@ void GSVulkanBackend::destroyVulkan()
     m_presentScaledLayout = nullptr;
     m_tileScaledPipeline = nullptr;
     m_tileScaledLayout = nullptr;
+    m_tileSamplePipeline = nullptr;
+    m_tileSampleLayout = nullptr;
+    m_sampleMode = false;
     m_expandPipeline = nullptr;
     m_expandLayout = nullptr;
     m_descLayout9 = nullptr;
@@ -1204,6 +1209,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     PendingCmd cmd{};
     cmd.kind = CmdKind::TileBatch;
     cmd.barrierBefore = needBarrier;
+    cmd.readsOwnWrites = masksOverlap(m_batchReadPages, m_batchWritePages);
     cmd.firstTile = firstTile;
     cmd.tileCount = activeTileCount;
     m_cmds.push_back(cmd);
@@ -1376,6 +1382,23 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 m_vk.vkCmdPushConstants(cb, m_expandLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
                 m_vk.vkCmdDispatch(cb, (scale * scale * kPageWords) / 256u, 1u, 1u);
             }
+        }
+        else if (cmd.kind == CmdKind::TileBatch && scaled && m_sampleMode)
+        {
+            // Mode B: the subsamples (one per workgroup row), then the unchanged 1x pass. Samples go first so a batch
+            // that textures from pages it draws reads them as its 1x pass does, before they are drawn.
+            m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSamplePipeline);
+            m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSampleLayout, 0u, 1u, &m_cur.tileScaledDescSet, 0u, nullptr);
+            const uint32_t push[2] = {cmd.firstTile, scale};
+            m_vk.vkCmdPushConstants(cb, m_tileSampleLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
+            m_vk.vkCmdDispatch(cb, cmd.tileCount, scale * scale, 1u);
+            if (cmd.readsOwnWrites)
+                emitComputeBarrier();
+            m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tilePipeline);
+            m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileLayout, 0u, 1u, &m_cur.tileDescSet, 0u, nullptr);
+            m_vk.vkCmdPushConstants(cb, m_tileLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(uint32_t), &cmd.firstTile);
+            m_vk.vkCmdDispatch(cb, cmd.tileCount, 1u, 1u);
+            boundPipeline = m_tilePipeline;
         }
         else if (cmd.kind == CmdKind::TileBatch && scaled)
         {
@@ -1589,6 +1612,10 @@ bool GSVulkanBackend::ensureScalePipelinesUnlocked()
         !createComputePipeline(ps2vk_shaders::kGsTileRasterScaledSpv, std::size(ps2vk_shaders::kGsTileRasterScaledSpv),
                                2u * sizeof(uint32_t), m_descLayout9, m_tileScaledLayout, m_tileScaledPipeline))
         return fail("scaled raster pipeline");
+    if (!m_tileSamplePipeline &&
+        !createComputePipeline(ps2vk_shaders::kGsTileRasterSampleSpv, std::size(ps2vk_shaders::kGsTileRasterSampleSpv),
+                               2u * sizeof(uint32_t), m_descLayout9, m_tileSampleLayout, m_tileSamplePipeline))
+        return fail("sample raster pipeline");
     if (!m_presentScaledPipeline &&
         !createComputePipeline(ps2vk_shaders::kGsPresentScaledSpv, std::size(ps2vk_shaders::kGsPresentScaledSpv),
                                sizeof(PresentPush), m_descLayout5, m_presentScaledLayout, m_presentScaledPipeline))
@@ -1706,6 +1733,7 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     m_scaleGarbage.clear();
     destroyBuffer(m_scalePool);
     destroyBuffer(m_scaleTable);
+    destroyBuffer(m_scaleCpuCopy);
     // The host may still be copying the last scaled frame; the outputs go after the next present (presentImpl).
     for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback})
         if (b->buffer)
@@ -1862,12 +1890,6 @@ void GSVulkanBackend::markCpuVramDirtyUnlocked() const
 
 void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
 {
-    if (mode == GSScaleMode::Sample)
-    {
-        static std::once_flag once;
-        std::call_once(once, []
-                       { std::cout << "[gs:scale] mode Sample is not implemented yet (etapa C2 mode B); using Replicate" << std::endl; });
-    }
     scale = std::clamp(scale, 1u, 8u);
     std::lock_guard<std::mutex> presentLock(m_presentMutex);
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1876,7 +1898,8 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     // The scaled output of a 640x512 display must fit one image on the host.
     while (scale > 1u && (640u * scale > m_maxImageDim2D || 512u * scale > m_maxImageDim2D))
         --scale;
-    if (scale == m_scale.load(std::memory_order_relaxed))
+    const bool sample = scale > 1u && mode == GSScaleMode::Sample;
+    if (scale == m_scale.load(std::memory_order_relaxed) && sample == m_sampleMode)
         return;
 
     // Drain: everything recorded lands with the current planes, then they are dropped.
@@ -1884,6 +1907,7 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     waitForInFlightUnlocked();
     releaseScaleResourcesUnlocked();
     m_scale.store(scale, std::memory_order_relaxed);
+    m_sampleMode = sample;
     if (scale > 1u)
     {
         if (!createScaleResourcesUnlocked(scale))
@@ -1891,10 +1915,12 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
             std::cerr << "[gs:scale] could not set up " << scale << "x planes; staying at 1x" << std::endl;
             releaseScaleResourcesUnlocked();
             m_scale.store(1u, std::memory_order_relaxed);
+            m_sampleMode = false;
             return;
         }
         // Every page starts stale; the raster expands the ones it draws to.
-        std::cout << "[gs:scale] render scale " << scale << "x (mode A), up to " << m_scaleMaxSlots << " pages" << std::endl;
+        std::cout << "[gs:scale] render scale " << scale << "x (mode " << (sample ? "B, sample" : "A, replicate")
+                  << "), up to " << m_scaleMaxSlots << " pages" << std::endl;
     }
     else
     {
@@ -1908,7 +1934,8 @@ uint32_t GSVulkanBackend::ScaledPagesForTests() const
     return m_scaleSlotsUsed;
 }
 
-// Every valid scaled page must hold the 1x page in all S*S subsamples (mode A). Returns the mismatched words.
+// Every valid scaled page must hold the 1x page in all S*S subsamples (mode A), or in subsample 0 (mode B, whose
+// sample 0 sits on the 1x sample point: exact at S = 2, 4, 8). Returns the mismatched words.
 uint32_t GSVulkanBackend::ScaledPlaneMismatchesForTests()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -1932,7 +1959,7 @@ uint32_t GSVulkanBackend::ScaledPlaneMismatchesForTests()
         const ScalePage &sp = m_scalePages[page];
         if (!sp.valid || sp.slot >= m_scalePoolSlots)
             continue;
-        for (uint32_t k = 0u; k < n; ++k)
+        for (uint32_t k = 0u; k < (m_sampleMode ? 1u : n); ++k)
             for (uint32_t w = 0u; w < kPageWords; ++w)
                 bad += pool[(static_cast<size_t>(sp.slot) * n + k) * kPageWords + w] != vram[static_cast<size_t>(page) * kPageWords + w];
     }
@@ -2493,8 +2520,13 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     int y0 = GSInternal::spriteEdge(v0.y, ctx.xyoffset.ofy);
     int x1 = GSInternal::spriteEdge(v1.x, ctx.xyoffset.ofx);
     int y1 = GSInternal::spriteEdge(v1.y, ctx.xyoffset.ofy);
-    if (x0 > x1) std::swap(x0, x1);
-    if (y0 > y1) std::swap(y0, y1);
+    // Edges in 1/16 px (spriteEdge rounds these up), for mode B's partial edge pixels.
+    int ex0 = static_cast<int>(v0.x * 16.0f) - ctx.xyoffset.ofx, ex1 = static_cast<int>(v1.x * 16.0f) - ctx.xyoffset.ofx;
+    int ey0 = static_cast<int>(v0.y * 16.0f) - ctx.xyoffset.ofy, ey1 = static_cast<int>(v1.y * 16.0f) - ctx.xyoffset.ofy;
+    if (x0 > x1) { std::swap(x0, x1); std::swap(ex0, ex1); }
+    if (y0 > y1) { std::swap(y0, y1); std::swap(ey0, ey1); }
+    // shortcut: a sprite thinner than one 1x pixel center is dropped in mode B too; its subsamples would need bounds of
+    // their own. Upgrade if thin sprites show gaps at S > 1.
     if (x0 == x1 || y0 == y1)
         return;
 
@@ -2517,6 +2549,22 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     if (drawW <= 0 || drawH <= 0)
         return;
 
+    // Mode B: a fractional left/top edge adds the pixel before the span (inside the scissor), which later subsamples
+    // reach; a fractional right/bottom edge trims the span's last pixel. Edge fractions ride in alphaLo bits 8..23,
+    // which the 1x pass masks off. binX0/binY0 is where the subsamples start.
+    uint32_t sampleEdges = 0u;
+    int binX0 = drawX0, binY0 = drawY0;
+    if (m_sampleMode)
+    {
+        const uint32_t f0x = (drawX0 == unclippedX0 && drawX0 - 1 >= ctx.scissor.x0) ? (ex0 & 15) : 0u;
+        const uint32_t f0y = (drawY0 == unclippedY0 && drawY0 - 1 >= ctx.scissor.y0) ? (ey0 & 15) : 0u;
+        const uint32_t f1x = (drawX1 == unclippedX1) ? (ex1 & 15) : 0u;
+        const uint32_t f1y = (drawY1 == unclippedY1) ? (ey1 & 15) : 0u;
+        sampleEdges = (f0x | (f0y << 4u) | (f1x << 8u) | (f1y << 12u)) << 8u;
+        binX0 -= f0x != 0u;
+        binY0 -= f0y != 0u;
+    }
+
     // Unreachable since the grid covers the scissor (0..2047); kept as a guard.
     if (drawX0 < 0 || drawY0 < 0 || drawX1 >= static_cast<int>(kTileGridW * kTileSize) ||
         drawY1 >= static_cast<int>(kTileGridH * kTileSize))
@@ -2532,8 +2580,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     if (m_activeTransferContiguous)
         flushPartialContiguousTransferUnlocked();
 
-    const uint16_t tx0 = static_cast<uint16_t>(drawX0 >> kTileShift);
-    const uint16_t ty0 = static_cast<uint16_t>(drawY0 >> kTileShift);
+    const uint16_t tx0 = static_cast<uint16_t>(binX0 >> kTileShift);
+    const uint16_t ty0 = static_cast<uint16_t>(binY0 >> kTileShift);
     const uint16_t tx1 = static_cast<uint16_t>(drawX1 >> kTileShift);
     const uint16_t ty1 = static_cast<uint16_t>(drawY1 >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
@@ -2583,9 +2631,9 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     const int32_t uStepFixed = static_cast<int32_t>(duPerPx * 65536.0f);
 
     uint32_t fbFirst = 0u, fbLast = 0u, zFirst = 0u, zLast = 0u;
-    computePsmPageRange(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(drawX0), static_cast<uint32_t>(drawY0),
+    computePsmPageRange(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), fbFirst, fbLast);
-    computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(drawX0), static_cast<uint32_t>(drawY0),
+    computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), zFirst, zLast);
 
     // If a framebuffer/Z write touches any deferred upload page, materialize it first.
@@ -2692,7 +2740,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                   ((static_cast<uint32_t>(ctx.zbuf.psm) & 0x3Fu) << 14u) |
                   (ctx.zbuf.zmask ? (1u << 20u) : 0u);
     d.testLo = static_cast<uint32_t>(ctx.test & 0xFFFFFFFFull);
-    d.alphaLo = static_cast<uint32_t>(ctx.alpha & 0xFFu);
+    d.alphaLo = static_cast<uint32_t>(ctx.alpha & 0xFFu) | sampleEdges;
     d.alphaFix = static_cast<uint32_t>((ctx.alpha >> 32u) & 0xFFu);
     d.tbp0 = ctx.tex0.tbp0;
     d.texMeta = packTexMeta(ctx.tex0) | (fieldBlend ? (1u << 27u) : 0u); // bit 27: shader field blend
@@ -2747,7 +2795,11 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const int maxX = std::min<int>(ceilPixel(std::max({x0, x1, x2})) - 1, ctx.scissor.x1);
     const int minY = std::max<int>(ceilPixel(std::min({y0, y1, y2})), ctx.scissor.y0);
     const int maxY = std::min<int>(ceilPixel(std::max({y0, y1, y2})) - 1, ctx.scissor.y1);
-    if (minX > maxX || minY > maxY)
+    // Mode B: subsamples of the pixel left of / above the first 1x pixel center can be inside, so the bins (and a
+    // triangle too thin for any 1x center) start there; the 1x pass keeps the tight bounds.
+    const int binX0 = m_sampleMode ? std::max<int>(std::min({x0, x1, x2}) >> 4, ctx.scissor.x0) : minX;
+    const int binY0 = m_sampleMode ? std::max<int>(std::min({y0, y1, y2}) >> 4, ctx.scissor.y0) : minY;
+    if (binX0 > maxX || binY0 > maxY)
         return;
 
     const int64_t area = static_cast<int64_t>(x1 - x0) * (y2 - y0) - static_cast<int64_t>(y1 - y0) * (x2 - x0);
@@ -2756,7 +2808,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const int32_t winding = area > 0 ? 1 : -1;
     const double invArea = 1.0 / static_cast<double>(area * winding);
 
-    if (minX < 0 || minY < 0 || maxX >= static_cast<int>(kTileGridW * kTileSize) ||
+    if (binX0 < 0 || binY0 < 0 || maxX >= static_cast<int>(kTileGridW * kTileSize) ||
         maxY >= static_cast<int>(kTileGridH * kTileSize))
     {
         syncGpuToCpuUnlocked();
@@ -2770,8 +2822,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     if (m_activeTransferContiguous)
         flushPartialContiguousTransferUnlocked();
 
-    const uint16_t tx0 = static_cast<uint16_t>(minX >> kTileShift);
-    const uint16_t ty0 = static_cast<uint16_t>(minY >> kTileShift);
+    const uint16_t tx0 = static_cast<uint16_t>(binX0 >> kTileShift);
+    const uint16_t ty0 = static_cast<uint16_t>(binY0 >> kTileShift);
     const uint16_t tx1 = static_cast<uint16_t>(maxX >> kTileShift);
     const uint16_t ty1 = static_cast<uint16_t>(maxY >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
@@ -2790,9 +2842,9 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const int drawH = maxY - minY + 1;
 
     uint32_t fbFirst = 0u, fbLast = 0u, zFirst = 0u, zLast = 0u;
-    computePsmPageRange(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(minX), static_cast<uint32_t>(minY),
+    computePsmPageRange(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), fbFirst, fbLast);
-    computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(minX), static_cast<uint32_t>(minY),
+    computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), zFirst, zLast);
     materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
     if (!ctx.zbuf.zmask)
@@ -2834,6 +2886,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     d.bounds[3] = drawH;
     d.vx[0] = x0; d.vx[1] = x1; d.vx[2] = x2; d.vx[3] = winding;
     d.vy[0] = y0; d.vy[1] = y1; d.vy[2] = y2; d.vy[3] = 0;
+    d.pad0 = static_cast<uint32_t>(binX0); // mode B: where the subsamples' bounds start
+    d.pad1 = static_cast<uint32_t>(binY0);
     d.s[0] = v0.s; d.s[1] = v1.s; d.s[2] = v2.s;
     d.t[0] = v0.t; d.t[1] = v1.t; d.t[2] = v2.t;
     d.q[0] = v0.q; d.q[1] = v1.q; d.q[2] = v2.q;
@@ -2988,8 +3042,8 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
 {
     syncGpuToCpuUnlocked();
     PresentationFrame frame = m_cpuFallback.Present(request);
-    // At S > 1 the output keeps its S x size from one field to the next: each 1x pixel becomes an SxS block.
-    // shortcut: mode A only (every subsample is the 1x pixel); mode B must read the scaled planes here instead.
+    // At S > 1 the output keeps its S x size from one field to the next: each 1x pixel becomes an SxS block (mode A),
+    // or subsample k of each pixel is the same CPU present over the VRAM as subsample k sees it (mode B).
     const uint32_t scale = presentScaleUnlocked(request, frame.width, frame.height);
     if (!frame)
         return frame;
@@ -3002,6 +3056,8 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
             std::memcpy(out, frame.pixels.data(), frame.pixels.size());
             return;
         }
+        if (m_sampleMode && presentSamplesUnlocked(request, frame, scale, reinterpret_cast<uint32_t *>(out)))
+            return;
         for (uint32_t y = 0u; y < frame.height; ++y)
         {
             const uint32_t *src = reinterpret_cast<const uint32_t *>(frame.pixels.data()) + static_cast<size_t>(y) * frame.width;
@@ -3038,6 +3094,50 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
         frame.height *= scale;
     }
     return frame;
+}
+
+// Mode B CPU fallback present: the scaled planes are read back, and each subsample k composes the field with the CPU
+// present over the 1x VRAM whose planed pages hold their subsample k. False leaves the output to the 1x expansion.
+// shortcut: S*S CPU presents plus a readback of the whole pool per field (tens of ms at 6x and 8x); upgrade to a GPU
+// present of the CPU's chosen sources if the fallback turns up outside scene changes.
+bool GSVulkanBackend::presentSamplesUnlocked(const GSPresentationRequest &request, const PresentationFrame &frame,
+                                         uint32_t scale, uint32_t *out)
+{
+    const uint32_t n = scale * scale;
+    const uint64_t slotBytes = static_cast<uint64_t>(kPageBytes) * n;
+    const uint32_t slots = std::min(m_scaleSlotsUsed, m_scalePoolSlots);
+    if (slots == 0u || !m_scalePool.buffer ||
+        !ensureHostBuffer(m_scaleCpuCopy, slotBytes * slots, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+        return false;
+    submitBufferCopyUnlocked(m_scalePool.buffer, m_scaleCpuCopy.buffer, slotBytes * slots);
+    const uint8_t *pool = static_cast<const uint8_t *>(m_scaleCpuCopy.mapped);
+    thread_local std::vector<uint8_t> view;
+    thread_local GSCpuBackend viewBackend;
+    view.assign(m_vram, m_vram + kVramBytes);
+    viewBackend.Initialize(view.data(), static_cast<uint32_t>(view.size()));
+    const uint32_t w = frame.width, h = frame.height;
+    for (uint32_t k = 0u; k < n; ++k)
+    {
+        for (uint32_t page = 0u; page < kScalePageCount; ++page)
+        {
+            const ScalePage &sp = m_scalePages[page];
+            if (sp.valid && sp.slot < slots)
+                std::memcpy(view.data() + static_cast<size_t>(page) * kPageBytes,
+                            pool + (static_cast<size_t>(sp.slot) * n + k) * kPageBytes, kPageBytes);
+        }
+        const PresentationFrame fk = viewBackend.PresentFromLocalMemory(request);
+        if (fk.width != w || fk.height != h || fk.pixels.size() != frame.pixels.size())
+            return false;
+        const uint32_t *src = reinterpret_cast<const uint32_t *>(fk.pixels.data());
+        const uint32_t si = k % scale, sj = k / scale;
+        for (uint32_t y = 0u; y < h; ++y)
+        {
+            uint32_t *row = out + (static_cast<size_t>(y) * scale + sj) * w * scale + si;
+            for (uint32_t x = 0u; x < w; ++x)
+                row[static_cast<size_t>(x) * scale] = src[static_cast<size_t>(y) * w + x];
+        }
+    }
+    return true;
 }
 
 PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut)
@@ -3154,7 +3254,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     const uint32_t presentWidth = std::clamp(result.width, 1u, kMaxDisplayWidth);
     const uint32_t presentHeight = std::clamp(result.height, 1u, kMaxDisplayHeight);
     const uint32_t scale = presentScaleUnlocked(request, presentWidth, presentHeight);
-    // PS2X_GS_SCALE_CHECK=1 (tests): each scaled present also runs the 1x pass, and every SxS block must equal its 1x pixel.
+    // PS2X_GS_SCALE_CHECK=1 (tests): each scaled present also runs the 1x pass, and every SxS block must equal its 1x
+    // pixel (mode A) or have its subsample 0 equal it (mode B). Mode B also counts presents with sub-pixel detail.
     static const bool scaleCheckEnv = []
     {
         const char *v = std::getenv("PS2X_GS_SCALE_CHECK");
@@ -3245,25 +3346,31 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }
     if (scaleCheck && submitted)
     {
-        static uint64_t checked = 0u, mismatched = 0u;
+        static uint64_t checked = 0u, mismatched = 0u, detailed = 0u;
         const uint32_t *one = static_cast<const uint32_t *>(m_presentOut.mapped);
         const uint32_t *big = static_cast<const uint32_t *>(m_presentScaledReadback.mapped);
         const uint32_t bigW = presentWidth * scale;
-        bool same = true;
-        for (uint32_t y = 0u; y < presentHeight * scale && same; ++y)
+        uint64_t badPixels = 0u;
+        bool detail = false;
+        for (uint32_t y = 0u; y < presentHeight * scale; ++y)
             for (uint32_t x = 0u; x < bigW; ++x)
-                if (big[static_cast<size_t>(y) * bigW + x] != one[static_cast<size_t>(y / scale) * presentWidth + x / scale])
-                {
-                    same = false;
-                    break;
-                }
+            {
+                const uint32_t px = big[static_cast<size_t>(y) * bigW + x];
+                if (!m_sampleMode || (y % scale == 0u && x % scale == 0u))
+                    badPixels += px != one[static_cast<size_t>(y / scale) * presentWidth + x / scale];
+                else
+                    detail = detail || px != big[static_cast<size_t>(y - y % scale) * bigW + (x - x % scale)];
+            }
         ++checked;
-        if (!same && ++mismatched <= 5u)
-            std::fprintf(stderr, "[gs:scale] check: present %llu (%ux%u at %ux) does not reduce to 1x\n",
-                         static_cast<unsigned long long>(checked), presentWidth, presentHeight, scale);
+        detailed += detail;
+        if (badPixels != 0u && ++mismatched <= 5u)
+            std::fprintf(stderr, "[gs:scale] check: present %llu (%ux%u at %ux) does not reduce to 1x (%llu pixels)\n",
+                         static_cast<unsigned long long>(checked), presentWidth, presentHeight, scale,
+                         static_cast<unsigned long long>(badPixels));
         if (checked % 600u == 0u)
-            std::fprintf(stderr, "[gs:scale] check: %llu presents, %llu mismatched\n",
-                         static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatched));
+            std::fprintf(stderr, "[gs:scale] check: %llu presents, %llu mismatched, %llu with sub-pixel detail\n",
+                         static_cast<unsigned long long>(checked), static_cast<unsigned long long>(mismatched),
+                         static_cast<unsigned long long>(detailed));
     }
     result.displayFbp = displayFbp;
     result.sourceFbp = sourceFbp;

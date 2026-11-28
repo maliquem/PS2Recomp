@@ -17,6 +17,7 @@ SHADERS = (
     ('kGsTileRasterScaledSpv', 'gs_tile_raster.comp', 'GS_SCALED'),
     ('kGsPresentScaledSpv', 'gs_present.comp', 'GS_PRESENT_SCALED'),
     ('kGsScaleExpandSpv', 'gs_scale.comp'),
+    ('kGsTileRasterSampleSpv', 'gs_tile_raster.comp', 'GS_SAMPLE'),
 )
 
 

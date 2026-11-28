@@ -5168,22 +5168,24 @@ void register_ps2_gs_tests()
             cpuBackend.Initialize(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()));
             vkBackend->Initialize(vkVram.data(), static_cast<uint32_t>(vkVram.size()));
 
-            // Etapa C2 mode A: the same stream at render scale 3 and 8 must leave the same 1x VRAM, and its scaled
-            // present must reduce (one sample per SxS block) to the 1x present.
+            // Etapa C2: the same stream at render scale 3 and 8 (mode A) and 2 and 4 (mode B) must leave the same 1x
+            // VRAM, and its scaled present must reduce to the 1x present: every subsample in mode A, subsample 0 (the
+            // 1x sample point, exact at S = 2, 4) in mode B.
             struct ScaledRun
             {
                 std::unique_ptr<GSVulkanBackend> backend;
                 std::vector<uint8_t> vram;
                 uint32_t scale = 1u;
+                bool sample = false;
             };
             std::vector<ScaledRun> scaled;
-            for (uint32_t s : {3u, 8u})
+            for (auto [s, sample] : {std::pair{3u, false}, std::pair{8u, false}, std::pair{2u, true}, std::pair{4u, true}})
             {
-                ScaledRun run{GSVulkanBackend::CreateIfAvailable(), std::vector<uint8_t>(PS2_GS_VRAM_SIZE, 0u), s};
+                ScaledRun run{GSVulkanBackend::CreateIfAvailable(), std::vector<uint8_t>(PS2_GS_VRAM_SIZE, 0u), s, sample};
                 if (!run.backend)
                     continue;
                 run.backend->Initialize(run.vram.data(), static_cast<uint32_t>(run.vram.size()));
-                run.backend->SetRenderScale(s, GSScaleMode::Sample); // Sample runs as Replicate for now
+                run.backend->SetRenderScale(s, sample ? GSScaleMode::Sample : GSScaleMode::Replicate);
                 t.Equals(run.backend->RenderScale(), s, "SetRenderScale must take effect");
                 scaled.push_back(std::move(run));
             }
@@ -5531,13 +5533,14 @@ void register_ps2_gs_tests()
             t.Equals(vkFrame.height, cpuFrame.height, "Vulkan present height must match CPU");
             t.Equals(vkFrame.pixels == cpuFrame.pixels, true, "Vulkan 640x512 RGBA present output must match CPU byte-for-byte");
 
-            // A scaled frame is (w*S)x(h*S); every subsample of mode A equals its 1x pixel.
-            auto reducesTo1x = [](const std::vector<uint8_t> &big, uint32_t bigW, uint32_t s, const PresentationFrame &one)
+            // A scaled frame is (w*S)x(h*S); every subsample of mode A, and subsample 0 of mode B, equals its 1x pixel.
+            auto reducesTo1x = [](const std::vector<uint8_t> &big, uint32_t bigW, uint32_t s, const PresentationFrame &one,
+                                  bool sample = false)
             {
                 if (big.size() != one.pixels.size() * s * s)
                     return false;
-                for (uint32_t y = 0u; y < one.height * s; ++y)
-                    for (uint32_t x = 0u; x < one.width * s; ++x)
+                for (uint32_t y = 0u; y < one.height * s; y += sample ? s : 1u)
+                    for (uint32_t x = 0u; x < one.width * s; x += sample ? s : 1u)
                         if (std::memcmp(big.data() + (size_t(y) * bigW + x) * 4u,
                                         one.pixels.data() + (size_t(y / s) * one.width + x / s) * 4u, 4u) != 0)
                             return false;
@@ -5553,8 +5556,20 @@ void register_ps2_gs_tests()
                 const PresentationFrame big = run.backend->Present(req);
                 t.Equals(big.width, cpuFrame.width * run.scale, "scaled present width");
                 t.Equals(big.height, cpuFrame.height * run.scale, "scaled present height");
-                t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, cpuFrame),
+                t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, cpuFrame, run.sample),
                          "scaled present must reduce to the 1x present (" + std::to_string(run.scale) + "x)");
+                if (run.sample)
+                {
+                    // Mode B samples edges for real: some SxS block must hold more than one color.
+                    bool detail = false;
+                    for (size_t i = 0u; i < big.pixels.size() / 4u && !detail; ++i)
+                    {
+                        const size_t x = i % big.width, y = i / big.width;
+                        detail = std::memcmp(big.pixels.data() + i * 4u,
+                                             big.pixels.data() + ((y - y % run.scale) * big.width + (x - x % run.scale)) * 4u, 4u) != 0;
+                    }
+                    t.IsTrue(detail, "mode B present must show sub-pixel detail (" + std::to_string(run.scale) + "x)");
+                }
                 t.Equals(run.backend->ScaledPlaneMismatchesForTests(), 0u,
                          "every scaled plane (color, Z, off screen) must equal its 1x page (" + std::to_string(run.scale) + "x)");
             }
@@ -5600,7 +5615,7 @@ void register_ps2_gs_tests()
                 for (ScaledRun &run : scaled)
                 {
                     const PresentationFrame big = run.backend->Present(req);
-                    t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, one), "scaled present must follow an upload over its page");
+                    t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, one, run.sample), "scaled present must follow an upload over its page");
                     t.Equals(run.backend->ScaledPlaneMismatchesForTests(), 0u, "scaled planes must follow an upload over their page");
                 }
             }
@@ -5613,7 +5628,7 @@ void register_ps2_gs_tests()
                 const PresentationFrame stagedOne = cpuBackend.Present(stagedReq);
                 const PresentationFrame stagedBig = run.backend->Present(stagedReq);
                 t.IsTrue(stagedBig.width == stagedOne.width * run.scale && stagedBig.height == stagedOne.height * run.scale &&
-                             reducesTo1x(stagedBig.pixels, stagedBig.width, run.scale, stagedOne),
+                             reducesTo1x(stagedBig.pixels, stagedBig.width, run.scale, stagedOne, run.sample),
                          "the CPU fallback present must come out scaled (" + std::to_string(run.scale) + "x)");
                 GSGpuFrame stagedGpu{};
                 t.IsTrue(run.backend->PresentGpu(stagedReq, stagedGpu) && stagedGpu.width == stagedBig.width &&
@@ -5624,7 +5639,7 @@ void register_ps2_gs_tests()
                 runOnBoth([&](GSRasterBackend &b) { b.WriteVram(GS_PSM_CT32, 10u * 32u, 10u, 5u, 5u, 0xFF00FF00u); });
                 const PresentationFrame one = cpuBackend.Present(req);
                 const PresentationFrame big = run.backend->Present(req);
-                t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, one), "scaled present must follow a CPU VRAM write");
+                t.IsTrue(reducesTo1x(big.pixels, big.width, run.scale, one, run.sample), "scaled present must follow a CPU VRAM write");
                 run.backend->SetRenderScale(1u, GSScaleMode::Replicate);
                 t.Equals(run.backend->RenderScale(), 1u, "SetRenderScale(1) must return to 1x");
                 t.Equals(run.backend->ScaledPagesForTests(), 0u, "1x must hold no scaled planes");

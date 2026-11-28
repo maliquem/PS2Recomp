@@ -165,6 +165,87 @@ void scaledMirror(uint wordIdx, uint mask, uint val)
 #define GS_MIRROR(w, m, v)
 #endif
 
+#ifdef GS_SAMPLE
+// Mode B (etapa C2): this invocation shades subsample gsSampleK of its pixel, so the framebuffer and Z it tests,
+// blends and writes are that subsample's word in the page's scaled plane. Textures still read 1x vram (invariant 7).
+uint gsSampleK = 0u;
+
+// Word index, shift and value mask of pixel (x, y) in psm; same addressing as readVram/writeVram.
+uint psmWord(uint psm, uint bp, uint bw, uint x, uint y, out uint shift, out uint mask)
+{
+    shift = 0u;
+    mask = (psm == PSM_CT24 || psm == PSM_Z24) ? 0x00FFFFFFu : 0xFFFFFFFFu;
+    if (psm == PSM_CT32 || psm == PSM_CT24)
+        return addrWord32(bp, bw, x, y, 0u);
+    if (psm == PSM_Z32 || psm == PSM_Z24)
+        return addrWord32(bp, bw, x, y, 24u);
+    if (psm == PSM_CT16 || psm == PSM_CT16S || psm == PSM_Z16 || psm == PSM_Z16S)
+    {
+        uint h = addrHalf16(bp, bw, x, y, psm);
+        shift = (h & 1u) * 16u;
+        mask = 0xFFFFu;
+        return h >> 1u;
+    }
+    if (psm == PSM_T8)
+    {
+        uint b = addrByteP8(bp, bw, x, y);
+        shift = (b & 3u) * 8u;
+        mask = 0xFFu;
+        return b >> 2u;
+    }
+    if (psm == PSM_T4)
+    {
+        uint n = addrNibbleP4(bp, bw, x, y);
+        shift = (n & 7u) * 4u;
+        mask = 0x0Fu;
+        return n >> 3u;
+    }
+    shift = (psm == PSM_T4HH) ? 28u : 24u;
+    mask = (psm == PSM_T8H) ? 0xFFu : 0x0Fu;
+    return addrWord32(bp, bw, x, y, 0u);
+}
+
+// Pool index of the subsample's copy of 1x word wordIdx, or ~0 when its page has no plane.
+uint planeWordIndex(uint wordIdx)
+{
+    uint slot = scalePages[wordIdx >> 11u];
+    if (slot == 0xFFFFFFFFu)
+        return 0xFFFFFFFFu;
+    return (slot * pc.scale * pc.scale + gsSampleK) * 2048u + (wordIdx & 2047u);
+}
+
+// A page without a plane is still the 1x page for every subsample (a Z buffer only tested, a pool that is full).
+uint readSampleFb(uint psm, uint bp, uint bw, uint x, uint y)
+{
+    uint shift, mask;
+    uint w = psmWord(psm, bp, bw, x, y, shift, mask);
+    uint i = planeWordIndex(w);
+    return ((i == 0xFFFFFFFFu ? vram[w] : scalePool[i]) >> shift) & mask;
+}
+
+// Masks are disjoint per pixel, so and+or needs no compare-swap loop (as in scaledMirror). No plane: nothing to keep.
+void writeSampleFb(uint psm, uint bp, uint bw, uint x, uint y, uint value)
+{
+    uint shift, mask;
+    uint w = psmWord(psm, bp, bw, x, y, shift, mask);
+    uint i = planeWordIndex(w);
+    if (i == 0xFFFFFFFFu)
+        return;
+    if (mask == 0xFFFFFFFFu)
+    {
+        scalePool[i] = value;
+        return;
+    }
+    atomicAnd(scalePool[i], ~(mask << shift));
+    atomicOr(scalePool[i], (value & mask) << shift);
+}
+#define GS_FB_READ readSampleFb
+#define GS_FB_WRITE writeSampleFb
+#else
+#define GS_FB_READ readVram
+#define GS_FB_WRITE writeVram
+#endif
+
 void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
 {
     if (psm == PSM_CT32)
@@ -442,7 +523,7 @@ void writeGsPixel(uint x, uint y, uint zVal, ivec4 color, uint fog,
     uint fbRgba = 0u;
     if (frmw)
     {
-        rawFb = readVram(fpsm, fbpBlock, fbw, x, y);
+        rawFb = GS_FB_READ(fpsm, fbpBlock, fbw, x, y);
         fbRgba = rawFb;
         if (fpsm == PSM_CT16 || fpsm == PSM_CT16S)
             fbRgba = rgba5551To8888(fbRgba);
@@ -463,7 +544,7 @@ void writeGsPixel(uint x, uint y, uint zVal, ivec4 color, uint fog,
         return;
     if (ztst >= 2u)
     {
-        uint storedZ = readVram(zpsm, zbpBlock, fbw, x, y);
+        uint storedZ = GS_FB_READ(zpsm, zbpBlock, fbw, x, y);
         bool zpass = (ztst == 2u) ? (zVal >= storedZ) : (zVal > storedZ);
         if (!zpass)
             return;
@@ -494,9 +575,9 @@ void writeGsPixel(uint x, uint y, uint zVal, ivec4 color, uint fog,
             px = (px & 0x00FFFFFFu) | (fbRgba & 0xFF000000u);
         if (fpsm == PSM_CT16 || fpsm == PSM_CT16S)
             px = rgba8888To5551(px);
-        writeVram(fpsm, fbpBlock, fbw, x, y, px);
+        GS_FB_WRITE(fpsm, fbpBlock, fbw, x, y, px);
     }
 
     if (writeDepth && !zmask)
-        writeVram(zpsm, zbpBlock, fbw, x, y, zVal);
+        GS_FB_WRITE(zpsm, zbpBlock, fbw, x, y, zVal);
 }

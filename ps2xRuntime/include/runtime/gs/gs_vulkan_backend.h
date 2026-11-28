@@ -176,6 +176,7 @@ private:
     {
         CmdKind kind = CmdKind::Upload;
         bool barrierBefore = false;
+        bool readsOwnWrites = false; // tile batch whose textures overlap the pages it draws (mode B orders its passes)
         uint32_t firstTile = 0;
         uint32_t tileCount = 0;
         uint32_t groupsX = 0;
@@ -235,6 +236,8 @@ private:
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
     PresentationFrame presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
+    bool presentSamplesUnlocked(const GSPresentationRequest &request, const PresentationFrame &frame, uint32_t scale,
+                            uint32_t *out);
     uint32_t presentScaleUnlocked(const GSPresentationRequest &request, uint32_t width, uint32_t height) const;
     PresentationFrame presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
 
@@ -354,6 +357,9 @@ private:
     ps2vk::VkDescriptorSet m_presentScaledDescSet = nullptr;
     ps2vk::VkPipelineLayout m_tileScaledLayout = nullptr;
     ps2vk::VkPipeline m_tileScaledPipeline = nullptr;
+    ps2vk::VkPipelineLayout m_tileSampleLayout = nullptr; // mode B: one subsample per workgroup row
+    ps2vk::VkPipeline m_tileSamplePipeline = nullptr;
+    bool m_sampleMode = false; // mode B at S > 1 (guarded by m_mutex)
     ps2vk::VkPipelineLayout m_presentScaledLayout = nullptr;
     ps2vk::VkPipeline m_presentScaledPipeline = nullptr;
     ps2vk::VkPipelineLayout m_expandLayout = nullptr;
@@ -362,6 +368,7 @@ private:
     mutable GpuBuffer m_scalePool{};
     GpuBuffer m_presentScaled{};
     GpuBuffer m_presentScaledReadback{};
+    GpuBuffer m_scaleCpuCopy{}; // mode B CPU fallback present: the pool read back (dropped with the planes)
     uint32_t m_presentScaledSetGen = 0xFFFFFFFFu;
     // Buffers replaced while still referenced by recorded or in-flight work; freed once that work is done.
     mutable std::vector<GpuBuffer> m_scaleGarbage;
