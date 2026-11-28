@@ -15,7 +15,9 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <bitset>
 #include <unordered_map>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -57,6 +59,259 @@ constexpr uint32_t kInitialScaleSlots = 64u;
 // primitives per tile, the sprite/triangle mix and the GPU time of the raster submissions (a timestamp at the start
 // and end of each). Off by default; the image is untouched.
 enum StatClose { kCloseUpload, kCloseClut, kCloseCopy, kCloseTex, kCloseFrame, kCloseFlush, kCloseSync, kCloseFull, kCloseSubmit, kCloseCount };
+
+// Subsample centers of a triangle inside the scissor at scale S (mode B grid: pixel p, offsets i/S; S = 1 is the 1x
+// pixel count). Vertices in 12.4 after the offset. Only for PS2X_GS_STATS: ties on edges count as inside.
+uint64_t coveredSamples(const int32_t (&x)[3], const int32_t (&y)[3], const GSScissorReg &sc, uint32_t S)
+{
+    double vx[3], vy[3];
+    for (int i = 0; i < 3; ++i) { vx[i] = x[i] * double(S) / 16.0; vy[i] = y[i] * double(S) / 16.0; }
+    const int64_t sx0 = int64_t(sc.x0) * S, sx1 = int64_t(sc.x1) * S + S - 1, sy0 = int64_t(sc.y0) * S, sy1 = int64_t(sc.y1) * S + S - 1;
+    const int64_t r0 = std::max<int64_t>(int64_t(std::ceil(std::min({vy[0], vy[1], vy[2]}))), sy0);
+    const int64_t r1 = std::min<int64_t>(int64_t(std::floor(std::max({vy[0], vy[1], vy[2]}))), sy1);
+    uint64_t n = 0;
+    for (int64_t r = r0; r <= r1; ++r)
+    {
+        double lo = 1e30, hi = -1e30;
+        for (int e = 0; e < 3; ++e)
+        {
+            const double ay = vy[e], by = vy[(e + 1) % 3], ax = vx[e], bx = vx[(e + 1) % 3];
+            if ((r < ay && r < by) || (r > ay && r > by))
+                continue;
+            const double xi = ay == by ? std::min(ax, bx) : ax + (bx - ax) * (r - ay) / (by - ay);
+            const double xj = ay == by ? std::max(ax, bx) : xi;
+            lo = std::min(lo, xi);
+            hi = std::max(hi, xj);
+        }
+        const int64_t c0 = std::max<int64_t>(int64_t(std::ceil(lo)), sx0), c1 = std::min<int64_t>(int64_t(std::floor(hi)), sx1);
+        if (c1 >= c0)
+            n += uint64_t(c1 - c0 + 1);
+    }
+    return n;
+}
+
+// PS2X_GS_STATS, ficha gs-hibrido-a (passos 1 e 2): what a hardware raster path would see. "hw" = framebuffer
+// PSMCT32/24 without FBMSK, DATE, FBA, PABE, dither or color wrap, texture not the framebuffer, any Z;
+// "s1" = state 1 of estudo 13 (gouraud, no texture, (Cs-Cd)*As+Cd, Z GEQUAL read-only). Per frame (closed at present):
+// runs of the state key, of the target and of Z writes; hw passes (a run of hw draws on one target with no texture
+// read of a page the run drew); targets; pages seen with two target layouts or sampled with another layout; and which
+// pages the draws wrote are read later by textures, CLUT loads, copies, readbacks or the display.
+struct GsHw
+{
+    using Pages = std::bitset<512>;
+    uint64_t prevKey = ~0ull, prevTarget = ~0ull;
+    int prevHw = -1, prevS1 = -1, prevZw = -1;
+    uint16_t tgtLayout[512] = {};
+    Pages runPages, drawn, wroteF, multiF, convF, readF[5];
+    std::unordered_set<uint64_t> targetsF;
+    std::vector<std::array<uint32_t, 4>> convNow, convLast; // page, target layout, texture layout, TBP0
+    // Counters printed and cleared once a second.
+    uint64_t frames = 0, draws = 0, keyRuns = 0, tgtRuns = 0, zwSwitch = 0, hwSwitch = 0, s1Switch = 0, passes = 0, passesS1 = 0;
+    uint64_t hwDraws = 0, hwPx = 0, s1Px = 0, s1HighA = 0, areaS = 0, covS = 0, lines = 0, clears = 0, cpu = 0;
+    uint64_t zPx[5] = {}; // hw px by Z: 32, 24, 16, 16S, unused
+    uint64_t tgtSum = 0, tgtMax = 0, multiSum = 0, convSum = 0, wroteSum = 0, readSum[5] = {}, readAny = 0;
+
+    static void mark(Pages &p, uint32_t a, uint32_t b)
+    {
+        for (uint32_t i = a; i <= std::min(b, 511u); ++i)
+            p.set(i);
+    }
+    void layout(uint32_t a, uint32_t b, uint16_t lay)
+    {
+        for (uint32_t i = a; i <= std::min(b, 511u); ++i)
+        {
+            if (tgtLayout[i] && tgtLayout[i] != lay)
+                multiF.set(i);
+            tgtLayout[i] = lay;
+        }
+    }
+    // An upload or copy replaced pages [a, b]: they are no longer a target nor drawn.
+    void overwrite(uint32_t a, uint32_t b)
+    {
+        for (uint32_t i = a; i <= std::min(b, 511u); ++i)
+        {
+            tgtLayout[i] = 0u;
+            drawn.reset(i);
+        }
+    }
+    // kind: 0 texture, 1 CLUT, 2 copy source, 3 readback, 4 display.
+    void read(int kind, uint32_t a, uint32_t b)
+    {
+        Pages r;
+        mark(r, a, b);
+        readF[kind] |= r & drawn;
+    }
+    void draw(bool sprite, uint64_t key, uint64_t px, uint64_t cov, uint32_t maxA, const GSDrawState &st, const GSContext &c,
+              uint32_t fb0, uint32_t fb1, uint32_t z0, uint32_t z1, bool tex, uint32_t t0, uint32_t t1)
+    {
+        const uint64_t t = c.test;
+        const uint32_t fpsm = c.frame.psm, zpsm = c.zbuf.psm, fbw = std::max<uint32_t>(c.frame.fbw, 1u);
+        const bool zread = ((t >> 16) & 1u) && ((t >> 17) & 3u) >= 2u, zw = !c.zbuf.zmask, zUsed = zread || zw;
+        const bool texIsFb = tex && c.tex0.tbp0 == c.frame.fbp * 32u;
+        const bool hw = (fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT24) && c.frame.fbmsk == 0u && !((t >> 14) & 1u) &&
+                        !(c.fba & 1u) && !st.pabe && !(st.dthe & 1u) && (st.colclamp & 1u) && !texIsFb;
+        const bool s1 = hw && !sprite && st.prim.abe && (c.alpha & 0xFFu) == 0x44u && !tex && st.prim.iip && !st.prim.fge &&
+                        ((t >> 16) & 7u) == 5u && c.zbuf.zmask && !(t & 1u);
+        const uint64_t target = uint64_t(c.frame.fbp & 0x1FFu) | uint64_t(fbw & 0x3Fu) << 9 | uint64_t(fpsm & 0x3Fu) << 15 |
+                                (zUsed ? (uint64_t(c.zbuf.zbp & 0x1FFu) << 21 | uint64_t(zpsm & 0x3Fu) << 30 | 1ull << 36) : 0ull);
+        ++draws;
+        keyRuns += key != prevKey;
+        tgtRuns += target != prevTarget;
+        zwSwitch += prevZw >= 0 && int(zw) != prevZw;
+        hwSwitch += prevHw >= 0 && int(hw) != prevHw;
+        s1Switch += prevS1 >= 0 && int(s1) != prevS1;
+        if (hw)
+        {
+            Pages tp;
+            if (tex)
+                mark(tp, t0, t1);
+            if (prevHw != 1 || target != prevTarget || (runPages & tp).any())
+            {
+                ++passes;
+                runPages.reset();
+            }
+            mark(runPages, fb0, fb1);
+            if (zw)
+                mark(runPages, z0, z1);
+            ++hwDraws;
+            hwPx += px;
+            zPx[!zUsed ? 4 : zpsm == GS_PSM_Z32 ? 0 : zpsm == GS_PSM_Z24 ? 1 : zpsm == GS_PSM_Z16 ? 2 : 3] += px;
+        }
+        if (s1)
+        {
+            passesS1 += prevS1 != 1 || target != prevTarget;
+            s1Px += px;
+            s1HighA += maxA > 128u ? px : 0u;
+        }
+        areaS += px;
+        covS += cov;
+        prevKey = key;
+        prevTarget = target;
+        prevZw = zw;
+        prevHw = hw;
+        prevS1 = s1;
+        targetsF.insert(target);
+        layout(fb0, fb1, uint16_t(0x8000u | (fpsm & 0x3Fu) | (fbw & 0x3Fu) << 6));
+        if (zUsed)
+            layout(z0, z1, uint16_t(0x8000u | (zpsm & 0x3Fu) | (fbw & 0x3Fu) << 6));
+        if (tex)
+        {
+            const uint16_t lay = uint16_t(0x8000u | (c.tex0.psm & 0x3Fu) | (std::max<uint32_t>(c.tex0.tbw, 1u) & 0x3Fu) << 6);
+            for (uint32_t i = t0; i <= std::min(t1, 511u); ++i)
+                if (tgtLayout[i] && tgtLayout[i] != lay)
+                {
+                    if (!convF.test(i) && convNow.size() < 6u)
+                        convNow.push_back({i, tgtLayout[i], lay, c.tex0.tbp0});
+                    convF.set(i);
+                }
+            read(0, t0, t1);
+        }
+        Pages w;
+        mark(w, fb0, fb1);
+        if (zw)
+            mark(w, z0, z1);
+        wroteF |= w;
+        drawn |= w;
+    }
+    void frameEnd()
+    {
+        ++frames;
+        tgtSum += targetsF.size();
+        tgtMax = std::max<uint64_t>(tgtMax, targetsF.size());
+        multiSum += multiF.count();
+        convSum += convF.count();
+        wroteSum += wroteF.count();
+        Pages any;
+        for (int k = 0; k < 5; ++k)
+        {
+            readSum[k] += readF[k].count();
+            if (k < 4) // the display reads the scaled planes at S > 1, not the 1x words
+                any |= readF[k];
+            readF[k].reset();
+        }
+        convLast = convNow;
+        convNow.clear();
+        readAny += any.count();
+        targetsF.clear();
+        multiF.reset();
+        convF.reset();
+        wroteF.reset();
+        prevHw = prevS1 = -1; // a frame ends any pass
+    }
+    void print()
+    {
+        std::fprintf(stderr,
+                     "[gs:hw] frames %llu draws %llu keyRuns %llu tgtRuns %llu zwSwitch %llu hwSwitch %llu s1Switch %llu passes %llu passesS1 %llu"
+                     " | hwDraws %llu hwPx %llu z32 %llu z24 %llu z16 %llu z16s %llu znone %llu s1Px %llu s1HighA %llu areaS %llu covS %llu | lines %llu clears %llu cpu %llu"
+                     " | targets %llu max %llu multi %llu conv %llu | wrote %llu read tex %llu clut %llu copy %llu host %llu disp %llu any %llu\n",
+                     (unsigned long long)frames, (unsigned long long)draws, (unsigned long long)keyRuns, (unsigned long long)tgtRuns,
+                     (unsigned long long)zwSwitch, (unsigned long long)hwSwitch, (unsigned long long)s1Switch, (unsigned long long)passes,
+                     (unsigned long long)passesS1, (unsigned long long)hwDraws, (unsigned long long)hwPx, (unsigned long long)zPx[0], (unsigned long long)zPx[1],
+                     (unsigned long long)zPx[2], (unsigned long long)zPx[3], (unsigned long long)zPx[4], (unsigned long long)s1Px,
+                     (unsigned long long)s1HighA, (unsigned long long)areaS, (unsigned long long)covS, (unsigned long long)lines,
+                     (unsigned long long)clears, (unsigned long long)cpu, (unsigned long long)tgtSum, (unsigned long long)tgtMax,
+                     (unsigned long long)multiSum, (unsigned long long)convSum, (unsigned long long)wroteSum,
+                     (unsigned long long)readSum[0], (unsigned long long)readSum[1], (unsigned long long)readSum[2],
+                     (unsigned long long)readSum[3], (unsigned long long)readSum[4], (unsigned long long)readAny);
+        std::fprintf(stderr, "[gs:hw] conv (page tgt psm/bw -> tex psm/bw, tbp0):");
+        for (const auto &e : convLast)
+            std::fprintf(stderr, " %u %x/%u->%x/%u %x", e[0], e[1] & 0x3Fu, (e[1] >> 6) & 0x3Fu, e[2] & 0x3Fu, (e[2] >> 6) & 0x3Fu, e[3]);
+        std::fputc('\n', stderr);
+        frames = draws = keyRuns = tgtRuns = zwSwitch = hwSwitch = s1Switch = passes = passesS1 = 0;
+        hwDraws = hwPx = s1Px = s1HighA = areaS = covS = lines = clears = cpu = 0;
+        tgtSum = tgtMax = multiSum = convSum = wroteSum = readAny = 0;
+        std::fill(std::begin(readSum), std::end(readSum), 0ull);
+        std::fill(std::begin(zPx), std::end(zPx), 0ull);
+    }
+};
+GsHw g_hw;
+
+// PS2X_GS_CAPTURE="file;first;count" (ficha gs-hibrido-a, banco do passo 4): from present #first, count frames of the
+// draw stream as submitted (Submit and ClearFramebuffer batches, raw GSPrimitiveBatch), each frame opened by the 1x
+// eDRAM at its first draw. Records: 'V' u32 size + bytes, 'B' u32 size + batch, 'P' (present). Off by default.
+struct GsCapture
+{
+    FILE *f = nullptr;
+    uint64_t first = 0, end = 0, frame = 0;
+    bool snapped = false;
+    GsCapture()
+    {
+        const char *v = std::getenv("PS2X_GS_CAPTURE");
+        if (!v || !*v)
+            return;
+        std::string arg(v);
+        const size_t a = arg.find(';'), b = a == std::string::npos ? a : arg.find(';', a + 1);
+        if (b == std::string::npos)
+            return;
+        first = std::strtoull(arg.c_str() + a + 1, nullptr, 10);
+        end = first + std::strtoull(arg.c_str() + b + 1, nullptr, 10);
+        f = std::fopen(arg.substr(0, a).c_str(), "wb");
+    }
+    bool active() const { return f && frame >= first && frame < end; }
+    void record(char tag, const void *data, uint32_t size)
+    {
+        std::fputc(tag, f);
+        std::fwrite(&size, 4, 1, f);
+        if (size)
+            std::fwrite(data, 1, size, f);
+    }
+    void present()
+    {
+        if (!f)
+            return;
+        if (active())
+            record('P', nullptr, 0u);
+        ++frame;
+        snapped = false;
+        if (frame >= end)
+        {
+            std::fclose(f);
+            f = nullptr;
+        }
+    }
+};
+GsCapture g_cap;
+
 struct GsStats
 {
     bool on = false;
@@ -69,7 +324,7 @@ struct GsStats
     // State mix (estudo 12/13): which GS pixel states the drawn pixels use, keyed by the bits a hardware path cares about.
     std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> mix;
 
-    void state(bool sprite, uint64_t px, const GSDrawState &st, const GSContext &c)
+    uint64_t state(bool sprite, uint64_t px, const GSDrawState &st, const GSContext &c)
     {
         const uint64_t t = c.test;
         const bool texIsFb = st.prim.tme && c.tex0.tbp0 == c.frame.fbp * 32u;
@@ -83,6 +338,7 @@ struct GsStats
         auto &e = mix[k];
         ++e.first;
         e.second += px;
+        return k;
     }
     uint64_t gpuTimed = 0;
     // CPU time blocked on fences (estudo 13): 0 previous submit in flight, 1 present, 2 synchronous copy/fill.
@@ -134,6 +390,7 @@ struct GsStats
             std::fprintf(stderr, " | %llx %llu %llu", (unsigned long long)top[i].first, (unsigned long long)top[i].second.first,
                          (unsigned long long)top[i].second.second);
         std::fputc('\n', stderr);
+        g_hw.print();
         const bool keep = on;
         *this = GsStats{};
         on = keep;
@@ -1429,6 +1686,9 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
     ++g_stats.presents;
+    if (g_stats.on)
+        g_hw.frameEnd();
+    g_cap.present();
 
     auto hostBarrier = [&](ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize size, ps2vk::VkFlags srcStage, ps2vk::VkFlags srcAccess)
     {
@@ -1589,11 +1849,22 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         {
             // Mode B: the subsamples (one per workgroup row), then the unchanged 1x pass. Samples go first so a batch
             // that textures from pages it draws reads them as its 1x pass does, before they are drawn.
-            m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSamplePipeline);
-            m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSampleLayout, 0u, 1u, &m_cur.tileScaledDescSet, 0u, nullptr);
-            const uint32_t push[2] = {cmd.firstTile, scale};
-            m_vk.vkCmdPushConstants(cb, m_tileSampleLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
-            m_vk.vkCmdDispatch(cb, cmd.tileCount, scale * scale, 1u);
+            // PS2X_GS_SKIP=1x|samples (ficha gs-hibrido-a passo 2, timing only: the image is wrong) drops one of the two.
+            static const int skip = [] {
+                const char *v = std::getenv("PS2X_GS_SKIP");
+                return !v ? 0 : std::strcmp(v, "1x") == 0 ? 1 : std::strcmp(v, "samples") == 0 ? 2 : 0;
+            }();
+            if (skip != 2)
+            {
+                m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSamplePipeline);
+                m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSampleLayout, 0u, 1u, &m_cur.tileScaledDescSet, 0u, nullptr);
+                const uint32_t push[2] = {cmd.firstTile, scale};
+                m_vk.vkCmdPushConstants(cb, m_tileSampleLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(push), push);
+                m_vk.vkCmdDispatch(cb, cmd.tileCount, scale * scale, 1u);
+                boundPipeline = m_tileSamplePipeline;
+            }
+            if (skip == 1)
+                continue;
             if (cmd.readsOwnWrites)
                 emitComputeBarrier();
             m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tilePipeline);
@@ -2133,6 +2404,43 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     }
 }
 
+// Banco (ficha gs-hibrido-a): the (w*S)x(h*S) words of a buffer (psm, base block, bw) as the scaled planes hold
+// them, subsample (i, j) of pixel (x, y) at out[(y*S + j) * w*S + x*S + i]; pages without a plane give their 1x word.
+bool GSVulkanBackend::ReadScaledForTests(uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h, std::vector<uint32_t> &out)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    syncGpuToCpuUnlocked();
+    const uint32_t scale = m_scale.load(std::memory_order_relaxed);
+    const uint32_t n = scale * scale;
+    const uint64_t slotBytes = static_cast<uint64_t>(kPageBytes) * n;
+    const uint32_t slots = std::min(m_scaleSlotsUsed, m_scalePoolSlots);
+    if (scale <= 1u || slots == 0u || !m_scalePool.buffer ||
+        !ensureHostBuffer(m_scaleCpuCopy, slotBytes * slots, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+        return false;
+    submitBufferCopyUnlocked(m_scalePool.buffer, m_scaleCpuCopy.buffer, slotBytes * slots);
+    const uint8_t *pool = static_cast<const uint8_t *>(m_scaleCpuCopy.mapped);
+    std::vector<uint8_t> view(m_vram, m_vram + kVramBytes);
+    GSCpuBackend viewBackend;
+    viewBackend.Initialize(view.data(), static_cast<uint32_t>(view.size()));
+    out.assign(static_cast<size_t>(w) * h * n, 0u);
+    for (uint32_t k = 0u; k < n; ++k)
+    {
+        for (uint32_t page = 0u; page < kScalePageCount; ++page)
+        {
+            const ScalePage &sp = m_scalePages[page];
+            if (sp.valid && sp.slot < slots)
+                std::memcpy(view.data() + static_cast<size_t>(page) * kPageBytes,
+                            pool + (static_cast<size_t>(sp.slot) * n + k) * kPageBytes, kPageBytes);
+        }
+        const uint32_t si = k % scale, sj = k / scale;
+        for (uint32_t y = 0u; y < h; ++y)
+            for (uint32_t x = 0u; x < w; ++x)
+                out[(static_cast<size_t>(y) * scale + sj) * w * scale + static_cast<size_t>(x) * scale + si] =
+                    viewBackend.ReadVram(psm, base, bw, x, y);
+    }
+    return true;
+}
+
 uint32_t GSVulkanBackend::ScaledPagesForTests() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -2300,6 +2608,8 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
     }
 
     materializeDeferredUploadsUnlocked(clutFirst, clutLast, false);
+    if (g_stats.on)
+        g_hw.read(1, clutFirst, clutLast);
     if (!m_batchDraws.empty() &&
         (m_batchReadsClut || maskOverlapsRange(m_batchWritePages, clutFirst, clutLast)))
     {
@@ -2351,6 +2661,14 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 
     if (command.direction == 0u)
     {
+        if (g_stats.on && m_transferState.totalPixels != 0u)
+        {
+            uint32_t p0 = 0u, p1 = 0u;
+            computePsmPageRange(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
+                                command.trxpos.dsax, command.trxpos.dsay, command.trxpos.dsax + command.trxreg.rrw - 1u,
+                                command.trxpos.dsay + command.trxreg.rrh - 1u, p0, p1);
+            g_hw.overwrite(p0, p1);
+        }
         // Reserve contiguous staging space for PSMCT32 transfers so multi-chunk uploads
         // can be coalesced and sampled directly by sprites without VRAM barriers.
         const uint32_t totalBytes = bytesForPixels(command.bitbltbuf.dpsm, m_transferState.totalPixels);
@@ -2391,6 +2709,11 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
                             command.trxpos.dsax + command.trxreg.rrw - 1u, command.trxpos.dsay + command.trxreg.rrh - 1u,
                             dstFirst, dstLast);
         const bool overlaps = (srcFirst <= dstLast) && (dstFirst <= srcLast);
+        if (g_stats.on)
+        {
+            g_hw.read(2, srcFirst, srcLast);
+            g_hw.overwrite(dstFirst, dstLast);
+        }
         if (overlaps)
         {
             syncGpuToCpuUnlocked();
@@ -2452,6 +2775,14 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
     }
     else if (command.direction == 1u)
     {
+        if (g_stats.on)
+        {
+            uint32_t p0 = 0u, p1 = 0u;
+            computePsmPageRange(command.bitbltbuf.spsm, command.bitbltbuf.sbp, std::max<uint32_t>(command.bitbltbuf.sbw, 1u),
+                                command.trxpos.ssax, command.trxpos.ssay, command.trxpos.ssax + command.trxreg.rrw - 1u,
+                                command.trxpos.ssay + command.trxreg.rrh - 1u, p0, p1);
+            g_hw.read(3, p0, p1);
+        }
         syncGpuToCpuUnlocked();
         m_cpuFallback.BeginTransfer(command);
         m_transferState = m_cpuFallback.GetTransferSnapshot();
@@ -2649,11 +2980,25 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
+void GSVulkanBackend::captureBatchUnlocked(const GSPrimitiveBatch &batch) const
+{
+    if (!g_cap.active())
+        return;
+    if (!g_cap.snapped)
+    {
+        syncGpuToCpuUnlocked();
+        g_cap.record('V', m_vram, kVramBytes);
+        g_cap.snapped = true;
+    }
+    g_cap.record('B', &batch, static_cast<uint32_t>(sizeof(batch)));
+}
+
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
+    captureBatchUnlocked(batch);
 
     switch (batch.state.prim.type)
     {
@@ -2672,6 +3017,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
         break;
     default:
         syncGpuToCpuUnlocked();
+        g_hw.cpu += g_stats.on;
         m_cpuFallback.Submit(batch);
         markCpuVramDirtyUnlocked();
         break;
@@ -2687,6 +3033,7 @@ void GSVulkanBackend::recordLineUnlocked(const GSPrimitiveBatch &batch)
     sprite.state = batch.state;
     sprite.state.prim.type = GS_PRIM_SPRITE;
     sprite.state.prim.tme = false; // the CPU line and point do not sample the texture either
+    g_hw.lines += g_stats.on;
     const int ofx = batch.state.context.xyoffset.ofx >> 4;
     const int ofy = batch.state.context.xyoffset.ofy >> 4;
     auto emit = [&](const GSInternal::LineRun &run)
@@ -2779,6 +3126,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         drawY1 >= static_cast<int>(kTileGridH * kTileSize))
     {
         syncGpuToCpuUnlocked();
+        g_hw.cpu += g_stats.on;
         m_cpuFallback.Submit(batch);
         markCpuVramDirtyUnlocked();
         return;
@@ -2972,7 +3320,10 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     {
         g_stats.draw(true, static_cast<uint64_t>(drawW) * drawH, ((ex0 | ex1 | ey0 | ey1) & 15) == 0, state.prim.abe,
                      ctx.test, ctx.zbuf.zmask);
-        g_stats.state(true, static_cast<uint64_t>(drawW) * drawH, state, ctx);
+        const uint64_t key = g_stats.state(true, static_cast<uint64_t>(drawW) * drawH, state, ctx);
+        const uint32_t S = m_sampleMode ? m_scale.load(std::memory_order_relaxed) : 1u;
+        g_hw.draw(true, key, static_cast<uint64_t>(drawW) * drawH, static_cast<uint64_t>(drawW) * drawH * S * S,
+                  std::max(v0.a, v1.a), state, ctx, fbFirst, fbLast, zFirst, zLast, usesVramTex, texFirst, texLast);
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
@@ -3031,6 +3382,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         maxY >= static_cast<int>(kTileGridH * kTileSize))
     {
         syncGpuToCpuUnlocked();
+        g_hw.cpu += g_stats.on;
         m_cpuFallback.Submit(batch);
         markCpuVramDirtyUnlocked();
         return;
@@ -3170,7 +3522,11 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     if (g_stats.on)
     {
         g_stats.draw(false, static_cast<uint64_t>(area * winding) / 512u, false, state.prim.abe, ctx.test, ctx.zbuf.zmask);
-        g_stats.state(false, static_cast<uint64_t>(area * winding) / 512u, state, ctx);
+        const uint64_t key = g_stats.state(false, static_cast<uint64_t>(area * winding) / 512u, state, ctx);
+        const int32_t vxs[3] = {x0, x1, x2}, vys[3] = {y0, y1, y2};
+        const uint32_t S = m_sampleMode ? m_scale.load(std::memory_order_relaxed) : 1u;
+        g_hw.draw(false, key, static_cast<uint64_t>(area * winding) / 512u, coveredSamples(vxs, vys, ctx.scissor, S),
+                  std::max({v0.a, v1.a, v2.a}), state, ctx, fbFirst, fbLast, zFirst, zLast, state.prim.tme, texFirst, texLast);
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
@@ -3218,6 +3574,8 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     batch.vertices[1].g = static_cast<uint8_t>(rgba >> 8u);
     batch.vertices[1].b = static_cast<uint8_t>(rgba >> 16u);
     batch.vertices[1].a = static_cast<uint8_t>(rgba >> 24u);
+    g_hw.clears += g_stats.on;
+    captureBatchUnlocked(batch);
     recordSpriteUnlocked(batch);
     return true;
 }
@@ -3511,6 +3869,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         computePsmPageRange(c.psm, c.baseBlock, bw, c.originX, c.originY,
                             c.originX + c.width - 1u, c.originY + c.height - 1u, p0, p1);
         setPageRange(displayPages, p0, p1);
+        if (g_stats.on)
+            g_hw.read(4, p0, p1);
     };
     markCircuitPages(push.crt1);
     markCircuitPages(push.crt2);

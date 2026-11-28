@@ -62,6 +62,7 @@ public:
     uint32_t RenderScale() const override { return m_scale.load(std::memory_order_relaxed); }
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
     uint32_t ScaledPagesForTests() const;
+    bool ReadScaledForTests(uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h, std::vector<uint32_t> &out);
     uint32_t ScaledPlaneMismatchesForTests();
 
 private:
@@ -256,6 +257,7 @@ private:
     // Every CPU-side write to m_vram goes through this: the whole-VRAM copy to the GPU that follows also marks
     // every scaled plane stale (invariant 4).
     void markCpuVramDirtyUnlocked() const;
+    void captureBatchUnlocked(const GSPrimitiveBatch &batch) const; // PS2X_GS_CAPTURE
     bool pushScaleExpandsUnlocked() const;
     bool ensureHostBuffer(GpuBuffer &buf, ps2vk::VkDeviceSize bytes, ps2vk::VkFlags usage, bool hostVisible);
     bool ensurePresentOutUnlocked(size_t bytes);

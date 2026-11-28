@@ -115,6 +115,11 @@ if(COMMAND ps2x_stage_ffmpeg_runtime_dlls)
     ps2x_stage_ffmpeg_runtime_dlls(ps2x_gsdump)
 endif()
 
+# Ficha gs-hibrido-a (Shadow Hearts recomp): GS draw capture replayed by a graphics pipeline (ROP / interlock) vs mode B.
+add_executable(ps2x_hwbench src/hw_bench.cpp src/hw_bench_ref.cpp)
+target_include_directories(ps2x_hwbench PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
+target_link_libraries(ps2x_hwbench PRIVATE ps2_runtime Vulkan::Headers)
+
 include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")
 
 if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebInfo")
