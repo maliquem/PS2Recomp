@@ -1389,14 +1389,15 @@ int main(int argc, char **argv)
         if (!hwbenchReference(fr.vram, km.batches, S, k.tgt.fpsm, k.tgt.fbp << 5, k.tgt.fbw, k.w1, k.h1, refM))
             continue;
         const Result m = runVariants(g, P, km, S, 1, initC, initZ);
-        uint64_t missA = 0, missB = 0;
+        uint64_t missA = 0, missB = 0, missC = 0;
         for (size_t q = 0; q < refM.size(); ++q)
         {
             missA += ((refM[q] ^ m.colorA[q]) & 0x00FFFFFFu) != 0u;
             missB += ((refM[q] ^ m.colorB[q]) & 0x00FFFFFFu) != 0u;
+            missC += ((refM[q] ^ m.colorC[q]) & 0x00FFFFFFu) != 0u;
         }
-        std::printf("  cobertura (opaco, cor por draw): (a) %llu, (b) %llu subamostras diferentes de %zu\n",
-                    (unsigned long long)missA, (unsigned long long)missB, refM.size());
+        std::printf("  cobertura (opaco, cor por draw): (a) %llu, (b) %llu, (c) %llu subamostras diferentes de %zu\n",
+                    (unsigned long long)missA, (unsigned long long)missB, (unsigned long long)missC, refM.size());
         std::fflush(stdout);
     }
     return 0;
