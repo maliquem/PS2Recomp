@@ -178,9 +178,10 @@ namespace ps2host
         pick("fmv_sharpen", ps2cfg::envString("PS2X_FMV_SHARPEN", "video.fmv_sharpen", "off"), ps2fmv::kSharpenNames,
              static_cast<int>(std::size(ps2fmv::kSharpenNames)), ps2fmv::sharpen);
         {
-            // Etapa C2: render scale (the pause menu changes it live through GS::setRenderScale).
+            // Etapa C2: render scale (the pause menu changes it live through GS::setRenderScale). Players get mode B;
+            // mode A (same image, bigger) is the test oracle, picked only by PS2X_GS_SCALE_MODE=replicate.
             const int scale = ps2cfg::envInt("PS2X_GS_SCALE", "video.gs_scale", 1);
-            const bool sample = ps2cfg::envString("PS2X_GS_SCALE_MODE", "video.gs_scale_mode", "replicate") == "sample";
+            const bool sample = !(std::getenv("PS2X_GS_SCALE_MODE") && std::strcmp(std::getenv("PS2X_GS_SCALE_MODE"), "replicate") == 0);
             gs.setRenderScale(static_cast<uint32_t>(std::clamp(scale, 1, 8)),
                               sample ? GSScaleMode::Sample : GSScaleMode::Replicate);
         }

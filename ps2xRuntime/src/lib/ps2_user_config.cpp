@@ -40,8 +40,6 @@ fmv_deband = false
 fmv_sharpen = "off"
 # Internal resolution of the game's render, 1 (original) to 8 times.
 gs_scale = 1
-# "replicate" copies each original pixel (same image, bigger); "sample" draws every new pixel for real (sharper edges).
-gs_scale_mode = "replicate"
 
 [gs]
 # "vulkan" (default) or "cpu".

@@ -358,7 +358,7 @@ namespace
             row.getIndex = [] { return scale - 1; };
             row.setIndex = [&gs](int i) {
                 scale = i + 1;
-                const bool sample = ps2cfg::envString("PS2X_GS_SCALE_MODE", "video.gs_scale_mode", "replicate") == "sample";
+                const bool sample = !(std::getenv("PS2X_GS_SCALE_MODE") && std::strcmp(std::getenv("PS2X_GS_SCALE_MODE"), "replicate") == 0);
                 gs.setRenderScale(static_cast<uint32_t>(scale), sample ? GSScaleMode::Sample : GSScaleMode::Replicate);
                 std::fprintf(stderr, "[menu] gs_scale=%d (backend %ux)\n", scale, gs.renderScale());
                 ps2cfg::setInt("video.gs_scale", scale);
