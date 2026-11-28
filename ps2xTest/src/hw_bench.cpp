@@ -1,16 +1,19 @@
 // ps2x_hwbench: banco de prova da ficha gs-hibrido-a (passos 4 e 5) do Shadow Hearts recomp.
 // Lê uma captura PS2X_GS_CAPTURE (eDRAM 1x no começo de cada quadro + os GSPrimitiveBatch em ordem) e, por quadro,
 // desenha os draws que um caminho de hardware aceitaria (sem textura, sem fog, alpha test, DATE, FBMSK, FBA, PABE ou
-// dither; mistura (A-B)*C+D com A=Cs, B=Cd|0, C=As|FIX, D=Cd) do alvo principal numa imagem S x maior, de três jeitos:
+// dither; mistura (A-B)*C+D com A=Cs, B=Cd|0, C=As|FIX, D=Cd) do alvo principal numa imagem S x maior (scissor do alvo):
 //   ref: o GSVulkanBackend de hoje em modo B (sample), lido dos planos escalados (ReadScaledForTests);
 //   (a) ROP: pipeline gráfico, mistura dual-source As/128 (como o PCSX2), Z em D32_SFLOAT (z*2^-32), raster normal;
 //   (b) interlock: fragment shader com VK_EXT_fragment_shader_interlock e a conta inteira do gs_tile_raster.comp
-//       (cobertura e pesos em inteiro/double, Z e cor em imagens R32UI), raster conservador.
+//       (cobertura e pesos em inteiro/double, Z e cor em imagens R32UI), raster conservador;
+//   (c) ROP com a cor do PS2 calculada no shader (pesos fp32) e viés de -0,496 nível: o arredondamento do ROP vira o
+//       piso do PS2. Cobertura à parte: os mesmos draws opacos, cor = número do draw, ref x (a) x (b).
+// --todos 1: só tempo, com todo draw do alvo (textura, fog e testes ignorados, cor do vértice).
 // O centro do pixel S x é deslocado meio subpixel (+0.5) para cair na amostra (p + i/S) do modo B.
 // Tempo: timestamps em volta do render pass, N repetições a partir da mesma imagem inicial, mediana.
-//   ps2x_hwbench <captura> <pasta saída> [--scale 8] [--reps 30] [--frames a,b,c] [--every N]
-// Saída: uma linha "frame ..." por quadro no stdout e PNGs por quadro na pasta (ref/a/b reduzidos a 1x, mapa de
-// diferença e recortes 1:1 do centro).
+//   ps2x_hwbench <captura> <pasta saída> [--scale 8] [--reps 30] [--frames a,b,c] [--every N] [--todos 1]
+// Saída: uma linha "frame ..." por quadro no stdout e PNGs por quadro na pasta (ref, a-rop e c-rop-cor-shader
+// reduzidos a 1x, mapas de diferença a-diff/c-diff, recortes 1:1 do centro ref-crop/a-crop).
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
@@ -37,6 +40,8 @@
 #include <Windows.h>
 #endif
 
+// gs_vulkan_backend.cpp: subsample centers of a triangle inside the scissor (the GsHw count of step 1).
+uint64_t gsCoveredSamples(const int32_t (&x)[3], const int32_t (&y)[3], const GSScissorReg &sc, uint32_t S);
 bool hwbenchReference(const std::vector<uint8_t> &vram1x, const std::vector<GSPrimitiveBatch> &batches, uint32_t S,
                       uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h, std::vector<uint32_t> &out);
 
@@ -78,8 +83,7 @@ std::vector<uint32_t> compileGlsl(const char *src, int kind /*0 vertex, 1 fragme
 {
     static HMODULE dll = [] {
         const char *env = std::getenv("SHADERC_DLL");
-        HMODULE h = LoadLibraryA(env ? env : "shaderc_shared.dll");
-        return h ? h : LoadLibraryA("K:\\Emulation\\PS2\\shaderc_shared.dll");
+        return LoadLibraryA(env ? env : "shaderc_shared.dll");
     }();
     if (!dll)
         die("shaderc_shared.dll not found (set SHADERC_DLL)");
@@ -299,34 +303,6 @@ bool readFrame(FILE *f, int index, Frame &out)
     }
 }
 
-// Same count as GsHw (gs_vulkan_backend.cpp): subsample centers inside the triangle and scissor.
-uint64_t coveredSamples(const int32_t (&x)[3], const int32_t (&y)[3], const GSScissorReg &sc, uint32_t S)
-{
-    double vx[3], vy[3];
-    for (int i = 0; i < 3; ++i) { vx[i] = x[i] * double(S) / 16.0; vy[i] = y[i] * double(S) / 16.0; }
-    const int64_t sx0 = int64_t(sc.x0) * S, sx1 = int64_t(sc.x1) * S + S - 1, sy0 = int64_t(sc.y0) * S, sy1 = int64_t(sc.y1) * S + S - 1;
-    const int64_t r0 = std::max<int64_t>(int64_t(std::ceil(std::min({vy[0], vy[1], vy[2]}))), sy0);
-    const int64_t r1 = std::min<int64_t>(int64_t(std::floor(std::max({vy[0], vy[1], vy[2]}))), sy1);
-    uint64_t n = 0;
-    for (int64_t r = r0; r <= r1; ++r)
-    {
-        double lo = 1e30, hi = -1e30;
-        for (int e = 0; e < 3; ++e)
-        {
-            const double ay = vy[e], by = vy[(e + 1) % 3], ax = vx[e], bx = vx[(e + 1) % 3];
-            if ((r < ay && r < by) || (r > ay && r > by))
-                continue;
-            const double xi = ay == by ? std::min(ax, bx) : ax + (bx - ax) * (r - ay) / (by - ay);
-            const double xj = ay == by ? std::max(ax, bx) : xi;
-            lo = std::min(lo, xi);
-            hi = std::max(hi, xj);
-        }
-        const int64_t c0 = std::max<int64_t>(int64_t(std::ceil(lo)), sx0), c1 = std::min<int64_t>(int64_t(std::floor(hi)), sx1);
-        if (c1 >= c0)
-            n += uint64_t(c1 - c0 + 1);
-    }
-    return n;
-}
 
 struct Target
 {
@@ -849,7 +825,7 @@ uint64_t batchCoverage(const GSPrimitiveBatch &b, uint32_t S)
             x[i] = int32_t(b.vertices[i].x * 16.0f) - int32_t(c.xyoffset.ofx);
             y[i] = int32_t(b.vertices[i].y * 16.0f) - int32_t(c.xyoffset.ofy);
         }
-        return coveredSamples(x, y, c.scissor, S);
+        return gsCoveredSamples(x, y, c.scissor, S);
     }
     if (isSprite(b))
     {
@@ -1244,7 +1220,7 @@ std::string fmtDiff(const char *name, const Diff &d)
 }
 
 void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, uint32_t S, const std::vector<uint32_t> &ref,
-                 const std::vector<uint32_t> &a, const std::vector<uint32_t> &b)
+                 const std::vector<uint32_t> &a, const std::vector<uint32_t> &c)
 {
     const uint32_t W = w1 * S;
     auto down = [&](const std::vector<uint32_t> &img) {
@@ -1294,9 +1270,9 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
     const std::string p = dir + "/f" + std::to_string(frame) + "-";
     writePng(p + "ref.png", w1, h1, down(ref));
     writePng(p + "a-rop.png", w1, h1, down(a));
-    writePng(p + "c-rop-cor-shader.png", w1, h1, down(b));
+    writePng(p + "c-rop-cor-shader.png", w1, h1, down(c));
     writePng(p + "a-diff.png", w1, h1, heat(a));
-    writePng(p + "c-diff.png", w1, h1, heat(b));
+    writePng(p + "c-diff.png", w1, h1, heat(c));
     const auto cr = crop(ref), ca = crop(a);
     writePng(p + "ref-crop.png", cr.first.first, cr.first.second, cr.second);
     writePng(p + "a-crop.png", ca.first.first, ca.first.second, ca.second);
@@ -1307,7 +1283,7 @@ int main(int argc, char **argv)
 {
     if (argc < 3)
     {
-        std::fprintf(stderr, "usage: ps2x_hwbench <capture> <out dir> [--scale 8] [--reps 30] [--frames a,b] [--every N]\n");
+        std::fprintf(stderr, "usage: ps2x_hwbench <capture> <out dir> [--scale 8] [--reps 30] [--frames a,b] [--every N] [--todos 1]\n");
         return 1;
     }
     Opts o;

@@ -60,35 +60,6 @@ constexpr uint32_t kInitialScaleSlots = 64u;
 // and end of each). Off by default; the image is untouched.
 enum StatClose { kCloseUpload, kCloseClut, kCloseCopy, kCloseTex, kCloseFrame, kCloseFlush, kCloseSync, kCloseFull, kCloseSubmit, kCloseCount };
 
-// Subsample centers of a triangle inside the scissor at scale S (mode B grid: pixel p, offsets i/S; S = 1 is the 1x
-// pixel count). Vertices in 12.4 after the offset. Only for PS2X_GS_STATS: ties on edges count as inside.
-uint64_t coveredSamples(const int32_t (&x)[3], const int32_t (&y)[3], const GSScissorReg &sc, uint32_t S)
-{
-    double vx[3], vy[3];
-    for (int i = 0; i < 3; ++i) { vx[i] = x[i] * double(S) / 16.0; vy[i] = y[i] * double(S) / 16.0; }
-    const int64_t sx0 = int64_t(sc.x0) * S, sx1 = int64_t(sc.x1) * S + S - 1, sy0 = int64_t(sc.y0) * S, sy1 = int64_t(sc.y1) * S + S - 1;
-    const int64_t r0 = std::max<int64_t>(int64_t(std::ceil(std::min({vy[0], vy[1], vy[2]}))), sy0);
-    const int64_t r1 = std::min<int64_t>(int64_t(std::floor(std::max({vy[0], vy[1], vy[2]}))), sy1);
-    uint64_t n = 0;
-    for (int64_t r = r0; r <= r1; ++r)
-    {
-        double lo = 1e30, hi = -1e30;
-        for (int e = 0; e < 3; ++e)
-        {
-            const double ay = vy[e], by = vy[(e + 1) % 3], ax = vx[e], bx = vx[(e + 1) % 3];
-            if ((r < ay && r < by) || (r > ay && r > by))
-                continue;
-            const double xi = ay == by ? std::min(ax, bx) : ax + (bx - ax) * (r - ay) / (by - ay);
-            const double xj = ay == by ? std::max(ax, bx) : xi;
-            lo = std::min(lo, xi);
-            hi = std::max(hi, xj);
-        }
-        const int64_t c0 = std::max<int64_t>(int64_t(std::ceil(lo)), sx0), c1 = std::min<int64_t>(int64_t(std::floor(hi)), sx1);
-        if (c1 >= c0)
-            n += uint64_t(c1 - c0 + 1);
-    }
-    return n;
-}
 
 // PS2X_GS_STATS, ficha gs-hibrido-a (passos 1 e 2): what a hardware raster path would see. "hw" = framebuffer
 // PSMCT32/24 without FBMSK, DATE, FBA, PABE, dither or color wrap, texture not the framebuffer, any Z;
@@ -642,6 +613,37 @@ constexpr ps2vk::VkFlags kHostVisibleCoherent =
     ps2vk::VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | ps2vk::VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 constexpr ps2vk::VkFlags kHostVisibleCached = kHostVisibleCoherent | ps2vk::VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 } // namespace
+
+// Outside the namespace: ps2x_hwbench (ficha gs-hibrido-a) counts with the same function.
+// Subsample centers of a triangle inside the scissor at scale S (mode B grid: pixel p, offsets i/S; S = 1 is the 1x
+// pixel count). Vertices in 12.4 after the offset. Only for PS2X_GS_STATS: ties on edges count as inside.
+uint64_t gsCoveredSamples(const int32_t (&x)[3], const int32_t (&y)[3], const GSScissorReg &sc, uint32_t S)
+{
+    double vx[3], vy[3];
+    for (int i = 0; i < 3; ++i) { vx[i] = x[i] * double(S) / 16.0; vy[i] = y[i] * double(S) / 16.0; }
+    const int64_t sx0 = int64_t(sc.x0) * S, sx1 = int64_t(sc.x1) * S + S - 1, sy0 = int64_t(sc.y0) * S, sy1 = int64_t(sc.y1) * S + S - 1;
+    const int64_t r0 = std::max<int64_t>(int64_t(std::ceil(std::min({vy[0], vy[1], vy[2]}))), sy0);
+    const int64_t r1 = std::min<int64_t>(int64_t(std::floor(std::max({vy[0], vy[1], vy[2]}))), sy1);
+    uint64_t n = 0;
+    for (int64_t r = r0; r <= r1; ++r)
+    {
+        double lo = 1e30, hi = -1e30;
+        for (int e = 0; e < 3; ++e)
+        {
+            const double ay = vy[e], by = vy[(e + 1) % 3], ax = vx[e], bx = vx[(e + 1) % 3];
+            if ((r < ay && r < by) || (r > ay && r > by))
+                continue;
+            const double xi = ay == by ? std::min(ax, bx) : ax + (bx - ax) * (r - ay) / (by - ay);
+            const double xj = ay == by ? std::max(ax, bx) : xi;
+            lo = std::min(lo, xi);
+            hi = std::max(hi, xj);
+        }
+        const int64_t c0 = std::max<int64_t>(int64_t(std::ceil(lo)), sx0), c1 = std::min<int64_t>(int64_t(std::floor(hi)), sx1);
+        if (c1 >= c0)
+            n += uint64_t(c1 - c0 + 1);
+    }
+    return n;
+}
 
 GSVulkanBackend::GSVulkanBackend()
 {
@@ -3525,7 +3527,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         const uint64_t key = g_stats.state(false, static_cast<uint64_t>(area * winding) / 512u, state, ctx);
         const int32_t vxs[3] = {x0, x1, x2}, vys[3] = {y0, y1, y2};
         const uint32_t S = m_sampleMode ? m_scale.load(std::memory_order_relaxed) : 1u;
-        g_hw.draw(false, key, static_cast<uint64_t>(area * winding) / 512u, coveredSamples(vxs, vys, ctx.scissor, S),
+        g_hw.draw(false, key, static_cast<uint64_t>(area * winding) / 512u, gsCoveredSamples(vxs, vys, ctx.scissor, S),
                   std::max({v0.a, v1.a, v2.a}), state, ctx, fbFirst, fbLast, zFirst, zLast, state.prim.tme, texFirst, texLast);
     }
     m_batchEstimatedIndices += tileSpan;
