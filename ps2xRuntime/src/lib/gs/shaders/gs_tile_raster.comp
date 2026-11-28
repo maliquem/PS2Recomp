@@ -257,11 +257,14 @@ void main()
 
             TriangleDraw d = tris[drawIdx];
 #ifdef GS_SAMPLE
-            ivec2 p = (ivec2(px, py) * S + ivec2(si, sj)) * 16;
-            ivec2 a = ivec2(d.vx.x, d.vy.x) * S;
-            ivec2 b = ivec2(d.vx.y, d.vy.y) * S;
-            ivec2 c = ivec2(d.vx.z, d.vy.z) * S;
-            d.invArea /= double(S * S); // edge values grow by S*S; exact for S = 2, 4, 8
+            // Subsample 0 is the 1x sample point: it runs the 1x math, bit-exact at any S (invArea/S^2 rounds
+            // unless S is a power of two). k is uniform per workgroup, so this does not diverge.
+            int St = gsSampleK == 0u ? 1 : S;
+            ivec2 p = (ivec2(px, py) * St + ivec2(si, sj)) * 16;
+            ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
+            ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
+            ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
+            d.invArea /= double(St * St); // edge values grow by St^2
 #else
             ivec2 p = ivec2(px, py) * 16;
             ivec2 a = ivec2(d.vx.x, d.vy.x);

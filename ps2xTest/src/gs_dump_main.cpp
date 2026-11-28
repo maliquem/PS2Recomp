@@ -5,7 +5,7 @@
 // --scale S (1..8, etapa C2 oracle, Vulkan only): after the 1x replay, the dump is replayed again at render scale S
 // in the same process. replicate (mode A): every SxS block of each presented frame must equal the 1x pixel and the
 // final 1x eDRAM must be byte-identical; sample (mode B): the frames are S times the size, subpixel 0 of each block
-// equals the 1x pixel at a power-of-two S, and the eDRAM is identical.
+// equals the 1x pixel, and the eDRAM is identical.
 // Prints one "oracle ..." line; <out_dir>/<stem>.vulkan.oracle.txt holds every failing VSync. The files written are
 // those of the 1x replay. S=1 replays twice at 1x (determinism of the Vulkan replay).
 // Exit: 0 done, 1 bad arguments or unreadable dump, 2 Vulkan asked for and not available, 3 oracle failed.
@@ -172,7 +172,7 @@ int main(int argc, char **argv)
     {
         const char *modeName = (mode == GSScaleMode::Sample) ? "sample" : "replicate";
         std::ofstream log(outDir / (stem + ".vulkan.oracle.txt"));
-        size_t vsync = 0, badFrames = 0, detailFrames = 0, subpixel0Off = 0;
+        size_t vsync = 0, badFrames = 0, detailFrames = 0;
         std::string first;
         gsdump::ReplayOptions opt;
         opt.scale = scale;
@@ -191,13 +191,8 @@ int main(int argc, char **argv)
                       std::to_string(one.width * scale) + "x" + std::to_string(one.height * scale);
             else
             {
-                // Mode B: subpixel 0 is the 1x sample point, bit-exact at a power-of-two S (else only counted).
-                const bool pow2 = (scale & (scale - 1u)) == 0u;
-                const std::string first0 = gsdump::compareReplicated(one, f, scale, true);
-                if (!first0.empty() && !pow2)
-                    ++subpixel0Off;
-                else
-                    why = first0;
+                // Mode B: subpixel 0 is the 1x sample point and must equal the 1x pixel.
+                why = gsdump::compareReplicated(one, f, scale, true);
                 if (why.empty() && !gsdump::compareReplicated(one, f, scale).empty())
                     ++detailFrames;
             }
@@ -227,8 +222,7 @@ int main(int argc, char **argv)
         {
             line += "ok, " + std::to_string(r.frames.size()) + " vsyncs, eDRAM " + hash;
             if (mode == GSScaleMode::Sample)
-                line += ", " + std::to_string(detailFrames) + " with sub-pixel detail" +
-                        (subpixel0Off ? ", " + std::to_string(subpixel0Off) + " with subpixel 0 off 1x" : std::string());
+                line += ", " + std::to_string(detailFrames) + " with sub-pixel detail";
         }
         else
         {

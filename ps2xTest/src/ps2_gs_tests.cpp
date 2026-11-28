@@ -5546,6 +5546,18 @@ void register_ps2_gs_tests()
                             return false;
                 return true;
             };
+            // Mode B samples edges for real: some SxS block must hold more than one color.
+            auto hasSubpixelDetail = [](const PresentationFrame &big, uint32_t s)
+            {
+                for (size_t i = 0u; i < big.pixels.size() / 4u; ++i)
+                {
+                    const size_t x = i % big.width, y = i / big.width;
+                    if (std::memcmp(big.pixels.data() + i * 4u,
+                                    big.pixels.data() + ((y - y % s) * big.width + (x - x % s)) * 4u, 4u) != 0)
+                        return true;
+                }
+                return false;
+            };
             for (ScaledRun &run : scaled)
             {
                 std::vector<uint8_t> snapScaled;
@@ -5560,15 +5572,15 @@ void register_ps2_gs_tests()
                          "scaled present must reduce to the 1x present (" + std::to_string(run.scale) + "x)");
                 if (run.sample)
                 {
-                    // Mode B samples edges for real: some SxS block must hold more than one color.
-                    bool detail = false;
-                    for (size_t i = 0u; i < big.pixels.size() / 4u && !detail; ++i)
-                    {
-                        const size_t x = i % big.width, y = i / big.width;
-                        detail = std::memcmp(big.pixels.data() + i * 4u,
-                                             big.pixels.data() + ((y - y % run.scale) * big.width + (x - x % run.scale)) * 4u, 4u) != 0;
-                    }
-                    t.IsTrue(detail, "mode B present must show sub-pixel detail (" + std::to_string(run.scale) + "x)");
+                    t.IsTrue(hasSubpixelDetail(big, run.scale),
+                             "mode B present must show sub-pixel detail (" + std::to_string(run.scale) + "x)");
+                    // Both CRTs on with one at fbp 0: the CPU fallback composes the field, and must read the planes.
+                    GSPresentationRequest staged = req;
+                    staged.pmode = 0x3ull;
+                    staged.dispfb2 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+                    staged.display2 = req.display1;
+                    t.IsTrue(hasSubpixelDetail(run.backend->Present(staged), run.scale),
+                             "the mode B CPU fallback present must read the planes (" + std::to_string(run.scale) + "x)");
                 }
                 t.Equals(run.backend->ScaledPlaneMismatchesForTests(), 0u,
                          "every scaled plane (color, Z, off screen) must equal its 1x page (" + std::to_string(run.scale) + "x)");

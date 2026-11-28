@@ -1209,7 +1209,9 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     PendingCmd cmd{};
     cmd.kind = CmdKind::TileBatch;
     cmd.barrierBefore = needBarrier;
-    cmd.readsOwnWrites = masksOverlap(m_batchReadPages, m_batchWritePages);
+    // A full pool leaves pages without a plane: mode B's subsamples then read their 1x words, which the 1x pass writes.
+    cmd.readsOwnWrites = masksOverlap(m_batchReadPages, m_batchWritePages) ||
+                         (m_sampleMode && (m_scaleSlotsUsed >= m_scaleMaxSlots || m_scaleSlotsUsed > m_scalePoolSlots));
     cmd.firstTile = firstTile;
     cmd.tileCount = activeTileCount;
     m_cmds.push_back(cmd);
@@ -1935,7 +1937,7 @@ uint32_t GSVulkanBackend::ScaledPagesForTests() const
 }
 
 // Every valid scaled page must hold the 1x page in all S*S subsamples (mode A), or in subsample 0 (mode B, whose
-// sample 0 sits on the 1x sample point: exact at S = 2, 4, 8). Returns the mismatched words.
+// sample 0 sits on the 1x sample point and runs the 1x math). Returns the mismatched words.
 uint32_t GSVulkanBackend::ScaledPlaneMismatchesForTests()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -2493,10 +2495,12 @@ void GSVulkanBackend::recordLineUnlocked(const GSPrimitiveBatch &batch)
         v.fog = run.fog;
         sprite.vertices[0] = v;
         sprite.vertices[1] = v;
-        sprite.vertices[0].x = static_cast<float>(run.x0 + ofx);
-        sprite.vertices[0].y = static_cast<float>(run.y0 + ofy);
-        sprite.vertices[1].x = static_cast<float>(run.x1 + 1 + ofx);
-        sprite.vertices[1].y = static_cast<float>(run.y1 + 1 + ofy);
+        // The whole offset, fraction included: the sprite edges land on whole pixels (no partial mode B edges).
+        const float fx = batch.state.context.xyoffset.ofx / 16.0f, fy = batch.state.context.xyoffset.ofy / 16.0f;
+        sprite.vertices[0].x = static_cast<float>(run.x0) + fx;
+        sprite.vertices[0].y = static_cast<float>(run.y0) + fy;
+        sprite.vertices[1].x = static_cast<float>(run.x1 + 1) + fx;
+        sprite.vertices[1].y = static_cast<float>(run.y1 + 1) + fy;
         recordSpriteUnlocked(sprite);
     };
     if (batch.state.prim.type == GS_PRIM_POINT)
@@ -3098,8 +3102,9 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
 
 // Mode B CPU fallback present: the scaled planes are read back, and each subsample k composes the field with the CPU
 // present over the 1x VRAM whose planed pages hold their subsample k. False leaves the output to the 1x expansion.
-// shortcut: S*S CPU presents plus a readback of the whole pool per field (tens of ms at 6x and 8x); upgrade to a GPU
-// present of the CPU's chosen sources if the fallback turns up outside scene changes.
+// shortcut: S*S CPU presents plus a readback of the whole pool per field (tens of ms at 6x and 8x), and the host copy
+// (up to the pool size, ~176 MB at 8x) stays until the scale changes; upgrade to a GPU present of the CPU's chosen
+// sources if the fallback turns up outside scene changes.
 bool GSVulkanBackend::presentSamplesUnlocked(const GSPresentationRequest &request, const PresentationFrame &frame,
                                          uint32_t scale, uint32_t *out)
 {

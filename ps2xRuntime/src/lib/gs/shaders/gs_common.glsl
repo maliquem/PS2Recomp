@@ -200,9 +200,14 @@ uint psmWord(uint psm, uint bp, uint bw, uint x, uint y, out uint shift, out uin
         mask = 0x0Fu;
         return n >> 3u;
     }
-    shift = (psm == PSM_T4HH) ? 28u : 24u;
-    mask = (psm == PSM_T8H) ? 0xFFu : 0x0Fu;
-    return addrWord32(bp, bw, x, y, 0u);
+    if (psm == PSM_T8H || psm == PSM_T4HL || psm == PSM_T4HH)
+    {
+        shift = (psm == PSM_T4HH) ? 28u : 24u;
+        mask = (psm == PSM_T8H) ? 0xFFu : 0x0Fu;
+        return addrWord32(bp, bw, x, y, 0u);
+    }
+    mask = 0u; // unknown PSM: writeVram writes nothing either
+    return 0u;
 }
 
 // Pool index of the subsample's copy of 1x word wordIdx, or ~0 when its page has no plane.
@@ -219,6 +224,8 @@ uint readSampleFb(uint psm, uint bp, uint bw, uint x, uint y)
 {
     uint shift, mask;
     uint w = psmWord(psm, bp, bw, x, y, shift, mask);
+    if (mask == 0u)
+        return 0xFFFF00FFu; // unknown PSM: the placeholder readVram returns
     uint i = planeWordIndex(w);
     return ((i == 0xFFFFFFFFu ? vram[w] : scalePool[i]) >> shift) & mask;
 }
@@ -229,7 +236,7 @@ void writeSampleFb(uint psm, uint bp, uint bw, uint x, uint y, uint value)
     uint shift, mask;
     uint w = psmWord(psm, bp, bw, x, y, shift, mask);
     uint i = planeWordIndex(w);
-    if (i == 0xFFFFFFFFu)
+    if (i == 0xFFFFFFFFu || mask == 0u)
         return;
     if (mask == 0xFFFFFFFFu)
     {
