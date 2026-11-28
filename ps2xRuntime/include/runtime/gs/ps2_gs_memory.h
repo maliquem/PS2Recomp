@@ -543,6 +543,9 @@ namespace GSMem
     // Shares swizzle, VRAM wrapping, and lane extraction with the direct reads.
     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y);
 
+    // The 256-byte block (0..16383) that holds pixel (x, y) of a buffer at block bp, width bw (64 px units).
+    u32 BlockOf(u32 psm, u32 bp, u32 bw, u32 x, u32 y);
+
 	void WriteCT32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 	void WriteZ32(u8* data, u32 bp, u32 bw, u32 x, u32 y, u32 value);
 

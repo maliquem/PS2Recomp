@@ -2,6 +2,7 @@
 #include "runtime/gs/gs_vulkan_shaders.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/gs/gs_hw_key.h"
 
 #include <algorithm>
 #include <bit>
@@ -237,6 +238,307 @@ struct GsHw
 };
 GsHw g_hw;
 
+// PS2X_GS_STATS, ficha gs-hibrido-b passo 2: per present, the hardware path's share (gs_hw_key.h, in samples covered,
+// by reason; a second column with AFAIL RGB_ONLY / FB_ONLY with Z taken), the targets, and three simulations of a 1x
+// pass that runs only when its blocks (256 bytes) are read. Sims: 0 every cause; 1 inputs frozen (an upload or CLUT
+// load over a pending draw's texture/CLUT does not flush: staging and versioned CLUT); 2 frozen and the compute's
+// draws pending too (the 1x pass does not depend on which path drew the 8x samples).
+// shortcut: triangles write and read by their bounding box; only sprites drop pending writes; the display, save
+// states and scale changes are not causes (8x display reads the planes); lines, points and CPU draws are not counted.
+// Upgrade if a sim number decides something.
+struct GsHwB
+{
+    using Blocks = std::bitset<16384>;
+    enum Cause { kTex, kClut, kCopy, kHost, kInput, kOver, kCompute, kCap, kCauses };
+    static constexpr const char *kCauseName[kCauses] = {"tex", "clut", "copy", "host", "input", "over", "compute", "cap"};
+    static constexpr size_t kQueueCap = 4096;
+
+    struct Pending
+    {
+        std::vector<uint16_t> color, z; // blocks still written by this draw
+        uint64_t px = 0;
+    };
+    struct Sim
+    {
+        bool frozen = false, computePending = false;
+        std::vector<Pending> q;
+        Blocks w, r; // blocks written / read by pending draws (w rebuilt on drops)
+        uint64_t flush[kCauses] = {}, depthSum = 0, depthMax = 0, flushes = 0, ranPx = 0, droppedPx = 0, allPx = 0;
+
+        void run(Cause c)
+        {
+            if (q.empty())
+                return;
+            ++flush[c];
+            ++flushes;
+            depthSum += q.size();
+            depthMax = std::max<uint64_t>(depthMax, q.size());
+            for (const Pending &p : q)
+                ranPx += p.px;
+            q.clear();
+            w.reset();
+            r.reset();
+        }
+        // Blocks wholly replaced: pending writes there are dead; a draw with none left never runs.
+        void drop(const Blocks &full, bool color, bool z)
+        {
+            if (q.empty() || full.none() || !(full & w).any())
+                return;
+            w.reset();
+            size_t k = 0;
+            auto cut = [&](std::vector<uint16_t> &v) {
+                v.erase(std::remove_if(v.begin(), v.end(), [&](uint16_t b) { return full.test(b); }), v.end());
+            };
+            for (Pending &p : q)
+            {
+                if (color)
+                    cut(p.color);
+                if (z)
+                    cut(p.z);
+                if (p.color.empty() && p.z.empty())
+                {
+                    droppedPx += p.px;
+                    continue;
+                }
+                for (uint16_t b : p.color)
+                    w.set(b);
+                for (uint16_t b : p.z)
+                    w.set(b);
+                q[k++] = std::move(p);
+            }
+            q.resize(k);
+        }
+    };
+
+    Sim sim[3];
+    uint64_t presents = 0, cov = 0, covOk = 0, covOk2 = 0, covWhy[kHwReasons] = {};
+    uint64_t tgtSum = 0, tgtMax = 0, tgtSwitch = 0, tgtTopSum = 0, prevTarget = ~0ull;
+    std::unordered_map<uint64_t, uint64_t> tgtCov; // this present: samples by target
+
+    GsHwB()
+    {
+        sim[1].frozen = sim[2].frozen = true;
+        sim[2].computePending = true;
+    }
+
+    // Blocks of rect [x0, x1] x [y0, y1] of a buffer (psm, bp, bw); full: the blocks the rect covers whole.
+    static void rect(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, Blocks *any, Blocks *full)
+    {
+        x0 = std::max(x0, 0);
+        y0 = std::max(y0, 0);
+        x1 = std::min(x1, 2047);
+        y1 = std::min(y1, 2047);
+        if (x1 < x0 || y1 < y0)
+            return;
+        const uint32_t p = psm & 0x3Fu;
+        const bool b16 = p == GS_PSM_CT16 || p == GS_PSM_CT16S || p == GS_PSM_Z16 || p == GS_PSM_Z16S;
+        const int bwid = p == GS_PSM_T4 ? 32 : (p == GS_PSM_T8 || b16) ? 16 : 8;
+        const int bhgt = (p == GS_PSM_T4 || p == GS_PSM_T8) ? 16 : 8;
+        bw = std::max<uint32_t>(bw, 1u);
+        for (int by = y0 - y0 % bhgt; by <= y1; by += bhgt)
+            for (int bx = x0 - x0 % bwid; bx <= x1; bx += bwid)
+            {
+                const uint32_t b = GSMem::BlockOf(p, bp, bw, uint32_t(bx), uint32_t(by));
+                if (any)
+                    any->set(b);
+                if (full && bx >= x0 && by >= y0 && bx + bwid - 1 <= x1 && by + bhgt - 1 <= y1)
+                    full->set(b);
+            }
+    }
+    static std::vector<uint16_t> list(const Blocks &b)
+    {
+        std::vector<uint16_t> v;
+        for (size_t i = 0; i < b.size(); ++i)
+            if (b.test(i))
+                v.push_back(uint16_t(i));
+        return v;
+    }
+
+    // Texel box of the vertices, one texel wider for bilinear, clamped to the texture.
+    // shortcut: REGION clamps and wrap ignored (a wrapped box is the whole texture side); upgrade if tex flushes matter.
+    static void uvBox(const GSDrawState &st, std::initializer_list<const GSVertex *> vs, int &u0, int &v0, int &u1, int &v1)
+    {
+        const int tw = std::max(int(st.textureWidth), 1), th = std::max(int(st.textureHeight), 1);
+        float a = 1e30f, b = -1e30f, c = 1e30f, d = -1e30f;
+        for (const GSVertex *v : vs)
+        {
+            float u, w;
+            if (st.prim.fst)
+            {
+                u = float(v->u) / 16.0f;
+                w = float(v->v) / 16.0f;
+            }
+            else
+            {
+                const float q = std::fabs(v->q) > 0.0f ? std::fabs(v->q) : 1.0f;
+                u = v->s / q * float(tw);
+                w = v->t / q * float(th);
+            }
+            a = std::min(a, u);
+            b = std::max(b, u);
+            c = std::min(c, w);
+            d = std::max(d, w);
+        }
+        const bool wrapU = !(a >= 0.0f && b <= float(tw)), wrapV = !(c >= 0.0f && d <= float(th)); // NaN too
+        u0 = wrapU ? 0 : std::clamp(int(std::floor(a)) - 1, 0, tw - 1);
+        u1 = wrapU ? tw - 1 : std::clamp(int(std::ceil(b)), 0, tw - 1);
+        v0 = wrapV ? 0 : std::clamp(int(std::floor(c)) - 1, 0, th - 1);
+        v1 = wrapV ? th - 1 : std::clamp(int(std::ceil(d)), 0, th - 1);
+    }
+
+    // A draw: target rect [x0, x1] x [y0, y1] (inclusive, 1x), texture box [u0, u1] x [v0, v1] when tex.
+    void draw(bool sprite, bool primOk, uint64_t covered, uint64_t px, const GSDrawState &st, int x0, int y0, int x1, int y1,
+              bool tex, int u0, int v0, int u1, int v1)
+    {
+        const GSContext &c = st.context;
+        const int key = gsHwKey(st, primOk);
+        cov += covered;
+        if (key >= 0)
+        {
+            covOk += covered;
+            covOk2 += covered;
+        }
+        else
+        {
+            covWhy[-key] += covered;
+            if (-key == kHwAtstRgb || -key == kHwAtst)
+                covOk2 += covered;
+        }
+        const uint64_t t = c.test;
+        const uint32_t fbw = std::max<uint32_t>(c.frame.fbw, 1u), ztst = uint32_t((t >> 17) & 3u);
+        const bool zread = ((t >> 16) & 1u) && ztst >= 2u, zw = !c.zbuf.zmask && ((t >> 16) & 1u) && ztst != 0u;
+        const uint64_t target = uint64_t(c.frame.fbp & 0x1FFu) | uint64_t(fbw & 0x3Fu) << 9 | uint64_t(c.frame.psm & 0x3Fu) << 15 |
+                                ((zread || zw) ? (uint64_t(c.zbuf.zbp & 0x1FFu) << 21 | uint64_t(c.zbuf.psm & 0x3Fu) << 30 | 1ull << 36) : 0ull);
+        tgtCov[target] += covered;
+        tgtSwitch += prevTarget != ~0ull && target != prevTarget;
+        prevTarget = target;
+
+        Blocks cw, cfull, zwb, zfull, zr, tr;
+        uint32_t fbmask = c.frame.fbmsk;
+        if (c.frame.psm == GS_PSM_CT24)
+            fbmask |= 0xFF000000u;
+        if (fbmask != 0xFFFFFFFFu)
+            rect(c.frame.psm, c.frame.fbp * 32u, fbw, x0, y0, x1, y1, &cw, sprite ? &cfull : nullptr);
+        if (zw)
+            rect(c.zbuf.psm, c.zbuf.zbp * 32u, fbw, x0, y0, x1, y1, &zwb, sprite ? &zfull : nullptr);
+        if (zread)
+            rect(c.zbuf.psm, c.zbuf.zbp * 32u, fbw, x0, y0, x1, y1, &zr, nullptr);
+        if (tex)
+            rect(c.tex0.psm, c.tex0.tbp0, c.tex0.tbw, u0, v0, u1, v1, &tr, nullptr);
+        const bool atest = (t & 1u) && ((t >> 1) & 7u) != 1u;
+        const bool opaque = !st.prim.abe && fbmask == (c.frame.psm == GS_PSM_CT24 ? 0xFF000000u : 0u) && !atest && !((t >> 14) & 1u);
+        const bool zAlways = zw && ztst == 1u;
+        const std::vector<uint16_t> listC = list(cw), listZ = list(zwb);
+
+        for (Sim &s : sim)
+        {
+            s.allPx += px;
+            if (tex && (tr & s.w).any())
+                s.run(kTex);
+            const bool pending = key >= 0 || s.computePending;
+            // The compute's 8x path writes and reads the target where the 1x of pending draws must land first.
+            if (!pending && ((cw | zwb | zr) & s.w).any())
+                s.run(kCompute);
+            if (pending && s.q.size() >= kQueueCap)
+                s.run(kCap);
+            if (sprite)
+            {
+                if (opaque)
+                    s.drop(cfull, true, false);
+                if (zAlways)
+                    s.drop(zfull, false, true);
+            }
+            if (!pending)
+            {
+                s.ranPx += px;
+                continue;
+            }
+            Pending p;
+            p.color = listC;
+            p.z = listZ;
+            p.px = px;
+            s.w |= cw | zwb;
+            if (tex && !s.frozen)
+                s.r |= tr;
+            s.q.push_back(std::move(p));
+        }
+    }
+    // A CLUT load reads (psm, bp, bw) [x0, x1] x [y0, y1].
+    void clut(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1)
+    {
+        Blocks b;
+        rect(psm, bp, bw, x0, y0, x1, y1, &b, nullptr);
+        for (Sim &s : sim)
+            if ((b & s.w).any())
+                s.run(kClut);
+            else if (!s.frozen && (b & s.r).any()) // the CLUT a pending draw read changes
+                s.run(kInput);
+    }
+    // A transfer: dir 0 host -> local writes dst; 2 local -> local reads src and writes dst; 1 local -> host reads src.
+    void transfer(int dir, uint32_t spsm, uint32_t sbp, uint32_t sbw, int sx, int sy, uint32_t dpsm, uint32_t dbp, uint32_t dbw,
+                  int dx, int dy, int w, int h)
+    {
+        Blocks src, dst, dstFull;
+        if (dir != 0)
+            rect(spsm, sbp, sbw, sx, sy, sx + w - 1, sy + h - 1, &src, nullptr);
+        if (dir != 1)
+            rect(dpsm, dbp, dbw, dx, dy, dx + w - 1, dy + h - 1, &dst, &dstFull);
+        for (Sim &s : sim)
+        {
+            if ((src & s.w).any())
+                s.run(dir == 1 ? kHost : kCopy);
+            if (dir == 1)
+                continue;
+            s.drop(dstFull, true, true);
+            if (((dst & ~dstFull) & s.w).any()) // a partial block over a pending write: that write lands first
+                s.run(kOver);
+            else if (!s.frozen && (dst & s.r).any())
+                s.run(kInput);
+        }
+    }
+    void present()
+    {
+        ++presents;
+        tgtSum += tgtCov.size();
+        tgtMax = std::max<uint64_t>(tgtMax, tgtCov.size());
+        uint64_t top = 0;
+        for (const auto &e : tgtCov)
+            top = std::max(top, e.second);
+        tgtTopSum += top;
+        tgtCov.clear();
+        prevTarget = ~0ull;
+    }
+    void print()
+    {
+        if (!presents)
+            return;
+        const double n = double(presents);
+        std::fprintf(stderr, "[gs:hwb] presents %llu | cobertura %.1f M/present: elegivel %.1f%%, com AFAIL %.1f%% | fora:",
+                     (unsigned long long)presents, cov / (1e6 * n), cov ? 100.0 * covOk / cov : 0.0, cov ? 100.0 * covOk2 / cov : 0.0);
+        for (int k = 1; k < kHwReasons; ++k)
+            if (covWhy[k])
+                std::fprintf(stderr, " %s %.1f%%", kHwReasonName[k], 100.0 * covWhy[k] / cov);
+        std::fprintf(stderr, " | alvos/present %.2f max %llu, trocas %.1f, maior alvo %.1f%%\n", tgtSum / n,
+                     (unsigned long long)tgtMax, tgtSwitch / n, cov ? 100.0 * tgtTopSum / cov : 0.0);
+        for (int i = 0; i < 3; ++i)
+        {
+            Sim &s = sim[i];
+            std::fprintf(stderr, "[gs:hwb] sim%d descargas/present %.1f:", i, s.flushes / n);
+            for (int k = 0; k < kCauses; ++k)
+                if (s.flush[k])
+                    std::fprintf(stderr, " %s %.1f", kCauseName[k], s.flush[k] / n);
+            std::fprintf(stderr, " | fila media %.1f max %llu | px 1x rodados %.1f%% caidos %.1f%% (pendentes %zu)\n",
+                         s.flushes ? double(s.depthSum) / s.flushes : 0.0, (unsigned long long)s.depthMax,
+                         s.allPx ? 100.0 * s.ranPx / s.allPx : 0.0, s.allPx ? 100.0 * s.droppedPx / s.allPx : 0.0, s.q.size());
+            std::fill(std::begin(s.flush), std::end(s.flush), 0ull);
+            s.depthSum = s.depthMax = s.flushes = s.ranPx = s.droppedPx = s.allPx = 0;
+        }
+        presents = cov = covOk = covOk2 = tgtSum = tgtMax = tgtSwitch = tgtTopSum = 0;
+        std::fill(std::begin(covWhy), std::end(covWhy), 0ull);
+    }
+};
+GsHwB g_hwb;
+
 // PS2X_GS_CAPTURE="file;first;count" (ficha gs-hibrido-a, banco do passo 4): from present #first, count frames of the
 // draw stream as submitted (Submit and ClearFramebuffer batches, raw GSPrimitiveBatch), each frame opened by the 1x
 // eDRAM at its first draw. Records: 'V' u32 size + bytes, 'B' u32 size + batch, 'P' (present). Off by default.
@@ -362,6 +664,7 @@ struct GsStats
                          (unsigned long long)top[i].second.second);
         std::fputc('\n', stderr);
         g_hw.print();
+        g_hwb.print();
         const bool keep = on;
         *this = GsStats{};
         on = keep;
@@ -1689,7 +1992,10 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         return false;
     ++g_stats.presents;
     if (g_stats.on)
+    {
         g_hw.frameEnd();
+        g_hwb.present();
+    }
     g_cap.present();
 
     auto hostBarrier = [&](ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize size, ps2vk::VkFlags srcStage, ps2vk::VkFlags srcAccess)
@@ -2618,7 +2924,14 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
 
     materializeDeferredUploadsUnlocked(clutFirst, clutLast, false);
     if (g_stats.on)
+    {
         g_hw.read(1, clutFirst, clutLast);
+        if (tex0.csm != 0u)
+            g_hwb.clut(tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u), int(texclut.cou) << 4, int(texclut.cov),
+                       (int(texclut.cou) << 4) + int(entryCount) - 1, int(texclut.cov));
+        else // CSM1: 8x2 (4-bit) or 16x16 entries at CBP
+            g_hwb.clut(tex0.cpsm, tex0.cbp, 1u, 0, 0, fourBit ? 7 : 15, fourBit ? 1 : 15);
+    }
     if (!m_batchDraws.empty() &&
         (m_batchReadsClut || maskOverlapsRange(m_batchWritePages, clutFirst, clutLast)))
     {
@@ -2678,6 +2991,8 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
                                 command.trxpos.dsax, command.trxpos.dsay, command.trxpos.dsax + command.trxreg.rrw - 1u,
                                 command.trxpos.dsay + command.trxreg.rrh - 1u, p0, p1);
             g_hw.overwrite(p0, p1);
+            g_hwb.transfer(0, 0u, 0u, 0u, 0, 0, command.bitbltbuf.dpsm, command.bitbltbuf.dbp, command.bitbltbuf.dbw,
+                           int(command.trxpos.dsax), int(command.trxpos.dsay), int(command.trxreg.rrw), int(command.trxreg.rrh));
         }
         // Reserve contiguous staging space for PSMCT32 transfers so multi-chunk uploads
         // can be coalesced and sampled directly by sprites without VRAM barriers.
@@ -2723,6 +3038,9 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         {
             g_hw.read(2, srcFirst, srcLast);
             g_hw.overwrite(dstFirst, dstLast);
+            g_hwb.transfer(2, command.bitbltbuf.spsm, command.bitbltbuf.sbp, command.bitbltbuf.sbw, int(command.trxpos.ssax),
+                           int(command.trxpos.ssay), command.bitbltbuf.dpsm, command.bitbltbuf.dbp, command.bitbltbuf.dbw,
+                           int(command.trxpos.dsax), int(command.trxpos.dsay), int(command.trxreg.rrw), int(command.trxreg.rrh));
         }
         if (overlaps)
         {
@@ -2792,6 +3110,8 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
                                 command.trxpos.ssax, command.trxpos.ssay, command.trxpos.ssax + command.trxreg.rrw - 1u,
                                 command.trxpos.ssay + command.trxreg.rrh - 1u, p0, p1);
             g_hw.read(3, p0, p1);
+            g_hwb.transfer(1, command.bitbltbuf.spsm, command.bitbltbuf.sbp, command.bitbltbuf.sbw, int(command.trxpos.ssax),
+                           int(command.trxpos.ssay), 0u, 0u, 0u, 0, 0, int(command.trxreg.rrw), int(command.trxreg.rrh));
         }
         syncGpuToCpuUnlocked();
         m_cpuFallback.BeginTransfer(command);
@@ -3348,6 +3668,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         const uint32_t S = m_sampleMode ? m_scale.load(std::memory_order_relaxed) : 1u;
         g_hw.draw(true, key, static_cast<uint64_t>(drawW) * drawH, static_cast<uint64_t>(drawW) * drawH * S * S,
                   std::max(v0.a, v1.a), state, ctx, fbFirst, fbLast, zFirst, zLast, usesVramTex, texFirst, texLast);
+        int bu0 = 0, bv0 = 0, bu1 = 0, bv1 = 0;
+        if (state.prim.tme)
+            GsHwB::uvBox(state, {&v0, &v1}, bu0, bv0, bu1, bv1);
+        g_hwb.draw(true, true, static_cast<uint64_t>(drawW) * drawH * S * S, static_cast<uint64_t>(drawW) * drawH, state, drawX0,
+                   drawY0, drawX1, drawY1, state.prim.tme, bu0, bv0, bu1, bv1);
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
@@ -3554,8 +3879,14 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         const uint64_t key = g_stats.state(false, static_cast<uint64_t>(area * winding) / 512u, state, ctx);
         const int32_t vxs[3] = {x0, x1, x2}, vys[3] = {y0, y1, y2};
         const uint32_t S = m_sampleMode ? m_scale.load(std::memory_order_relaxed) : 1u;
-        g_hw.draw(false, key, static_cast<uint64_t>(area * winding) / 512u, gsCoveredSamples(vxs, vys, ctx.scissor, S),
+        const uint64_t covered = gsCoveredSamples(vxs, vys, ctx.scissor, S);
+        g_hw.draw(false, key, static_cast<uint64_t>(area * winding) / 512u, covered,
                   std::max({v0.a, v1.a, v2.a}), state, ctx, fbFirst, fbLast, zFirst, zLast, state.prim.tme, texFirst, texLast);
+        int bu0 = 0, bv0 = 0, bu1 = 0, bv1 = 0;
+        if (state.prim.tme)
+            GsHwB::uvBox(state, {&v0, &v1, &v2}, bu0, bv0, bu1, bv1);
+        g_hwb.draw(false, true, covered, static_cast<uint64_t>(area * winding) / 512u, state, minX, minY, maxX, maxY,
+                   state.prim.tme, bu0, bv0, bu1, bv1);
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;

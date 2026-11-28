@@ -199,7 +199,13 @@ float gsWeightPair(ivec2 a, ivec2 b, float ih, float il)
 // Triangle sample at p (1/16 px of the sample grid) with vertices a, b, c on the same grid and invArea matching it.
 // False when testCoverage and the sample is outside (the compute's coverage; the fragment path takes the raster's,
 // which matches it, and does not discard: a shader that may discard loses the early depth test).
+#ifdef GS_SHADE_FP32_WEIGHTS
+// inv: invArea as an fp32 pair (hi, lo), made once per triangle by gs_hw.vert; invArea itself only feeds Z.
+bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double invArea, vec2 inv, bool testCoverage,
+                     inout GsShade s)
+#else
 bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double invArea, bool testCoverage, inout GsShade s)
+#endif
 {
     int winding = d.vx.w;
     ivec2 d0 = (c - b) * winding;
@@ -218,7 +224,7 @@ bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double 
     precise double weight1 = e1 * invArea;
 #ifdef GS_SHADE_FP32_WEIGHTS // gs_hw.frag: fp32 weights rounded like fp64 (ataque 1.9-2.7 ms, fp64 3.8-4.0)
     // Texel and alpha-test edges then flip where the compute's do.
-    precise float ih = float(invArea), il = float(invArea - double(ih));
+    precise float ih = inv.x, il = inv.y;
     precise float w0 = gsWeightPair(d0, p - b, ih, il);
     precise float w1 = gsWeightPair(d1, p - c, ih, il);
     precise float w2 = gsWeightPair(d2, p - a, ih, il);

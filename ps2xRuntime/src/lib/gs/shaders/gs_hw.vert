@@ -25,6 +25,7 @@ layout(push_constant, std430) uniform HwPush
 } pc;
 
 layout(location = 0) flat out uint vEntry;
+layout(location = 1) flat out vec4 vInv; // gs_hw.frag: the fp64 inverse areas as fp32 pairs, once per vertex
 
 void main()
 {
@@ -34,6 +35,7 @@ void main()
     int S = int(pc.scale);
     vec2 pos;
     float z;
+    vInv = vec4(0.0);
     if ((entry & 0x80000000u) != 0u)
     {
         // Triangle: vertices at (v * S / 16) + 0.5, so the GPU's center X + 0.5 is the sample X / S. Corners 3..5
@@ -44,6 +46,9 @@ void main()
         double zd = v == 0u ? tris[idx].z0 : (v == 1u ? tris[idx].z1 : tris[idx].z2);
         uint zpsm = (tris[idx].depthInfo >> 14u) & 0x3Fu;
         z = float(clampDepth(zpsm, uint(clamp(zd, 0.0lf, 4294967295.0lf)))) * exp2(-32.0);
+        double ia = tris[idx].invArea, is = tris[idx].invAreaSample;
+        float iah = float(ia), ish = float(is);
+        vInv = vec4(iah, float(ia - double(iah)), ish, float(is - double(ish)));
     }
     else
     {

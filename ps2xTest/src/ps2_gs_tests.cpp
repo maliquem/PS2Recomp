@@ -460,6 +460,23 @@ void register_ps2_gs_tests()
 {
     MiniTest::Case("PS2GS", [](TestCase &tc)
     {
+        tc.Run("GSMem::BlockOf matches the per-format byte addresses", [](TestCase &t)
+        {
+            GSMem::InitLookupTables();
+            const uint32_t pts[][4] = {{0u, 10u, 0u, 0u}, {0x1A40u, 10u, 637u, 223u}, {0x2300u, 4u, 129u, 77u}, {0x8Cu * 32u, 10u, 9u, 300u}};
+            for (const auto &p : pts)
+            {
+                t.Equals(GSMem::BlockOf(GS_PSM_CT32, p[0], p[1], p[2], p[3]), GSPSMCT32::addrPSMCT32(p[0], p[1], p[2], p[3]) >> 8,
+                         "CT32 block");
+                t.Equals(GSMem::BlockOf(GS_PSM_CT16, p[0], p[1], p[2], p[3]), GSPSMCT16::addrPSMCT16(p[0], p[1], p[2], p[3]) >> 8,
+                         "CT16 block");
+                t.Equals(GSMem::BlockOf(GS_PSM_Z16S, p[0], p[1], p[2], p[3]), GSPSMCT16::addrPSMZ16S(p[0], p[1], p[2], p[3]) >> 8,
+                         "Z16S block");
+                t.Equals(GSMem::BlockOf(GS_PSM_T8, p[0], p[1], p[2], p[3]), GSPSMT8::addrPSMT8(p[0], p[1], p[2], p[3]) >> 8,
+                         "T8 block");
+            }
+        });
+
         tc.Run("GS CSR/IMR support coherent 64-bit and 32-bit access", [](TestCase &t)
         {
             PS2Memory mem;

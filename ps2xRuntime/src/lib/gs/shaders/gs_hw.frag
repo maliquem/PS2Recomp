@@ -40,13 +40,35 @@ layout(constant_id = 0) const bool kAlphaTest = true;
 #endif
 
 layout(location = 0) flat in uint vEntry;
+layout(location = 1) flat in vec4 vInv; // triangles: invArea and invAreaSample as fp32 pairs
 layout(location = 0, index = 0) out vec4 o0;
 layout(location = 0, index = 1) out vec4 o1;
 
 void main()
 {
+#ifdef GS_HW_TRIVIAL // bench only: the raster's floor (no shading)
+    o0 = vec4(float(vEntry & 255u) / 255.0);
+    o1 = vec4(0.5);
+    return;
+#endif
     ivec2 X = ivec2(gl_FragCoord.xy);
     int S = int(pc.scale);
+#ifdef GS_HW_EXACTMIN // bench only: the floor of an exact FS (weights in pairs and the gouraud color, nothing else)
+    if ((vEntry & 0x80000000u) != 0u)
+    {
+        TriangleDraw t = tris[vEntry & 0x7FFFFFFFu];
+        ivec2 q = X * 16, ta = ivec2(t.vx.x, t.vy.x) * S, tb = ivec2(t.vx.y, t.vy.y) * S, tc = ivec2(t.vx.z, t.vy.z) * S;
+        int wd = t.vx.w;
+        float m0 = gsWeightPair((tc - tb) * wd, q - tb, vInv.z, vInv.w);
+        float m1 = gsWeightPair((ta - tc) * wd, q - tc, vInv.z, vInv.w);
+        vec4 k0 = vec4(unpackRgba(t.rgba.x)), k1 = vec4(unpackRgba(t.rgba.y)), k2 = vec4(unpackRgba(t.rgba.z));
+        o0 = vec4(clamp(ivec4(k2 + (k0 - k2) * m0 + (k1 - k2) * m1), 0, 255)) / 255.0;
+    }
+    else
+        o0 = vec4(0.5);
+    o1 = vec4(0.5);
+    return;
+#endif
     ivec2 px = X / S;
     ivec2 sub = X - px * S;
     uint idx = vEntry & 0x7FFFFFFFu;
@@ -61,7 +83,7 @@ void main()
         ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
         ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
         ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
-        gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, false, s);
+        gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
     }
     else
     {

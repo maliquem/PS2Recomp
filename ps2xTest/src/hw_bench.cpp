@@ -22,6 +22,7 @@
 #include <vulkan/vulkan.h>
 
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_hw_key.h"
 #include "hw_bench_replay.h"
 
 #include <algorithm>
@@ -65,7 +66,8 @@ namespace
     X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)                        \
     X(vkCmdBindVertexBuffers) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)                \
     X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkCmdBeginQuery) X(vkCmdEndQuery)             \
-    X(vkGetQueryPoolResults) X(vkResetCommandBuffer) X(vkDestroyBuffer) X(vkFreeMemory) X(vkCmdFillBuffer)
+    X(vkGetQueryPoolResults) X(vkResetCommandBuffer) X(vkDestroyBuffer) X(vkFreeMemory) X(vkCmdFillBuffer)             \
+    X(vkGetPipelineExecutablePropertiesKHR) X(vkGetPipelineExecutableStatisticsKHR)
 #define DECL(f) PFN_##f f = nullptr;
 VK_FUNCS(DECL)
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
@@ -614,6 +616,9 @@ Gpu initGpu()
     ilk.fragmentShaderPixelInterlock = VK_TRUE;
     VkPhysicalDeviceVulkan13Features v13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     v13.dynamicRendering = VK_TRUE;
+    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR pep{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
+    pep.pipelineExecutableInfo = VK_TRUE;
+    ilk.pNext = &pep;
     v13.pNext = &ilk;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.features.shaderFloat64 = VK_TRUE;
@@ -622,12 +627,13 @@ Gpu initGpu()
     f2.features.fragmentStoresAndAtomics = VK_TRUE;
     f2.features.occlusionQueryPrecise = VK_TRUE;
     f2.pNext = &v13;
-    const char *exts[] = {VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME};
+    const char *exts[] = {VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME, VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME,
+                          VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME};
     VkDeviceCreateInfo dc{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dc.pNext = &f2;
     dc.queueCreateInfoCount = 1;
     dc.pQueueCreateInfos = &qi;
-    dc.enabledExtensionCount = 2;
+    dc.enabledExtensionCount = 3;
     dc.ppEnabledExtensionNames = exts;
     VKCHECK(vkCreateDevice(g.pd, &dc, nullptr, &g.dev));
 #define LOADD(f) if (auto p = vkGetDeviceProcAddr(g.dev, #f)) f = reinterpret_cast<PFN_##f>(p);
@@ -1328,60 +1334,8 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
 // The draw records of today's mode B (taken from the reference replay) drawn by the GPU's raster with the shared
 // per-sample shading (gs_shade.glsl) and the (c) blend, textures, CLUT, fog and alpha test included.
 
-// Eligibility for the GPU raster and its pipeline key, or -(reason) when the draw stays in the compute.
-// key bits: 0-1 blend (0 off, 1 dual (Cs-Cd)*A'+Cd, 2 add Cs*A'+Cd), 2-5 color write mask RGBA, 6-7 ztst, 8 zwrite,
-// 9 alpha test with AFAIL KEEP (the fragment shader's discard)
-enum HwReason { kHwPrim = 1, kHwFpsm, kHwZ32, kHwDate, kHwFbmsk, kHwAtst, kHwAtstZb, kHwAtstRgb, kHwBlend, kHwPabe, kHwReasons };
-const char *const kHwReasonName[kHwReasons] = {"", "prim", "fpsm", "z32", "date", "fbmsk", "atst-fb-com-z", "atst-zb", "atst-rgb", "blend", "pabe"};
-
-int hwKey(const GSPrimitiveBatch &b)
-{
-    const GSDrawState &st = b.state;
-    const GSContext &c = st.context;
-    const uint64_t t = c.test;
-    if (!(isTriangle(b) || isSprite(b)))
-        return -kHwPrim;
-    if (c.frame.psm != GS_PSM_CT32 && c.frame.psm != GS_PSM_CT24)
-        return -kHwFpsm;
-    const uint32_t ztst = uint32_t((t >> 17) & 3u);
-    const bool zwrite = !c.zbuf.zmask && ztst != 0u;
-    // D32_SFLOAT holds z * 2^-32 exactly below 2^24: Z24/Z16 only, unless Z is neither tested nor written.
-    if ((c.zbuf.psm & 0xFu) == 0u && (zwrite || ztst >= 2u))
-        return -kHwZ32;
-    if ((t >> 14) & 1u)
-        return -kHwDate;
-    uint32_t mask = c.frame.psm == GS_PSM_CT24 ? 0x7u : 0xFu;
-    for (int k = 0; k < 4; ++k)
-    {
-        const uint32_t byte = (c.frame.fbmsk >> (k * 8)) & 0xFFu;
-        if (byte == 0xFFu)
-            mask &= ~(1u << k);
-        else if (byte != 0u)
-            return -kHwFbmsk;
-    }
-    // Alpha test: a failed sample is dropped (AFAIL KEEP), or FB_ONLY / RGB_ONLY on CT24 without a Z write are
-    // the same as passing.
-    bool atest = false;
-    if ((t & 1u) && ((t >> 1) & 7u) != 1u)
-    {
-        const uint32_t afail = uint32_t((t >> 12) & 3u);
-        const bool asPass = (afail == 1u || (afail == 3u && c.frame.psm == GS_PSM_CT24)) && !zwrite;
-        if (afail != 0u && !asPass)
-            return afail == 1u ? -kHwAtst : afail == 2u ? -kHwAtstZb : -kHwAtstRgb; // FB_ONLY with a Z write, ZB_ONLY, RGB_ONLY
-        atest = afail == 0u;
-    }
-    int blend = 0;
-    if (st.prim.abe)
-    {
-        const uint32_t a = c.alpha & 3u, bb = (c.alpha >> 2) & 3u, cc = (c.alpha >> 4) & 3u, d = (c.alpha >> 6) & 3u;
-        if (a != 0u || d != 1u || cc == 1u || (bb != 1u && bb != 2u))
-            return -kHwBlend;
-        blend = bb == 1u ? 1 : 2;
-        if (blend == 2 && st.pabe)
-            return -kHwPabe;
-    }
-    return blend | int(mask) << 2 | int(ztst) << 6 | int(zwrite) << 8 | int(atest) << 9;
-}
+// Eligibility for the GPU raster and its pipeline key, or -(reason) when the draw stays in the compute (gs_hw_key.h).
+int hwKey(const GSPrimitiveBatch &b) { return gsHwKey(b.state, isTriangle(b) || isSprite(b)); }
 
 std::string readText(const std::string &path)
 {
@@ -1491,6 +1445,23 @@ VkPipeline hwPipeline(Gpu &g, HwPipes &P, int key, int fsVariant)
         cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
         cba.alphaBlendOp = VK_BLEND_OP_ADD;
     }
+    // PS2X_HW_PIPE (diagnosis, what bounds the raster): "noblend", "single" (SRC_ALPHA x INV_SRC_ALPHA for the dual
+    // blend), "nodepth", "nozwrite"; any mix.
+    if (const char *pipe = std::getenv("PS2X_HW_PIPE"))
+    {
+        const std::string o(pipe);
+        if (o.find("noblend") != std::string::npos)
+            cba.blendEnable = VK_FALSE;
+        if (o.find("single") != std::string::npos && blend == 1)
+        {
+            cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        }
+        if (o.find("nodepth") != std::string::npos)
+            ds.depthTestEnable = ds.depthWriteEnable = VK_FALSE;
+        if (o.find("nozwrite") != std::string::npos)
+            ds.depthWriteEnable = VK_FALSE;
+    }
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1;
     cb.pAttachments = &cba;
@@ -1516,9 +1487,43 @@ VkPipeline hwPipeline(Gpu &g, HwPipes &P, int key, int fsVariant)
     pi.pColorBlendState = &cb;
     pi.pDynamicState = &dy;
     pi.layout = P.layout;
+    // PS2X_HW_STATS=1: the driver's statistics of each shader (registers, instructions), once per pipeline.
+    static const bool stats = std::getenv("PS2X_HW_STATS") != nullptr;
+    if (stats)
+        pi.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR;
     VkPipeline p;
     VKCHECK(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p));
     P.cache[key | fsVariant << 16] = p;
+    if (stats && vkGetPipelineExecutablePropertiesKHR)
+    {
+        VkPipelineInfoKHR info{VK_STRUCTURE_TYPE_PIPELINE_INFO_KHR};
+        info.pipeline = p;
+        uint32_t ne = 0;
+        vkGetPipelineExecutablePropertiesKHR(g.dev, &info, &ne, nullptr);
+        std::vector<VkPipelineExecutablePropertiesKHR> ex(ne, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_PROPERTIES_KHR});
+        vkGetPipelineExecutablePropertiesKHR(g.dev, &info, &ne, ex.data());
+        for (uint32_t e = 0; e < ne; ++e)
+        {
+            VkPipelineExecutableInfoKHR ei{VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_INFO_KHR};
+            ei.pipeline = p;
+            ei.executableIndex = e;
+            uint32_t ns = 0;
+            vkGetPipelineExecutableStatisticsKHR(g.dev, &ei, &ns, nullptr);
+            std::vector<VkPipelineExecutableStatisticKHR> st2(ns, {VK_STRUCTURE_TYPE_PIPELINE_EXECUTABLE_STATISTIC_KHR});
+            vkGetPipelineExecutableStatisticsKHR(g.dev, &ei, &ns, st2.data());
+            std::printf("  shader chave %x variante %d %s:", key, fsVariant, ex[e].name);
+            for (const auto &v : st2)
+            {
+                if (v.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR)
+                    std::printf(" %s %llu;", v.name, (unsigned long long)v.value.u64);
+                else if (v.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_INT64_KHR)
+                    std::printf(" %s %lld;", v.name, (long long)v.value.i64);
+                else if (v.format == VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_FLOAT64_KHR)
+                    std::printf(" %s %.2f;", v.name, v.value.f64);
+            }
+            std::printf("\n");
+        }
+    }
     return p;
 }
 
@@ -1836,145 +1841,153 @@ void hwFrame(Gpu &g, HwPipes &P, const Frame &fr, uint32_t S, int reps, const st
         std::printf("frame %d: nenhum draw elegivel (%zu draws)\n", fr.index, fr.batches.size());
         return;
     }
-    const Target tgt = std::max_element(byTarget.begin(), byTarget.end(), [](auto &a, auto &b) { return a.second < b.second; })->first;
-    std::vector<char> keep(fr.batches.size(), 0);
-    uint64_t covTarget = 0, covKept = 0, covWhy[kHwReasons] = {}, covOtherZ = 0;
-    uint32_t w1 = 0, h1 = 0;
-    size_t kept = 0;
-    for (size_t i = 0; i < fr.batches.size(); ++i)
+    std::vector<std::pair<Target, uint64_t>> order(byTarget.begin(), byTarget.end());
+    std::sort(order.begin(), order.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+    // PS2X_HW_ALVOS=1: every target with eligible draws (the frame's whole hardware share), most covered first.
+    const size_t nTargets = std::getenv("PS2X_HW_ALVOS") ? order.size() : 1u;
+    for (size_t ti = 0; ti < nTargets; ++ti)
     {
-        const GSPrimitiveBatch &b = fr.batches[i];
-        const Target t = targetOf(b.state.context);
-        if (t.fbp != tgt.fbp || t.fbw != tgt.fbw || t.fpsm != tgt.fpsm)
-            continue;
-        covTarget += cov[i];
-        const int key = hwKey(b);
-        if (key < 0)
+        const Target tgt = order[ti].first;
+        std::vector<char> keep(fr.batches.size(), 0);
+        uint64_t covTarget = 0, covKept = 0, covWhy[kHwReasons] = {}, covOtherZ = 0;
+        uint32_t w1 = 0, h1 = 0;
+        size_t kept = 0;
+        for (size_t i = 0; i < fr.batches.size(); ++i)
         {
-            covWhy[-key] += cov[i];
-            continue;
-        }
-        if (t.zbp != tgt.zbp || t.zpsm != tgt.zpsm)
-        {
-            covOtherZ += cov[i];
-            continue;
-        }
-        // PS2X_HW_ONLY=spr|tri|tri0|tri1|add|dual: one kind only (diagnostic; tri0/tri1: triangles without/with
-        // blending, add/dual: blend key 2/1).
-        static const std::string only = std::getenv("PS2X_HW_ONLY") ? std::getenv("PS2X_HW_ONLY") : "";
-        if (!only.empty() && !(only == "spr"    ? isSprite(b)
-                               : only == "tri"  ? !isSprite(b)
-                               : only == "tri0" ? !isSprite(b) && (key & 3) == 0
-                               : only == "tri1" ? !isSprite(b) && (key & 3) != 0
-                               : only == "add"  ? (key & 3) == 2
-                                                : (key & 3) == 1))
-            continue;
-        keep[i] = 1;
-        ++kept;
-        covKept += cov[i];
-        w1 = std::max<uint32_t>(w1, uint32_t(b.state.context.scissor.x1) + 1u);
-        h1 = std::max<uint32_t>(h1, uint32_t(b.state.context.scissor.y1) + 1u);
-    }
-    w1 = std::min<uint32_t>(w1, tgt.fbw * 64u);
-    h1 = std::min<uint32_t>(h1, 1024u);
-    const uint32_t W = w1 * S, H = h1 * S;
-    GSCpuBackend view;
-    std::vector<uint8_t> vram = fr.vram;
-    view.Initialize(vram.data(), uint32_t(vram.size()));
-    std::vector<uint32_t> initC(size_t(W) * H), initZ(size_t(W) * H);
-    for (uint32_t y = 0; y < h1; ++y)
-        for (uint32_t x = 0; x < w1; ++x)
-        {
-            const uint32_t c = view.ReadVram(tgt.fpsm, tgt.fbp << 5, tgt.fbw, x, y);
-            const uint32_t z = view.ReadVram(tgt.zpsm, tgt.zbp << 5, tgt.fbw, x, y);
-            for (uint32_t j = 0; j < S; ++j)
-                for (uint32_t i = 0; i < S; ++i)
-                {
-                    initC[size_t(y * S + j) * W + x * S + i] = c;
-                    initZ[size_t(y * S + j) * W + x * S + i] = z;
-                }
-        }
-    HwReplay rp;
-    if (!hwbenchReplay(fr.vram, fr.clutState, fr.events, fr.batches, keep, S, tgt.fpsm, tgt.fbp << 5, tgt.fbw, w1, h1, rp))
-    {
-        std::printf("frame %d: referencia falhou\n", fr.index);
-        return;
-    }
-    const HwResult r = runHw(g, P, fr, rp, S, w1, h1, reps, initC, initZ);
-    const double all = double(std::max<uint64_t>(covAll, 1));
-    std::printf("frame %d: alvo fbp %x fbw %u psm %x zbp %x zpsm %x %ux%u | draws %zu de %zu, registros %zu spr + %zu tri, runs %zu, "
-                "segmentos %zu (paginas copiadas %zu)%s | subamostras M: quadro %.1f, alvo %.1f, banco %.1f, gravadas %.1f | fora:",
-                fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, tgt.zbp, tgt.zpsm, W, H, kept, fr.batches.size(), r.sprites, r.tris,
-                r.runs, rp.vram.size(), r.patchPages, fr.clutState.empty() ? " (captura sem CLUT)" : "", covAll * 1e-6,
-                covTarget * 1e-6, covKept * 1e-6, r.passed * 1e-6);
-    for (int k = 1; k < kHwReasons; ++k)
-        if (covWhy[k])
-            std::printf(" %s %.2f%%", kHwReasonName[k], 100.0 * covWhy[k] / all);
-    if (covOtherZ)
-        std::printf(" outro-Z %.2f%%", 100.0 * covOtherZ / all);
-    std::printf(" | Z do raster %.3f ms, Z exato %.3f ms | CLUT do modelo CPU diferente em %u segmentos\n", r.ms[0], r.ms[1],
-                rp.clutMismatch);
-    std::printf("  contadores: amostras %.1f M, mistura com Cs-0,496/A' < 0: %u, A' > 1: %u, alpha test descartou %u\n",
-                r.count[0] * 1e-6, r.count[1], r.count[2], r.count[3]);
-    if (r.color[0].empty())
-        return;
-    std::printf("  %s\n  %s\n", fmtDiff("Z do raster x ref", compare(rp.refC, r.color[0], initC)).c_str(),
-                fmtDiff("Z exato x ref", compare(rp.refC, r.color[1], initC)).c_str());
-    std::printf("  cobertura: %s\n", covWhere(rp.refC, r.color[0], initC, W, S).c_str());
-    // PS2X_HW_DIAG=n: the first n samples off by more than 8 levels and the sprite records over their 1x pixel.
-    if (const char *diag = std::getenv("PS2X_HW_DIAG"))
-    {
-        int left = std::atoi(diag);
-        const int minD = std::getenv("PS2X_HW_DIAG_MIN") ? std::atoi(std::getenv("PS2X_HW_DIAG_MIN")) : 9; // smallest |delta| shown
-        auto far8 = [minD](uint32_t a, uint32_t b) {
-            for (int k = 0; k < 3; ++k)
-                if (std::abs(int((a >> (k * 8)) & 255u) - int((b >> (k * 8)) & 255u)) >= minD)
-                    return true;
-            return false;
-        };
-        const size_t step = std::getenv("PS2X_HW_DIAG_STEP") ? size_t(std::atoi(std::getenv("PS2X_HW_DIAG_STEP"))) : 997;
-        for (size_t i = 0; i < rp.refC.size() && left > 0; i += step) // sparse scan by default: spread over the image
-        {
-            if (!far8(rp.refC[i], r.color[0][i]))
+            const GSPrimitiveBatch &b = fr.batches[i];
+            const Target t = targetOf(b.state.context);
+            if (t.fbp != tgt.fbp || t.fbw != tgt.fbw || t.fpsm != tgt.fpsm)
                 continue;
-            --left;
-            const int X = int(i % W), Y = int(i / W), px = X / int(S), py = Y / int(S);
-            std::printf("  diag (%d,%d) 1x (%d,%d): ref %08x hw %08x inicial %08x\n", X, Y, px, py, rp.refC[i], r.color[0][i], initC[i]);
-            size_t rec = 0;
-            for (size_t p = 0; p < rp.records.size(); p += 1 + (rp.records[p] ? 256 : 112), ++rec)
+            covTarget += cov[i];
+            const int key = hwKey(b);
+            if (key < 0)
             {
-                if (rp.records[p])
+                covWhy[-key] += cov[i];
+                continue;
+            }
+            if (t.zbp != tgt.zbp || t.zpsm != tgt.zpsm)
+            {
+                covOtherZ += cov[i];
+                continue;
+            }
+            // PS2X_HW_ONLY=spr|tri|tri0|tri1|add|dual: one kind only (diagnostic; tri0/tri1: triangles without/with
+            // blending, add/dual: blend key 2/1).
+            static const std::string only = std::getenv("PS2X_HW_ONLY") ? std::getenv("PS2X_HW_ONLY") : "";
+            if (!only.empty() && !(only == "spr"    ? isSprite(b)
+                                   : only == "tri"  ? !isSprite(b)
+                                   : only == "tri0" ? !isSprite(b) && (key & 3) == 0
+                                   : only == "tri1" ? !isSprite(b) && (key & 3) != 0
+                                   : only == "add"  ? (key & 3) == 2
+                                                    : (key & 3) == 1))
+                continue;
+            keep[i] = 1;
+            ++kept;
+            covKept += cov[i];
+            w1 = std::max<uint32_t>(w1, uint32_t(b.state.context.scissor.x1) + 1u);
+            h1 = std::max<uint32_t>(h1, uint32_t(b.state.context.scissor.y1) + 1u);
+        }
+        w1 = std::min<uint32_t>(w1, tgt.fbw * 64u);
+        h1 = std::min<uint32_t>(h1, 1024u);
+        const uint32_t W = w1 * S, H = h1 * S;
+        GSCpuBackend view;
+        std::vector<uint8_t> vram = fr.vram;
+        view.Initialize(vram.data(), uint32_t(vram.size()));
+        std::vector<uint32_t> initC(size_t(W) * H), initZ(size_t(W) * H);
+        for (uint32_t y = 0; y < h1; ++y)
+            for (uint32_t x = 0; x < w1; ++x)
+            {
+                const uint32_t c = view.ReadVram(tgt.fpsm, tgt.fbp << 5, tgt.fbw, x, y);
+                const uint32_t z = view.ReadVram(tgt.zpsm, tgt.zbp << 5, tgt.fbw, x, y);
+                for (uint32_t j = 0; j < S; ++j)
+                    for (uint32_t i = 0; i < S; ++i)
+                    {
+                        initC[size_t(y * S + j) * W + x * S + i] = c;
+                        initZ[size_t(y * S + j) * W + x * S + i] = z;
+                    }
+            }
+        HwReplay rp;
+        if (!hwbenchReplay(fr.vram, fr.clutState, fr.events, fr.batches, keep, S, tgt.fpsm, tgt.fbp << 5, tgt.fbw, w1, h1, rp))
+        {
+            std::printf("frame %d: referencia falhou\n", fr.index);
+            continue;
+        }
+        const HwResult r = runHw(g, P, fr, rp, S, w1, h1, reps, initC, initZ);
+        const double all = double(std::max<uint64_t>(covAll, 1));
+        std::printf("frame %d: alvo fbp %x fbw %u psm %x zbp %x zpsm %x %ux%u | draws %zu de %zu, registros %zu spr + %zu tri, runs %zu, "
+                    "segmentos %zu (paginas copiadas %zu)%s | subamostras M: quadro %.1f, alvo %.1f, banco %.1f, gravadas %.1f | fora:",
+                    fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, tgt.zbp, tgt.zpsm, W, H, kept, fr.batches.size(), r.sprites, r.tris,
+                    r.runs, rp.vram.size(), r.patchPages, fr.clutState.empty() ? " (captura sem CLUT)" : "", covAll * 1e-6,
+                    covTarget * 1e-6, covKept * 1e-6, r.passed * 1e-6);
+        for (int k = 1; k < kHwReasons; ++k)
+            if (covWhy[k])
+                std::printf(" %s %.2f%%", kHwReasonName[k], 100.0 * covWhy[k] / all);
+        if (covOtherZ)
+            std::printf(" outro-Z %.2f%%", 100.0 * covOtherZ / all);
+        std::printf(" | Z do raster %.3f ms, Z exato %.3f ms | CLUT do modelo CPU diferente em %u segmentos\n", r.ms[0], r.ms[1],
+                    rp.clutMismatch);
+        std::printf("  contadores: amostras %.1f M, mistura com Cs-0,496/A' < 0: %u, A' > 1: %u, alpha test descartou %u\n",
+                    r.count[0] * 1e-6, r.count[1], r.count[2], r.count[3]);
+        if (r.color[0].empty())
+            continue;
+        std::printf("  %s\n  %s\n", fmtDiff("Z do raster x ref", compare(rp.refC, r.color[0], initC)).c_str(),
+                    fmtDiff("Z exato x ref", compare(rp.refC, r.color[1], initC)).c_str());
+        std::printf("  cobertura: %s\n", covWhere(rp.refC, r.color[0], initC, W, S).c_str());
+        // PS2X_HW_DIAG=n: the first n samples off by more than 8 levels and the sprite records over their 1x pixel.
+        if (const char *diag = std::getenv("PS2X_HW_DIAG"))
+        {
+            int left = std::atoi(diag);
+            const int minD = std::getenv("PS2X_HW_DIAG_MIN") ? std::atoi(std::getenv("PS2X_HW_DIAG_MIN")) : 9; // smallest |delta| shown
+            auto far8 = [minD](uint32_t a, uint32_t b) {
+                for (int k = 0; k < 3; ++k)
+                    if (std::abs(int((a >> (k * 8)) & 255u) - int((b >> (k * 8)) & 255u)) >= minD)
+                        return true;
+                return false;
+            };
+            const size_t step = std::getenv("PS2X_HW_DIAG_STEP") ? size_t(std::atoi(std::getenv("PS2X_HW_DIAG_STEP"))) : 997;
+            for (size_t i = 0; i < rp.refC.size() && left > 0; i += step) // sparse scan by default: spread over the image
+            {
+                if (!far8(rp.refC[i], r.color[0][i]))
                     continue;
-                uint32_t d[28];
-                std::memcpy(d, &rp.records[p + 1], sizeof(d));
-                const int x0 = int(d[0]), y0 = int(d[1]), w = int(d[2]), h = int(d[3]);
-                if (px < x0 || px >= x0 + w || py < y0 || py >= y0 + h)
-                    continue;
-                std::printf("    spr %zu seg %u lote %u: (%d,%d) %dx%d frameInfo %08x texMeta %08x tbp0 %x dim %08x alpha %08x test %08x rgba %08x "
-                            "uBase %d uStep %d v0 %g v1 %g staging %08x z %u depthInfo %08x fbmsk %08x\n",
-                            rec, rp.recSeg[rec], rp.recBatch[rec], x0, y0, w, h, d[14], d[21], d[20], d[22], d[18], d[17], d[12],
-                            int(d[6]), int(d[7]), *reinterpret_cast<float *>(&d[8]), *reinterpret_cast<float *>(&d[9]), d[26], d[11], d[16], d[15]);
-                if ((d[14] >> 26) & 1u) // TME: the texel at the sample's (u, v) in the segment's VRAM and in the reference's frame start
+                --left;
+                const int X = int(i % W), Y = int(i / W), px = X / int(S), py = Y / int(S);
+                std::printf("  diag (%d,%d) 1x (%d,%d): ref %08x hw %08x inicial %08x\n", X, Y, px, py, rp.refC[i], r.color[0][i], initC[i]);
+                size_t rec = 0;
+                for (size_t p = 0; p < rp.records.size(); p += 1 + (rp.records[p] ? 256 : 112), ++rec)
                 {
-                    const int u = (int(d[6]) + (px - x0) * int(d[7])) >> 16;
-                    const float v0 = *reinterpret_cast<float *>(&d[8]), v1 = *reinterpret_cast<float *>(&d[9]);
-                    const int v = int(v0 + (float(py - y0) + 0.5f) * (v1 - v0) / float(h));
-                    auto segBox = std::make_unique<GSCpuBackend>(), startBox = std::make_unique<GSCpuBackend>(); // 260 KB each
-                    GSCpuBackend &segView = *segBox, &startView = *startBox;
-                    std::vector<uint8_t> sv = rp.vram[rp.recSeg[rec]], fv = fr.vram;
-                    segView.Initialize(sv.data(), uint32_t(sv.size()));
-                    startView.Initialize(fv.data(), uint32_t(fv.size()));
-                    const uint32_t tpsm = (d[21] >> 6) & 63u, tbw = d[21] & 63u;
-                    std::printf("      texel (%d,%d): segmento %08x, inicio do quadro %08x\n", u, v,
-                                segView.ReadVram(tpsm, d[20], tbw, uint32_t(u), uint32_t(v)),
-                                startView.ReadVram(tpsm, d[20], tbw, uint32_t(u), uint32_t(v)));
+                    if (rp.records[p])
+                        continue;
+                    uint32_t d[28];
+                    std::memcpy(d, &rp.records[p + 1], sizeof(d));
+                    const int x0 = int(d[0]), y0 = int(d[1]), w = int(d[2]), h = int(d[3]);
+                    if (px < x0 || px >= x0 + w || py < y0 || py >= y0 + h)
+                        continue;
+                    std::printf("    spr %zu seg %u lote %u: (%d,%d) %dx%d frameInfo %08x texMeta %08x tbp0 %x dim %08x alpha %08x test %08x rgba %08x "
+                                "uBase %d uStep %d v0 %g v1 %g staging %08x z %u depthInfo %08x fbmsk %08x\n",
+                                rec, rp.recSeg[rec], rp.recBatch[rec], x0, y0, w, h, d[14], d[21], d[20], d[22], d[18], d[17], d[12],
+                                int(d[6]), int(d[7]), *reinterpret_cast<float *>(&d[8]), *reinterpret_cast<float *>(&d[9]), d[26], d[11], d[16], d[15]);
+                    if ((d[14] >> 26) & 1u) // TME: the texel at the sample's (u, v) in the segment's VRAM and in the reference's frame start
+                    {
+                        const int u = (int(d[6]) + (px - x0) * int(d[7])) >> 16;
+                        const float v0 = *reinterpret_cast<float *>(&d[8]), v1 = *reinterpret_cast<float *>(&d[9]);
+                        const int v = int(v0 + (float(py - y0) + 0.5f) * (v1 - v0) / float(h));
+                        auto segBox = std::make_unique<GSCpuBackend>(), startBox = std::make_unique<GSCpuBackend>(); // 260 KB each
+                        GSCpuBackend &segView = *segBox, &startView = *startBox;
+                        std::vector<uint8_t> sv = rp.vram[rp.recSeg[rec]], fv = fr.vram;
+                        segView.Initialize(sv.data(), uint32_t(sv.size()));
+                        startView.Initialize(fv.data(), uint32_t(fv.size()));
+                        const uint32_t tpsm = (d[21] >> 6) & 63u, tbw = d[21] & 63u;
+                        std::printf("      texel (%d,%d): segmento %08x, inicio do quadro %08x\n", u, v,
+                                    segView.ReadVram(tpsm, d[20], tbw, uint32_t(u), uint32_t(v)),
+                                    startView.ReadVram(tpsm, d[20], tbw, uint32_t(u), uint32_t(v)));
+                    }
                 }
             }
         }
+        if (ti == 0)
+            writeImages(outDir, fr.index, w1, h1, S, rp.refC, r.color[0], r.color[1], "hw-zraster", "hw-zexato", "hw-zraster-diff",
+                        "hw-zexato-diff");
+        std::fflush(stdout);
     }
-    writeImages(outDir, fr.index, w1, h1, S, rp.refC, r.color[0], r.color[1], "hw-zraster", "hw-zexato", "hw-zraster-diff",
-                "hw-zexato-diff");
-    std::fflush(stdout);
 }
 
 // ---------------------------------------------------------------- --rop: the GPU's blend arithmetic (ficha gs-hibrido-b
