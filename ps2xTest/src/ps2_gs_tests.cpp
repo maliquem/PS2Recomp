@@ -5648,6 +5648,41 @@ void register_ps2_gs_tests()
                              std::memcmp(stagedGpu.mapped, stagedBig.pixels.data(), stagedBig.pixels.size()) == 0,
                          "PresentGpu must stage the scaled CPU fallback field");
 
+                // Live switch between frames (menu or config): the other mode one scale up, a draw with fractional
+                // edges on the shown buffer, then back. Planes, VRAM and present must stay consistent each time.
+                const uint32_t s2 = run.scale == 8u ? 5u : run.scale + 1u;
+                for (auto [ls, lsample] : {std::pair{s2, !run.sample}, std::pair{run.scale, run.sample}})
+                {
+                    run.backend->SetRenderScale(ls, lsample ? GSScaleMode::Sample : GSScaleMode::Replicate);
+                    t.Equals(run.backend->RenderScale(), ls, "live SetRenderScale must apply");
+                    // A color per leg: a partial edge over an earlier rectangle of the same color shows no detail.
+                    const uint8_t lr = static_cast<uint8_t>(20u + ls * 25u), lg = static_cast<uint8_t>(run.scale * 20u);
+                    runOnBoth([&](GSRasterBackend &b)
+                    {
+                        GSPrimitiveBatch live{};
+                        live.vertexCount = 2u;
+                        live.state.prim.type = GS_PRIM_SPRITE;
+                        live.state.context.frame = {10u, 10u, GS_PSM_CT32, 0u};
+                        live.state.context.zbuf = {80u, GS_PSM_Z16S, true};
+                        live.state.context.scissor = {0u, 639u, 0u, 223u};
+                        live.state.context.test = (1ull << 17u);
+                        live.vertices[0] = {40.5f + ls, 30.25f, 0.0, lr, lg, 220, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                        live.vertices[1] = {70.75f + ls, 50.5f, 0.0, lr, lg, 220, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                        b.Submit(live);
+                    });
+                    std::vector<uint8_t> snapLive;
+                    run.backend->SnapshotVram(snapLive);
+                    cpuBackend.SnapshotVram(snapCpu);
+                    t.Equals(snapLive == snapCpu, true, "live switch must leave the 1x VRAM unchanged");
+                    const PresentationFrame liveOne = cpuBackend.Present(req);
+                    const PresentationFrame liveBig = run.backend->Present(req);
+                    t.IsTrue(reducesTo1x(liveBig.pixels, liveBig.width, ls, liveOne, lsample),
+                             "present after a live switch must reduce to 1x (" + std::to_string(ls) + "x)");
+                    if (lsample)
+                        t.IsTrue(hasSubpixelDetail(liveBig, ls), "mode B after a live switch must show sub-pixel detail (" + std::to_string(run.scale) + "x to " + std::to_string(ls) + "x)");
+                    t.Equals(run.backend->ScaledPlaneMismatchesForTests(), 0u, "planes must hold after a live switch");
+                }
+
                 runOnBoth([&](GSRasterBackend &b) { b.WriteVram(GS_PSM_CT32, 10u * 32u, 10u, 5u, 5u, 0xFF00FF00u); });
                 const PresentationFrame one = cpuBackend.Present(req);
                 const PresentationFrame big = run.backend->Present(req);

@@ -6,8 +6,9 @@
 // in the same process. replicate (mode A): every SxS block of each presented frame must equal the 1x pixel and the
 // final 1x eDRAM must be byte-identical; sample (mode B): the frames are S times the size, subpixel 0 of each block
 // equals the 1x pixel, and the eDRAM is identical.
-// Prints one "oracle ..." line; <out_dir>/<stem>.vulkan.oracle.txt holds every failing VSync. The files written are
-// those of the 1x replay. S=1 replays twice at 1x (determinism of the Vulkan replay).
+// Prints one "oracle ..." line; <out_dir>/<stem>.vulkan.oracle.txt holds every failing VSync. The other files written
+// are those of the 1x replay, plus the last scaled frame, <stem>.vulkan.x<S>.<mode>.ppm. S=1 replays twice at 1x
+// (determinism of the Vulkan replay).
 // Exit: 0 done, 1 bad arguments or unreadable dump, 2 Vulkan asked for and not available, 3 oracle failed.
 
 #include "gs_dump_replay.h"
@@ -177,9 +178,12 @@ int main(int argc, char **argv)
         gsdump::ReplayOptions opt;
         opt.scale = scale;
         opt.mode = mode;
+        gsdump::Frame last; // the last scaled frame on display, kept for <stem>.vulkan.x<S>.<mode>.ppm
         opt.onFrame = [&](const gsdump::Frame &f)
         {
             const size_t i = vsync++;
+            if (!f.rgba.empty())
+                last = f;
             if (i >= vulkan1x.frames.size())
                 return;
             const gsdump::Frame &one = vulkan1x.frames[i];
@@ -204,6 +208,8 @@ int main(int argc, char **argv)
                 first = "vsync " + std::to_string(i) + ": " + why;
         };
         const gsdump::Result r = gsdump::replay(file, std::move(backend), opt);
+        if (!last.rgba.empty())
+            writePpm(outDir / (stem + ".vulkan.x" + std::to_string(scale) + "." + modeName + ".ppm"), last);
         std::vector<std::string> fails;
         if (!r.ok || !vulkan1x.ok)
             fails.push_back("replay error: " + (r.ok ? vulkan1x.error : r.error));
