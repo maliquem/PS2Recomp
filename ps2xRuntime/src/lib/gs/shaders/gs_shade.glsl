@@ -1,0 +1,369 @@
+// Per-(sub)sample shading of one GS draw, shared by gs_tile_raster.comp (compute) and gs_hw.frag (the GPU's raster,
+// ficha gs-hibrido-b): the draw records, then the PS2 color, Z and fog of one sample and its texture fetch.
+// Expects gs_common.glsl and binding staging[] (deferred uploads) before it.
+
+struct SpriteDraw
+{
+    int drawX0, drawY0, drawW, drawH;
+    int unclippedX0, unclippedY0, uBaseFixed, uStepFixed;
+    float v0f, v1f, invH;
+    uint zVal;
+    uint rgba;
+    uint fogAndColor;
+    uint frameInfo;   // fbpBlock(14) | fbw(6) | fpsm(6) | tme(1) | abe(1) | pabe(1) | fba(1) | fge(1) | linear(1)
+    uint fbmsk;
+    uint depthInfo;   // zbpBlock(14) | zpsm(6) | zmask(1)
+    uint testLo;
+    uint alphaLo;
+    uint alphaFix;
+    uint tbp0;
+    uint texMeta;     // tbw(6) | tpsm(6) | tfx(2) | tcc(1) | csm(1) | csa(5) | cpsm(6)
+    uint texDim;      // texW(16) | texH(16)
+    uint clampLo;
+    uint clampHi;
+    uint texaPacked;
+    uint stagingTexOff;
+    uint stagingTexRect;
+};
+
+struct TriangleDraw
+{
+    ivec4 bounds;     // minX, minY, width, height
+    ivec4 vx, vy;     // x0, x1, x2, winding
+    vec4 s, t, q;
+    vec4 uv01;
+    vec4 uv2_pad;
+    double z0, z1, z2, invArea;
+    uvec4 rgba;       // c0, c1, c2, fog0|fog1|fog2
+    uint fogColor;
+    uint frameInfo;
+    uint fbmsk;
+    uint depthInfo;   // zbpBlock(14) | zpsm(6) | zmask(1) | iip(1) | fst(1)
+    uint testLo;
+    uint alphaLo;
+    uint alphaFix;
+    uint tbp0;
+    uint texMeta;
+    uint texDim;
+    uint clampLo;
+    uint clampHi;
+    uint texaPacked;
+    uint pad0, pad1, pad2;
+    double invAreaSample; // mode B: invArea / S^2, divided on the CPU
+};
+
+// One shaded sample: what writeGsPixel (compute) or the ROP output (fragment) needs, plus the texture request that
+// gsTexture() resolves once for both primitive kinds (one texel sampler in the shader, not one per kind).
+struct GsShade
+{
+    uint zVal;
+    ivec4 color;
+    uint fog;
+    ivec3 fogColor;
+    uint frameInfo, fbmsk, depthInfo, testLo, alphaLo, alphaFix;
+    uint tbp0, texMeta, texDim, clampLo, clampHi, texaPacked, stagingTexOff, stagingTexRect;
+    int u0, v0, vField;
+    uint fx4, fy4;
+    float fx, fy;
+    int texMode; // 0 point, 1 sprite bilinear (fixed point), 2 triangle bilinear (float), 3 field blend
+};
+
+// Edge values in exact integers: vertices are 12.4 (< 2^16), times S <= 8, so both operands stay below 2^20 and the
+// value below 2^41, where the double math was exact too. Same values, without the fp64 unit in every iteration.
+int64_t cross2d(ivec2 a, ivec2 b)
+{
+    return int64_t(a.x) * int64_t(b.y) - int64_t(a.y) * int64_t(b.x);
+}
+
+bool covered(int64_t value, ivec2 edge)
+{
+    return value > int64_t(0) || (value == int64_t(0) && (edge.y < 0 || (edge.y == 0 && edge.x > 0)));
+}
+
+// Single unified texel sampler so the compiler emits readVram/lookupClut only once instead of 9x.
+uint sampleUnifiedTexel(uint tbp0, uint tbw, uint tpsm, int texW, int texH,
+                        uint clampLo, uint clampHi, uint texaPacked,
+                        uint cpsm, uint csm, uint csa,
+                        uint stagingTexOff, uint stagingTexRect, int u, int v)
+{
+    uint wrapU = clampLo & 3u;
+    uint wrapV = (clampLo >> 2u) & 3u;
+    uint minU = (clampLo >> 4u) & 0x3FFu;
+    uint maxU = (clampLo >> 14u) & 0x3FFu;
+    uint minV = ((clampLo >> 24u) & 0xFFu) | ((clampHi & 3u) << 8u);
+    uint maxV = (clampHi >> 2u) & 0x3FFu;
+    int su = wrapTexCoord(u, texW, wrapU, minU, maxU);
+    int sv = wrapTexCoord(v, texH, wrapV, minV, maxV);
+
+    if ((stagingTexOff & 0x80000000u) != 0u)
+    {
+        uint baseWord = (stagingTexOff & 0x7FFFFFFFu) >> 2u;
+        uint dsax = stagingTexRect & 0x7FFu;
+        uint dsay = (stagingTexRect >> 11u) & 0x7FFu;
+        uint rrw  = (stagingTexRect >> 22u) & 0x3FFu;
+        return staging[baseWord + (uint(sv) - dsay) * rrw + (uint(su) - dsax)];
+    }
+
+    uint raw = readVram(tpsm, tbp0, max(tbw, 1u), uint(su), uint(sv));
+    if (tpsm == PSM_CT32 || tpsm == PSM_Z32 || tpsm == PSM_CT24 || tpsm == PSM_Z24)
+        return applyTexa(texaPacked, tpsm, raw);
+    if (tpsm == PSM_CT16 || tpsm == PSM_CT16S || tpsm == PSM_Z16 || tpsm == PSM_Z16S)
+        return applyTexa(texaPacked, tpsm, rgba5551To8888(raw));
+    if (tpsm == PSM_T8 || tpsm == PSM_T8H || tpsm == PSM_T4 || tpsm == PSM_T4HL || tpsm == PSM_T4HH)
+        return lookupClut(texaPacked, raw, cpsm, csm, csa, tpsm);
+    return 0xFFFF00FFu;
+}
+
+// Mode B sprite coverage of subsample (si, sj) of 1x pixel (lx, ly) of the span (relative to drawX0/drawY0). Edge
+// fractions (alphaLo bits 8..23, 1/16 px): f0 > 0 adds the pixel left/above the 1x span, which only its later
+// subsamples reach; f1 > 0 trims the span's last pixel. Clamps lx/ly to the span: texture coordinates stay the 1x
+// pixel's.
+bool gsSpriteSampleCovers(uint alphaLo, int drawW, int drawH, int si, int sj, int S, inout int lx, inout int ly)
+{
+    uint edges = alphaLo >> 8u;
+    int f0x = int(edges & 15u), f0y = int((edges >> 4u) & 15u);
+    int f1x = int((edges >> 8u) & 15u), f1y = int((edges >> 12u) & 15u);
+    int lastX = drawW - 1, lastY = drawH - 1;
+    bool inX = (lx >= 0 && lx < lastX) || (lx == lastX && (f1x == 0 || 16 * si < f1x * S)) ||
+               (lx == -1 && f0x != 0 && f0x * S <= 16 * si);
+    bool inY = (ly >= 0 && ly < lastY) || (ly == lastY && (f1y == 0 || 16 * sj < f1y * S)) ||
+               (ly == -1 && f0y != 0 && f0y * S <= 16 * sj);
+    lx = clamp(lx, 0, lastX);
+    ly = clamp(ly, 0, lastY);
+    return inX && inY;
+}
+
+// Sprite pixel (lx, ly) of the span; row = the 1x screen row the texture v is taken at.
+void gsShadeSprite(SpriteDraw d, int lx, int ly, int row, inout GsShade s)
+{
+    s.zVal = d.zVal;
+    s.color = unpackRgba(d.rgba);
+    s.fog = d.fogAndColor & 0xFFu;
+    s.fogColor = ivec3((d.fogAndColor >> 8u) & 0xFFu, (d.fogAndColor >> 16u) & 0xFFu, (d.fogAndColor >> 24u) & 0xFFu);
+    s.frameInfo = d.frameInfo;
+    s.fbmsk = d.fbmsk;
+    s.depthInfo = d.depthInfo;
+    s.testLo = d.testLo;
+    s.alphaLo = d.alphaLo;
+    s.alphaFix = d.alphaFix;
+
+    if (((s.frameInfo >> 26u) & 1u) != 0u)
+    {
+        bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
+        s.tbp0 = d.tbp0;
+        s.texMeta = d.texMeta;
+        s.texDim = d.texDim;
+        s.clampLo = d.clampLo;
+        s.clampHi = d.clampHi;
+        s.texaPacked = d.texaPacked;
+        s.stagingTexOff = d.stagingTexOff;
+        s.stagingTexRect = d.stagingTexRect;
+
+        float ty = (float(row - d.unclippedY0) + 0.5) * d.invH;
+        float texVf = d.v0f + (d.v1f - d.v0f) * ty;
+        int vFixed = int((texVf - (linear ? 0.5 : 0.0)) * 65536.0);
+        int uCur = d.uBaseFixed + lx * d.uStepFixed;
+        s.u0 = uCur >> 16;
+        s.v0 = vFixed >> 16;
+        s.fx4 = uint((uCur >> 12) & 15);
+        s.fy4 = uint((vFixed >> 12) & 15);
+        if (linear && (s.fx4 != 0u || s.fy4 != 0u))
+            s.texMode = 1;
+        // Field blend (game option, texMeta bit 27, nearest only): also the row the other interlace field
+        // shows, half a line toward the lower v (a flipped sprite stays inside itself).
+        if (((s.texMeta >> 27u) & 1u) != 0u)
+        {
+            float tyField = float(row - d.unclippedY0 + (d.v1f < d.v0f ? 1 : 0)) * d.invH;
+            s.vField = int((d.v0f + (d.v1f - d.v0f) * tyField) * 65536.0) >> 16;
+            if (s.vField != s.v0)
+                s.texMode = 3;
+        }
+    }
+}
+
+// Triangle sample at p (1/16 px of the sample grid) with vertices a, b, c on the same grid and invArea matching it.
+// False when the sample is outside (the compute's coverage; the fragment path gets it from the raster).
+bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double invArea, inout GsShade s)
+{
+    int winding = d.vx.w;
+    ivec2 d0 = (c - b) * winding;
+    ivec2 d1 = (a - c) * winding;
+    ivec2 d2 = (b - a) * winding;
+    int64_t e0i = cross2d(d0, p - b);
+    int64_t e1i = cross2d(d1, p - c);
+    int64_t e2i = cross2d(d2, p - a);
+    if (!covered(e0i, d0) || !covered(e1i, d1) || !covered(e2i, d2))
+        return false;
+    precise double e0 = double(e0i);
+    precise double e1 = double(e1i);
+    precise double e2 = double(e2i);
+
+    precise double weight0 = e0 * invArea;
+    precise double weight1 = e1 * invArea;
+    precise float w0 = float(weight0);
+    precise float w1 = float(weight1);
+    precise float w2 = float(e2 * invArea);
+    precise double z = d.z2 + (d.z0 - d.z2) * weight0 + (d.z1 - d.z2) * weight1;
+    s.zVal = uint(clamp(z, 0.0lf, 4294967295.0lf));
+
+    s.frameInfo = d.frameInfo;
+    s.fbmsk = d.fbmsk;
+    s.depthInfo = d.depthInfo;
+    s.testLo = d.testLo;
+    s.alphaLo = d.alphaLo;
+    s.alphaFix = d.alphaFix;
+
+    bool iip = ((s.depthInfo >> 21u) & 1u) != 0u;
+    bool fst = ((s.depthInfo >> 22u) & 1u) != 0u;
+    ivec4 c0 = unpackRgba(d.rgba.x);
+    ivec4 c1 = unpackRgba(d.rgba.y);
+    ivec4 c2 = unpackRgba(d.rgba.z);
+    if (iip)
+    {
+        precise vec4 cf = vec4(c2) + vec4(c0 - c2) * w0 + vec4(c1 - c2) * w1;
+        s.color = clamp(ivec4(cf), 0, 255);
+    }
+    else
+    {
+        s.color = c2;
+    }
+    s.fog = uint(clamp(int(float((d.rgba.w >> 16u) & 255u) +
+                           float(int(d.rgba.w & 255u) - int((d.rgba.w >> 16u) & 255u)) * w0 +
+                           float(int((d.rgba.w >> 8u) & 255u) - int((d.rgba.w >> 16u) & 255u)) * w1), 0, 255));
+    s.fogColor = ivec3(d.fogColor & 255u, (d.fogColor >> 8u) & 255u, (d.fogColor >> 16u) & 255u);
+
+    if (((s.frameInfo >> 26u) & 1u) != 0u)
+    {
+        bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
+        s.tbp0 = d.tbp0;
+        s.texMeta = d.texMeta;
+        s.texDim = d.texDim;
+        s.clampLo = d.clampLo;
+        s.clampHi = d.clampHi;
+        s.texaPacked = d.texaPacked;
+        int texW = int(s.texDim & 0xFFFFu);
+        int texH = int(s.texDim >> 16u);
+
+        precise float texUf, texVf;
+        if (fst)
+        {
+            uint iu = uint(d.uv01.x * w0 + d.uv01.z * w1 + d.uv2_pad.x * w2) & 0xFFFFu;
+            uint iv = uint(d.uv01.y * w0 + d.uv01.w * w1 + d.uv2_pad.y * w2) & 0xFFFFu;
+            texUf = float(iu) / 16.0;
+            texVf = float(iv) / 16.0;
+        }
+        else
+        {
+            precise float is = d.s.x * w0 + d.s.y * w1 + d.s.z * w2;
+            precise float it = d.t.x * w0 + d.t.y * w1 + d.t.z * w2;
+            precise float iq = d.q.x * w0 + d.q.y * w1 + d.q.z * w2;
+            precise float invQ = 1.0 / (abs(iq) > 1.0e-8 ? iq : 1.0);
+            texUf = is * invQ * float(texW);
+            texVf = it * invQ * float(texH);
+        }
+
+        if (!linear)
+        {
+            s.u0 = int(floor(texUf)); // floor, not toward zero: negative STQ coordinates
+            s.v0 = int(floor(texVf));
+        }
+        else
+        {
+            precise float su = texUf - 0.5;
+            precise float sv = texVf - 0.5;
+            s.u0 = int(floor(su));
+            s.v0 = int(floor(sv));
+            s.fx = su - float(s.u0);
+            s.fy = sv - float(s.v0);
+            s.texMode = 2;
+        }
+    }
+    return true;
+}
+
+// Texture fetch, filter and TFX combine of a shaded sample (when its draw has TME).
+void gsTexture(inout GsShade s)
+{
+    if (((s.frameInfo >> 26u) & 1u) == 0u)
+        return;
+    uint tbw = max(s.texMeta & 0x3Fu, 1u);
+    uint tpsm = (s.texMeta >> 6u) & 0x3Fu;
+    uint tfx = (s.texMeta >> 12u) & 3u;
+    uint tcc = (s.texMeta >> 14u) & 1u;
+    uint csm = (s.texMeta >> 15u) & 1u;
+    uint csa = (s.texMeta >> 16u) & 0x1Fu;
+    uint cpsm = (s.texMeta >> 21u) & 0x3Fu;
+    int texW = int(s.texDim & 0xFFFFu);
+    int texH = int(s.texDim >> 16u);
+
+    ivec4 texColor;
+    int tapCount = (s.texMode == 1 || s.texMode == 2) ? 4 : (s.texMode == 3 ? 2 : 1);
+    uint taps[4];
+    for (int tap = 0; tap < tapCount; ++tap)
+    {
+        int du = tap & 1;
+        int dv = tap >> 1;
+        taps[tap] = sampleUnifiedTexel(s.tbp0, tbw, tpsm, texW, texH,
+                                       s.clampLo, s.clampHi, s.texaPacked,
+                                       cpsm, csm, csa,
+                                       s.stagingTexOff, s.stagingTexRect,
+                                       s.texMode == 3 ? s.u0 : s.u0 + du,
+                                       s.texMode == 3 ? (tap == 0 ? s.v0 : s.vField) : s.v0 + dv);
+    }
+
+    if (s.texMode == 1)
+    {
+        uint ifx4 = 16u - s.fx4;
+        uint ify4 = 16u - s.fy4;
+        uint w00 = ifx4 * ify4, w10 = s.fx4 * ify4, w01 = ifx4 * s.fy4, w11 = s.fx4 * s.fy4;
+        uint tr = ((taps[0] & 0xFFu) * w00 + (taps[1] & 0xFFu) * w10 + (taps[2] & 0xFFu) * w01 + (taps[3] & 0xFFu) * w11 + 128u) >> 8u;
+        uint tg = (((taps[0] >> 8u) & 0xFFu) * w00 + ((taps[1] >> 8u) & 0xFFu) * w10 + ((taps[2] >> 8u) & 0xFFu) * w01 + ((taps[3] >> 8u) & 0xFFu) * w11 + 128u) >> 8u;
+        uint tb = (((taps[0] >> 16u) & 0xFFu) * w00 + ((taps[1] >> 16u) & 0xFFu) * w10 + ((taps[2] >> 16u) & 0xFFu) * w01 + ((taps[3] >> 16u) & 0xFFu) * w11 + 128u) >> 8u;
+        uint ta = (((taps[0] >> 24u) & 0xFFu) * w00 + ((taps[1] >> 24u) & 0xFFu) * w10 + ((taps[2] >> 24u) & 0xFFu) * w01 + ((taps[3] >> 24u) & 0xFFu) * w11 + 128u) >> 8u;
+        texColor = ivec4(int(tr), int(tg), int(tb), int(ta));
+    }
+    else if (s.texMode == 3)
+    {
+        // Same integer rule as blendFieldTexels() in ps2_gs_common.h.
+        ivec4 fa = unpackRgba(taps[0]);
+        ivec4 fb = unpackRgba(taps[1]);
+        int ws = fa.a + fb.a;
+        if (tcc != 0u && ws != 0)
+            texColor = ivec4((fa.rgb * fa.a + fb.rgb * fb.a + ivec3(ws >> 1)) / ws, (ws + 1) >> 1);
+        else
+            texColor = (fa + fb + ivec4(1)) >> 1;
+    }
+    else if (s.texMode == 2)
+    {
+        vec4 c00 = vec4(unpackRgba(taps[0]));
+        vec4 c10 = vec4(unpackRgba(taps[1]));
+        vec4 c01 = vec4(unpackRgba(taps[2]));
+        vec4 c11 = vec4(unpackRgba(taps[3]));
+        precise vec4 top = c00 + (c10 - c00) * s.fx;
+        precise vec4 bottom = c01 + (c11 - c01) * s.fx;
+        precise vec4 filtered = top + (bottom - top) * s.fy + vec4(0.5);
+        texColor = clamp(ivec4(filtered), 0, 255);
+    }
+    else
+    {
+        texColor = unpackRgba(taps[0]);
+    }
+    s.color = combineTex(tfx, tcc, s.color, texColor);
+}
+
+GsShade gsShadeZero()
+{
+    GsShade s;
+    s.zVal = 0u;
+    s.color = ivec4(0);
+    s.fog = 0u;
+    s.fogColor = ivec3(0);
+    s.frameInfo = 0u; s.fbmsk = 0u; s.depthInfo = 0u; s.testLo = 0u; s.alphaLo = 0u; s.alphaFix = 0u;
+    s.tbp0 = 0u; s.texMeta = 0u; s.texDim = 0u; s.clampLo = 0u; s.clampHi = 0u; s.texaPacked = 0u;
+    s.stagingTexOff = 0u; s.stagingTexRect = 0u;
+    s.u0 = 0; s.v0 = 0; s.vField = 0;
+    s.fx4 = 0u; s.fy4 = 0u;
+    s.fx = 0.0; s.fy = 0.0;
+    s.texMode = 0;
+    return s;
+}

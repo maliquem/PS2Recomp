@@ -122,6 +122,7 @@ uint readVram(uint psm, uint bp, uint bw, uint x, uint y)
     return 0xFFFF00FFu;
 }
 
+#ifndef GS_NO_WRITE
 void atomicWriteMasked(uint wordIdx, uint mask, uint shiftedVal)
 {
     uint cur = atomicOr(vram[wordIdx], 0u);
@@ -136,6 +137,8 @@ void atomicWriteMasked(uint wordIdx, uint mask, uint shiftedVal)
         cur = prev;
     }
 }
+
+#endif // GS_NO_WRITE
 
 #ifdef GS_SCALED
 // Mode A (etapa C2): after the 1x write, the same bits land in all S*S subsamples of the word's scaled page, when
@@ -253,6 +256,7 @@ void writeSampleFb(uint psm, uint bp, uint bw, uint x, uint y, uint value)
 #define GS_FB_WRITE writeVram
 #endif
 
+#ifndef GS_NO_WRITE
 void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
 {
     if (psm == PSM_CT32)
@@ -322,6 +326,8 @@ void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
         return;
     }
 }
+
+#endif // GS_NO_WRITE
 
 uint readClutU16(uint idx)
 {
@@ -488,6 +494,7 @@ uint clampDepth(uint zpsm, uint z)
     return min(z, 0xFFFFFFFFu >> ((zpsm & 3u) * 8u));
 }
 
+#ifndef GS_NO_WRITE
 void writeGsPixel(uint x, uint y, uint zVal, ivec4 color, uint fog,
                   uint fbpBlock, uint fbw, uint fpsm, uint fbmsk,
                   uint zbpBlock, uint zpsm, bool zmask,
@@ -588,3 +595,4 @@ void writeGsPixel(uint x, uint y, uint zVal, ivec4 color, uint fog,
     if (writeDepth && !zmask)
         GS_FB_WRITE(zpsm, zbpBlock, fbw, x, y, zVal);
 }
+#endif // GS_NO_WRITE
