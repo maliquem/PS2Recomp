@@ -67,6 +67,8 @@ public:
     // Ficha gs-hibrido-b bench: the CLUT as a save state carries it, and every draw record built while keeping is on
     // (one byte 0 sprite / 1 triangle, then the record: 112 or 256 bytes, the shaders' SpriteDraw / TriangleDraw).
     void SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint32_t cbp1);
+    // The GPU's 1x VRAM back into the host buffer given to Initialize, and the CLUT (1024 bytes) when clutOut is set.
+    void SyncVramForTests(uint8_t *clutOut = nullptr);
     void KeepDrawRecordsForTests(bool on) { m_keepRecords = on; }
     std::vector<uint8_t> TakeDrawRecordsForTests() { return std::move(m_keptRecords); }
 

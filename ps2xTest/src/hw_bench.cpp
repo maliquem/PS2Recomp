@@ -1187,7 +1187,7 @@ Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const 
 
 struct Diff
 {
-    uint64_t covDiff = 0, both = 0, exact = 0, d1 = 0, d2 = 0, d4 = 0, d8 = 0, dBig = 0, maxD = 0;
+    uint64_t covDiff = 0, both = 0, exact = 0, d1 = 0, d2 = 0, d4 = 0, d8 = 0, dBig = 0, maxD = 0, up = 0, down = 0;
     double sumAbs = 0;
 };
 
@@ -1214,6 +1214,7 @@ Diff compare(const std::vector<uint32_t> &ref, const std::vector<uint32_t> &got,
             const int a = int((ref[i] >> (k * 8)) & 255u), b = int((got[i] >> (k * 8)) & 255u);
             mx = std::max(mx, std::abs(a - b));
             d.sumAbs += std::abs(a - b);
+            d.up += b > a, d.down += b < a; // per channel: the tested image above / below the reference
         }
         d.maxD = std::max<uint64_t>(d.maxD, mx);
         (mx == 0 ? d.exact : mx == 1 ? d.d1 : mx == 2 ? d.d2 : mx <= 4 ? d.d4 : mx <= 8 ? d.d8 : d.dBig)++;
@@ -1221,15 +1222,46 @@ Diff compare(const std::vector<uint32_t> &ref, const std::vector<uint32_t> &got,
     return d;
 }
 
+// Diagnostic of coverage differences: which side covers, where in the 1x pixel, the bounding box.
+std::string covWhere(const std::vector<uint32_t> &ref, const std::vector<uint32_t> &got, const std::vector<uint32_t> &init,
+                     uint32_t W, uint32_t S)
+{
+    uint64_t refOnly = 0, gotOnly = 0, sub0 = 0, edgeX0 = 0, edgeY0 = 0, near1 = 0; // near1: |delta to init| <= 1
+    uint32_t x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0;
+    const uint32_t m = 0x00FFFFFFu;
+    for (size_t i = 0; i < ref.size(); ++i)
+    {
+        const bool cr = (ref[i] & m) != (init[i] & m), cg = (got[i] & m) != (init[i] & m);
+        if (cr == cg)
+            continue;
+        (cr ? refOnly : gotOnly)++;
+        const uint32_t v = cr ? ref[i] : got[i];
+        int mx = 0;
+        for (int k = 0; k < 3; ++k)
+            mx = std::max(mx, std::abs(int((v >> (k * 8)) & 255u) - int((init[i] >> (k * 8)) & 255u)));
+        near1 += mx <= 1;
+        const uint32_t X = uint32_t(i % W), Y = uint32_t(i / W);
+        sub0 += X % S == 0 && Y % S == 0;
+        edgeX0 += X % S == 0;
+        edgeY0 += Y % S == 0;
+        x0 = std::min(x0, X / S), y0 = std::min(y0, Y / S), x1 = std::max(x1, X / S), y1 = std::max(y1, Y / S);
+    }
+    char buf[300];
+    std::snprintf(buf, sizeof(buf), "so ref %llu, so hw %llu (a 1 nivel do inicial %llu), subamostra 0 %llu, coluna 0 %llu, linha 0 %llu, caixa 1x (%u,%u)-(%u,%u)",
+                  (unsigned long long)refOnly, (unsigned long long)gotOnly, (unsigned long long)near1, (unsigned long long)sub0,
+                  (unsigned long long)edgeX0, (unsigned long long)edgeY0, x0, y0, x1, y1);
+    return buf;
+}
+
 std::string fmtDiff(const char *name, const Diff &d)
 {
     char buf[400];
     const double n = double(std::max<uint64_t>(d.both, 1));
     std::snprintf(buf, sizeof(buf),
-                  "%s: cobertura %llu | cor em %llu: =0 %.2f%% 1 %.2f%% 2 %.2f%% 3-4 %.2f%% 5-8 %.3f%% >8 %.3f%% max %llu media %.3f",
+                  "%s: cobertura %llu | cor em %llu: =0 %.2f%% 1 %.2f%% 2 %.2f%% 3-4 %.2f%% 5-8 %.3f%% >8 %.3f%% max %llu media %.3f, canais acima %llu abaixo %llu",
                   name, (unsigned long long)d.covDiff, (unsigned long long)d.both, 100.0 * d.exact / n, 100.0 * d.d1 / n,
                   100.0 * d.d2 / n, 100.0 * d.d4 / n, 100.0 * d.d8 / n, 100.0 * d.dBig / n, (unsigned long long)d.maxD,
-                  d.sumAbs / (3.0 * n));
+                  d.sumAbs / (3.0 * n), (unsigned long long)d.up, (unsigned long long)d.down);
     return buf;
 }
 
@@ -1299,8 +1331,8 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
 // Eligibility for the GPU raster and its pipeline key, or -(reason) when the draw stays in the compute.
 // key bits: 0-1 blend (0 off, 1 dual (Cs-Cd)*A'+Cd, 2 add Cs*A'+Cd), 2-5 color write mask RGBA, 6-7 ztst, 8 zwrite,
 // 9 alpha test with AFAIL KEEP (the fragment shader's discard)
-enum HwReason { kHwPrim = 1, kHwFpsm, kHwZ32, kHwDate, kHwFbmsk, kHwAtst, kHwBlend, kHwPabe, kHwReasons };
-const char *const kHwReasonName[kHwReasons] = {"", "prim", "fpsm", "z32", "date", "fbmsk", "atst", "blend", "pabe"};
+enum HwReason { kHwPrim = 1, kHwFpsm, kHwZ32, kHwDate, kHwFbmsk, kHwAtst, kHwAtstZb, kHwAtstRgb, kHwBlend, kHwPabe, kHwReasons };
+const char *const kHwReasonName[kHwReasons] = {"", "prim", "fpsm", "z32", "date", "fbmsk", "atst-fb-com-z", "atst-zb", "atst-rgb", "blend", "pabe"};
 
 int hwKey(const GSPrimitiveBatch &b)
 {
@@ -1335,7 +1367,7 @@ int hwKey(const GSPrimitiveBatch &b)
         const uint32_t afail = uint32_t((t >> 12) & 3u);
         const bool asPass = (afail == 1u || (afail == 3u && c.frame.psm == GS_PSM_CT24)) && !zwrite;
         if (afail != 0u && !asPass)
-            return -kHwAtst;
+            return afail == 1u ? -kHwAtst : afail == 2u ? -kHwAtstZb : -kHwAtstRgb; // FB_ONLY with a Z write, ZB_ONLY, RGB_ONLY
         atest = afail == 0u;
     }
     int blend = 0;
@@ -1378,6 +1410,8 @@ std::vector<uint32_t> compileRuntimeShader(const char *file, int kind, const std
     std::string defs;
     for (const auto &d : defines)
         defs += "#define " + d + "\n";
+    if (const char *extra = std::getenv("PS2X_HW_DEFINE")) // diagnostic: one more "NAME VALUE" define
+        defs += std::string("#define ") + extra + "\n";
     src.insert(eol + 1, defs);
     return compileGlsl(src.c_str(), kind, file);
 }
@@ -1501,7 +1535,7 @@ struct HwResult
     uint64_t passed = 0;
     uint32_t count[4] = {};
     std::vector<uint32_t> color[2];
-    size_t runs = 0, sprites = 0, tris = 0;
+    size_t runs = 0, sprites = 0, tris = 0, patchPages = 0;
 };
 
 HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t S, uint32_t w1, uint32_t h1, int reps,
@@ -1561,11 +1595,34 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     const size_t nseg = rp.vram.size();
     const VkDeviceSize px = VkDeviceSize(W) * H * 4;
     const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    Buf vramB = g.buffer(vramBytes * nseg, ssbo, false), clutB = g.buffer(clutBytes * nseg, ssbo, false);
+    // One 1x VRAM (segment 0) and, per later segment, its 8 KB pages that differ from the previous segment: copied
+    // into the VRAM between draws (the render pass breaks there, as uploads between draws would in the backend).
+    const VkDeviceSize pageBytes = 8192;
+    std::vector<uint8_t> patchData;
+    std::vector<VkBufferCopy> patchCopies;
+    std::vector<uint32_t> segFirstCopy(nseg + 1, 0);
+    for (size_t sgi = 1; sgi < nseg; ++sgi)
+    {
+        segFirstCopy[sgi] = uint32_t(patchCopies.size());
+        for (VkDeviceSize pg = 0; pg < vramBytes / pageBytes; ++pg)
+        {
+            const uint8_t *a = rp.vram[sgi - 1].data() + pg * pageBytes, *b = rp.vram[sgi].data() + pg * pageBytes;
+            if (std::memcmp(a, b, size_t(pageBytes)) == 0)
+                continue;
+            patchCopies.push_back({VkDeviceSize(patchData.size()), pg * pageBytes, pageBytes});
+            patchData.insert(patchData.end(), b, b + pageBytes);
+        }
+    }
+    segFirstCopy[nseg] = uint32_t(patchCopies.size());
+    res.patchPages = patchCopies.size();
+    Buf vramB = g.buffer(vramBytes, ssbo, false), clutB = g.buffer(clutBytes * nseg, ssbo, false);
+    Buf vram0B = g.buffer(vramBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    Buf patchB = g.buffer(std::max<VkDeviceSize>(patchData.size(), 16), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     Buf stagB = g.buffer(256, ssbo, false), sprB = g.buffer(std::max<size_t>(spr.size(), 112), ssbo, false);
     Buf triB = g.buffer(std::max<size_t>(tri.size(), 256), ssbo, false), entB = g.buffer(entries.size() * 4, ssbo, false);
     Buf cntB = g.buffer(64, ssbo, true);
-    Buf up = g.buffer(std::max<VkDeviceSize>({px, vramBytes, VkDeviceSize(spr.size()), VkDeviceSize(tri.size())}),
+    Buf up = g.buffer(std::max<VkDeviceSize>({px, vramBytes, VkDeviceSize(spr.size()), VkDeviceSize(tri.size()),
+                                              VkDeviceSize(patchData.size())}),
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
     Buf initCb = g.buffer(px, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
     Buf initDb = g.buffer(px, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
@@ -1579,11 +1636,19 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
         vkCmdCopyBuffer(g.cb, up.b, dst.b, 1, &c);
         g.submitWait();
     };
+    // Memory barrier from (stage, access) to the next transfer and shader reads/writes of the VRAM buffer.
+    auto bufferBarrier = [&](VkPipelineStageFlags from, VkAccessFlags fromAccess) {
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = fromAccess;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(g.cb, from,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                             1, &mb, 0, nullptr, 0, nullptr);
+    };
+    upload(rp.vram[0].data(), vramBytes, vram0B, 0);
+    upload(patchData.data(), patchData.size(), patchB, 0);
     for (size_t sgi = 0; sgi < nseg; ++sgi)
-    {
-        upload(rp.vram[sgi].data(), vramBytes, vramB, vramBytes * sgi);
         upload(rp.clut[sgi].data(), clutBytes, clutB, clutBytes * sgi);
-    }
     upload(spr.data(), spr.size(), sprB, 0);
     upload(tri.data(), tri.size(), triB, 0);
     upload(entries.data(), entries.size() * 4, entB, 0);
@@ -1634,12 +1699,19 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     }
     vkUpdateDescriptorSets(g.dev, 7, wr, 0, nullptr);
 
-    const VkViewport vp{0, 0, float(W), float(H), 0, 1};
+    // Power-of-two viewport: 2 / size is exact in float, so vertices stay on the half-pixel grid where the
+    // top-left tie rule decides coverage (2 / 5120 would move them by a rounding step).
+    uint32_t VW = 1, VH = 1;
+    while (VW < W)
+        VW <<= 1;
+    while (VH < H)
+        VH <<= 1;
+    const VkViewport vp{0, 0, float(VW), float(VH), 0, 1};
     struct
     {
         float ndc[2];
         uint32_t first, scale;
-    } pc{{2.0f / float(W), 2.0f / float(H)}, 0u, S};
+    } pc{{2.0f / float(VW), 2.0f / float(VH)}, 0u, S};
     auto timestamps = [&]() {
         uint64_t t[2] = {};
         VKCHECK(vkGetQueryPoolResults(g.dev, g.ts, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
@@ -1664,6 +1736,9 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
             g.copyIn(initDb, depth.i, VK_IMAGE_ASPECT_DEPTH_BIT, W, H);
             g.barrier(color.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
             g.barrier(depth.i, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+            const VkBufferCopy whole{0, 0, vramBytes};
+            vkCmdCopyBuffer(g.cb, vram0B.b, vramB.b, 1, &whole);
+            bufferBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
             vkCmdWriteTimestamp(g.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.ts, 0);
             VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             ca.imageView = color.v;
@@ -1693,7 +1768,20 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
                 }
                 if (r.seg != boundSeg)
                 {
-                    const uint32_t offs[2] = {uint32_t(vramBytes * r.seg), uint32_t(clutBytes * r.seg)};
+                    // Pages of the segments since the bound one, copied into the VRAM outside the render pass.
+                    const uint32_t c0 = boundSeg == ~0u ? 0u : segFirstCopy[boundSeg + 1], c1 = segFirstCopy[r.seg + 1];
+                    static const bool noPatch = std::getenv("PS2X_HW_NOPATCH") != nullptr; // timing only: draws without the page copies (wrong texels)
+                    if (boundSeg != ~0u && c1 > c0 && !noPatch)
+                    {
+                        vkCmdEndRendering(g.cb);
+                        bufferBarrier(VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                        vkCmdCopyBuffer(g.cb, patchB.b, vramB.b, c1 - c0, &patchCopies[c0]);
+                        bufferBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                        vkCmdBeginRendering(g.cb, &ri);
+                        vkCmdSetViewport(g.cb, 0, 1, &vp);
+                        vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, hwPipeline(g, P, r.key, v));
+                    }
+                    const uint32_t offs[2] = {0u, uint32_t(clutBytes * r.seg)};
                     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, P.layout, 0, 1, &set, 2, offs);
                     boundSeg = r.seg;
                 }
@@ -1724,7 +1812,7 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
         }
     res.ms[0] = median(times[0]);
     res.ms[1] = median(times[1]);
-    for (Buf *b : {&vramB, &clutB, &stagB, &sprB, &triB, &entB, &cntB, &up, &initCb, &initDb, &rd})
+    for (Buf *b : {&vramB, &vram0B, &patchB, &clutB, &stagB, &sprB, &triB, &entB, &cntB, &up, &initCb, &initDb, &rd})
         g.freeBuf(*b);
     return res;
 }
@@ -1771,6 +1859,16 @@ void hwFrame(Gpu &g, HwPipes &P, const Frame &fr, uint32_t S, int reps, const st
             covOtherZ += cov[i];
             continue;
         }
+        // PS2X_HW_ONLY=spr|tri|tri0|tri1|add|dual: one kind only (diagnostic; tri0/tri1: triangles without/with
+        // blending, add/dual: blend key 2/1).
+        static const std::string only = std::getenv("PS2X_HW_ONLY") ? std::getenv("PS2X_HW_ONLY") : "";
+        if (!only.empty() && !(only == "spr"    ? isSprite(b)
+                               : only == "tri"  ? !isSprite(b)
+                               : only == "tri0" ? !isSprite(b) && (key & 3) == 0
+                               : only == "tri1" ? !isSprite(b) && (key & 3) != 0
+                               : only == "add"  ? (key & 3) == 2
+                                                : (key & 3) == 1))
+            continue;
         keep[i] = 1;
         ++kept;
         covKept += cov[i];
@@ -1805,25 +1903,182 @@ void hwFrame(Gpu &g, HwPipes &P, const Frame &fr, uint32_t S, int reps, const st
     const HwResult r = runHw(g, P, fr, rp, S, w1, h1, reps, initC, initZ);
     const double all = double(std::max<uint64_t>(covAll, 1));
     std::printf("frame %d: alvo fbp %x fbw %u psm %x zbp %x zpsm %x %ux%u | draws %zu de %zu, registros %zu spr + %zu tri, runs %zu, "
-                "segmentos %zu%s | subamostras M: quadro %.1f, alvo %.1f, banco %.1f, gravadas %.1f | fora:",
+                "segmentos %zu (paginas copiadas %zu)%s | subamostras M: quadro %.1f, alvo %.1f, banco %.1f, gravadas %.1f | fora:",
                 fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, tgt.zbp, tgt.zpsm, W, H, kept, fr.batches.size(), r.sprites, r.tris,
-                r.runs, rp.vram.size(), fr.clutState.empty() ? " (captura sem CLUT)" : "", covAll * 1e-6,
+                r.runs, rp.vram.size(), r.patchPages, fr.clutState.empty() ? " (captura sem CLUT)" : "", covAll * 1e-6,
                 covTarget * 1e-6, covKept * 1e-6, r.passed * 1e-6);
     for (int k = 1; k < kHwReasons; ++k)
         if (covWhy[k])
             std::printf(" %s %.2f%%", kHwReasonName[k], 100.0 * covWhy[k] / all);
     if (covOtherZ)
         std::printf(" outro-Z %.2f%%", 100.0 * covOtherZ / all);
-    std::printf(" | Z do raster %.3f ms, Z exato %.3f ms\n", r.ms[0], r.ms[1]);
+    std::printf(" | Z do raster %.3f ms, Z exato %.3f ms | CLUT do modelo CPU diferente em %u segmentos\n", r.ms[0], r.ms[1],
+                rp.clutMismatch);
     std::printf("  contadores: amostras %.1f M, mistura com Cs-0,496/A' < 0: %u, A' > 1: %u, alpha test descartou %u\n",
                 r.count[0] * 1e-6, r.count[1], r.count[2], r.count[3]);
     if (r.color[0].empty())
         return;
     std::printf("  %s\n  %s\n", fmtDiff("Z do raster x ref", compare(rp.refC, r.color[0], initC)).c_str(),
                 fmtDiff("Z exato x ref", compare(rp.refC, r.color[1], initC)).c_str());
+    std::printf("  cobertura: %s\n", covWhere(rp.refC, r.color[0], initC, W, S).c_str());
+    // PS2X_HW_DIAG=n: the first n samples off by more than 8 levels and the sprite records over their 1x pixel.
+    if (const char *diag = std::getenv("PS2X_HW_DIAG"))
+    {
+        int left = std::atoi(diag);
+        const int minD = std::getenv("PS2X_HW_DIAG_MIN") ? std::atoi(std::getenv("PS2X_HW_DIAG_MIN")) : 9; // smallest |delta| shown
+        auto far8 = [minD](uint32_t a, uint32_t b) {
+            for (int k = 0; k < 3; ++k)
+                if (std::abs(int((a >> (k * 8)) & 255u) - int((b >> (k * 8)) & 255u)) >= minD)
+                    return true;
+            return false;
+        };
+        const size_t step = std::getenv("PS2X_HW_DIAG_STEP") ? size_t(std::atoi(std::getenv("PS2X_HW_DIAG_STEP"))) : 997;
+        for (size_t i = 0; i < rp.refC.size() && left > 0; i += step) // sparse scan by default: spread over the image
+        {
+            if (!far8(rp.refC[i], r.color[0][i]))
+                continue;
+            --left;
+            const int X = int(i % W), Y = int(i / W), px = X / int(S), py = Y / int(S);
+            std::printf("  diag (%d,%d) 1x (%d,%d): ref %08x hw %08x inicial %08x\n", X, Y, px, py, rp.refC[i], r.color[0][i], initC[i]);
+            size_t rec = 0;
+            for (size_t p = 0; p < rp.records.size(); p += 1 + (rp.records[p] ? 256 : 112), ++rec)
+            {
+                if (rp.records[p])
+                    continue;
+                uint32_t d[28];
+                std::memcpy(d, &rp.records[p + 1], sizeof(d));
+                const int x0 = int(d[0]), y0 = int(d[1]), w = int(d[2]), h = int(d[3]);
+                if (px < x0 || px >= x0 + w || py < y0 || py >= y0 + h)
+                    continue;
+                std::printf("    spr %zu seg %u lote %u: (%d,%d) %dx%d frameInfo %08x texMeta %08x tbp0 %x dim %08x alpha %08x test %08x rgba %08x "
+                            "uBase %d uStep %d v0 %g v1 %g staging %08x z %u depthInfo %08x fbmsk %08x\n",
+                            rec, rp.recSeg[rec], rp.recBatch[rec], x0, y0, w, h, d[14], d[21], d[20], d[22], d[18], d[17], d[12],
+                            int(d[6]), int(d[7]), *reinterpret_cast<float *>(&d[8]), *reinterpret_cast<float *>(&d[9]), d[26], d[11], d[16], d[15]);
+                if ((d[14] >> 26) & 1u) // TME: the texel at the sample's (u, v) in the segment's VRAM and in the reference's frame start
+                {
+                    const int u = (int(d[6]) + (px - x0) * int(d[7])) >> 16;
+                    const float v0 = *reinterpret_cast<float *>(&d[8]), v1 = *reinterpret_cast<float *>(&d[9]);
+                    const int v = int(v0 + (float(py - y0) + 0.5f) * (v1 - v0) / float(h));
+                    auto segBox = std::make_unique<GSCpuBackend>(), startBox = std::make_unique<GSCpuBackend>(); // 260 KB each
+                    GSCpuBackend &segView = *segBox, &startView = *startBox;
+                    std::vector<uint8_t> sv = rp.vram[rp.recSeg[rec]], fv = fr.vram;
+                    segView.Initialize(sv.data(), uint32_t(sv.size()));
+                    startView.Initialize(fv.data(), uint32_t(fv.size()));
+                    const uint32_t tpsm = (d[21] >> 6) & 63u, tbw = d[21] & 63u;
+                    std::printf("      texel (%d,%d): segmento %08x, inicio do quadro %08x\n", u, v,
+                                segView.ReadVram(tpsm, d[20], tbw, uint32_t(u), uint32_t(v)),
+                                startView.ReadVram(tpsm, d[20], tbw, uint32_t(u), uint32_t(v)));
+                }
+            }
+        }
+    }
     writeImages(outDir, fr.index, w1, h1, S, rp.refC, r.color[0], r.color[1], "hw-zraster", "hw-zexato", "hw-zraster-diff",
                 "hw-zexato-diff");
     std::fflush(stdout);
+}
+
+// ---------------------------------------------------------------- --rop: the GPU's blend arithmetic (ficha gs-hibrido-b
+// step 1). One layer of Cs * A' + Cd * (1 - A') (dual source, UNORM8) over every Cs, Cd and C = 0..255 (A' = C / 128),
+// compared with the exact value: per fraction k/128 of the exact value, the share of samples the ROP rounded up.
+// PS2X_HW_DEFINE="GS_ROP_BIAS b" moves Cs down by b / A' levels, as gs_hw.frag does.
+void ropSweep(Gpu &g)
+{
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties(g.pd, &pp);
+    std::printf("GPU %s, driver 0x%x\n", pp.deviceName, pp.driverVersion);
+    const char *vs = "#version 450\n"
+                     "void main() { vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);"
+                     " gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }\n";
+    std::string fs = "#version 450\n";
+    if (const char *extra = std::getenv("PS2X_HW_DEFINE"))
+        fs += std::string("#define ") + extra + "\n";
+    fs += "#ifndef GS_ROP_BIAS\n#define GS_ROP_BIAS 0.0\n#endif\n"
+          "layout(location = 0, index = 0) out vec4 o0;\n"
+          "layout(location = 0, index = 1) out vec4 o1;\n"
+          "void main() { ivec2 X = ivec2(gl_FragCoord.xy); int cs = X.x & 255; int c = (X.x >> 8) + 16 * (X.y >> 8);"
+          " float a = float(c) / 128.0; float v = float(cs); if (a > 0.0) v -= GS_ROP_BIAS / a;"
+          " o0 = vec4(vec3(v / 255.0), 0.0); o1 = vec4(a); }\n";
+    HwPipes P = makeHwPipes(g);
+    P.vs = g.module(compileGlsl(vs, 0, "rop.vert"));
+    P.fs[0] = g.module(compileGlsl(fs.c_str(), 1, "rop.frag"));
+    const int key = 1 | 0xF << 2 | 1 << 6; // dual blend, RGBA, ZTST ALWAYS, no Z write
+    const VkPipeline pipe = hwPipeline(g, P, key, 0);
+    const uint32_t N = 4096;
+    Img color = g.image(N, N, VK_FORMAT_R8G8B8A8_UNORM,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT);
+    Img depth = g.image(N, N, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+    Buf in = g.buffer(VkDeviceSize(N) * N * 4, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    Buf out = g.buffer(VkDeviceSize(N) * N * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    uint32_t *cd = static_cast<uint32_t *>(in.map);
+    for (uint32_t y = 0; y < N; ++y)
+        for (uint32_t x = 0; x < N; ++x)
+            cd[size_t(y) * N + x] = (y & 255u) * 0x010101u; // Cd = y & 255 in RGB
+    g.begin();
+    g.barrier(color.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+    g.copyIn(in, color.i, VK_IMAGE_ASPECT_COLOR_BIT, N, N);
+    g.barrier(color.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    g.barrier(depth.i, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+    VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    ca.imageView = color.v;
+    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    VkRenderingAttachmentInfo da = ca;
+    da.imageView = depth.v;
+    da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+    da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+    ri.renderArea = {{0, 0}, {N, N}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    ri.pDepthAttachment = &da;
+    vkCmdBeginRendering(g.cb, &ri);
+    const VkViewport vp{0, 0, float(N), float(N), 0, 1};
+    const VkRect2D sc{{0, 0}, {N, N}};
+    vkCmdSetViewport(g.cb, 0, 1, &vp);
+    vkCmdSetScissor(g.cb, 0, 1, &sc);
+    vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    vkCmdDraw(g.cb, 3, 1, 0, 0);
+    vkCmdEndRendering(g.cb);
+    g.barrier(color.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+    g.copyOut(color.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, out, N, N);
+    g.submitWait();
+    const uint32_t *r = static_cast<const uint32_t *>(out.map);
+    // up[k] / tot[k]: rounded up at exact fraction k/128; ps2ok: equal to the PS2's (Cs - Cd) * C >> 7 + Cd.
+    uint64_t up[128] = {}, tot[128] = {}, other = 0, ps2ok = 0, all = 0, ps2okC[129] = {}, totC[129] = {}, model = 0;
+    for (uint32_t y = 0; y < N; ++y)
+        for (uint32_t x = 0; x < N; ++x)
+        {
+            const int cs = int(x & 255u), dst = int(y & 255u), c = int(x >> 8) + 16 * int(y >> 8);
+            if (c > 128)
+                continue;
+            const int got = int(r[size_t(y) * N + x] & 255u);
+            const int num = cs * c + dst * (128 - c); // exact value * 128
+            const int lo = num >> 7, k = num & 127;
+            ++tot[k];
+            if (got == lo + 1)
+                ++up[k];
+            else if (got != lo)
+                ++other;
+            const int ps2 = std::clamp((((cs - dst) * c) >> 7) + dst, 0, 255);
+            ps2ok += got == ps2, ++all;
+            // model: the factor quantized to 8 bits (F = round(A' * 255) / 255), then round to nearest
+            const double fq = std::nearbyint(c * 255.0 / 128.0);
+            model += got == int(std::floor((cs * fq + dst * (255.0 - fq)) / 255.0 + 0.5));
+            ps2okC[c] += got == ps2, ++totC[c];
+        }
+    std::printf("PS2 exato: %.3f%% de %llu | fora de floor/ceil: %llu | modelo fator de 8 bits: %.3f%%\n", 100.0 * ps2ok / all,
+                (unsigned long long)all, (unsigned long long)other, 100.0 * model / all);
+    std::printf("arredondou para cima, por fracao k/128 do valor exato:\n");
+    for (int k = 0; k < 128; ++k)
+        std::printf("%3d:%5.1f%s", k, tot[k] ? 100.0 * up[k] / tot[k] : -1.0, k % 8 == 7 ? "\n" : " ");
+    std::printf("PS2 exato por C (so os < 100%%):");
+    for (int c = 0; c <= 128; ++c)
+        if (ps2okC[c] != totC[c])
+            std::printf(" %d:%.1f", c, 100.0 * ps2okC[c] / totC[c]);
+    std::printf("\n");
 }
 
 } // namespace
@@ -1834,6 +2089,12 @@ int main(int argc, char **argv)
     {
         std::fprintf(stderr, "usage: ps2x_hwbench <capture> <out dir> [--scale 8] [--reps 30] [--frames a,b] [--every N] [--todos 1]\n");
         return 1;
+    }
+    if (std::string(argv[1]) == "--rop")
+    {
+        Gpu g = initGpu();
+        ropSweep(g);
+        return 0;
     }
     Opts o;
     for (int i = 3; i + 1 < argc; i += 2)

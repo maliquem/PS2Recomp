@@ -181,6 +181,21 @@ void gsShadeSprite(SpriteDraw d, int lx, int ly, int row, inout GsShade s)
     }
 }
 
+#ifdef GS_SHADE_FP32_WEIGHTS
+// float(cross2d(a, b) * invArea) in fp32 only: each product of two grid coordinates (< 2^24) is exact as a pair by fma,
+// the edge is their exact sum, and the weight carries the product error, so it rounds like the compute's fp64 weight.
+float gsWeightPair(ivec2 a, ivec2 b, float ih, float il)
+{
+    precise float p1 = float(a.x) * float(b.y), q1 = fma(float(a.x), float(b.y), -p1);
+    precise float p2 = -float(a.y) * float(b.x), q2 = fma(-float(a.y), float(b.x), -p2);
+    precise float s = p1 + p2, t = s - p1, se = (p1 - (s - t)) + (p2 - t); // two-sum
+    precise float lo = se + (q1 + q2);
+    precise float eh = s + lo, el = lo - (eh - s);
+    precise float w = eh * ih, err = fma(eh, ih, -w);
+    return w + (err + (eh * il + el * ih));
+}
+#endif
+
 // Triangle sample at p (1/16 px of the sample grid) with vertices a, b, c on the same grid and invArea matching it.
 // False when testCoverage and the sample is outside (the compute's coverage; the fragment path takes the raster's,
 // which matches it, and does not discard: a shader that may discard loses the early depth test).
@@ -201,9 +216,17 @@ bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double 
 
     precise double weight0 = e0 * invArea;
     precise double weight1 = e1 * invArea;
+#ifdef GS_SHADE_FP32_WEIGHTS // gs_hw.frag: fp32 weights rounded like fp64 (ataque 1.9-2.7 ms, fp64 3.8-4.0)
+    // Texel and alpha-test edges then flip where the compute's do.
+    precise float ih = float(invArea), il = float(invArea - double(ih));
+    precise float w0 = gsWeightPair(d0, p - b, ih, il);
+    precise float w1 = gsWeightPair(d1, p - c, ih, il);
+    precise float w2 = gsWeightPair(d2, p - a, ih, il);
+#else
     precise float w0 = float(weight0);
     precise float w1 = float(weight1);
     precise float w2 = float(e2 * invArea);
+#endif
     precise double z = d.z2 + (d.z0 - d.z2) * weight0 + (d.z1 - d.z2) * weight1;
     s.zVal = uint(clamp(z, 0.0lf, 4294967295.0lf));
 

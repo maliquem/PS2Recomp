@@ -2,7 +2,9 @@
 // runtime's Vulkan loader declares names that clash with <vulkan/vulkan.h> in hw_bench.cpp.
 #include "runtime/gs/gs_vulkan_backend.h"
 
+#include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -43,7 +45,8 @@ bool hwbenchReplay(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t
     }
     std::vector<uint8_t> vramRef = vram1x, vramCpu = vram1x;
     ref->Initialize(vramRef.data(), uint32_t(vramRef.size()));
-    GSCpuBackend cpu;
+    auto cpuBox = std::make_unique<GSCpuBackend>(); // heap: the texture page cache is 260 KB
+    GSCpuBackend &cpu = *cpuBox;
     cpu.Initialize(vramCpu.data(), uint32_t(vramCpu.size()));
     if (clutState.size() >= 1032)
     {
@@ -54,7 +57,10 @@ bool hwbenchReplay(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t
     }
     ref->SetRenderScale(S, GSScaleMode::Sample);
     ref->KeepDrawRecordsForTests(true);
-    bool dirty = true;
+    bool dirty = true, drawn = false; // drawn: kept draws since the last VRAM snapshot
+    // Pages a kept draw writes (the target, PSMCT32/24 pages of 64 x 32); a textured draw over them needs their 1x
+    // results, which the backend's 1x pass has and the snapshot then takes.
+    const uint32_t tgtPage0 = base >> 5, tgtPage1 = tgtPage0 + bw * ((h + 31u) / 32u);
     for (const HwEvent &e : events)
     {
         if (e.tag == 'C' && e.data.size() == sizeof(GSTex0Reg) + sizeof(GSTexClutReg))
@@ -83,23 +89,38 @@ bool hwbenchReplay(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t
         }
         else if (e.tag == 'B' && e.batch < batches.size() && keep[e.batch])
         {
+            const GSContext &bc = batches[e.batch].state.context;
+            if (drawn && batches[e.batch].state.prim.tme)
+            {
+                // shortcut: page span of the texture as tbw x ceil(height / 32) pages from TBP0, any PSM.
+                const uint32_t p0 = bc.tex0.tbp0 >> 5, p1 = p0 + std::max<uint32_t>(bc.tex0.tbw, 1u) * (((1u << bc.tex0.th) + 31u) / 32u);
+                if (p0 < tgtPage1 && tgtPage0 < p1)
+                    dirty = true;
+            }
+            if (dirty)
+            {
+                // The 1x VRAM of the reference as this draw sees it (before it): uploads and the earlier draws' 1x
+                // results. A segment may end up unused when the draw leaves no record.
+                std::vector<uint8_t> clut(1024);
+                ref->SyncVramForTests(clut.data());
+                out.vram.push_back(vramRef);
+                drawn = false;
+                const auto &c = cpu.ClutForTests();
+                out.clutMismatch += std::memcmp(c.data(), clut.data(), 1024) != 0; // the CPU model's CLUT against the reference's
+                out.clut.push_back(std::move(clut));
+                dirty = false;
+            }
             ref->Submit(batches[e.batch]);
             std::vector<uint8_t> recs = ref->TakeDrawRecordsForTests();
             if (recs.empty())
                 continue;
-            if (dirty)
-            {
-                out.vram.push_back(vramCpu);
-                const auto &c = cpu.ClutForTests();
-                out.clut.emplace_back(reinterpret_cast<const uint8_t *>(c.data()), reinterpret_cast<const uint8_t *>(c.data()) + 1024);
-                dirty = false;
-            }
             for (size_t p = 0; p < recs.size(); p += 1 + (recs[p] ? 256 : 112))
             {
                 out.recBatch.push_back(e.batch);
                 out.recSeg.push_back(uint32_t(out.vram.size() - 1));
             }
             out.records.insert(out.records.end(), recs.begin(), recs.end());
+            drawn = true;
         }
     }
     return ref->ReadScaledForTests(psm, base, bw, w, h, out.refC);

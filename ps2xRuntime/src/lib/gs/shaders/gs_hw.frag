@@ -12,6 +12,9 @@ layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 
 #define GS_NO_WRITE
+#ifndef GS_HW_FP64 // bench only: the compute's fp64 weights
+#define GS_SHADE_FP32_WEIGHTS // decision (c): the weights in fp32 pairs, not fp64 (ficha gs-hibrido-b step 1)
+#endif
 #include "gs_common.glsl"
 #include "gs_shade.glsl"
 
@@ -32,6 +35,9 @@ layout(push_constant, std430) uniform HwPush
 
 // Pipelines of draws without an alpha test have no discard, so the early depth test stays on.
 layout(constant_id = 0) const bool kAlphaTest = true;
+#ifndef GS_HW_BIAS
+#define GS_HW_BIAS 0.49609375
+#endif
 
 layout(location = 0) flat in uint vEntry;
 layout(location = 0, index = 0) out vec4 o0;
@@ -63,7 +69,9 @@ void main()
         ivec2 l = clamp(px - ivec2(d.drawX0, d.drawY0), ivec2(0), ivec2(d.drawW - 1, d.drawH - 1));
         gsShadeSprite(d, l.x, l.y, d.drawY0 + l.y, s);
     }
+#ifndef GS_HW_NOTEX // bench only: cost without the texture fetch
     gsTexture(s);
+#endif
 #ifdef GS_HW_EXACT_Z
     // The PS2's integer Z (D32_SFLOAT holds it exactly below 2^24) instead of the raster's interpolation.
     gl_FragDepth = float(clampDepth((s.depthInfo >> 14u) & 0x3Fu, s.zVal)) * exp2(-32.0);
@@ -106,8 +114,8 @@ void main()
         else
         {
             factor = float(cAlpha) / 128.0;
-            if (factor > 0.0)
-                rgb -= 0.49609375 / factor;
+            if (factor > 0.0 && factor != 1.0) // C = 128 is exact in the ROP; the bias would cost a level there
+                rgb -= GS_HW_BIAS / factor;
 #ifdef GS_HW_COUNT
             if (any(lessThan(rgb, vec3(0.0))))
                 atomicAdd(hwCount[1], 1u);

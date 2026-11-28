@@ -20,7 +20,8 @@ struct HwReplay
     std::vector<uint8_t> records;            // per record: 0 sprite / 1 triangle, then 112 / 256 bytes
     std::vector<uint32_t> recBatch, recSeg;  // per record: its batch and its VRAM/CLUT segment
     std::vector<std::vector<uint8_t>> vram;  // per segment: 1x VRAM (uploads applied, not draws)
-    std::vector<std::vector<uint8_t>> clut;  // per segment: 1024 bytes
+    std::vector<std::vector<uint8_t>> clut;  // per segment: 1024 bytes (the reference backend's)
+    uint32_t clutMismatch = 0;               // segments where the CPU model's CLUT differs from the reference's
 };
 
 // keep[b]: batch b goes to both paths; the others are skipped by both. clutState: 1024 bytes + CBP0/CBP1 (or empty).

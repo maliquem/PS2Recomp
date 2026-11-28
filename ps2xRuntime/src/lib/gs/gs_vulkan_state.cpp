@@ -102,6 +102,15 @@ void GSVulkanBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, u
     submitBufferCopyUnlocked(m_cur.uploadStaging.buffer, m_clutGpu.buffer, kClutBytes);
 }
 
+void GSVulkanBackend::SyncVramForTests(uint8_t *clutOut)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    syncGpuToCpuUnlocked();
+    waitForInFlightUnlocked();
+    if (clutOut)
+        readClutUnlocked(clutOut);
+}
+
 void GifArbiter::stateIo(ps2x::state::Archive &ar)
 {
     ar(m_queue, m_arena);
