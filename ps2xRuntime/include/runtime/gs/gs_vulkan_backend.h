@@ -22,7 +22,7 @@ public:
     GSVulkanBackend &operator=(const GSVulkanBackend &) = delete;
 
     // Attempts to load Vulkan dynamically and initialize compute pipelines.
-    // Returns nullptr if no hardware Vulkan compute device with shaderFloat64 is available.
+    // Returns nullptr if no hardware Vulkan compute device with shaderFloat64 and shaderInt64 is available.
     static std::unique_ptr<GSVulkanBackend> CreateIfAvailable(std::string *outReason = nullptr);
 
     const std::string &deviceName() const { return m_deviceName; }

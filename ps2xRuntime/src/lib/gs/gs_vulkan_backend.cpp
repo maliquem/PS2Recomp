@@ -486,7 +486,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
             continue;
         ps2vk::VkPhysicalDeviceFeatures feats{};
         m_vk.vkGetPhysicalDeviceFeatures(cand, &feats);
-        if (!feats.shaderFloat64)
+        if (!feats.shaderFloat64 || !feats.shaderInt64) // the raster uses both
             continue;
 
         uint32_t famCount = 0u;
@@ -512,7 +512,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
 
     if (!selected)
     {
-        if (outReason) *outReason = "No hardware Vulkan compute device with shaderFloat64";
+        if (outReason) *outReason = "No hardware Vulkan compute device with shaderFloat64 and shaderInt64";
         destroyVulkan();
         return false;
     }
@@ -543,6 +543,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
 
     ps2vk::VkPhysicalDeviceFeatures enabledFeats{};
     enabledFeats.shaderFloat64 = ps2vk::VK_TRUE;
+    enabledFeats.shaderInt64 = ps2vk::VK_TRUE;
 
     ps2vk::VkDeviceCreateInfo devInfo{};
     devInfo.sType = ps2vk::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
