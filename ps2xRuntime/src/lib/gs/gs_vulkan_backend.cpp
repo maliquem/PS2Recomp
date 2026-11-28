@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -64,6 +65,24 @@ struct GsStats
              barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
     uint64_t tri = 0, triPx = 0, triBlend = 0, triZtest = 0, triZwrite = 0, triDate = 0;
+    // State mix (estudo 12/13): which GS pixel states the drawn pixels use, keyed by the bits a hardware path cares about.
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> mix;
+
+    void state(bool sprite, uint64_t px, const GSDrawState &st, const GSContext &c)
+    {
+        const uint64_t t = c.test;
+        const bool texIsFb = st.prim.tme && c.tex0.tbp0 == c.frame.fbp * 32u;
+        const uint64_t k = uint64_t(sprite) | uint64_t(st.prim.abe) << 1 | (c.alpha & 0xFFu) << 2 | ((c.alpha >> 32) & 0xFFu) << 10 |
+                           uint64_t(st.prim.tme) << 18 | uint64_t(c.tex0.tfx & 3u) << 19 | uint64_t(c.tex0.tcc & 1u) << 21 |
+                           uint64_t(c.tex0.psm & 0x3Fu) << 22 | uint64_t(c.frame.psm & 0x3Fu) << 28 | ((t >> 16) & 7u) << 34 |
+                           (t & 0xFu) << 38 | ((t >> 12) & 3u) << 42 | ((t >> 14) & 3u) << 44 | uint64_t(c.frame.fbmsk != 0) << 46 |
+                           uint64_t(c.zbuf.zmask) << 47 | uint64_t(c.fba & 1u) << 48 | uint64_t(st.pabe) << 49 |
+                           uint64_t(st.colclamp & 1u) << 50 | uint64_t(st.dthe & 1u) << 51 | uint64_t(st.prim.fge) << 52 |
+                           uint64_t(texIsFb) << 53 | uint64_t(st.prim.iip) << 54;
+        auto &e = mix[k];
+        ++e.first;
+        e.second += px;
+    }
 
     void draw(bool sprite, uint64_t px, bool aligned, bool blend, uint64_t test, bool zmask)
     {
@@ -98,6 +117,13 @@ struct GsStats
                      (unsigned long long)sprZtest, (unsigned long long)sprZwrite, (unsigned long long)sprDate,
                      (unsigned long long)tri, (unsigned long long)triPx, (unsigned long long)triBlend, (unsigned long long)triZtest,
                      (unsigned long long)triZwrite, (unsigned long long)triDate);
+        std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top(mix.begin(), mix.end());
+        std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.second > b.second.second; });
+        std::fprintf(stderr, "[gs:mix] keys %zu", top.size());
+        for (size_t i = 0; i < top.size() && i < 24; ++i)
+            std::fprintf(stderr, " | %llx %llu %llu", (unsigned long long)top[i].first, (unsigned long long)top[i].second.first,
+                         (unsigned long long)top[i].second.second);
+        std::fputc('\n', stderr);
         const bool keep = on;
         *this = GsStats{};
         on = keep;
@@ -2854,8 +2880,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
     if (g_stats.on)
+    {
         g_stats.draw(true, static_cast<uint64_t>(drawW) * drawH, ((ex0 | ex1 | ey0 | ey1) & 15) == 0, state.prim.abe,
                      ctx.test, ctx.zbuf.zmask);
+        g_stats.state(true, static_cast<uint64_t>(drawW) * drawH, state, ctx);
+    }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
     setPageRange(m_batchWritePages, fbFirst, fbLast);
@@ -3046,7 +3075,10 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
 
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
     if (g_stats.on)
+    {
         g_stats.draw(false, static_cast<uint64_t>(area * winding) / 512u, false, state.prim.abe, ctx.test, ctx.zbuf.zmask);
+        g_stats.state(false, static_cast<uint64_t>(area * winding) / 512u, state, ctx);
+    }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
     setPageRange(m_batchWritePages, fbFirst, fbLast);
