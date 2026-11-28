@@ -85,6 +85,9 @@ struct GsStats
         e.second += px;
     }
     uint64_t gpuTimed = 0;
+    // CPU time blocked on fences (estudo 13): 0 previous submit in flight, 1 present, 2 synchronous copy/fill.
+    double waitMs[3] = {};
+    uint64_t waits[3] = {};
     double gpuMs = 0.0, gpuMaxMs = 0.0;
 
     void draw(bool sprite, uint64_t px, bool aligned, bool blend, uint64_t test, bool zmask)
@@ -108,7 +111,8 @@ struct GsStats
                      " | tilesByPairs 1:%llu 2-4:%llu 5-16:%llu 17-64:%llu 65-256:%llu 257-1024:%llu >1024:%llu"
                      " | spr %llu px %llu aligned %llu blend %llu ztest %llu zwrite %llu date %llu"
                      " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu"
-                     " | gpu %.2f ms in %llu submits, max %.2f ms\n",
+                     " | gpu %.2f ms in %llu submits, max %.2f ms"
+                     " | wait inflight %.2f ms/%llu present %.2f ms/%llu sync %.2f ms/%llu\n",
                      (unsigned long long)presents, (unsigned long long)submits, (unsigned long long)nb, (unsigned long long)batches[0],
                      (unsigned long long)batches[1], (unsigned long long)batches[2], (unsigned long long)batches[3], (unsigned long long)batches[4],
                      (unsigned long long)batches[5], (unsigned long long)batches[6], (unsigned long long)batches[7], (unsigned long long)batches[8],
@@ -121,7 +125,8 @@ struct GsStats
                      (unsigned long long)sprZtest, (unsigned long long)sprZwrite, (unsigned long long)sprDate,
                      (unsigned long long)tri, (unsigned long long)triPx, (unsigned long long)triBlend, (unsigned long long)triZtest,
                      (unsigned long long)triZwrite, (unsigned long long)triDate,
-                     gpuMs, (unsigned long long)gpuTimed, gpuMaxMs);
+                     gpuMs, (unsigned long long)gpuTimed, gpuMaxMs, waitMs[0], (unsigned long long)waits[0], waitMs[1],
+                     (unsigned long long)waits[1], waitMs[2], (unsigned long long)waits[2]);
         std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top(mix.begin(), mix.end());
         std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.second > b.second.second; });
         std::fprintf(stderr, "[gs:mix] keys %zu", top.size());
@@ -138,6 +143,19 @@ struct GsStats
 GsStats g_stats{[] { const char *v = std::getenv("PS2X_GS_STATS"); return v && *v == '1'; }()};
 // Records why the next closeTileBatchUnlocked() happens.
 void statClose(int reason) { g_stats.closeReason = reason; }
+// Times a fence wait into g_stats.waitMs[site] when PS2X_GS_STATS is on.
+struct StatWait
+{
+    int site;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    ~StatWait()
+    {
+        if (!g_stats.on)
+            return;
+        g_stats.waitMs[site] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++g_stats.waits[site];
+    }
+};
 
 // Mode B: invArea / S^2 must round like the division the raster shader did, not as x * (1/S^2), which /fp:fast allows.
 // Not inlined, so the precise mode stays with the division under /GL.
@@ -1111,7 +1129,7 @@ void GSVulkanBackend::waitForInFlightUnlocked() const
 {
     if (!m_gpuInFlight)
         return;
-    if (m_vk.vkWaitForFences(m_device, 1u, &m_spare.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
+    if (StatWait w{0}; m_vk.vkWaitForFences(m_device, 1u, &m_spare.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_spare.fence);
     m_gpuInFlight = false;
     if (m_spare.tsPending)
@@ -1163,7 +1181,7 @@ void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuf
     if (m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence) == ps2vk::VK_SUCCESS)
     {
         // Synchronous: m_cur must be free again before the caller records into it.
-        if (m_vk.vkWaitForFences(m_device, 1u, &m_cur.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
+        if (StatWait w{2}; m_vk.vkWaitForFences(m_device, 1u, &m_cur.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
             m_vk.vkResetFences(m_device, 1u, &m_cur.fence);
     }
     m_stagingOffset = 0u;
@@ -1879,7 +1897,7 @@ void GSVulkanBackend::submitFillUnlocked(ps2vk::VkBuffer buffer, ps2vk::VkDevice
     submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1u;
     submitInfo.pCommandBuffers = &m_cur.cmdBuf;
-    if (m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence) == ps2vk::VK_SUCCESS &&
+    if (StatWait w{2}; m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence) == ps2vk::VK_SUCCESS &&
         m_vk.vkWaitForFences(m_device, 1u, &m_cur.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_cur.fence);
 }
@@ -3554,7 +3572,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (!mayFallback)
         lock.unlock();
 
-    if (submitted &&
+    if (StatWait w{1}; submitted &&
         m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_presentFence);
 
