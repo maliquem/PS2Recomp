@@ -133,6 +133,7 @@ private:
         uint32_t clampHi;
         uint32_t texaPacked;
         uint32_t pad0, pad1, pad2;
+        double invAreaSample; // mode B: invArea / S^2 for subsamples k > 0 (edge values grow by S^2)
     };
 
     struct GpuTileHeader

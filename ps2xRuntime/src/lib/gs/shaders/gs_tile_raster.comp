@@ -54,6 +54,7 @@ struct TriangleDraw
     uint clampHi;
     uint texaPacked;
     uint pad0, pad1, pad2;
+    double invAreaSample; // mode B: invArea / S^2, divided on the CPU
 };
 
 struct TileHeader
@@ -264,7 +265,8 @@ void main()
             ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
             ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
             ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
-            d.invArea /= double(St * St); // edge values grow by St^2
+            if (St != 1)
+                d.invArea = d.invAreaSample; // edge values grow by St^2
 #else
             ivec2 p = ivec2(px, py) * 16;
             ivec2 a = ivec2(d.vx.x, d.vy.x);

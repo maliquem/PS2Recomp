@@ -327,7 +327,8 @@ GSVulkanBackend::GSVulkanBackend()
 {
     static_assert(sizeof(TransferPush) == 80u);
     static_assert(sizeof(GpuSpriteDraw) == 112u);
-    static_assert(sizeof(GpuTriangleDraw) == 240u);
+    static_assert(sizeof(GpuTriangleDraw) == 256u);
+    static_assert(offsetof(GpuTriangleDraw, invAreaSample) == 240u);
     static_assert(offsetof(GpuTriangleDraw, z0) == 128u);
     static_assert(offsetof(GpuTriangleDraw, rgba) == 160u);
     static_assert(sizeof(GpuTileHeader) == 16u);
@@ -3006,6 +3007,10 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     d.z1 = v1.z;
     d.z2 = v2.z;
     d.invArea = invArea;
+    // Mode B: the same IEEE division the shader did per subsample and primitive, once here (the scale cannot change
+    // while draws are pending: SetRenderScale drains first).
+    const uint32_t sampleScale = m_sampleMode ? m_scale.load(std::memory_order_relaxed) : 1u;
+    d.invAreaSample = invArea / static_cast<double>(sampleScale * sampleScale);
     d.rgba[0] = packVtxColor(v0);
     d.rgba[1] = packVtxColor(v1);
     d.rgba[2] = packVtxColor(v2);
