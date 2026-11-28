@@ -22,7 +22,7 @@ public:
     GSVulkanBackend &operator=(const GSVulkanBackend &) = delete;
 
     // Attempts to load Vulkan dynamically and initialize compute pipelines.
-    // Returns nullptr if no hardware Vulkan compute device with shaderFloat64 is available.
+    // Returns nullptr if no hardware Vulkan compute device with shaderFloat64 and shaderInt64 is available.
     static std::unique_ptr<GSVulkanBackend> CreateIfAvailable(std::string *outReason = nullptr);
 
     const std::string &deviceName() const { return m_deviceName; }
@@ -133,6 +133,7 @@ private:
         uint32_t clampHi;
         uint32_t texaPacked;
         uint32_t pad0, pad1, pad2;
+        double invAreaSample; // mode B: invArea / S^2 for subsamples k > 0 (edge values grow by S^2)
     };
 
     struct GpuTileHeader
@@ -215,6 +216,8 @@ private:
         ps2vk::VkDescriptorSet tileScaledDescSet = nullptr; // tile set + page table + pool
         ps2vk::VkDescriptorSet expandDescSet = nullptr;     // vram, page table, pool
         uint32_t scaleGen = 0u;                             // m_scaleGen its scaled sets point at
+        uint32_t tsQuery = 0u;                              // PS2X_GS_STATS: first of its two timestamp queries
+        bool tsPending = false;                             // its last raster submission wrote them
     };
 
     bool initVulkan(std::string *outReason);
@@ -281,6 +284,10 @@ private:
     ps2vk::VkDevice m_device = nullptr;
     ps2vk::VkQueue m_queue = nullptr;
     uint32_t m_queueFamily = 0;
+    // PS2X_GS_STATS only: two timestamps per raster submission (GPU ms in the [gs:stats] line).
+    ps2vk::VkQueryPool m_tsPool = nullptr;
+    double m_tsPeriodNs = 0.0;
+    uint64_t m_tsMask = 0u;
     GSHostGpuContext m_hostContext{};
     ps2vk::VkPhysicalDeviceMemoryProperties m_memProps{};
     std::string m_deviceName;

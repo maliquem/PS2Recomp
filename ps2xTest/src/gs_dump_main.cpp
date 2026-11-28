@@ -6,7 +6,8 @@
 // in the same process. replicate (mode A): every SxS block of each presented frame must equal the 1x pixel and the
 // final 1x eDRAM must be byte-identical; sample (mode B): the frames are S times the size, subpixel 0 of each block
 // equals the 1x pixel, and the eDRAM is identical.
-// Prints one "oracle ..." line; <out_dir>/<stem>.vulkan.oracle.txt holds every failing VSync. The other files written
+// Prints one "oracle ..." line (on success it ends with "frames <hash>", a hash of every scaled frame, to tell two
+// builds apart beyond subpixel 0); <out_dir>/<stem>.vulkan.oracle.txt holds every failing VSync. The other files written
 // are those of the 1x replay, plus the last scaled frame, <stem>.vulkan.x<S>.<mode>.ppm. S=1 replays twice at 1x
 // (determinism of the Vulkan replay).
 // Exit: 0 done, 1 bad arguments or unreadable dump, 2 Vulkan asked for and not available, 3 oracle failed.
@@ -179,11 +180,13 @@ int main(int argc, char **argv)
         opt.scale = scale;
         opt.mode = mode;
         gsdump::Frame last; // the last scaled frame on display, kept for <stem>.vulkan.x<S>.<mode>.ppm
+        uint64_t framesHash = 0; // every scaled frame, so two builds can be matched beyond subpixel 0
         opt.onFrame = [&](const gsdump::Frame &f)
         {
             const size_t i = vsync++;
             if (!f.rgba.empty())
                 last = f;
+            framesHash = framesHash * 1099511628211ull ^ gsdump::hashBytes(f.rgba);
             if (i >= vulkan1x.frames.size())
                 return;
             const gsdump::Frame &one = vulkan1x.frames[i];
@@ -229,6 +232,8 @@ int main(int argc, char **argv)
             line += "ok, " + std::to_string(r.frames.size()) + " vsyncs, eDRAM " + hash;
             if (mode == GSScaleMode::Sample)
                 line += ", " + std::to_string(detailFrames) + " with sub-pixel detail";
+            std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(framesHash));
+            line += ", frames " + std::string(hash);
         }
         else
         {

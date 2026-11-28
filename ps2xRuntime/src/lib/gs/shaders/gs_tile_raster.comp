@@ -1,5 +1,6 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -54,6 +55,7 @@ struct TriangleDraw
     uint clampHi;
     uint texaPacked;
     uint pad0, pad1, pad2;
+    double invAreaSample; // mode B: invArea / S^2, divided on the CPU
 };
 
 struct TileHeader
@@ -84,14 +86,16 @@ layout(push_constant, std430) uniform TileBatchPush
 
 #include "gs_common.glsl"
 
-double cross2d(ivec2 a, ivec2 b)
+// Edge values in exact integers: vertices are 12.4 (< 2^16), times S <= 8, so both operands stay below 2^20 and the
+// value below 2^41, where the double math was exact too. Same values, without the fp64 unit in every iteration.
+int64_t cross2d(ivec2 a, ivec2 b)
 {
-    return double(a.x) * double(b.y) - double(a.y) * double(b.x);
+    return int64_t(a.x) * int64_t(b.y) - int64_t(a.y) * int64_t(b.x);
 }
 
-bool covered(double value, ivec2 edge)
+bool covered(int64_t value, ivec2 edge)
 {
-    return value > 0.0lf || (value == 0.0lf && (edge.y < 0 || (edge.y == 0 && edge.x > 0)));
+    return value > int64_t(0) || (value == int64_t(0) && (edge.y < 0 || (edge.y == 0 && edge.x > 0)));
 }
 
 // Single unified texel sampler so the compiler emits readVram/lookupClut only once instead of 9x.
@@ -264,7 +268,8 @@ void main()
             ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
             ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
             ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
-            d.invArea /= double(St * St); // edge values grow by St^2
+            if (St != 1)
+                d.invArea = d.invAreaSample; // edge values grow by St^2
 #else
             ivec2 p = ivec2(px, py) * 16;
             ivec2 a = ivec2(d.vx.x, d.vy.x);
@@ -276,11 +281,14 @@ void main()
             ivec2 d0 = (c - b) * winding;
             ivec2 d1 = (a - c) * winding;
             ivec2 d2 = (b - a) * winding;
-            precise double e0 = cross2d(d0, p - b);
-            precise double e1 = cross2d(d1, p - c);
-            precise double e2 = cross2d(d2, p - a);
-            if (!covered(e0, d0) || !covered(e1, d1) || !covered(e2, d2))
+            int64_t e0i = cross2d(d0, p - b);
+            int64_t e1i = cross2d(d1, p - c);
+            int64_t e2i = cross2d(d2, p - a);
+            if (!covered(e0i, d0) || !covered(e1i, d1) || !covered(e2i, d2))
                 continue;
+            precise double e0 = double(e0i);
+            precise double e1 = double(e1i);
+            precise double e2 = double(e2i);
 
             precise double weight0 = e0 * d.invArea;
             precise double weight1 = e1 * d.invArea;
