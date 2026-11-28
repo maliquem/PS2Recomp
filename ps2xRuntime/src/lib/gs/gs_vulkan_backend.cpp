@@ -113,6 +113,20 @@ GsStats g_stats{[] { const char *v = std::getenv("PS2X_GS_STATS"); return v && *
 // Records why the next closeTileBatchUnlocked() happens.
 void statClose(int reason) { g_stats.closeReason = reason; }
 
+// Mode B: invArea / S^2 must round like the division the raster shader did, not as x * (1/S^2), which /fp:fast allows.
+// Not inlined, so the precise mode stays with the division under /GL.
+#if defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+__declspec(noinline)
+#endif
+double divideBySampleArea(double invArea, uint32_t scale)
+{
+    return invArea / static_cast<double>(scale * scale);
+}
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
+
 float fabsQ(float q)
 {
     return (std::fabs(q) > 1.0e-8f) ? q : 1.0f;
@@ -3066,7 +3080,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     // Mode B: the same IEEE division the shader did per subsample and primitive, once here (the scale cannot change
     // while draws are pending: SetRenderScale drains first).
     const uint32_t sampleScale = m_sampleMode ? m_scale.load(std::memory_order_relaxed) : 1u;
-    d.invAreaSample = invArea / static_cast<double>(sampleScale * sampleScale);
+    d.invAreaSample = divideBySampleArea(invArea, sampleScale);
     d.rgba[0] = packVtxColor(v0);
     d.rgba[1] = packVtxColor(v1);
     d.rgba[2] = packVtxColor(v2);
