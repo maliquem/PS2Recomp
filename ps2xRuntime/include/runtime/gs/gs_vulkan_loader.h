@@ -39,6 +39,7 @@ using VkCommandPool = struct VkCommandPool_T *;
 using VkFence = struct VkFence_T *;
 using VkSampler = struct VkSampler_T *;
 using VkBufferView = struct VkBufferView_T *;
+using VkQueryPool = struct VkQueryPool_T *;
 #else
 using VkBuffer = uint64_t;
 using VkDeviceMemory = uint64_t;
@@ -53,6 +54,7 @@ using VkCommandPool = uint64_t;
 using VkFence = uint64_t;
 using VkSampler = uint64_t;
 using VkBufferView = uint64_t;
+using VkQueryPool = uint64_t;
 #endif
 
 constexpr uint32_t VK_MAKE_VERSION(uint32_t major, uint32_t minor, uint32_t patch)
@@ -85,6 +87,7 @@ enum VkStructureType : int32_t
     VK_STRUCTURE_TYPE_SUBMIT_INFO = 4,
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO = 5,
     VK_STRUCTURE_TYPE_FENCE_CREATE_INFO = 8,
+    VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO = 11,
     VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO = 12,
     VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO = 16,
     VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO = 18,
@@ -145,9 +148,14 @@ constexpr VkFlags VK_SHADER_STAGE_COMPUTE_BIT = 0x00000020u;
 constexpr VkFlags VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT = 0x00000002u;
 constexpr VkFlags VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT = 0x00000001u;
 
+constexpr VkFlags VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT = 0x00000001u;
 constexpr VkFlags VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT = 0x00000800u;
 constexpr VkFlags VK_PIPELINE_STAGE_TRANSFER_BIT = 0x00001000u;
 constexpr VkFlags VK_PIPELINE_STAGE_HOST_BIT = 0x00004000u;
+constexpr VkFlags VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT = 0x00002000u;
+
+constexpr uint32_t VK_QUERY_TYPE_TIMESTAMP = 2u;
+constexpr VkFlags VK_QUERY_RESULT_64_BIT = 0x00000001u;
 
 constexpr VkFlags VK_ACCESS_SHADER_READ_BIT = 0x00000020u;
 constexpr VkFlags VK_ACCESS_SHADER_WRITE_BIT = 0x00000040u;
@@ -539,6 +547,16 @@ struct VkFenceCreateInfo
     VkFlags flags;
 };
 
+struct VkQueryPoolCreateInfo
+{
+    VkStructureType sType;
+    const void *pNext;
+    VkFlags flags;
+    uint32_t queryType;
+    uint32_t queryCount;
+    VkFlags pipelineStatistics;
+};
+
 using PFN_vkVoidFunction = void(PS2_VKAPI_PTR *)();
 using PFN_vkGetInstanceProcAddr = PFN_vkVoidFunction(PS2_VKAPI_PTR *)(VkInstance, const char *);
 using PFN_vkGetDeviceProcAddr = PFN_vkVoidFunction(PS2_VKAPI_PTR *)(VkDevice, const char *);
@@ -591,6 +609,11 @@ using PFN_vkCreateFence = VkResult(PS2_VKAPI_PTR *)(VkDevice, const VkFenceCreat
 using PFN_vkDestroyFence = void(PS2_VKAPI_PTR *)(VkDevice, VkFence, const void *);
 using PFN_vkWaitForFences = VkResult(PS2_VKAPI_PTR *)(VkDevice, uint32_t, const VkFence *, VkBool32, uint64_t);
 using PFN_vkResetFences = VkResult(PS2_VKAPI_PTR *)(VkDevice, uint32_t, const VkFence *);
+using PFN_vkCreateQueryPool = VkResult(PS2_VKAPI_PTR *)(VkDevice, const VkQueryPoolCreateInfo *, const void *, VkQueryPool *);
+using PFN_vkDestroyQueryPool = void(PS2_VKAPI_PTR *)(VkDevice, VkQueryPool, const void *);
+using PFN_vkCmdResetQueryPool = void(PS2_VKAPI_PTR *)(VkCommandBuffer, VkQueryPool, uint32_t, uint32_t);
+using PFN_vkCmdWriteTimestamp = void(PS2_VKAPI_PTR *)(VkCommandBuffer, VkFlags, VkQueryPool, uint32_t);
+using PFN_vkGetQueryPoolResults = VkResult(PS2_VKAPI_PTR *)(VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void *, VkDeviceSize, VkFlags);
 
 struct Dispatch
 {
@@ -646,6 +669,11 @@ struct Dispatch
     PFN_vkDestroyFence vkDestroyFence = nullptr;
     PFN_vkWaitForFences vkWaitForFences = nullptr;
     PFN_vkResetFences vkResetFences = nullptr;
+    PFN_vkCreateQueryPool vkCreateQueryPool = nullptr;
+    PFN_vkDestroyQueryPool vkDestroyQueryPool = nullptr;
+    PFN_vkCmdResetQueryPool vkCmdResetQueryPool = nullptr;
+    PFN_vkCmdWriteTimestamp vkCmdWriteTimestamp = nullptr;
+    PFN_vkGetQueryPoolResults vkGetQueryPoolResults = nullptr;
 };
 
 } // namespace ps2vk

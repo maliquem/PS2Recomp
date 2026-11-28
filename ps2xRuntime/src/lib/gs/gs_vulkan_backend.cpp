@@ -53,7 +53,8 @@ constexpr uint32_t kNoScaleSlot = 0xFFFFFFFFu;
 constexpr uint32_t kInitialScaleSlots = 64u;
 
 // PS2X_GS_STATS=1 (diagnosis, estudo 12): once a second, stderr gets how batches close, the barriers, the
-// primitives per tile and the sprite/triangle mix. Off by default; it only counts on the CPU, the image is untouched.
+// primitives per tile, the sprite/triangle mix and the GPU time of the raster submissions (a timestamp at the start
+// and end of each). Off by default; the image is untouched.
 enum StatClose { kCloseUpload, kCloseClut, kCloseCopy, kCloseTex, kCloseFrame, kCloseFlush, kCloseSync, kCloseFull, kCloseSubmit, kCloseCount };
 struct GsStats
 {
@@ -64,6 +65,8 @@ struct GsStats
              barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
     uint64_t tri = 0, triPx = 0, triBlend = 0, triZtest = 0, triZwrite = 0, triDate = 0;
+    uint64_t gpuTimed = 0;
+    double gpuMs = 0.0, gpuMaxMs = 0.0;
 
     void draw(bool sprite, uint64_t px, bool aligned, bool blend, uint64_t test, bool zmask)
     {
@@ -85,7 +88,8 @@ struct GsStats
                      " | draws %llu tiles %llu pairs %llu sumMaxPairs %llu worstTile %llu"
                      " | tilesByPairs 1:%llu 2-4:%llu 5-16:%llu 17-64:%llu 65-256:%llu 257-1024:%llu >1024:%llu"
                      " | spr %llu px %llu aligned %llu blend %llu ztest %llu zwrite %llu date %llu"
-                     " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu\n",
+                     " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu"
+                     " | gpu %.2f ms in %llu submits, max %.2f ms\n",
                      (unsigned long long)presents, (unsigned long long)submits, (unsigned long long)nb, (unsigned long long)batches[0],
                      (unsigned long long)batches[1], (unsigned long long)batches[2], (unsigned long long)batches[3], (unsigned long long)batches[4],
                      (unsigned long long)batches[5], (unsigned long long)batches[6], (unsigned long long)batches[7], (unsigned long long)batches[8],
@@ -97,7 +101,8 @@ struct GsStats
                      (unsigned long long)spr, (unsigned long long)sprPx, (unsigned long long)sprAligned, (unsigned long long)sprBlend,
                      (unsigned long long)sprZtest, (unsigned long long)sprZwrite, (unsigned long long)sprDate,
                      (unsigned long long)tri, (unsigned long long)triPx, (unsigned long long)triBlend, (unsigned long long)triZtest,
-                     (unsigned long long)triZwrite, (unsigned long long)triDate);
+                     (unsigned long long)triZwrite, (unsigned long long)triDate,
+                     gpuMs, (unsigned long long)gpuTimed, gpuMaxMs);
         const bool keep = on;
         *this = GsStats{};
         on = keep;
@@ -476,6 +481,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
 
     ps2vk::VkPhysicalDevice selected = nullptr;
     uint32_t selectedFamily = 0u;
+    uint32_t selectedTsBits = 0u;
     uint32_t selectedQueueCount = 1u;
     ps2vk::VkPhysicalDeviceProperties selectedProps{};
     for (ps2vk::VkPhysicalDevice cand : devices)
@@ -503,6 +509,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
             {
                 selected = cand;
                 selectedFamily = i;
+                selectedTsBits = fams[i].timestampValidBits;
                 selectedQueueCount = fams[i].queueCount;
                 selectedProps = props;
             }
@@ -613,6 +620,11 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     LOAD_DEV(vkDestroyFence);
     LOAD_DEV(vkWaitForFences);
     LOAD_DEV(vkResetFences);
+    LOAD_DEV(vkCreateQueryPool);
+    LOAD_DEV(vkDestroyQueryPool);
+    LOAD_DEV(vkCmdResetQueryPool);
+    LOAD_DEV(vkCmdWriteTimestamp);
+    LOAD_DEV(vkGetQueryPoolResults);
 #undef LOAD_DEV
 
     m_vk.vkGetDeviceQueue(m_device, m_queueFamily, 0u, &m_queue);
@@ -819,6 +831,26 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
         return false;
     }
 
+    // VkPhysicalDeviceLimits::timestampPeriod is at byte 424. Without a pool the stats line just shows 0 GPU ms.
+    float tsPeriod = 0.0f;
+    std::memcpy(&tsPeriod, selectedProps.limits.raw + 424, sizeof(tsPeriod));
+    if (g_stats.on && selectedTsBits != 0u && tsPeriod > 0.0f)
+    {
+        ps2vk::VkQueryPoolCreateInfo queryInfo{};
+        queryInfo.sType = ps2vk::VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        queryInfo.queryType = ps2vk::VK_QUERY_TYPE_TIMESTAMP;
+        queryInfo.queryCount = 4u;
+        if (m_vk.vkCreateQueryPool(m_device, &queryInfo, nullptr, &m_tsPool) == ps2vk::VK_SUCCESS)
+        {
+            m_tsPeriodNs = tsPeriod;
+            m_tsMask = selectedTsBits >= 64u ? ~0ull : (1ull << selectedTsBits) - 1ull;
+            m_cur.tsQuery = 0u;
+            m_spare.tsQuery = 2u;
+        }
+        else
+            m_tsPool = nullptr;
+    }
+
     return true;
 }
 
@@ -832,6 +864,8 @@ void GSVulkanBackend::destroyVulkan()
         for (FrameSlot *slot : slots)
             if (slot->fence) m_vk.vkDestroyFence(m_device, slot->fence, nullptr);
         if (m_presentFence) m_vk.vkDestroyFence(m_device, m_presentFence, nullptr);
+        if (m_tsPool) m_vk.vkDestroyQueryPool(m_device, m_tsPool, nullptr);
+        m_tsPool = nullptr;
         if (m_cmdPool) m_vk.vkDestroyCommandPool(m_device, m_cmdPool, nullptr);
         releaseScaleResourcesUnlocked();
         if (m_scaleDescPool) m_vk.vkDestroyDescriptorPool(m_device, m_scaleDescPool, nullptr);
@@ -1040,6 +1074,19 @@ void GSVulkanBackend::waitForInFlightUnlocked() const
     if (m_vk.vkWaitForFences(m_device, 1u, &m_spare.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_spare.fence);
     m_gpuInFlight = false;
+    if (m_spare.tsPending)
+    {
+        m_spare.tsPending = false;
+        uint64_t t[2] = {};
+        if (m_vk.vkGetQueryPoolResults(m_device, m_tsPool, m_spare.tsQuery, 2u, sizeof(t), t, sizeof(uint64_t),
+                                       ps2vk::VK_QUERY_RESULT_64_BIT) == ps2vk::VK_SUCCESS)
+        {
+            const double ms = static_cast<double>((t[1] - t[0]) & m_tsMask) * m_tsPeriodNs * 1.0e-6;
+            g_stats.gpuMs += ms;
+            g_stats.gpuMaxMs = std::max(g_stats.gpuMaxMs, ms);
+            ++g_stats.gpuTimed;
+        }
+    }
 }
 
 // Begins a one-shot command buffer whose first command orders it after everything submitted before it
@@ -1404,6 +1451,11 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     if (!beginCmdUnlocked(cb))
         return;
     ++g_stats.submits;
+    if (m_tsPool)
+    {
+        m_vk.vkCmdResetQueryPool(cb, m_tsPool, m_cur.tsQuery, 2u);
+        m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_tsPool, m_cur.tsQuery);
+    }
 
     const uint32_t scale = m_scale.load(std::memory_order_relaxed);
     const bool scaled = scale > 1u && m_scaleTable.buffer != nullptr;
@@ -1565,6 +1617,8 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                                   0u, 0u, nullptr, 1u, &readbackHost, 0u, nullptr);
     }
 
+    if (m_tsPool)
+        m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_tsPool, m_cur.tsQuery + 1u);
     if (m_vk.vkEndCommandBuffer(cb) != ps2vk::VK_SUCCESS)
         return;
 
@@ -1580,6 +1634,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     m_gpuClutDirty = false;
     if (submitRes == ps2vk::VK_SUCCESS)
     {
+        m_cur.tsPending = m_tsPool != nullptr;
         // Double buffering: retire the submission before this one, then record into its slot
         // while the GPU runs the one just submitted.
         waitForInFlightUnlocked();
