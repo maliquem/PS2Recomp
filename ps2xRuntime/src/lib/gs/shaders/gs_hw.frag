@@ -15,6 +15,12 @@ layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 #ifndef GS_HW_FP64 // bench only: the compute's fp64 weights
 #define GS_SHADE_FP32_WEIGHTS // decision (c): the weights in fp32 pairs, not fp64 (ficha gs-hibrido-b step 1)
 #endif
+#if defined(GS_HW_TEXIMG) || defined(GS_HW_TEXCACHE)
+layout(binding = 7, rgba8) readonly uniform image2D gsTexImg;
+#endif
+#ifdef GS_HW_TEXCACHE
+layout(binding = 8, std430) readonly buffer TexSlots { uint texSlot[]; }; // sprites at idx, triangles at 2^20 + idx
+#endif
 #include "gs_common.glsl"
 #include "gs_shade.glsl"
 
@@ -35,12 +41,69 @@ layout(push_constant, std430) uniform HwPush
 
 // Pipelines of draws without an alpha test have no discard, so the early depth test stays on.
 layout(constant_id = 0) const bool kAlphaTest = true;
+layout(constant_id = 1) const bool kTex = true; // false: the draw has no TME, the texture code drops out
 #ifndef GS_HW_BIAS
 #define GS_HW_BIAS 0.49609375
 #endif
 
 layout(location = 0) flat in uint vEntry;
 layout(location = 1) flat in vec4 vInv; // triangles: invArea and invAreaSample as fp32 pairs
+#ifdef GS_HW_HWINTERP
+layout(location = 2) noperspective in vec4 vCol;
+layout(location = 3) noperspective in vec4 vTex; // FST: U, V (1/16 texel); else S, T, Q
+layout(location = 4) noperspective in float vFog;
+// Bench only (estudo C): gsShadeTriangle with the GPU's interpolation of the vertex values, not the exact weights.
+void gsShadeTriangleHw(TriangleDraw d, inout GsShade s)
+{
+    s.frameInfo = d.frameInfo;
+    s.fbmsk = d.fbmsk;
+    s.depthInfo = d.depthInfo;
+    s.testLo = d.testLo;
+    s.alphaLo = d.alphaLo;
+    s.alphaFix = d.alphaFix;
+    bool iip = ((s.depthInfo >> 21u) & 1u) != 0u;
+    bool fst = ((s.depthInfo >> 22u) & 1u) != 0u;
+    s.color = iip ? clamp(ivec4(vCol), 0, 255) : unpackRgba(d.rgba.z);
+    s.fog = uint(clamp(int(vFog), 0, 255));
+    s.fogColor = ivec3(d.fogColor & 255u, (d.fogColor >> 8u) & 255u, (d.fogColor >> 16u) & 255u);
+    if (((s.frameInfo >> 26u) & 1u) == 0u)
+        return;
+    bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
+    s.tbp0 = d.tbp0;
+    s.texMeta = d.texMeta;
+    s.texDim = d.texDim;
+    s.clampLo = d.clampLo;
+    s.clampHi = d.clampHi;
+    s.texaPacked = d.texaPacked;
+    int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
+    float texUf, texVf;
+    if (fst)
+    {
+        texUf = float(uint(vTex.x) & 0xFFFFu) / 16.0;
+        texVf = float(uint(vTex.y) & 0xFFFFu) / 16.0;
+    }
+    else
+    {
+        float invQ = 1.0 / (abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0);
+        texUf = vTex.x * invQ * float(texW);
+        texVf = vTex.y * invQ * float(texH);
+    }
+    if (!linear)
+    {
+        s.u0 = int(floor(texUf));
+        s.v0 = int(floor(texVf));
+    }
+    else
+    {
+        float su = texUf - 0.5, sv = texVf - 0.5;
+        s.u0 = int(floor(su));
+        s.v0 = int(floor(sv));
+        s.fx = su - float(s.u0);
+        s.fy = sv - float(s.v0);
+        s.texMode = 2;
+    }
+}
+#endif
 layout(location = 0, index = 0) out vec4 o0;
 layout(location = 0, index = 1) out vec4 o1;
 
@@ -83,7 +146,16 @@ void main()
         ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
         ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
         ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
+#if defined(GS_HW_HWINTERP) && defined(GS_HW_HYBRID) // estudo C hybrid: exact weights only where a texel is chosen
+        if (kTex)
+            gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
+        else
+            gsShadeTriangleHw(d, s);
+#elif defined(GS_HW_HWINTERP)
+        gsShadeTriangleHw(d, s);
+#else
         gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
+#endif
     }
     else
     {
@@ -92,7 +164,12 @@ void main()
         gsShadeSprite(d, l.x, l.y, d.drawY0 + l.y, s);
     }
 #ifndef GS_HW_NOTEX // bench only: cost without the texture fetch
-    gsTexture(s);
+#ifdef GS_HW_TEXCACHE
+    uint slot = texSlot[(vEntry & 0x80000000u) != 0u ? 0x100000u + idx : idx];
+    gsTexOrigin = ivec2(slot & 0xFFFFu, slot >> 16u);
+#endif
+    if (kTex)
+        gsTexture(s);
 #endif
 #ifdef GS_HW_EXACT_Z
     // The PS2's integer Z (D32_SFLOAT holds it exactly below 2^24) instead of the raster's interpolation.
@@ -124,6 +201,7 @@ void main()
     int outA = fba ? (color.a | 0x80) : color.a;
     vec3 rgb = vec3(color.rgb);
     float factor = 1.0;
+    bool alphaFactor = false; // GS_HW_ALPHA_FACTOR: A' goes out in the alpha (PS2X_HW_PIPE asconst)
     if (abe && !(pabe && (color.a & 0x80) == 0))
     {
         uint csel = (s.alphaLo >> 4u) & 3u;
@@ -136,6 +214,7 @@ void main()
         else
         {
             factor = float(cAlpha) / 128.0;
+            alphaFactor = csel == 0u;
             if (factor > 0.0 && factor != 1.0) // C = 128 is exact in the ROP; the bias would cost a level there
                 rgb -= GS_HW_BIAS / factor;
 #ifdef GS_HW_COUNT
@@ -147,6 +226,10 @@ void main()
         }
     }
     // Blending off (or PABE skipping it): the dual pipeline still runs, so factor 1 and the exact color give Cs.
+#ifdef GS_HW_ALPHA_FACTOR
+    o0 = vec4(rgb / 255.0, alphaFactor ? factor : float(outA) / 255.0);
+#else
     o0 = vec4(rgb / 255.0, float(outA) / 255.0);
+#endif
     o1 = vec4(factor);
 }

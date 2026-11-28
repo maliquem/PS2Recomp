@@ -23,6 +23,7 @@
 
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_hw_key.h"
+#include "runtime/gs/ps2_gs_memory.h"
 #include "hw_bench_replay.h"
 
 #include <algorithm>
@@ -1335,7 +1336,13 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
 // per-sample shading (gs_shade.glsl) and the (c) blend, textures, CLUT, fog and alpha test included.
 
 // Eligibility for the GPU raster and its pipeline key, or -(reason) when the draw stays in the compute (gs_hw_key.h).
-int hwKey(const GSPrimitiveBatch &b) { return gsHwKey(b.state, isTriangle(b) || isSprite(b)); }
+// PS2X_HW_SPEC=1: TME in the key (bit 10), so pipelines of draws without a texture drop the texture code (kTex).
+int hwKey(const GSPrimitiveBatch &b)
+{
+    static const bool spec = std::getenv("PS2X_HW_SPEC") != nullptr;
+    const int k = gsHwKey(b.state, isTriangle(b) || isSprite(b));
+    return k >= 0 && spec && b.state.prim.tme ? k | 1 << 10 : k;
+}
 
 std::string readText(const std::string &path)
 {
@@ -1364,8 +1371,15 @@ std::vector<uint32_t> compileRuntimeShader(const char *file, int kind, const std
     std::string defs;
     for (const auto &d : defines)
         defs += "#define " + d + "\n";
-    if (const char *extra = std::getenv("PS2X_HW_DEFINE")) // diagnostic: one more "NAME VALUE" define
-        defs += std::string("#define ") + extra + "\n";
+    if (const char *extra = std::getenv("PS2X_HW_DEFINE")) // diagnostic: more "NAME VALUE" defines, separated by ';'
+        for (std::string e = extra; !e.empty();)
+        {
+            const size_t semi = e.find(';');
+            defs += "#define " + e.substr(0, semi) + "\n";
+            e = semi == std::string::npos ? "" : e.substr(semi + 1);
+        }
+    if (std::getenv("PS2X_HW_TEXCACHE"))
+        defs += "#define GS_HW_TEXCACHE\n";
     src.insert(eol + 1, defs);
     return compileGlsl(src.c_str(), kind, file);
 }
@@ -1375,6 +1389,8 @@ struct HwPipes
     VkDescriptorSetLayout dsl{};
     VkPipelineLayout layout{};
     VkShaderModule vs{}, fs[3]{}; // fs: 0 hardware Z, 1 exact Z (gl_FragDepth), 2 counters
+    VkShaderModule decVs{}, decFs{}; // texture cache decode (PS2X_HW_TEXCACHE)
+    VkPipeline decode{};
     std::map<int, VkPipeline> cache;
 };
 
@@ -1385,15 +1401,21 @@ HwPipes makeHwPipes(Gpu &g)
     P.fs[0] = g.module(compileRuntimeShader("gs_hw.frag", 1, {}));
     P.fs[1] = g.module(compileRuntimeShader("gs_hw.frag", 1, {"GS_HW_EXACT_Z"}));
     P.fs[2] = g.module(compileRuntimeShader("gs_hw.frag", 1, {"GS_HW_COUNT"}));
-    VkDescriptorSetLayoutBinding bs[7];
+    P.decVs = g.module(compileRuntimeShader("gs_hw_texdecode.vert", 0, {}));
+    P.decFs = g.module(compileRuntimeShader("gs_hw_texdecode.frag", 1, {}));
+    VkDescriptorSetLayoutBinding bs[9];
     for (uint32_t i = 0; i < 7; ++i)
         bs[i] = {i, i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
                  VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    // 7: a 1024x1024 RGBA8 image holding the VRAM words (GS_HW_TEXIMG: the cost of textures as images, not the content)
+    bs[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    // 8: the atlas rect of each record's cached texture (PS2X_HW_TEXCACHE)
+    bs[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dl.bindingCount = 7;
+    dl.bindingCount = 9;
     dl.pBindings = bs;
     VKCHECK(vkCreateDescriptorSetLayout(g.dev, &dl, nullptr, &P.dsl));
-    VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32}; // 32: the decode's
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     li.setLayoutCount = 1;
     li.pSetLayouts = &P.dsl;
@@ -1401,6 +1423,56 @@ HwPipes makeHwPipes(Gpu &g)
     li.pPushConstantRanges = &pr;
     VKCHECK(vkCreatePipelineLayout(g.dev, &li, nullptr, &P.layout));
     return P;
+}
+
+// The texture cache decode: one rect per cached texture into the RGBA8 atlas, no depth, no blend.
+VkPipeline decodePipeline(Gpu &g, HwPipes &P)
+{
+    if (P.decode)
+        return P.decode;
+    VkPipelineShaderStageCreateInfo st[2]{};
+    st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, P.decVs, "main"};
+    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, P.decFs, "main"};
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = 2;
+    dy.pDynamicStates = dyn;
+    const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachmentFormats = &colorFmt;
+    VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pi.pNext = &ri;
+    pi.stageCount = 2;
+    pi.pStages = st;
+    pi.pVertexInputState = &vi;
+    pi.pInputAssemblyState = &ia;
+    pi.pViewportState = &vp;
+    pi.pRasterizationState = &rs;
+    pi.pMultisampleState = &ms;
+    pi.pDepthStencilState = &ds;
+    pi.pColorBlendState = &cb;
+    pi.pDynamicState = &dy;
+    pi.layout = P.layout;
+    VKCHECK(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &pi, nullptr, &P.decode));
+    return P.decode;
 }
 
 VkPipeline hwPipeline(Gpu &g, HwPipes &P, int key, int fsVariant)
@@ -1411,9 +1483,10 @@ VkPipeline hwPipeline(Gpu &g, HwPipes &P, int key, int fsVariant)
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, P.vs, "main"};
     st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, P.fs[fsVariant], "main"};
-    const VkBool32 atest = (key >> 9) & 1;
-    const VkSpecializationMapEntry se{0, 0, sizeof(VkBool32)};
-    const VkSpecializationInfo si{1, &se, sizeof(atest), &atest};
+    static const bool spec = std::getenv("PS2X_HW_SPEC") != nullptr;
+    const VkBool32 sc[2] = {VkBool32((key >> 9) & 1), VkBool32(spec ? (key >> 10) & 1 : 1)}; // kAlphaTest, kTex
+    const VkSpecializationMapEntry se[2] = {{0, 0, sizeof(VkBool32)}, {1, sizeof(VkBool32), sizeof(VkBool32)}};
+    const VkSpecializationInfo si{2, se, sizeof(sc), sc};
     st[1].pSpecializationInfo = &si;
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -1457,6 +1530,14 @@ VkPipeline hwPipeline(Gpu &g, HwPipes &P, int key, int fsVariant)
             cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
             cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
         }
+        // "asconst": the dual blend as SRC_ALPHA x INV_SRC_ALPHA with A' in the alpha output and the written alpha
+        // A' * 128/255 = As/255 (CONSTANT_ALPHA); needs GS_HW_ALPHA_FACTOR in the FS, C = As, no FBA, As <= 128.
+        if (o.find("asconst") != std::string::npos && blend == 1)
+        {
+            cba.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        }
         if (o.find("nodepth") != std::string::npos)
             ds.depthTestEnable = ds.depthWriteEnable = VK_FALSE;
         if (o.find("nozwrite") != std::string::npos)
@@ -1465,6 +1546,7 @@ VkPipeline hwPipeline(Gpu &g, HwPipes &P, int key, int fsVariant)
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = 1;
     cb.pAttachments = &cba;
+    cb.blendConstants[3] = 128.0f / 255.0f;
     const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
     dy.dynamicStateCount = 2;
@@ -1590,6 +1672,103 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
             runs.push_back({key, seg, uint32_t(entries.size()), 1u, rect});
         entries.push_back(entry);
     }
+    // PS2X_HW_TEXCACHE=1: each record's texture goes to an atlas rect, decoded once per distinct content (TEX0
+    // fields, TEXA, the CLUT of palettized formats, the bytes of every block the texture covers in its segment's
+    // VRAM): the hash a texture cache (and an HD replacement) keys on.
+    struct TexDecode
+    {
+        uint32_t seg;
+        int32_t x, y, w, h;
+        uint32_t tbp0, texMeta, texDim, texaPacked;
+    };
+    std::vector<TexDecode> decodes;
+    std::vector<uint32_t> slots;
+    static const bool texCache = std::getenv("PS2X_HW_TEXCACHE") != nullptr;
+    size_t cacheLookups = 0;
+    if (texCache)
+    {
+        static const bool tablesReady = (GSMem::InitLookupTables(), true);
+        (void)tablesReady;
+        slots.assign(0x100000u + tri.size() / 256, 0u);
+        std::map<uint64_t, uint32_t> byContent;
+        std::map<std::pair<uint64_t, uint32_t>, uint32_t> byFields; // (fields, segment): skips the block hash
+        int32_t ax = 0, ay = 0, shelf = 0;
+        auto fnv = [](uint64_t h, const void *p, size_t n) {
+            const uint8_t *b = static_cast<const uint8_t *>(p);
+            for (size_t i = 0; i < n; ++i)
+                h = (h ^ b[i]) * 0x100000001B3ull;
+            return h;
+        };
+        size_t si = 0, ti = 0;
+        for (size_t p = 0, r = 0; p < rp.records.size(); ++r)
+        {
+            const bool isTri = rp.records[p] != 0;
+            const uint8_t *rec = isTri ? &tri[ti * 256] : &spr[si * 112];
+            const uint32_t slotIndex = isTri ? 0x100000u + uint32_t(ti++) : uint32_t(si++);
+            p += 1 + (isTri ? 256 : 112);
+            auto field = [&](size_t triOff, size_t sprOff) {
+                uint32_t v;
+                std::memcpy(&v, rec + (isTri ? triOff : sprOff), 4);
+                return v;
+            };
+            if (((field(180, 56) >> 26) & 1u) == 0u)
+                continue;
+            const uint32_t tbp0 = field(204, 80), texMeta = field(208, 84) & 0x07FF8FFFu, texDim = field(212, 88);
+            const uint32_t clampLo = field(216, 92), clampHi = field(220, 96), texa = field(224, 100);
+            const uint32_t seg = rp.recSeg[r];
+            const int texW = int(texDim & 0xFFFFu), texH = int(texDim >> 16);
+            auto extent = [](int size, uint32_t mode, uint32_t mn, uint32_t mx) {
+                const int e = mode == 2u ? int(mx) + 1 : mode == 3u ? int(mn | mx) + 1 : size;
+                return std::min(std::max(size, e), 1024);
+            };
+            const int w = extent(texW, clampLo & 3u, (clampLo >> 4) & 0x3FFu, (clampLo >> 14) & 0x3FFu);
+            const int h = extent(texH, (clampLo >> 2) & 3u, ((clampLo >> 24) & 0xFFu) | ((clampHi & 3u) << 8),
+                                 (clampHi >> 2) & 0x3FFu);
+            const uint32_t fields[6] = {tbp0, texMeta, texDim, texa, uint32_t(w), uint32_t(h)};
+            const uint64_t fh = fnv(0xCBF29CE484222325ull, fields, sizeof(fields));
+            ++cacheLookups;
+            auto known = byFields.find({fh, seg});
+            if (known != byFields.end())
+            {
+                slots[slotIndex] = known->second;
+                continue;
+            }
+            uint64_t ch = fh;
+            const uint32_t tpsm = (texMeta >> 6) & 0x3Fu, tbw = std::max(texMeta & 0x3Fu, 1u);
+            if (tpsm == GS_PSM_T8 || tpsm == GS_PSM_T8H || tpsm == GS_PSM_T4 || tpsm == GS_PSM_T4HL || tpsm == GS_PSM_T4HH)
+                ch = fnv(ch, rp.clut[seg].data(), rp.clut[seg].size());
+            std::vector<uint32_t> blocks;
+            for (int y = 0; y < h + 8; y += 8)
+                for (int x = 0; x < w + 8; x += 8)
+                    blocks.push_back(GSMem::BlockOf(tpsm, tbp0, tbw, uint32_t(std::min(x, w - 1)), uint32_t(std::min(y, h - 1))));
+            std::sort(blocks.begin(), blocks.end());
+            blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+            for (uint32_t bk : blocks)
+                ch = fnv(ch, rp.vram[seg].data() + size_t(bk) * 256u, 256);
+            auto hit = byContent.find(ch);
+            uint32_t slot;
+            if (hit != byContent.end())
+                slot = hit->second;
+            else
+            {
+                if (ax + w > 8192)
+                {
+                    ax = 0;
+                    ay += shelf;
+                    shelf = 0;
+                }
+                if (ay + h > 8192)
+                    die("texture cache atlas full");
+                slot = uint32_t(ax) | uint32_t(ay) << 16;
+                decodes.push_back({seg, ax, ay, w, h, tbp0, texMeta, texDim, texa});
+                ax += w;
+                shelf = std::max(shelf, h);
+                byContent[ch] = slot;
+            }
+            byFields[{fh, seg}] = slot;
+            slots[slotIndex] = slot;
+        }
+    }
     res.runs = runs.size();
     res.sprites = spr.size() / 112;
     res.tris = tri.size() / 256;
@@ -1626,6 +1805,7 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     Buf stagB = g.buffer(256, ssbo, false), sprB = g.buffer(std::max<size_t>(spr.size(), 112), ssbo, false);
     Buf triB = g.buffer(std::max<size_t>(tri.size(), 256), ssbo, false), entB = g.buffer(entries.size() * 4, ssbo, false);
     Buf cntB = g.buffer(64, ssbo, true);
+    Buf slotB = g.buffer(std::max<VkDeviceSize>(slots.size() * 4, 16), ssbo, false);
     Buf up = g.buffer(std::max<VkDeviceSize>({px, vramBytes, VkDeviceSize(spr.size()), VkDeviceSize(tri.size()),
                                               VkDeviceSize(patchData.size())}),
                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
@@ -1657,12 +1837,26 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     upload(spr.data(), spr.size(), sprB, 0);
     upload(tri.data(), tri.size(), triB, 0);
     upload(entries.data(), entries.size() * 4, entB, 0);
+    if (!slots.empty())
+        upload(slots.data(), slots.size() * 4, slotB, 0);
     std::vector<float> initD(initZ.size());
     for (size_t i = 0; i < initZ.size(); ++i)
         initD[i] = float(double(initZ[i]) * 0x1p-32);
     upload(initC.data(), px, initCb, 0);
     upload(initD.data(), px, initDb, 0);
 
+    // 8192x8192: the texture cache atlas (PS2X_HW_TEXCACHE), or the raw VRAM words in its corner (GS_HW_TEXIMG)
+    static Img texImg = g.image(8192, 8192, VK_FORMAT_R8G8B8A8_UNORM,
+                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                VK_IMAGE_ASPECT_COLOR_BIT);
+    if (!texCache)
+    {
+        g.begin();
+        g.barrier(texImg.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        g.copyIn(vram0B, texImg.i, VK_IMAGE_ASPECT_COLOR_BIT, 1024, 1024);
+        g.barrier(texImg.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        g.submitWait();
+    }
     static Img color, depth;
     static uint32_t imgW = 0, imgH = 0;
     if (imgW != W || imgH != H)
@@ -1677,10 +1871,11 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     static VkDescriptorSet set = VK_NULL_HANDLE;
     if (!dpool)
     {
-        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5}};
+        VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
-        pi.poolSizeCount = 2;
+        pi.poolSizeCount = 3;
         pi.pPoolSizes = ps;
         VKCHECK(vkCreateDescriptorPool(g.dev, &pi, nullptr, &dpool));
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1692,7 +1887,7 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     const VkDescriptorBufferInfo dbi[7] = {{vramB.b, 0, vramBytes}, {clutB.b, 0, clutBytes}, {stagB.b, 0, VK_WHOLE_SIZE},
                                            {sprB.b, 0, VK_WHOLE_SIZE}, {triB.b, 0, VK_WHOLE_SIZE},
                                            {entB.b, 0, VK_WHOLE_SIZE}, {cntB.b, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet wr[7]{};
+    VkWriteDescriptorSet wr[9]{};
     for (uint32_t i = 0; i < 7; ++i)
     {
         wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1702,7 +1897,11 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
         wr[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         wr[i].pBufferInfo = &dbi[i];
     }
-    vkUpdateDescriptorSets(g.dev, 7, wr, 0, nullptr);
+    const VkDescriptorImageInfo dii{VK_NULL_HANDLE, texImg.v, VK_IMAGE_LAYOUT_GENERAL};
+    wr[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
+    const VkDescriptorBufferInfo sbi{slotB.b, 0, VK_WHOLE_SIZE};
+    wr[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbi, nullptr};
+    vkUpdateDescriptorSets(g.dev, 9, wr, 0, nullptr);
 
     // Power-of-two viewport: 2 / size is exact in float, so vertices stay on the half-pixel grid where the
     // top-left tie rule decides coverage (2 / 5120 would move them by a rounding step).
@@ -1722,6 +1921,66 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
         VKCHECK(vkGetQueryPoolResults(g.dev, g.ts, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         return double(t[1] - t[0]) * g.tsPeriod * 1e-6;
     };
+    if (texCache)
+    {
+        // The decodes in segment order, each over its segment's VRAM and CLUT (pages patched in between, as the draws).
+        g.begin();
+        vkCmdResetQueryPool(g.cb, g.ts, 0, 2);
+        const VkBufferCopy whole{0, 0, vramBytes};
+        vkCmdCopyBuffer(g.cb, vram0B.b, vramB.b, 1, &whole);
+        bufferBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        g.barrier(texImg.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        vkCmdWriteTimestamp(g.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.ts, 0);
+        VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        ca.imageView = texImg.v;
+        ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        ri.renderArea = {{0, 0}, {8192, 8192}};
+        ri.layerCount = 1;
+        ri.colorAttachmentCount = 1;
+        ri.pColorAttachments = &ca;
+        const VkViewport avp{0, 0, 8192.0f, 8192.0f, 0, 1};
+        uint32_t segNow = 0;
+        bool open = false;
+        for (const TexDecode &d : decodes)
+        {
+            if (d.seg != segNow || !open)
+            {
+                if (open)
+                    vkCmdEndRendering(g.cb);
+                const uint32_t c0 = segFirstCopy[segNow + 1], c1 = segFirstCopy[d.seg + 1];
+                if (d.seg > segNow && c1 > c0)
+                {
+                    bufferBarrier(VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+                    vkCmdCopyBuffer(g.cb, patchB.b, vramB.b, c1 - c0, &patchCopies[c0]);
+                    bufferBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+                }
+                segNow = d.seg;
+                vkCmdBeginRendering(g.cb, &ri);
+                open = true;
+                vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, decodePipeline(g, P));
+                vkCmdSetViewport(g.cb, 0, 1, &avp);
+                const uint32_t offs[2] = {0u, uint32_t(clutBytes * d.seg)};
+                vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, P.layout, 0, 1, &set, 2, offs);
+            }
+            const VkRect2D sc{{d.x, d.y}, {uint32_t(d.w), uint32_t(d.h)}};
+            vkCmdSetScissor(g.cb, 0, 1, &sc);
+            vkCmdPushConstants(g.cb, P.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, &d.x);
+            vkCmdDraw(g.cb, 6, 1, 0, 0);
+        }
+        if (open)
+            vkCmdEndRendering(g.cb);
+        vkCmdWriteTimestamp(g.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.ts, 1);
+        g.barrier(texImg.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+        g.submitWait();
+        uint64_t texels = 0;
+        for (const TexDecode &d : decodes)
+            texels += uint64_t(d.w) * uint64_t(d.h);
+        std::printf("  cache de texturas: %zu consultas, %zu texturas decodificadas (%.2f M texels), decode %.3f ms\n", cacheLookups,
+                    decodes.size(), texels * 1e-6, timestamps());
+    }
     // fs variant 0 / 1 timed reps times, then 2 (counters) once.
     std::vector<double> times[2];
     for (int rep = 0; rep < reps; ++rep)
@@ -1850,6 +2109,7 @@ void hwFrame(Gpu &g, HwPipes &P, const Frame &fr, uint32_t S, int reps, const st
         const Target tgt = order[ti].first;
         std::vector<char> keep(fr.batches.size(), 0);
         uint64_t covTarget = 0, covKept = 0, covWhy[kHwReasons] = {}, covOtherZ = 0;
+        uint64_t covClass[5] = {}, covAsNoA = 0, covSpr = 0, covTme = 0, covAtst = 0;
         uint32_t w1 = 0, h1 = 0;
         size_t kept = 0;
         for (size_t i = 0; i < fr.batches.size(); ++i)
@@ -1883,6 +2143,19 @@ void hwFrame(Gpu &g, HwPipes &P, const Frame &fr, uint32_t S, int reps, const st
             keep[i] = 1;
             ++kept;
             covKept += cov[i];
+            { // PS2X_HW_CLASSES: kept samples by blend class (none, add, dual C=FIX 128, dual C=FIX, dual C=As)
+                const uint32_t al = uint32_t(b.state.context.alpha), cc = (al >> 4) & 3u, fix = uint32_t(al >> 32) & 0xFFu;
+                const int bc = (key & 3) == 0 ? 0 : (key & 3) == 2 ? 1 : cc == 2u ? (fix == 128u ? 2 : 3) : 4;
+                covClass[bc] += cov[i];
+                if (bc == 4 && !((key >> 5) & 1))
+                    covAsNoA += cov[i];
+                if (isSprite(b))
+                    covSpr += cov[i];
+                if (b.state.prim.tme)
+                    covTme += cov[i];
+                if ((key >> 9) & 1)
+                    covAtst += cov[i];
+            }
             w1 = std::max<uint32_t>(w1, uint32_t(b.state.context.scissor.x1) + 1u);
             h1 = std::max<uint32_t>(h1, uint32_t(b.state.context.scissor.y1) + 1u);
         }
@@ -1925,6 +2198,14 @@ void hwFrame(Gpu &g, HwPipes &P, const Frame &fr, uint32_t S, int reps, const st
             std::printf(" outro-Z %.2f%%", 100.0 * covOtherZ / all);
         std::printf(" | Z do raster %.3f ms, Z exato %.3f ms | CLUT do modelo CPU diferente em %u segmentos\n", r.ms[0], r.ms[1],
                     rp.clutMismatch);
+        if (std::getenv("PS2X_HW_CLASSES"))
+        {
+            const double k = 100.0 / double(std::max<uint64_t>(covKept, 1));
+            std::printf("  classes: sem mistura %.1f%%, aditiva %.1f%%, dupla C=FIX 128 %.1f%%, dupla C=FIX %.1f%%, dupla C=As %.1f%% "
+                        "(com alfa mascarado %.1f%%) | sprite %.1f%%, textura %.1f%%, alpha test %.1f%%\n",
+                        covClass[0] * k, covClass[1] * k, covClass[2] * k, covClass[3] * k, covClass[4] * k, covAsNoA * k,
+                        covSpr * k, covTme * k, covAtst * k);
+        }
         std::printf("  contadores: amostras %.1f M, mistura com Cs-0,496/A' < 0: %u, A' > 1: %u, alpha test descartou %u\n",
                     r.count[0] * 1e-6, r.count[1], r.count[2], r.count[3]);
         if (r.color[0].empty())

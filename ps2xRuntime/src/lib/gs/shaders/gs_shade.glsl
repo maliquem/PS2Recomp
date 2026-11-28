@@ -311,6 +311,20 @@ bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double 
     return true;
 }
 
+#ifdef GS_HW_TEXCACHE
+// Bench only: the cached texture's atlas rect (set by gs_hw.frag per draw); the wrap stays here, the rect holds
+// texels (0..w-1, 0..h-1) already through CLUT and TEXA.
+ivec2 gsTexOrigin;
+uint gsCachedTexel(GsShade s, int texW, int texH, int u, int v)
+{
+    uint wrapU = s.clampLo & 3u, wrapV = (s.clampLo >> 2u) & 3u;
+    uint minU = (s.clampLo >> 4u) & 0x3FFu, maxU = (s.clampLo >> 14u) & 0x3FFu;
+    uint minV = ((s.clampLo >> 24u) & 0xFFu) | ((s.clampHi & 3u) << 8u), maxV = (s.clampHi >> 2u) & 0x3FFu;
+    ivec2 t = ivec2(wrapTexCoord(u, texW, wrapU, minU, maxU), wrapTexCoord(v, texH, wrapV, minV, maxV));
+    return packUnorm4x8(imageLoad(gsTexImg, gsTexOrigin + t));
+}
+#endif
+
 // Texture fetch, filter and TFX combine of a shaded sample (when its draw has TME).
 void gsTexture(inout GsShade s)
 {
@@ -333,12 +347,20 @@ void gsTexture(inout GsShade s)
     {
         int du = tap & 1;
         int dv = tap >> 1;
+#if defined(GS_HW_TEXCACHE) // bench only: the texel from the texture cache atlas (decoded by gs_hw_texdecode.frag)
+        taps[tap] = gsCachedTexel(s, texW, texH, s.texMode == 3 ? s.u0 : s.u0 + du,
+                                  s.texMode == 3 ? (tap == 0 ? s.v0 : s.vField) : s.v0 + dv);
+#elif defined(GS_HW_TEXIMG) // bench only (estudo C): the texel from an RGBA8 image; cost only, the image holds raw VRAM words
+        taps[tap] = packUnorm4x8(imageLoad(gsTexImg, ivec2(s.texMode == 3 ? s.u0 : s.u0 + du,
+                                                            s.texMode == 3 ? (tap == 0 ? s.v0 : s.vField) : s.v0 + dv) & 1023));
+#else
         taps[tap] = sampleUnifiedTexel(s.tbp0, tbw, tpsm, texW, texH,
                                        s.clampLo, s.clampHi, s.texaPacked,
                                        cpsm, csm, csa,
                                        s.stagingTexOff, s.stagingTexRect,
                                        s.texMode == 3 ? s.u0 : s.u0 + du,
                                        s.texMode == 3 ? (tap == 0 ? s.v0 : s.vField) : s.v0 + dv);
+#endif
     }
 
     if (s.texMode == 1)

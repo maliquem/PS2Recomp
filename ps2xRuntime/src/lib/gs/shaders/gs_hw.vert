@@ -10,6 +10,8 @@ layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 
 #define GS_NO_WRITE
+#undef GS_HW_TEXIMG // fragment only (bench)
+#undef GS_HW_TEXCACHE
 #include "gs_common.glsl"
 #include "gs_shade.glsl"
 
@@ -26,6 +28,11 @@ layout(push_constant, std430) uniform HwPush
 
 layout(location = 0) flat out uint vEntry;
 layout(location = 1) flat out vec4 vInv; // gs_hw.frag: the fp64 inverse areas as fp32 pairs, once per vertex
+#ifdef GS_HW_HWINTERP // bench only (estudo C): the vertex values for the GPU's interpolation
+layout(location = 2) noperspective out vec4 vCol;
+layout(location = 3) noperspective out vec4 vTex;
+layout(location = 4) noperspective out float vFog;
+#endif
 
 void main()
 {
@@ -36,6 +43,11 @@ void main()
     vec2 pos;
     float z;
     vInv = vec4(0.0);
+#ifdef GS_HW_HWINTERP
+    vCol = vec4(0.0);
+    vTex = vec4(0.0);
+    vFog = 0.0;
+#endif
     if ((entry & 0x80000000u) != 0u)
     {
         // Triangle: vertices at (v * S / 16) + 0.5, so the GPU's center X + 0.5 is the sample X / S. Corners 3..5
@@ -49,6 +61,13 @@ void main()
         double ia = tris[idx].invArea, is = tris[idx].invAreaSample;
         float iah = float(ia), ish = float(is);
         vInv = vec4(iah, float(ia - double(iah)), ish, float(is - double(ish)));
+#ifdef GS_HW_HWINTERP
+        vCol = vec4(unpackRgba(tris[idx].rgba[v]));
+        vFog = float((tris[idx].rgba.w >> (8u * v)) & 255u);
+        vec2 uv = v == 0u ? tris[idx].uv01.xy : (v == 1u ? tris[idx].uv01.zw : tris[idx].uv2_pad.xy);
+        vTex = ((tris[idx].depthInfo >> 22u) & 1u) != 0u ? vec4(uv, 0.0, 0.0)
+                                                         : vec4(tris[idx].s[v], tris[idx].t[v], tris[idx].q[v], 0.0);
+#endif
     }
     else
     {
