@@ -11,6 +11,11 @@ layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 
+#ifdef GS_HW_GAME // the backend's variant (estudo B x C, decision C hybrid): GPU-interpolated color and fog,
+#define GS_HW_HWINTERP // exact weights where a texel is chosen, textures from the backend's atlas
+#define GS_HW_HYBRID
+#define GS_HW_TEXCACHE
+#endif
 #define GS_NO_WRITE
 #ifndef GS_HW_FP64 // bench only: the compute's fp64 weights
 #define GS_SHADE_FP32_WEIGHTS // decision (c): the weights in fp32 pairs, not fp64 (ficha gs-hibrido-b step 1)
@@ -42,6 +47,9 @@ layout(push_constant, std430) uniform HwPush
 // Pipelines of draws without an alpha test have no discard, so the early depth test stays on.
 layout(constant_id = 0) const bool kAlphaTest = true;
 layout(constant_id = 1) const bool kTex = true; // false: the draw has no TME, the texture code drops out
+// The dual blend (Cs - Cd) * As + Cd as one source (SRC_ALPHA x INV_SRC_ALPHA, A' out in the alpha, the written alpha
+// As/255 by CONSTANT_ALPHA 128/255): C = As, no FBA, no PABE and As <= 128 (the CPU's key bit 11).
+layout(constant_id = 2) const bool kSingle = false;
 #ifndef GS_HW_BIAS
 #define GS_HW_BIAS 0.49609375
 #endif
@@ -52,7 +60,7 @@ layout(location = 1) flat in vec4 vInv; // triangles: invArea and invAreaSample 
 layout(location = 2) noperspective in vec4 vCol;
 layout(location = 3) noperspective in vec4 vTex; // FST: U, V (1/16 texel); else S, T, Q
 layout(location = 4) noperspective in float vFog;
-// Bench only (estudo C): gsShadeTriangle with the GPU's interpolation of the vertex values, not the exact weights.
+// Estudo C (the game's GS_HW_GAME): gsShadeTriangle with the GPU's interpolation of the vertex values, not the exact weights.
 void gsShadeTriangleHw(TriangleDraw d, inout GsShade s)
 {
     s.frameInfo = d.frameInfo;
@@ -270,10 +278,11 @@ void main()
         }
     }
     // Blending off (or PABE skipping it): the dual pipeline still runs, so factor 1 and the exact color give Cs.
-#ifdef GS_HW_ALPHA_FACTOR
-    o0 = vec4(rgb / 255.0, alphaFactor ? factor : float(outA) / 255.0);
+#ifdef GS_HW_ALPHA_FACTOR // bench: every dual draw as one source
+    const bool single = true;
 #else
-    o0 = vec4(rgb / 255.0, float(outA) / 255.0);
+    const bool single = kSingle;
 #endif
+    o0 = vec4(rgb / 255.0, single && alphaFactor ? factor : float(outA) / 255.0);
     o1 = vec4(factor);
 }

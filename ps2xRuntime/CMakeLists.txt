@@ -578,10 +578,12 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/host/ps2_input.cpp
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp
+        src/lib/gs/gs_vulkan_hw.cpp # ficha gs-hibrido-b: the GPU raster path (Khronos headers)
     )
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_GS_HW=1)
     target_include_directories(ps2_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/host
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    target_link_libraries(ps2_runtime PUBLIC toml11::toml11 RmlUi::Core)
+    target_link_libraries(ps2_runtime PUBLIC toml11::toml11 RmlUi::Core Vulkan::Headers)
     # Portuguese UI literals: UTF-8 source, kept out of unity batches so /utf-8 stays per file.
     set_source_files_properties(src/lib/host/ps2_input.cpp src/lib/host/ps2_menu.cpp PROPERTIES
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>" SKIP_UNITY_BUILD_INCLUSION TRUE)

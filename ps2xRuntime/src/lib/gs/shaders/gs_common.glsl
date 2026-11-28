@@ -233,6 +233,7 @@ uint readSampleFb(uint psm, uint bp, uint bw, uint x, uint y)
     return ((i == 0xFFFFFFFFu ? vram[w] : scalePool[i]) >> shift) & mask;
 }
 
+#ifndef GS_SAMPLE_READONLY // gs_hw_load.frag: a fragment shader reads the planes only
 // Masks are disjoint per pixel, so and+or needs no compare-swap loop (as in scaledMirror). No plane: nothing to keep.
 void writeSampleFb(uint psm, uint bp, uint bw, uint x, uint y, uint value)
 {
@@ -249,6 +250,7 @@ void writeSampleFb(uint psm, uint bp, uint bw, uint x, uint y, uint value)
     atomicAnd(scalePool[i], ~(mask << shift));
     atomicOr(scalePool[i], (value & mask) << shift);
 }
+#endif
 #define GS_FB_READ readSampleFb
 #define GS_FB_WRITE writeSampleFb
 #else

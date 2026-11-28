@@ -55,11 +55,17 @@ constexpr uint32_t kPageWords = 2048u;
 constexpr uint64_t kPageBytes = kPageWords * 4u;
 constexpr uint32_t kNoScaleSlot = 0xFFFFFFFFu;
 constexpr uint32_t kInitialScaleSlots = 64u;
+// GSScaleMode::Hardware: the 1x area of the raster's target image (draws past it stay in the compute), and the
+// textures a submission's batches decode.
+constexpr uint32_t kHwImageW = 1024u;
+constexpr uint32_t kHwImageH = 512u;
+constexpr uint32_t kMaxHwDecodes = 16384u;
+constexpr uint32_t kHwSlotWords = 0x100000u + kMaxTriangles;
 
 // PS2X_GS_STATS=1 (diagnosis, estudo 12): once a second, stderr gets how batches close, the barriers, the
 // primitives per tile, the sprite/triangle mix and the GPU time of the raster submissions (a timestamp at the start
 // and end of each). Off by default; the image is untouched.
-enum StatClose { kCloseUpload, kCloseClut, kCloseCopy, kCloseTex, kCloseFrame, kCloseFlush, kCloseSync, kCloseFull, kCloseSubmit, kCloseCount };
+enum StatClose { kCloseUpload, kCloseClut, kCloseCopy, kCloseTex, kCloseFrame, kCloseFlush, kCloseSync, kCloseFull, kCloseHw, kCloseAtlas, kCloseSubmit, kCloseCount };
 
 
 // PS2X_GS_STATS, ficha gs-hibrido-a (passos 1 e 2): what a hardware raster path would see. "hw" = framebuffer
@@ -592,6 +598,7 @@ struct GsStats
     int closeReason = kCloseSubmit;
     uint64_t presents = 0, submits = 0, batches[kCloseCount] = {}, barriers = 0, barExp = 0, barClut = 0, barRaw = 0, barWaw = 0,
              barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
+    uint64_t hwBatches = 0, hwDraws = 0, hwDecodes = 0; // GSScaleMode::Hardware: batches and draws on the raster
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
     uint64_t tri = 0, triPx = 0, triBlend = 0, triZtest = 0, triZwrite = 0, triDate = 0;
     // State mix (estudo 12/13): which GS pixel states the drawn pixels use, keyed by the bits a hardware path cares about.
@@ -634,17 +641,19 @@ struct GsStats
         uint64_t nb = 0;
         for (uint64_t b : batches) nb += b;
         std::fprintf(stderr,
-                     "[gs:stats] presents %llu submits %llu | batches %llu (upload %llu clut %llu copy %llu tex %llu frame %llu flush %llu sync %llu full %llu other %llu)"
+                     "[gs:stats] presents %llu submits %llu | batches %llu (upload %llu clut %llu copy %llu tex %llu frame %llu flush %llu sync %llu full %llu hw %llu atlas %llu other %llu)"
                      " | barriers %llu (expand %llu clut %llu raw %llu waw %llu war %llu) emitted %llu"
                      " | draws %llu tiles %llu pairs %llu sumMaxPairs %llu worstTile %llu"
                      " | tilesByPairs 1:%llu 2-4:%llu 5-16:%llu 17-64:%llu 65-256:%llu 257-1024:%llu >1024:%llu"
                      " | spr %llu px %llu aligned %llu blend %llu ztest %llu zwrite %llu date %llu"
                      " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu"
                      " | gpu %.2f ms in %llu submits, max %.2f ms"
-                     " | wait inflight %.2f ms/%llu present %.2f ms/%llu sync %.2f ms/%llu\n",
+                     " | wait inflight %.2f ms/%llu present %.2f ms/%llu sync %.2f ms/%llu"
+                     " | raster batches %llu draws %llu textures %llu\n",
                      (unsigned long long)presents, (unsigned long long)submits, (unsigned long long)nb, (unsigned long long)batches[0],
                      (unsigned long long)batches[1], (unsigned long long)batches[2], (unsigned long long)batches[3], (unsigned long long)batches[4],
                      (unsigned long long)batches[5], (unsigned long long)batches[6], (unsigned long long)batches[7], (unsigned long long)batches[8],
+                     (unsigned long long)batches[9], (unsigned long long)batches[10],
                      (unsigned long long)barriers, (unsigned long long)barExp, (unsigned long long)barClut, (unsigned long long)barRaw,
                      (unsigned long long)barWaw, (unsigned long long)barWar, (unsigned long long)emitted, (unsigned long long)draws,
                      (unsigned long long)tiles, (unsigned long long)pairs, (unsigned long long)maxPairs, (unsigned long long)worstTile,
@@ -655,7 +664,8 @@ struct GsStats
                      (unsigned long long)tri, (unsigned long long)triPx, (unsigned long long)triBlend, (unsigned long long)triZtest,
                      (unsigned long long)triZwrite, (unsigned long long)triDate,
                      gpuMs, (unsigned long long)gpuTimed, gpuMaxMs, waitMs[0], (unsigned long long)waits[0], waitMs[1],
-                     (unsigned long long)waits[1], waitMs[2], (unsigned long long)waits[2]);
+                     (unsigned long long)waits[1], waitMs[2], (unsigned long long)waits[2], (unsigned long long)hwBatches,
+                     (unsigned long long)hwDraws, (unsigned long long)hwDecodes);
         std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top(mix.begin(), mix.end());
         std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.second > b.second.second; });
         std::fprintf(stderr, "[gs:mix] keys %zu", top.size());
@@ -1104,6 +1114,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     uint32_t selectedTsBits = 0u;
     uint32_t selectedQueueCount = 1u;
     ps2vk::VkPhysicalDeviceProperties selectedProps{};
+    bool selectedRaster = false; // dualSrcBlend and graphics in the family: GSScaleMode::Hardware
     for (ps2vk::VkPhysicalDevice cand : devices)
     {
         ps2vk::VkPhysicalDeviceProperties props{};
@@ -1132,6 +1143,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
                 selectedTsBits = fams[i].timestampValidBits;
                 selectedQueueCount = fams[i].queueCount;
                 selectedProps = props;
+                selectedRaster = feats.dualSrcBlend && (fams[i].queueFlags & 0x1u) != 0u; // VK_QUEUE_GRAPHICS_BIT
             }
             break;
         }
@@ -1171,6 +1183,8 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     ps2vk::VkPhysicalDeviceFeatures enabledFeats{};
     enabledFeats.shaderFloat64 = ps2vk::VK_TRUE;
     enabledFeats.shaderInt64 = ps2vk::VK_TRUE;
+    enabledFeats.dualSrcBlend = selectedRaster ? ps2vk::VK_TRUE : ps2vk::VK_FALSE;
+    m_hwCapable = selectedRaster;
 
     ps2vk::VkDeviceCreateInfo devInfo{};
     devInfo.sType = ps2vk::VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1299,6 +1313,12 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
             !createBuffer(slot->tileHeaderBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTileHeaders) * sizeof(GpuTileHeader),
                           ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
             !createBuffer(slot->tileIndexBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTileIndices) * sizeof(uint32_t),
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+            !createBuffer(slot->hwEntryBuf, static_cast<ps2vk::VkDeviceSize>(kMaxSprites + kMaxTriangles) * 4u,
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+            !createBuffer(slot->hwSlotBuf, static_cast<ps2vk::VkDeviceSize>(kHwSlotWords) * 4u,
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+            !createBuffer(slot->hwDecodeBuf, static_cast<ps2vk::VkDeviceSize>(kMaxHwDecodes) * sizeof(gshw::Decode),
                           ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached))
         {
             if (outReason) *outReason = "Vulkan buffer allocation failed";
@@ -1477,6 +1497,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
 void GSVulkanBackend::destroyVulkan()
 {
     FrameSlot *const slots[2] = {&m_cur, &m_spare};
+    m_hwRaster.reset();
     if (m_device)
     {
         if (m_vk.vkDeviceWaitIdle)
@@ -1518,6 +1539,9 @@ void GSVulkanBackend::destroyVulkan()
         destroyBuffer(m_presentOut);
         for (FrameSlot *slot : slots)
         {
+            destroyBuffer(slot->hwDecodeBuf);
+            destroyBuffer(slot->hwSlotBuf);
+            destroyBuffer(slot->hwEntryBuf);
             destroyBuffer(slot->tileIndexBuf);
             destroyBuffer(slot->tileHeaderBuf);
             destroyBuffer(slot->triangleBuf);
@@ -1751,6 +1775,7 @@ void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuf
     m_triangleCount = 0u;
     m_tileHeaderCount = 0u;
     m_tileIndexCount = 0u;
+    hwClearSubmissionUnlocked();
 }
 
 void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t groupsX, uint32_t firstPage, uint32_t lastPage) const
@@ -1854,7 +1879,10 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     const int closeReason = g_stats.closeReason;
     g_stats.closeReason = kCloseSubmit;
     if (m_batchDraws.empty())
+    {
+        hwDropOpenUnlocked();
         return;
+    }
 
     // 2-pass counting sort of m_batchDraws into 8x8 screen tiles over the batch's tight tile bbox.
     uint32_t activeTileCount = 0u;
@@ -1878,6 +1906,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
 
     if (activeTileCount == 0u)
     {
+        hwDropOpenUnlocked();
         m_batchDraws.clear();
         m_batchScaleExpand.fill(0ull);
         m_batchWritePages.fill(0ull);
@@ -1968,6 +1997,21 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
                          (m_sampleMode && (m_scaleSlotsUsed >= m_scaleMaxSlots || m_scaleSlotsUsed > m_scalePoolSlots));
     cmd.firstTile = firstTile;
     cmd.tileCount = activeTileCount;
+    if (m_batchHw == 1)
+    {
+        m_hwOpen.runCount = static_cast<uint32_t>(m_hwRuns.size()) - m_hwOpen.firstRun;
+        m_hwOpen.decodeCount = static_cast<uint32_t>(m_hwDecodes.size()) - m_hwOpen.firstDecode;
+        cmd.hwBatch = static_cast<int32_t>(m_hwBatches.size());
+        m_hwBatches.push_back(m_hwOpen);
+        if (g_stats.on)
+        {
+            ++g_stats.hwBatches;
+            g_stats.hwDraws += m_batchDraws.size();
+            g_stats.hwDecodes += m_hwOpen.decodeCount;
+        }
+    }
+    m_batchHw = -1;
+    m_hwTexSeen.clear();
     m_cmds.push_back(cmd);
 
     mergeMasks(m_gpuWritePages, m_batchWritePages);
@@ -2125,6 +2169,15 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         m_cpuVramDirtyForGpu = false;
     }
 
+    if (!m_hwDecodes.empty())
+        std::memcpy(m_cur.hwDecodeBuf.mapped, m_hwDecodes.data(), m_hwDecodes.size() * sizeof(gshw::Decode));
+    const gshw::Buffers hwBufs{
+        reinterpret_cast<uint64_t>(m_vramGpu.buffer), reinterpret_cast<uint64_t>(m_clutGpu.buffer),
+        reinterpret_cast<uint64_t>(m_cur.uploadStaging.buffer), reinterpret_cast<uint64_t>(m_cur.spriteBuf.buffer),
+        reinterpret_cast<uint64_t>(m_cur.triangleBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwEntryBuf.buffer),
+        reinterpret_cast<uint64_t>(m_cur.hwSlotBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwDecodeBuf.buffer),
+        reinterpret_cast<uint64_t>(m_scaleTable.buffer), reinterpret_cast<uint64_t>(m_scalePool.buffer)};
+
     ps2vk::VkPipeline boundPipeline = nullptr;
     for (const PendingCmd &cmd : m_cmds)
     {
@@ -2162,7 +2215,14 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 const char *v = std::getenv("PS2X_GS_SKIP");
                 return !v ? 0 : std::strcmp(v, "1x") == 0 ? 1 : std::strcmp(v, "samples") == 0 ? 2 : 0;
             }();
-            if (skip != 2)
+            if (skip != 2 && cmd.hwBatch >= 0 && m_hwRaster)
+            {
+                // C hybrid: the batch's subsamples on the GPU raster (planes in and out of the target image); it
+                // binds its own pipelines and sets, with barriers on both sides.
+                m_hwRaster->record(cb, hwBufs, m_hwBatches[cmd.hwBatch], m_hwRuns.data(), m_hwDecodes.data());
+                boundPipeline = nullptr;
+            }
+            else if (skip != 2)
             {
                 m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSamplePipeline);
                 m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileSampleLayout, 0u, 1u, &m_cur.tileScaledDescSet, 0u, nullptr);
@@ -2293,6 +2353,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     m_triangleCount = 0u;
     m_tileHeaderCount = 0u;
     m_tileIndexCount = 0u;
+    hwClearSubmissionUnlocked();
 }
 
 void GSVulkanBackend::syncGpuToCpuUnlocked() const
@@ -2512,6 +2573,7 @@ bool GSVulkanBackend::createScaleResourcesUnlocked(uint32_t scale)
 // Caller has drained the GPU (or the device is idle).
 void GSVulkanBackend::releaseScaleResourcesUnlocked()
 {
+    m_hwRaster.reset(); // its images are sized by the scale
     for (GpuBuffer &b : m_scaleGarbage)
         destroyBuffer(b);
     m_scaleGarbage.clear();
@@ -2682,8 +2744,15 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     // The scaled output of a 640x512 display must fit one image on the host.
     while (scale > 1u && (640u * scale > m_maxImageDim2D || 512u * scale > m_maxImageDim2D))
         --scale;
-    const bool sample = scale > 1u && mode == GSScaleMode::Sample;
-    if (scale == m_scale.load(std::memory_order_relaxed) && sample == m_sampleMode)
+    const bool sample = scale > 1u && mode != GSScaleMode::Replicate;
+#if PS2X_GS_HW
+    const bool hw = sample && mode == GSScaleMode::Hardware && m_hwCapable;
+    if (sample && mode == GSScaleMode::Hardware && !m_hwCapable)
+        std::cerr << "[gs:scale] the device has no dual-source blend or graphics queue; hardware mode runs as B" << std::endl;
+#else
+    const bool hw = false;
+#endif
+    if (scale == m_scale.load(std::memory_order_relaxed) && sample == m_sampleMode && hw == (m_hwRaster != nullptr))
         return;
 
     // Drain: everything recorded lands with the current planes, then they are dropped.
@@ -2702,9 +2771,20 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
             m_sampleMode = false;
             return;
         }
+#if PS2X_GS_HW
+        if (hw)
+        {
+            std::string why;
+            m_hwRaster = gshw::Raster::Create(reinterpret_cast<void *>(m_vk.vkGetInstanceProcAddr), m_instance,
+                                              m_physicalDevice, m_device, scale, kHwImageW, kHwImageH, why);
+            if (!m_hwRaster)
+                std::cerr << "[gs:scale] hardware raster: " << why << "; running as B" << std::endl;
+        }
+#endif
         // Every page starts stale; the raster expands the ones it draws to.
-        std::cout << "[gs:scale] render scale " << scale << "x (mode " << (sample ? "B, sample" : "A, replicate")
-                  << "), up to " << m_scaleMaxSlots << " pages" << std::endl;
+        std::cout << "[gs:scale] render scale " << scale << "x (mode "
+                  << (m_hwRaster ? "C, hybrid" : sample ? "B, sample" : "A, replicate") << "), up to "
+                  << m_scaleMaxSlots << " pages" << std::endl;
     }
     else
     {
@@ -2806,6 +2886,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_triangleCount = 0u;
     m_tileHeaderCount = 0u;
     m_tileIndexCount = 0u;
+    hwClearSubmissionUnlocked();
     m_clutCbp.fill(0u);
     m_transfer = {};
     m_transfer.direction = 3u;
@@ -3363,6 +3444,139 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     }
 }
 
+// Ficha gs-hibrido-b, C hybrid (GSScaleMode::Hardware). A batch runs on the GPU raster when every draw in it is
+// eligible and draws one target; the textures it reads are decoded into the atlas at its start, which is where the
+// compute reads them too (an upload or CLUT load over them closes the batch first).
+int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1,
+                                         uint32_t stagingTexOff, uint32_t stagingTexRect, uint32_t &slot) const
+{
+    slot = 0u;
+    if (!m_hwRaster)
+        return -1;
+    const GSContext &c = st.context;
+    int key = gsHwKey(st, true);
+    // shortcut: past the raster's 1024x512 image the draw stays in the compute; upgrade if such targets matter.
+    if (x1 >= static_cast<int>(kHwImageW) || y1 >= static_cast<int>(kHwImageH))
+        key = -1;
+    const uint32_t fbp = GSInternal::framePageBaseToBlock(c.frame.fbp), fbw = std::max<uint32_t>(c.frame.fbw, 1u);
+    const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
+    const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
+    const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
+                            m_hwOpen.zbp == zbp && m_hwOpen.zpsm == zpsm;
+    if (m_batchDraws.empty())
+        hwDropOpenUnlocked();
+    else if (key >= 0 ? !sameTarget : m_batchHw == 1)
+    {
+        statClose(kCloseHw);
+        closeTileBatchUnlocked();
+    }
+    if (key < 0)
+    {
+        m_batchHw = 0;
+        return -1;
+    }
+    if (st.prim.tme)
+        key |= gshw::kKeyTex;
+    else if ((key & 3) == 1 && ((c.alpha >> 4u) & 3u) == 0u && !(c.fba & 1u) && !st.pabe && maxAlpha <= 128u)
+        key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
+
+    auto open = [&] {
+        m_batchHw = 1;
+        m_hwOpen = {fbp, fbw, fpsm, zbp, zpsm, false, INT32_MAX, INT32_MAX, 0, 0,
+                    static_cast<uint32_t>(m_hwRuns.size()), 0u, static_cast<uint32_t>(m_hwDecodes.size()), 0u};
+        m_hwAtlasX = m_hwAtlasY = m_hwShelf = 0;
+        m_hwTexSeen.clear();
+    };
+    if (m_batchHw != 1)
+        open();
+    if (!st.prim.tme)
+        return key;
+
+    // The decoded rect: the texture, or the region a REGION_CLAMP / REGION_REPEAT reaches (as the bench).
+    const uint32_t clampLo = static_cast<uint32_t>(c.clamp), clampHi = static_cast<uint32_t>(c.clamp >> 32u);
+    auto extent = [](int size, uint32_t mode, uint32_t mn, uint32_t mx) {
+        const int e = mode == 2u ? static_cast<int>(mx) + 1 : mode == 3u ? static_cast<int>(mn | mx) + 1 : size;
+        return std::clamp(std::max(size, e), 1, 1024);
+    };
+    const int w = extent(st.textureWidth, clampLo & 3u, (clampLo >> 4u) & 0x3FFu, (clampLo >> 14u) & 0x3FFu);
+    const int h = extent(st.textureHeight, (clampLo >> 2u) & 3u, ((clampLo >> 24u) & 0xFFu) | ((clampHi & 3u) << 8u),
+                         (clampHi >> 2u) & 0x3FFu);
+    const uint32_t texDim = (static_cast<uint32_t>(st.textureWidth) & 0xFFFFu) | (static_cast<uint32_t>(st.textureHeight) << 16u);
+    const std::array<uint32_t, 8> f{c.tex0.tbp0, packTexMeta(c.tex0) & 0x07FF8FFFu, texDim, packTexa(st.texa),
+                                    static_cast<uint32_t>(w), static_cast<uint32_t>(h), stagingTexOff, stagingTexRect};
+    if (auto it = m_hwTexSeen.find(f); it != m_hwTexSeen.end())
+    {
+        slot = it->second;
+        return key;
+    }
+    if (m_hwAtlasX + w > gshw::kAtlasSize)
+    {
+        m_hwAtlasX = 0;
+        m_hwAtlasY += m_hwShelf;
+        m_hwShelf = 0;
+    }
+    if (m_hwAtlasY + h > gshw::kAtlasSize) // the atlas holds this batch's textures only: a new batch starts empty
+    {
+        statClose(kCloseAtlas);
+        closeTileBatchUnlocked();
+        open();
+    }
+    slot = static_cast<uint32_t>(m_hwAtlasX) | (static_cast<uint32_t>(m_hwAtlasY) << 16u);
+    m_hwDecodes.push_back({m_hwAtlasX, m_hwAtlasY, w, h, f[0], f[1], texDim, f[3], stagingTexOff, stagingTexRect});
+    m_hwAtlasX += w;
+    m_hwShelf = std::max(m_hwShelf, h);
+    m_hwTexSeen.emplace(f, slot);
+    return key;
+}
+
+// The draw just recorded (encodedIdx: record index | triangle bit) into the open raster batch; [x0, x1] x [y0, y1]:
+// the 1x pixels it can reach (its bins).
+void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0,
+                                        int y0, int x1, int y1) const
+{
+    const int32_t S = static_cast<int32_t>(m_scale.load(std::memory_order_relaxed));
+    const GSContext &c = st.context;
+    const uint32_t idx = encodedIdx & 0x7FFFFFFFu;
+    static_cast<uint32_t *>(m_cur.hwEntryBuf.mapped)[m_hwEntryCount] = encodedIdx;
+    static_cast<uint32_t *>(m_cur.hwSlotBuf.mapped)[(encodedIdx & 0x80000000u) ? 0x100000u + idx : idx] = slot;
+    const int32_t sx0 = static_cast<int32_t>(c.scissor.x0) * S, sy0 = static_cast<int32_t>(c.scissor.y0) * S;
+    const int32_t sx1 = (static_cast<int32_t>(c.scissor.x1) + 1) * S, sy1 = (static_cast<int32_t>(c.scissor.y1) + 1) * S;
+    gshw::Run *last = m_hwRuns.size() > m_hwOpen.firstRun ? &m_hwRuns.back() : nullptr;
+    if (last && last->key == key && last->x0 == sx0 && last->y0 == sy0 && last->x1 == sx1 && last->y1 == sy1 &&
+        last->first + last->count == m_hwEntryCount)
+        ++last->count;
+    else
+        m_hwRuns.push_back({key, m_hwEntryCount, 1u, sx0, sy0, sx1, sy1});
+    ++m_hwEntryCount;
+    m_hwOpen.x0 = std::min(m_hwOpen.x0, x0);
+    m_hwOpen.y0 = std::min(m_hwOpen.y0, y0);
+    m_hwOpen.x1 = std::max(m_hwOpen.x1, x1 + 1);
+    m_hwOpen.y1 = std::max(m_hwOpen.y1, y1 + 1);
+    m_hwOpen.z = m_hwOpen.z || ((key >> 6) & 3) >= 2 || ((key >> 8) & 1) != 0;
+}
+
+// The open batch closes empty: its runs and textures go.
+void GSVulkanBackend::hwDropOpenUnlocked() const
+{
+    if (m_batchHw == 1)
+    {
+        m_hwRuns.resize(m_hwOpen.firstRun);
+        m_hwDecodes.resize(m_hwOpen.firstDecode);
+    }
+    m_batchHw = -1;
+    m_hwTexSeen.clear();
+}
+
+void GSVulkanBackend::hwClearSubmissionUnlocked() const
+{
+    m_batchHw = -1;
+    m_hwTexSeen.clear();
+    m_hwBatches.clear();
+    m_hwRuns.clear();
+    m_hwDecodes.clear();
+    m_hwEntryCount = 0u;
+}
+
 // Points and lines draw as flat sprites, one per run of the CPU backend's own line walk. Sent to the CPU instead, each
 // line cost a whole-VRAM readback and upload (Shadow Hearts skill effects draw ~900 lines per 250 ms).
 void GSVulkanBackend::recordLineUnlocked(const GSPrimitiveBatch &batch)
@@ -3482,7 +3696,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(drawY1 >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_spriteCount >= kMaxSprites ||
+    if (m_spriteCount >= kMaxSprites || m_hwDecodes.size() >= kMaxHwDecodes ||
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
     {
@@ -3604,6 +3818,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         statClose((usesVramTex && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
+    uint32_t hwSlot = 0u;
+    const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, hwSlot);
 
     GpuSpriteDraw d{};
     d.drawX0 = drawX0;
@@ -3660,6 +3876,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     }
 
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
+    if (hwKey >= 0)
+        hwAddDrawUnlocked(idx, hwKey, hwSlot, state, binX0, binY0, drawX1, drawY1);
     if (g_stats.on)
     {
         g_stats.draw(true, static_cast<uint64_t>(drawW) * drawH, ((ex0 | ex1 | ey0 | ey1) & 15) == 0, state.prim.abe,
@@ -3748,7 +3966,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(maxY >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_triangleCount >= kMaxTriangles ||
+    if (m_triangleCount >= kMaxTriangles || m_hwDecodes.size() >= kMaxHwDecodes ||
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
     {
@@ -3794,6 +4012,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         statClose((state.prim.tme && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
+    uint32_t hwSlot = 0u;
+    const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, hwSlot);
 
     auto packVtxColor = [](const GSVertex &v) -> uint32_t
     {
@@ -3873,6 +4093,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     }
 
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
+    if (hwKey >= 0)
+        hwAddDrawUnlocked(idx | 0x80000000u, hwKey, hwSlot, state, binX0, binY0, maxX, maxY);
     if (g_stats.on)
     {
         g_stats.draw(false, static_cast<uint64_t>(area * winding) / 512u, false, state.prim.abe, ctx.test, ctx.zbuf.zmask);

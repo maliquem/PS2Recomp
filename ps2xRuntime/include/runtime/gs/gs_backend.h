@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_types.h"
 
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace ps2x::state
@@ -12,11 +13,20 @@ namespace ps2x::state
 
 // Render scale (etapa C2). Replicate = mode A: every 1x pixel lands S×S times in the scaled planes (the oracle).
 // Sample = mode B: every subpixel is sampled on its own. The 1x eDRAM stays the authority in both.
+// Hardware = mode B with its eligible batches on the GPU raster (ficha gs-hibrido-b, C hybrid); B where unsupported.
 enum class GSScaleMode : uint8_t
 {
     Replicate = 0,
     Sample = 1,
+    Hardware = 2,
 };
+// PS2X_GS_SCALE_MODE / video.gs_scale_mode: "replicate", "hw", anything else is "sample".
+inline GSScaleMode gsScaleModeByName(const char *name)
+{
+    return std::strcmp(name, "replicate") == 0 ? GSScaleMode::Replicate
+           : std::strcmp(name, "hw") == 0      ? GSScaleMode::Hardware
+                                               : GSScaleMode::Sample;
+}
 
 class GSRasterBackend
 {

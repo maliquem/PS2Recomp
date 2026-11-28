@@ -3,9 +3,11 @@
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_loader.h"
+#include "runtime/gs/gs_vulkan_hw.h"
 
 #include <array>
 #include <atomic>
+#include <map>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -57,7 +59,7 @@ public:
     void stateIo(ps2x::state::Archive &ar) override;
 
     // Etapa C2: render scale S (1..8). Changing it drains the GPU and drops the scaled planes; safe between frames
-    // from any thread. Sample mode is not implemented yet and runs as Replicate.
+    // from any thread. Hardware is mode B with its eligible batches on the GPU raster (Sample where unsupported).
     void SetRenderScale(uint32_t scale, GSScaleMode mode) override;
     uint32_t RenderScale() const override { return m_scale.load(std::memory_order_relaxed); }
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
@@ -189,6 +191,7 @@ private:
         uint32_t firstTile = 0;
         uint32_t tileCount = 0;
         uint32_t groupsX = 0;
+        int32_t hwBatch = -1; // GSScaleMode::Hardware: index in m_hwBatches (the raster replaces the subsample pass)
         TransferPush transfer{};
     };
 
@@ -217,6 +220,9 @@ private:
         GpuBuffer triangleBuf{};
         GpuBuffer tileHeaderBuf{};
         GpuBuffer tileIndexBuf{};
+        GpuBuffer hwEntryBuf{};  // GSScaleMode::Hardware: the raster's draw entries (record index | triangle bit)
+        GpuBuffer hwSlotBuf{};   // each record's atlas rect origin: sprites at idx, triangles at 2^20 + idx
+        GpuBuffer hwDecodeBuf{}; // the batches' textures (gshw::Decode)
         ps2vk::VkCommandBuffer cmdBuf = nullptr;
         ps2vk::VkFence fence = nullptr;
         ps2vk::VkDescriptorSet uploadDescSet = nullptr;
@@ -273,6 +279,15 @@ private:
     void closeTileBatchUnlocked() const;
     void materializeDeferredUploadsUnlocked(uint32_t firstPage, uint32_t lastPage, bool all) const;
     void emitUploadCmdUnlocked(const TransferPush &tr, uint32_t groupsX, uint32_t firstPage, uint32_t lastPage) const;
+
+    // GSScaleMode::Hardware: the open batch's class for this draw (raster or compute), closing it on a flip, a new
+    // target or a full atlas. Returns the pipeline key (gs_hw_key.h + gshw bits) and sets slot, or -1 (compute).
+    int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
+                            uint32_t stagingTexRect, uint32_t &slot) const;
+    void hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0, int x1,
+                           int y1) const;
+    void hwDropOpenUnlocked() const;
+    void hwClearSubmissionUnlocked() const;
 
     void recordSpriteUnlocked(const GSPrimitiveBatch &batch);
     void recordTriangleUnlocked(const GSPrimitiveBatch &batch);
@@ -403,4 +418,17 @@ private:
     mutable uint32_t m_scaleLoggedSlots = 0u;
     mutable bool m_scalePoolCapped = false;
     mutable bool m_scaleFillAllPending = false; // next whole-VRAM copy also fills the page table with stale
+
+    // Ficha gs-hibrido-b, decision C hybrid: batches whose draws are all eligible (gs_hw_key.h) on one target run on
+    // the GPU raster in place of the subsample pass; the 1x pass and the planes stay as in mode B.
+    bool m_hwCapable = false;                 // dualSrcBlend and a graphics queue
+    std::unique_ptr<gshw::Raster> m_hwRaster; // set while GSScaleMode::Hardware is on
+    mutable int m_batchHw = -1;               // open batch: -1 no draws, 0 compute, 1 raster
+    mutable gshw::Batch m_hwOpen{};
+    mutable int32_t m_hwAtlasX = 0, m_hwAtlasY = 0, m_hwShelf = 0;
+    mutable std::map<std::array<uint32_t, 8>, uint32_t> m_hwTexSeen; // open batch: texture fields -> atlas origin
+    mutable std::vector<gshw::Batch> m_hwBatches;
+    mutable std::vector<gshw::Run> m_hwRuns;
+    mutable std::vector<gshw::Decode> m_hwDecodes;
+    mutable uint32_t m_hwEntryCount = 0u;
 };

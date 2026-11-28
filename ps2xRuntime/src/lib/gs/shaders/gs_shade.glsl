@@ -312,7 +312,7 @@ bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double 
 }
 
 #ifdef GS_HW_TEXCACHE
-// Bench only: the cached texture's atlas rect (set by gs_hw.frag per draw); the wrap stays here, the rect holds
+// The cached texture's atlas rect (set by gs_hw.frag per draw); the wrap stays here, the rect holds
 // texels (0..w-1, 0..h-1) already through CLUT and TEXA.
 ivec2 gsTexOrigin;
 uint gsCachedTexel(GsShade s, int texW, int texH, int u, int v)
@@ -347,7 +347,7 @@ void gsTexture(inout GsShade s)
     {
         int du = tap & 1;
         int dv = tap >> 1;
-#if defined(GS_HW_TEXCACHE) // bench only: the texel from the texture cache atlas (decoded by gs_hw_texdecode.frag)
+#if defined(GS_HW_TEXCACHE) // the texel from the texture atlas (decoded by gs_hw_texdecode)
         taps[tap] = gsCachedTexel(s, texW, texH, s.texMode == 3 ? s.u0 : s.u0 + du,
                                   s.texMode == 3 ? (tap == 0 ? s.v0 : s.vField) : s.v0 + dv);
 #elif defined(GS_HW_TEXIMG) // bench only (estudo C): the texel from an RGBA8 image; cost only, the image holds raw VRAM words

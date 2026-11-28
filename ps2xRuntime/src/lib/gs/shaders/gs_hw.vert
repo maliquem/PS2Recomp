@@ -9,6 +9,9 @@ layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 
+#ifdef GS_HW_GAME // the backend's variant: the vertex values for the GPU's interpolation (gs_hw.frag)
+#define GS_HW_HWINTERP
+#endif
 #define GS_NO_WRITE
 #undef GS_HW_TEXIMG // fragment only (bench)
 #undef GS_HW_TEXCACHE
@@ -28,7 +31,7 @@ layout(push_constant, std430) uniform HwPush
 
 layout(location = 0) flat out uint vEntry;
 layout(location = 1) flat out vec4 vInv; // gs_hw.frag: the fp64 inverse areas as fp32 pairs, once per vertex
-#ifdef GS_HW_HWINTERP // bench only (estudo C): the vertex values for the GPU's interpolation
+#ifdef GS_HW_HWINTERP // estudo C: the vertex values for the GPU's interpolation
 layout(location = 2) noperspective out vec4 vCol;
 layout(location = 3) noperspective out vec4 vTex;
 layout(location = 4) noperspective out float vFog;
