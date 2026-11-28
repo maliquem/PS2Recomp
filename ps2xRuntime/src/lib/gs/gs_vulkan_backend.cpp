@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -50,6 +51,62 @@ constexpr uint32_t kPageWords = 2048u;
 constexpr uint64_t kPageBytes = kPageWords * 4u;
 constexpr uint32_t kNoScaleSlot = 0xFFFFFFFFu;
 constexpr uint32_t kInitialScaleSlots = 64u;
+
+// PS2X_GS_STATS=1 (diagnosis, estudo 12): once a second, stderr gets how batches close, the barriers, the
+// primitives per tile and the sprite/triangle mix. Off by default; it only counts on the CPU, the image is untouched.
+enum StatClose { kCloseUpload, kCloseClut, kCloseCopy, kCloseTex, kCloseFrame, kCloseFlush, kCloseSync, kCloseFull, kCloseSubmit, kCloseCount };
+struct GsStats
+{
+    bool on = false;
+    std::chrono::steady_clock::time_point last{};
+    int closeReason = kCloseSubmit;
+    uint64_t presents = 0, submits = 0, batches[kCloseCount] = {}, barriers = 0, barExp = 0, barClut = 0, barRaw = 0, barWaw = 0,
+             barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
+    uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
+    uint64_t tri = 0, triPx = 0, triBlend = 0, triZtest = 0, triZwrite = 0, triDate = 0;
+
+    void draw(bool sprite, uint64_t px, bool aligned, bool blend, uint64_t test, bool zmask)
+    {
+        const bool ztest = ((test >> 16u) & 1u) && ((test >> 17u) & 3u) >= 2u, date = (test >> 14u) & 1u;
+        if (sprite) { ++spr; sprPx += px; sprAligned += aligned; sprBlend += blend; sprZtest += ztest; sprZwrite += !zmask; sprDate += date; }
+        else { ++tri; triPx += px; triBlend += blend; triZtest += ztest; triZwrite += !zmask; triDate += date; }
+    }
+    void tick()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (last.time_since_epoch().count() == 0) last = now;
+        if (now - last < std::chrono::seconds(1)) return;
+        last = now;
+        uint64_t nb = 0;
+        for (uint64_t b : batches) nb += b;
+        std::fprintf(stderr,
+                     "[gs:stats] presents %llu submits %llu | batches %llu (upload %llu clut %llu copy %llu tex %llu frame %llu flush %llu sync %llu full %llu other %llu)"
+                     " | barriers %llu (expand %llu clut %llu raw %llu waw %llu war %llu) emitted %llu"
+                     " | draws %llu tiles %llu pairs %llu sumMaxPairs %llu worstTile %llu"
+                     " | tilesByPairs 1:%llu 2-4:%llu 5-16:%llu 17-64:%llu 65-256:%llu 257-1024:%llu >1024:%llu"
+                     " | spr %llu px %llu aligned %llu blend %llu ztest %llu zwrite %llu date %llu"
+                     " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu\n",
+                     (unsigned long long)presents, (unsigned long long)submits, (unsigned long long)nb, (unsigned long long)batches[0],
+                     (unsigned long long)batches[1], (unsigned long long)batches[2], (unsigned long long)batches[3], (unsigned long long)batches[4],
+                     (unsigned long long)batches[5], (unsigned long long)batches[6], (unsigned long long)batches[7], (unsigned long long)batches[8],
+                     (unsigned long long)barriers, (unsigned long long)barExp, (unsigned long long)barClut, (unsigned long long)barRaw,
+                     (unsigned long long)barWaw, (unsigned long long)barWar, (unsigned long long)emitted, (unsigned long long)draws,
+                     (unsigned long long)tiles, (unsigned long long)pairs, (unsigned long long)maxPairs, (unsigned long long)worstTile,
+                     (unsigned long long)hist[0], (unsigned long long)hist[1], (unsigned long long)hist[2], (unsigned long long)hist[3],
+                     (unsigned long long)hist[4], (unsigned long long)hist[5], (unsigned long long)hist[6],
+                     (unsigned long long)spr, (unsigned long long)sprPx, (unsigned long long)sprAligned, (unsigned long long)sprBlend,
+                     (unsigned long long)sprZtest, (unsigned long long)sprZwrite, (unsigned long long)sprDate,
+                     (unsigned long long)tri, (unsigned long long)triPx, (unsigned long long)triBlend, (unsigned long long)triZtest,
+                     (unsigned long long)triZwrite, (unsigned long long)triDate);
+        const bool keep = on;
+        *this = GsStats{};
+        on = keep;
+        last = now;
+    }
+};
+GsStats g_stats{[] { const char *v = std::getenv("PS2X_GS_STATS"); return v && *v == '1'; }()};
+// Records why the next closeTileBatchUnlocked() happens.
+void statClose(int reason) { g_stats.closeReason = reason; }
 
 float fabsQ(float q)
 {
@@ -1034,6 +1091,7 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
         (maskOverlapsRange(m_batchWritePages, firstPage, lastPage) ||
          maskOverlapsRange(m_batchReadPages, firstPage, lastPage)))
     {
+        statClose(kCloseUpload);
         closeTileBatchUnlocked();
     }
 
@@ -1124,6 +1182,8 @@ void GSVulkanBackend::flushPartialContiguousTransferUnlocked() const
 
 void GSVulkanBackend::closeTileBatchUnlocked() const
 {
+    const int closeReason = g_stats.closeReason;
+    g_stats.closeReason = kCloseSubmit;
     if (m_batchDraws.empty())
         return;
 
@@ -1163,6 +1223,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     GpuTileHeader *headers = static_cast<GpuTileHeader *>(m_cur.tileHeaderBuf.mapped);
     uint32_t *indices = static_cast<uint32_t *>(m_cur.tileIndexBuf.mapped);
     uint32_t curIndexOff = m_tileIndexCount;
+    uint64_t batchMax = 0u;
 
     for (uint32_t ty = minTy; ty <= maxTy; ++ty)
     {
@@ -1173,6 +1234,12 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
             if (c == 0u)
                 continue;
             m_tileCounts[rowBase + tx] = 0u;
+            if (g_stats.on)
+            {
+                g_stats.pairs += c;
+                batchMax = std::max<uint64_t>(batchMax, c);
+                ++g_stats.hist[c == 1u ? 0 : c <= 4u ? 1 : c <= 16u ? 2 : c <= 64u ? 3 : c <= 256u ? 4 : c <= 1024u ? 5 : 6];
+            }
             headers[m_tileHeaderCount++] = {tx, ty, curIndexOff, c};
             m_tileCursor[rowBase + tx] = curIndexOff;
             curIndexOff += c;
@@ -1199,6 +1266,24 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         masksOverlap(m_batchReadPages, m_gpuWritePages) ||
         masksOverlap(m_batchWritePages, m_gpuWritePages) ||
         masksOverlap(m_batchWritePages, m_gpuReadPages);
+    if (g_stats.on)
+    {
+        ++g_stats.batches[closeReason];
+        g_stats.draws += m_batchDraws.size();
+        g_stats.tiles += activeTileCount;
+        g_stats.maxPairs += batchMax;
+        g_stats.worstTile = std::max(g_stats.worstTile, batchMax);
+        if (needBarrier)
+        {
+            ++g_stats.barriers;
+            g_stats.barExp += expanded;
+            g_stats.barClut += m_batchReadsClut && m_gpuClutDirty;
+            g_stats.barRaw += masksOverlap(m_batchReadPages, m_gpuWritePages);
+            g_stats.barWaw += masksOverlap(m_batchWritePages, m_gpuWritePages);
+            g_stats.barWar += masksOverlap(m_batchWritePages, m_gpuReadPages);
+        }
+        g_stats.tick();
+    }
     if (needBarrier)
     {
         m_gpuWritePages.fill(0ull);
@@ -1236,6 +1321,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
 {
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
+    ++g_stats.presents;
 
     auto hostBarrier = [&](ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize size, ps2vk::VkFlags srcStage, ps2vk::VkFlags srcAccess)
     {
@@ -1315,6 +1401,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     const ps2vk::VkCommandBuffer cb = m_cur.cmdBuf;
     if (!beginCmdUnlocked(cb))
         return;
+    ++g_stats.submits;
 
     const uint32_t scale = m_scale.load(std::memory_order_relaxed);
     const bool scaled = scale > 1u && m_scaleTable.buffer != nullptr;
@@ -1328,6 +1415,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     // At S > 1 the stream also has page-table fills (transfer), so barriers order transfer work too.
     auto emitComputeBarrier = [&]()
     {
+        ++g_stats.emitted;
         ps2vk::VkMemoryBarrier barrier{};
         barrier.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         barrier.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT | ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2100,6 +2188,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
     if (!m_batchDraws.empty() &&
         (m_batchReadsClut || maskOverlapsRange(m_batchWritePages, clutFirst, clutLast)))
     {
+        statClose(kCloseClut);
         closeTileBatchUnlocked();
     }
 
@@ -2205,6 +2294,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
              maskOverlapsRange(m_batchWritePages, dstFirst, dstLast) ||
              maskOverlapsRange(m_batchReadPages, dstFirst, dstLast)))
         {
+            statClose(kCloseCopy);
             closeTileBatchUnlocked();
         }
 
@@ -2594,6 +2684,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
     {
+        statClose(kCloseFull);
         submitPendingUnlocked(false, false);
     }
 
@@ -2707,7 +2798,10 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
            maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
            (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
     if (batchHazard)
+    {
+        statClose((usesVramTex && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
+    }
 
     GpuSpriteDraw d{};
     d.drawX0 = drawX0;
@@ -2759,6 +2853,9 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[idx] = d;
 
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
+    if (g_stats.on)
+        g_stats.draw(true, static_cast<uint64_t>(drawW) * drawH, ((ex0 | ex1 | ey0 | ey1) & 15) == 0, state.prim.abe,
+                     ctx.test, ctx.zbuf.zmask);
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
     setPageRange(m_batchWritePages, fbFirst, fbLast);
@@ -2836,6 +2933,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
     {
+        statClose(kCloseFull);
         submitPendingUnlocked(false, false);
     }
 
@@ -2873,7 +2971,10 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
            maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
            (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
     if (batchHazard)
+    {
+        statClose((state.prim.tme && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
+    }
 
     auto packVtxColor = [](const GSVertex &v) -> uint32_t
     {
@@ -2944,6 +3045,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     static_cast<GpuTriangleDraw *>(m_cur.triangleBuf.mapped)[idx] = d;
 
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
+    if (g_stats.on)
+        g_stats.draw(false, static_cast<uint64_t>(area * winding) / 512u, false, state.prim.abe, ctx.test, ctx.zbuf.zmask);
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
     setPageRange(m_batchWritePages, fbFirst, fbLast);
@@ -2998,7 +3101,10 @@ void GSVulkanBackend::Flush()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
+    {
+        statClose(kCloseFlush);
         submitPendingUnlocked(false, false);
+    }
 }
 
 void GSVulkanBackend::TextureFlush()
@@ -3012,7 +3118,10 @@ void GSVulkanBackend::Sync(GSSyncReason reason)
     if (reason == GSSyncReason::DebugReadback || reason == GSSyncReason::Reset)
         submitPendingUnlocked(false, true);
     else if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
+    {
+        statClose(kCloseSync);
         submitPendingUnlocked(false, false);
+    }
 }
 
 PresentationFrame GSVulkanBackend::Present(const GSPresentationRequest &request)
