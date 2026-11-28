@@ -1685,6 +1685,7 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     std::vector<uint32_t> slots;
     static const bool texCache = std::getenv("PS2X_HW_TEXCACHE") != nullptr;
     size_t cacheLookups = 0;
+    std::map<uint64_t, int> noClut; // distinct textures if the CLUT stayed out of the key (palette in the shader)
     if (texCache)
     {
         static const bool tablesReady = (GSMem::InitLookupTables(), true);
@@ -1743,8 +1744,13 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
                     blocks.push_back(GSMem::BlockOf(tpsm, tbp0, tbw, uint32_t(std::min(x, w - 1)), uint32_t(std::min(y, h - 1))));
             std::sort(blocks.begin(), blocks.end());
             blocks.erase(std::unique(blocks.begin(), blocks.end()), blocks.end());
+            uint64_t nh = fh;
             for (uint32_t bk : blocks)
+            {
                 ch = fnv(ch, rp.vram[seg].data() + size_t(bk) * 256u, 256);
+                nh = fnv(nh, rp.vram[seg].data() + size_t(bk) * 256u, 256);
+            }
+            noClut[nh] = 1;
             auto hit = byContent.find(ch);
             uint32_t slot;
             if (hit != byContent.end())
@@ -1978,8 +1984,8 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
         uint64_t texels = 0;
         for (const TexDecode &d : decodes)
             texels += uint64_t(d.w) * uint64_t(d.h);
-        std::printf("  cache de texturas: %zu consultas, %zu texturas decodificadas (%.2f M texels), decode %.3f ms\n", cacheLookups,
-                    decodes.size(), texels * 1e-6, timestamps());
+        std::printf("  cache de texturas: %zu consultas, %zu texturas decodificadas (%.2f M texels), decode %.3f ms, %zu sem a CLUT na chave\n",
+                    cacheLookups, decodes.size(), texels * 1e-6, timestamps(), noClut.size());
     }
     // fs variant 0 / 1 timed reps times, then 2 (counters) once.
     std::vector<double> times[2];

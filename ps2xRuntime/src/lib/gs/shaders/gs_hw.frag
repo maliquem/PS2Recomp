@@ -104,6 +104,37 @@ void gsShadeTriangleHw(TriangleDraw d, inout GsShade s)
     }
 }
 #endif
+#ifdef GS_HW_BMIN
+// Bench only (estudo B mínimo): gsShadeTriangle for draws without a texture: the same exact w0, w1 (pairs) and the
+// same color and fog math, without the third weight, the fp64 Z (the raster's) and the texture coordinates.
+void gsShadeTriangleMin(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, vec2 inv, inout GsShade s)
+{
+    int winding = d.vx.w;
+    precise float w0 = gsWeightPair((c - b) * winding, p - b, inv.x, inv.y);
+    precise float w1 = gsWeightPair((a - c) * winding, p - c, inv.x, inv.y);
+    s.frameInfo = d.frameInfo;
+    s.fbmsk = d.fbmsk;
+    s.depthInfo = d.depthInfo;
+    s.testLo = d.testLo;
+    s.alphaLo = d.alphaLo;
+    s.alphaFix = d.alphaFix;
+    bool iip = ((s.depthInfo >> 21u) & 1u) != 0u;
+    ivec4 c0 = unpackRgba(d.rgba.x);
+    ivec4 c1 = unpackRgba(d.rgba.y);
+    ivec4 c2 = unpackRgba(d.rgba.z);
+    if (iip)
+    {
+        precise vec4 cf = vec4(c2) + vec4(c0 - c2) * w0 + vec4(c1 - c2) * w1;
+        s.color = clamp(ivec4(cf), 0, 255);
+    }
+    else
+        s.color = c2;
+    s.fog = uint(clamp(int(float((d.rgba.w >> 16u) & 255u) +
+                           float(int(d.rgba.w & 255u) - int((d.rgba.w >> 16u) & 255u)) * w0 +
+                           float(int((d.rgba.w >> 8u) & 255u) - int((d.rgba.w >> 16u) & 255u)) * w1), 0, 255));
+    s.fogColor = ivec3(d.fogColor & 255u, (d.fogColor >> 8u) & 255u, (d.fogColor >> 16u) & 255u);
+}
+#endif
 layout(location = 0, index = 0) out vec4 o0;
 layout(location = 0, index = 1) out vec4 o1;
 
@@ -115,7 +146,11 @@ void main()
     return;
 #endif
     ivec2 X = ivec2(gl_FragCoord.xy);
+#ifdef GS_HW_S8 // bench only: the scale as a constant (X / S a shift, not an integer division)
+    const int S = 8;
+#else
     int S = int(pc.scale);
+#endif
 #ifdef GS_HW_EXACTMIN // bench only: the floor of an exact FS (weights in pairs and the gouraud color, nothing else)
     if ((vEntry & 0x80000000u) != 0u)
     {
@@ -140,13 +175,22 @@ void main()
     {
         TriangleDraw d = tris[idx];
         // Subsample 0 is the 1x sample point: the 1x math, as the compute does (exact at any S).
+#ifdef GS_HW_NOFIRST // bench only: every subsample on the S grid (cost of the 1x rule)
+        const bool first = false;
+#else
         bool first = sub.x == 0 && sub.y == 0;
+#endif
         int St = first ? 1 : S;
         ivec2 p = (px * St + (first ? ivec2(0) : sub)) * 16;
         ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
         ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
         ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
-#if defined(GS_HW_HWINTERP) && defined(GS_HW_HYBRID) // estudo C hybrid: exact weights only where a texel is chosen
+#if defined(GS_HW_BMIN)
+        if (kTex)
+            gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
+        else
+            gsShadeTriangleMin(d, p, a, b, c, first ? vInv.xy : vInv.zw, s);
+#elif defined(GS_HW_HWINTERP) && defined(GS_HW_HYBRID) // estudo C hybrid: exact weights only where a texel is chosen
         if (kTex)
             gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
         else
