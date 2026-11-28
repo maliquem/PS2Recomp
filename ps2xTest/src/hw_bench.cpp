@@ -220,6 +220,47 @@ void main()
 }
 )";
 
+// (c) ROP "exact": the PS2 color as (b) computes it, and Cs moved down by 0.496/A' levels so the ROP's
+// round(Cs*A' + Cd*(1-A') - 0.496) equals the PS2's floor (the products have denominator 128, so the margin is 1/256).
+const char *kFsRopExact = R"(#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(location = 1) flat in uint vidx;
+struct D { dvec4 z; double invArea; double pad; ivec4 vx; ivec4 vy; uvec4 rgba; uvec4 info; };
+layout(std430, binding = 0) readonly buffer Ds { D d[]; };
+layout(push_constant) uniform P { vec2 size; float fix; uint mode; } pc;
+layout(location = 0, index = 0) out vec4 o0;
+layout(location = 0, index = 1) out vec4 o1;
+int64_t cross2d(ivec2 a, ivec2 b) { return int64_t(a.x) * int64_t(b.y) - int64_t(a.y) * int64_t(b.x); }
+ivec4 unpackRgba(uint v) { return ivec4(v & 255u, (v >> 8u) & 255u, (v >> 16u) & 255u, v >> 24u); }
+void main()
+{
+    D t = d[vidx];
+    ivec2 p = ivec2(gl_FragCoord.xy) * 16;
+    ivec4 color;
+    if (t.vy.w == 0 && (t.info.w & 4u) != 0u)
+    {
+        ivec2 a = ivec2(t.vx.x, t.vy.x), b = ivec2(t.vx.y, t.vy.y), c = ivec2(t.vx.z, t.vy.z);
+        int wnd = t.vx.w;
+        ivec2 d0 = (c - b) * wnd, d1 = (a - c) * wnd;
+        // fp32 weights (the compute uses fp64; consumer GPUs run fp64 at 1/64 rate)
+        float invArea = float(t.invArea);
+        precise float w0 = float(cross2d(d0, p - b)) * invArea;
+        precise float w1 = float(cross2d(d1, p - c)) * invArea;
+        ivec4 c0 = unpackRgba(t.rgba.x), c1 = unpackRgba(t.rgba.y), c2 = unpackRgba(t.rgba.z);
+        precise vec4 cf = vec4(c2) + vec4(c0 - c2) * w0 + vec4(c1 - c2) * w1;
+        color = clamp(ivec4(cf), 0, 255);
+    }
+    else
+        color = unpackRgba(t.vy.w == 0 ? t.rgba.z : t.rgba.y);
+    float a = (pc.mode == 1u ? pc.fix : float(color.a)) / 128.0;
+    vec3 c = vec3(color.rgb);
+    if ((t.info.w & 1u) != 0u && a > 0.0)
+        c -= 0.49609375 / a;
+    o0 = vec4(c / 255.0, float(color.a) / 255.0);
+    o1 = vec4(a);
+}
+)";
+
 // ---------------------------------------------------------------- capture reading
 struct Frame
 {
@@ -306,22 +347,29 @@ bool isSprite(const GSPrimitiveBatch &b) { return b.vertexCount >= 2 && b.state.
 
 // Pipeline key of a kept draw, or -1 when the hardware path of the bench does not take it.
 // bits: 0-1 blend (0 none, 1 dual (Cs-Cd)*X+Cd, 2 add Cs*X+Cd), 2 X=FIX, 3-4 ztst, 5 zwrite, 6 ZTE
+// --todos (timing only): every triangle and sprite of the target is kept, texture/fog/alpha test/DATE/masks ignored and
+// any other blend drawn as the dual one, so (a) and (b) time the whole frame's fill, Z and ROP without texture fetch.
+bool g_todos = false;
+
 int stateKey(const GSPrimitiveBatch &b)
 {
     const GSDrawState &st = b.state;
     const GSContext &c = st.context;
     const uint64_t t = c.test;
-    if (!(isTriangle(b) || isSprite(b)) || st.prim.tme || st.prim.fge || (t & 1u) || ((t >> 14) & 1u) || c.frame.fbmsk ||
-        (c.frame.psm != GS_PSM_CT32 && c.frame.psm != GS_PSM_CT24) || (c.fba & 1u) || st.pabe || (st.dthe & 1u) ||
-        !(st.colclamp & 1u))
+    if (!(isTriangle(b) || isSprite(b)))
+        return -1;
+    if (!g_todos && (st.prim.tme || st.prim.fge || (t & 1u) || ((t >> 14) & 1u) || c.frame.fbmsk ||
+                     (c.frame.psm != GS_PSM_CT32 && c.frame.psm != GS_PSM_CT24) || (c.fba & 1u) || st.pabe ||
+                     (st.dthe & 1u) || !(st.colclamp & 1u)))
         return -1;
     int blend = 0, fix = 0;
     if (st.prim.abe)
     {
         const uint32_t a = c.alpha & 3u, bb = (c.alpha >> 2) & 3u, cc = (c.alpha >> 4) & 3u, d = (c.alpha >> 6) & 3u;
-        if (a != 0u || d != 1u || cc == 1u || (bb != 1u && bb != 2u))
+        const bool supported = a == 0u && d == 1u && cc != 1u && (bb == 1u || bb == 2u);
+        if (!supported && !g_todos)
             return -1;
-        blend = bb == 1u ? 1 : 2;
+        blend = !supported || bb == 1u ? 1 : 2;
         fix = cc == 2u;
     }
     const int zte = int((t >> 16) & 1u), ztst = int((t >> 17) & 3u);
@@ -643,7 +691,7 @@ struct Pipes
 {
     VkPipelineLayout layoutA{}, layoutB{};
     VkDescriptorSetLayout dslB{};
-    VkShaderModule vs{}, fsA{}, fsB{};
+    VkShaderModule vs{}, fsA{}, fsB{}, fsC{};
     std::map<int, VkPipeline> a, b;
 };
 
@@ -653,15 +701,19 @@ struct Push
     uint32_t mode;
 };
 
-VkPipeline makePipeline(Gpu &g, Pipes &P, int key, bool ilk)
+// v: 0 (a) ROP, 1 (b) interlock, 2 (c) ROP with the shader's PS2 color
+VkPipeline makePipeline(Gpu &g, Pipes &P, int key, int v)
 {
+    const bool ilk = v == 1;
+    if (ilk)
+        key = 0;
     auto &cache = ilk ? P.b : P.a;
-    auto it = cache.find(ilk ? 0 : key);
+    auto it = cache.find(key | v << 8);
     if (it != cache.end())
         return it->second;
     VkPipelineShaderStageCreateInfo st[2]{};
     st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, P.vs, "main"};
-    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ilk ? P.fsB : P.fsA, "main"};
+    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, ilk ? P.fsB : v == 2 ? P.fsC : P.fsA, "main"};
     VkVertexInputBindingDescription bind{0, sizeof(Vtx), VK_VERTEX_INPUT_RATE_VERTEX};
     VkVertexInputAttributeDescription at[3] = {{0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0},
                                                {1, 0, VK_FORMAT_R8G8B8A8_UNORM, offsetof(Vtx, rgba)},
@@ -729,10 +781,10 @@ VkPipeline makePipeline(Gpu &g, Pipes &P, int key, bool ilk)
     pi.pDepthStencilState = &ds;
     pi.pColorBlendState = &cb;
     pi.pDynamicState = &dy;
-    pi.layout = ilk ? P.layoutB : P.layoutA;
+    pi.layout = v == 0 ? P.layoutA : P.layoutB;
     VkPipeline p;
     VKCHECK(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p));
-    cache[ilk ? 0 : key] = p;
+    cache[key | v << 8] = p;
     return p;
 }
 
@@ -742,6 +794,7 @@ Pipes makePipes(Gpu &g)
     P.vs = g.module(compileGlsl(kVs, 0, "vs"));
     P.fsA = g.module(compileGlsl(kFsRop, 1, "fs_rop"));
     P.fsB = g.module(compileGlsl(kFsIlk, 1, "fs_interlock"));
+    P.fsC = g.module(compileGlsl(kFsRopExact, 1, "fs_rop_exact"));
     VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(Push)};
     VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     li.pushConstantRangeCount = 1;
@@ -930,9 +983,9 @@ void buildGeometry(const Kept &k, uint32_t S, std::vector<Vtx> &vtx, std::vector
 
 struct Result
 {
-    double msA = 0, msB = 0;
+    double msA = 0, msB = 0, msC = 0;
     uint64_t passedA = 0;
-    std::vector<uint32_t> colorA, colorB, zA;
+    std::vector<uint32_t> colorA, colorB, colorC;
 };
 
 Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const std::vector<uint32_t> &initC,
@@ -1018,15 +1071,18 @@ Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const 
     vkUpdateDescriptorSets(g.dev, 3, wr, 0, nullptr);
 
     const VkViewport vp{0, 0, float(W), float(H), 0, 1};
-    auto drawRuns = [&](bool ilk) {
+    auto drawRuns = [&](int v) {
+        const bool ilk = v == 1;
+        const VkPipelineLayout layout = v == 0 ? P.layoutA : P.layoutB;
         Push pc{float(W), float(H), 0, 0};
         VkDeviceSize off = 0;
         vkCmdBindVertexBuffers(g.cb, 0, 1, &vb.b, &off);
         vkCmdSetViewport(g.cb, 0, 1, &vp);
+        if (v != 0)
+            vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, P.layoutB, 0, 1, &set, 0, nullptr);
         if (ilk)
         {
-            vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, makePipeline(g, P, 0, true));
-            vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, P.layoutB, 0, 1, &set, 0, nullptr);
+            vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, makePipeline(g, P, 0, 1));
             vkCmdPushConstants(g.cb, P.layoutB, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
         }
         int bound = -1;
@@ -1034,14 +1090,14 @@ Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const 
         {
             if (!ilk && r.key != bound)
             {
-                vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, makePipeline(g, P, r.key, false));
+                vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, makePipeline(g, P, r.key, v));
                 bound = r.key;
             }
             if (!ilk)
             {
                 pc.fix = r.fix;
                 pc.mode = (r.key >> 2) & 1;
-                vkCmdPushConstants(g.cb, P.layoutA, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+                vkCmdPushConstants(g.cb, layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
             }
             vkCmdSetScissor(g.cb, 0, 1, &r.scissor);
             vkCmdDraw(g.cb, r.count, 1, r.first, 0);
@@ -1052,10 +1108,13 @@ Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const 
         VKCHECK(vkGetQueryPoolResults(g.dev, g.ts, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
         return double(t[1] - t[0]) * g.tsPeriod * 1e-6;
     };
-    std::vector<double> ta, tb;
+    std::vector<double> ta, tb, tc;
     for (int rep = 0; rep < reps; ++rep)
     {
-        // (a) ROP
+        const bool last = rep == reps - 1;
+        for (int v : {0, 2})
+        {
+        // (a) ROP, (c) ROP with the shader's PS2 color
         g.begin();
         vkCmdResetQueryPool(g.cb, g.ts, 0, 2);
         vkCmdResetQueryPool(g.cb, g.occ, 0, 1);
@@ -1082,22 +1141,23 @@ Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const 
         ri.pDepthAttachment = &da;
         vkCmdBeginQuery(g.cb, g.occ, 0, VK_QUERY_CONTROL_PRECISE_BIT);
         vkCmdBeginRendering(g.cb, &ri);
-        drawRuns(false);
+        drawRuns(v);
         vkCmdEndRendering(g.cb);
         vkCmdEndQuery(g.cb, g.occ, 0);
         vkCmdWriteTimestamp(g.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.ts, 1);
-        const bool last = rep == reps - 1;
         if (last)
         {
             g.barrier(colorA.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
             g.copyOut(colorA.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, rd, W, H);
         }
         g.submitWait();
-        ta.push_back(timestamps());
+        (v == 0 ? ta : tc).push_back(timestamps());
         if (last)
         {
-            res.colorA.assign(static_cast<uint32_t *>(rd.map), static_cast<uint32_t *>(rd.map) + size_t(W) * H);
-            VKCHECK(vkGetQueryPoolResults(g.dev, g.occ, 0, 1, 8, &res.passedA, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+            (v == 0 ? res.colorA : res.colorC).assign(static_cast<uint32_t *>(rd.map), static_cast<uint32_t *>(rd.map) + size_t(W) * H);
+            if (v == 0)
+                VKCHECK(vkGetQueryPoolResults(g.dev, g.occ, 0, 1, 8, &res.passedA, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        }
         }
 
         // (b) interlock
@@ -1114,7 +1174,7 @@ Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const 
         rb.renderArea = {{0, 0}, {W, H}};
         rb.layerCount = 1;
         vkCmdBeginRendering(g.cb, &rb);
-        drawRuns(true);
+        drawRuns(1);
         vkCmdEndRendering(g.cb);
         vkCmdWriteTimestamp(g.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.ts, 1);
         if (last)
@@ -1129,6 +1189,7 @@ Result runVariants(Gpu &g, Pipes &P, const Kept &k, uint32_t S, int reps, const 
     }
     res.msA = median(ta);
     res.msB = median(tb);
+    res.msC = median(tc);
     for (Buf *b : {&up, &initCb, &initZb, &initDb, &vb, &sb, &rd})
         g.freeBuf(*b);
     return res;
@@ -1233,9 +1294,9 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
     const std::string p = dir + "/f" + std::to_string(frame) + "-";
     writePng(p + "ref.png", w1, h1, down(ref));
     writePng(p + "a-rop.png", w1, h1, down(a));
-    writePng(p + "b-interlock.png", w1, h1, down(b));
+    writePng(p + "c-rop-cor-shader.png", w1, h1, down(b));
     writePng(p + "a-diff.png", w1, h1, heat(a));
-    writePng(p + "b-diff.png", w1, h1, heat(b));
+    writePng(p + "c-diff.png", w1, h1, heat(b));
     const auto cr = crop(ref), ca = crop(a);
     writePng(p + "ref-crop.png", cr.first.first, cr.first.second, cr.second);
     writePng(p + "a-crop.png", ca.first.first, ca.first.second, ca.second);
@@ -1257,6 +1318,8 @@ int main(int argc, char **argv)
             o.scale = uint32_t(std::atoi(argv[i + 1]));
         else if (k == "--reps")
             o.reps = std::atoi(argv[i + 1]);
+        else if (k == "--todos")
+            g_todos = std::atoi(argv[i + 1]) != 0;
         else if (k == "--every")
             o.every = std::max(1, std::atoi(argv[i + 1]));
         else if (k == "--frames")
@@ -1308,24 +1371,57 @@ int main(int argc, char **argv)
                         initZ[size_t(y * S + j) * W + x * S + i] = z;
                     }
             }
-        // Reference: today's mode B on the same draws from the same eDRAM.
+        const Result r = runVariants(g, P, k, S, o.reps, initC, initZ);
+        std::printf("frame %d: alvo fbp %x fbw %u psm %x zbp %x zpsm %x %ux%u | draws %zu de %zu | subamostras cobertas: alvo %.1f%% "
+                    "do quadro, banco %.1f%% (%.1f M) | (a) ROP %.3f ms, gravadas %.1f M | (b) interlock %.3f ms | (c) ROP cor do shader %.3f ms\n",
+                    index, k.tgt.fbp, k.tgt.fbw, k.tgt.fpsm, k.tgt.zbp, k.tgt.zpsm, W, H, k.batches.size(), fr.batches.size(),
+                    100.0 * double(k.covTarget) / double(std::max<uint64_t>(k.covAll, 1)),
+                    100.0 * double(k.covKept) / double(std::max<uint64_t>(k.covAll, 1)), double(k.covKept) * 1e-6, r.msA,
+                    double(r.passedA) * 1e-6, r.msB, r.msC);
+        std::fflush(stdout);
+        if (g_todos)
+            continue;
+        // Color: today's mode B on the same draws from the same eDRAM.
         std::vector<uint32_t> refC;
         if (!hwbenchReference(fr.vram, k.batches, S, k.tgt.fpsm, k.tgt.fbp << 5, k.tgt.fbw, k.w1, k.h1, refC))
         {
             std::printf("frame %d: referencia falhou\n", index);
             continue;
         }
-        const Result r = runVariants(g, P, k, S, o.reps, initC, initZ);
-        const Diff da = compare(refC, r.colorA, initC), db = compare(refC, r.colorB, initC);
-        std::printf("frame %d: alvo fbp %x fbw %u psm %x zbp %x zpsm %x %ux%u | draws %zu de %zu | subamostras cobertas: alvo %.1f%% "
-                    "do quadro, banco %.1f%% do quadro | (a) ROP %.3f ms, gravadas %llu | (b) interlock %.3f ms\n",
-                    index, k.tgt.fbp, k.tgt.fbw, k.tgt.fpsm, k.tgt.zbp, k.tgt.zpsm, W, H, k.batches.size(), fr.batches.size(),
-                    100.0 * double(k.covTarget) / double(std::max<uint64_t>(k.covAll, 1)),
-                    100.0 * double(k.covKept) / double(std::max<uint64_t>(k.covAll, 1)), r.msA,
-                    (unsigned long long)r.passedA, r.msB);
-        std::printf("  %s\n  %s\n", fmtDiff("(a) ROP x ref", da).c_str(), fmtDiff("(b) interlock x ref", db).c_str());
+        const Diff da = compare(refC, r.colorA, initC), db = compare(refC, r.colorB, initC), dc = compare(refC, r.colorC, initC);
+        std::printf("  %s\n  %s\n  %s\n", fmtDiff("(a) ROP x ref", da).c_str(), fmtDiff("(b) interlock x ref", db).c_str(),
+                    fmtDiff("(c) ROP cor do shader x ref", dc).c_str());
+        writeImages(outDir, index, k.w1, k.h1, S, refC, r.colorA, r.colorC);
+        // Coverage alone: the same draws opaque and flat, each with its own color (draw number), so a sample differs
+        // only when another draw (or none) won it.
+        Kept km = k;
+        for (size_t d = 0; d < km.batches.size(); ++d)
+        {
+            GSPrimitiveBatch &b = km.batches[d];
+            b.state.prim.abe = false;
+            b.state.prim.iip = false;
+            const uint32_t id = uint32_t(d + 1);
+            for (GSVertex &v : b.vertices)
+            {
+                v.r = uint8_t(id);
+                v.g = uint8_t(id >> 8);
+                v.b = uint8_t(id >> 16);
+                v.a = 0x80;
+            }
+        }
+        std::vector<uint32_t> refM;
+        if (!hwbenchReference(fr.vram, km.batches, S, k.tgt.fpsm, k.tgt.fbp << 5, k.tgt.fbw, k.w1, k.h1, refM))
+            continue;
+        const Result m = runVariants(g, P, km, S, 1, initC, initZ);
+        uint64_t missA = 0, missB = 0;
+        for (size_t q = 0; q < refM.size(); ++q)
+        {
+            missA += ((refM[q] ^ m.colorA[q]) & 0x00FFFFFFu) != 0u;
+            missB += ((refM[q] ^ m.colorB[q]) & 0x00FFFFFFu) != 0u;
+        }
+        std::printf("  cobertura (opaco, cor por draw): (a) %llu, (b) %llu subamostras diferentes de %zu\n",
+                    (unsigned long long)missA, (unsigned long long)missB, refM.size());
         std::fflush(stdout);
-        writeImages(outDir, index, k.w1, k.h1, S, refC, r.colorA, r.colorB);
     }
     return 0;
 }
