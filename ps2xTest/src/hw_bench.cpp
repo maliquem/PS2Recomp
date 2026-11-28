@@ -11,7 +11,9 @@
 // --todos 1: só tempo, com todo draw do alvo (textura, fog e testes ignorados, cor do vértice).
 // O centro do pixel S x é deslocado meio subpixel (+0.5) para cair na amostra (p + i/S) do modo B.
 // Tempo: timestamps em volta do render pass, N repetições a partir da mesma imagem inicial, mediana.
-//   ps2x_hwbench <captura> <pasta saída> [--scale 8] [--reps 30] [--frames a,b,c] [--every N] [--todos 1]
+//   ps2x_hwbench <captura> <pasta saída> [--scale 8] [--reps 30] [--frames a,b,c] [--every N] [--todos 1] [--hw 1]
+// --hw 1 (ficha gs-hibrido-b): the runtime's gs_hw.vert/.frag on the reference's own draw records, textures included
+// (captures with CLUT and transfers), against today's mode B; Z from the raster or exact (gl_FragDepth).
 // Saída: uma linha "frame ..." por quadro no stdout e PNGs por quadro na pasta (ref, a-rop e c-rop-cor-shader
 // reduzidos a 1x, mapas de diferença a-diff/c-diff, recortes 1:1 do centro ref-crop/a-crop).
 #ifndef VK_NO_PROTOTYPES
@@ -20,6 +22,7 @@
 #include <vulkan/vulkan.h>
 
 #include "runtime/gs/gs_cpu_backend.h"
+#include "hw_bench_replay.h"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +32,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -60,7 +65,7 @@ namespace
     X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)                        \
     X(vkCmdBindVertexBuffers) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)                \
     X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkCmdBeginQuery) X(vkCmdEndQuery)             \
-    X(vkGetQueryPoolResults) X(vkResetCommandBuffer) X(vkDestroyBuffer) X(vkFreeMemory)
+    X(vkGetQueryPoolResults) X(vkResetCommandBuffer) X(vkDestroyBuffer) X(vkFreeMemory) X(vkCmdFillBuffer)
 #define DECL(f) PFN_##f f = nullptr;
 VK_FUNCS(DECL)
 PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = nullptr;
@@ -271,6 +276,8 @@ struct Frame
     int index = 0;
     std::vector<uint8_t> vram;
     std::vector<GSPrimitiveBatch> batches;
+    std::vector<uint8_t> clutState; // 'K': CLUT + CBP cache at the snapshot (captures from ficha gs-hibrido-b on)
+    std::vector<HwEvent> events;    // CLUT loads, transfers and draws in order
 };
 
 bool readFrame(FILE *f, int index, Frame &out)
@@ -287,6 +294,7 @@ bool readFrame(FILE *f, int index, Frame &out)
         {
             if (!out.batches.empty())
                 return true;
+            out.events.clear(); // a frame without draws: its transfers belong before the next snapshot
             continue;
         }
         std::vector<uint8_t> buf(size);
@@ -294,12 +302,17 @@ bool readFrame(FILE *f, int index, Frame &out)
             return false;
         if (tag == 'V')
             out.vram = std::move(buf);
+        else if (tag == 'K')
+            out.clutState = std::move(buf);
         else if (tag == 'B' && size == sizeof(GSPrimitiveBatch))
         {
             GSPrimitiveBatch b;
             std::memcpy(&b, buf.data(), sizeof(b));
+            out.events.push_back({'B', uint32_t(out.batches.size()), {}});
             out.batches.push_back(b);
         }
+        else if (tag == 'C' || tag == 'T' || tag == 'U')
+            out.events.push_back({char(tag), 0u, std::move(buf)});
     }
 }
 
@@ -802,6 +815,7 @@ struct Opts
     uint32_t scale = 8;
     int reps = 30;
     int every = 1;
+    bool hw = false;
     std::vector<int> frames;
 };
 
@@ -1220,7 +1234,8 @@ std::string fmtDiff(const char *name, const Diff &d)
 }
 
 void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, uint32_t S, const std::vector<uint32_t> &ref,
-                 const std::vector<uint32_t> &a, const std::vector<uint32_t> &c)
+                 const std::vector<uint32_t> &a, const std::vector<uint32_t> &c, const char *nameA = "a-rop",
+                 const char *nameC = "c-rop-cor-shader", const char *diffA = "a-diff", const char *diffC = "c-diff")
 {
     const uint32_t W = w1 * S;
     auto down = [&](const std::vector<uint32_t> &img) {
@@ -1269,14 +1284,548 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
     };
     const std::string p = dir + "/f" + std::to_string(frame) + "-";
     writePng(p + "ref.png", w1, h1, down(ref));
-    writePng(p + "a-rop.png", w1, h1, down(a));
-    writePng(p + "c-rop-cor-shader.png", w1, h1, down(c));
-    writePng(p + "a-diff.png", w1, h1, heat(a));
-    writePng(p + "c-diff.png", w1, h1, heat(c));
+    writePng(p + nameA + ".png", w1, h1, down(a));
+    writePng(p + nameC + ".png", w1, h1, down(c));
+    writePng(p + diffA + ".png", w1, h1, heat(a));
+    writePng(p + diffC + ".png", w1, h1, heat(c));
     const auto cr = crop(ref), ca = crop(a);
     writePng(p + "ref-crop.png", cr.first.first, cr.first.second, cr.second);
     writePng(p + "a-crop.png", ca.first.first, ca.first.second, ca.second);
 }
+// ---------------------------------------------------------------- --hw: the runtime's gs_hw.vert/.frag (ficha gs-hibrido-b)
+// The draw records of today's mode B (taken from the reference replay) drawn by the GPU's raster with the shared
+// per-sample shading (gs_shade.glsl) and the (c) blend, textures, CLUT, fog and alpha test included.
+
+// Eligibility for the GPU raster and its pipeline key, or -(reason) when the draw stays in the compute.
+// key bits: 0-1 blend (0 off, 1 dual (Cs-Cd)*A'+Cd, 2 add Cs*A'+Cd), 2-5 color write mask RGBA, 6-7 ztst, 8 zwrite,
+// 9 alpha test with AFAIL KEEP (the fragment shader's discard)
+enum HwReason { kHwPrim = 1, kHwFpsm, kHwZ32, kHwDate, kHwFbmsk, kHwAtst, kHwBlend, kHwPabe, kHwReasons };
+const char *const kHwReasonName[kHwReasons] = {"", "prim", "fpsm", "z32", "date", "fbmsk", "atst", "blend", "pabe"};
+
+int hwKey(const GSPrimitiveBatch &b)
+{
+    const GSDrawState &st = b.state;
+    const GSContext &c = st.context;
+    const uint64_t t = c.test;
+    if (!(isTriangle(b) || isSprite(b)))
+        return -kHwPrim;
+    if (c.frame.psm != GS_PSM_CT32 && c.frame.psm != GS_PSM_CT24)
+        return -kHwFpsm;
+    const uint32_t ztst = uint32_t((t >> 17) & 3u);
+    const bool zwrite = !c.zbuf.zmask && ztst != 0u;
+    // D32_SFLOAT holds z * 2^-32 exactly below 2^24: Z24/Z16 only, unless Z is neither tested nor written.
+    if ((c.zbuf.psm & 0xFu) == 0u && (zwrite || ztst >= 2u))
+        return -kHwZ32;
+    if ((t >> 14) & 1u)
+        return -kHwDate;
+    uint32_t mask = c.frame.psm == GS_PSM_CT24 ? 0x7u : 0xFu;
+    for (int k = 0; k < 4; ++k)
+    {
+        const uint32_t byte = (c.frame.fbmsk >> (k * 8)) & 0xFFu;
+        if (byte == 0xFFu)
+            mask &= ~(1u << k);
+        else if (byte != 0u)
+            return -kHwFbmsk;
+    }
+    // Alpha test: a failed sample is dropped (AFAIL KEEP), or FB_ONLY / RGB_ONLY on CT24 without a Z write are
+    // the same as passing.
+    bool atest = false;
+    if ((t & 1u) && ((t >> 1) & 7u) != 1u)
+    {
+        const uint32_t afail = uint32_t((t >> 12) & 3u);
+        const bool asPass = (afail == 1u || (afail == 3u && c.frame.psm == GS_PSM_CT24)) && !zwrite;
+        if (afail != 0u && !asPass)
+            return -kHwAtst;
+        atest = afail == 0u;
+    }
+    int blend = 0;
+    if (st.prim.abe)
+    {
+        const uint32_t a = c.alpha & 3u, bb = (c.alpha >> 2) & 3u, cc = (c.alpha >> 4) & 3u, d = (c.alpha >> 6) & 3u;
+        if (a != 0u || d != 1u || cc == 1u || (bb != 1u && bb != 2u))
+            return -kHwBlend;
+        blend = bb == 1u ? 1 : 2;
+        if (blend == 2 && st.pabe)
+            return -kHwPabe;
+    }
+    return blend | int(mask) << 2 | int(ztst) << 6 | int(zwrite) << 8 | int(atest) << 9;
+}
+
+std::string readText(const std::string &path)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f)
+        die(("shader source " + path).c_str());
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// Same expansion as compile_shaders.py: includes inlined, defines after #version.
+std::vector<uint32_t> compileRuntimeShader(const char *file, int kind, const std::vector<std::string> &defines)
+{
+    const std::string dir = PS2X_GS_SHADER_DIR;
+    std::string src = readText(dir + "/" + file);
+    auto replace = [&](const std::string &what, const std::string &with) {
+        const size_t p = src.find(what);
+        if (p != std::string::npos)
+            src.replace(p, what.size(), with);
+    };
+    replace("#extension GL_GOOGLE_include_directive : require", "");
+    replace("#include \"gs_common.glsl\"", readText(dir + "/gs_common.glsl"));
+    replace("#include \"gs_shade.glsl\"", readText(dir + "/gs_shade.glsl"));
+    const size_t eol = src.find('\n');
+    std::string defs;
+    for (const auto &d : defines)
+        defs += "#define " + d + "\n";
+    src.insert(eol + 1, defs);
+    return compileGlsl(src.c_str(), kind, file);
+}
+
+struct HwPipes
+{
+    VkDescriptorSetLayout dsl{};
+    VkPipelineLayout layout{};
+    VkShaderModule vs{}, fs[3]{}; // fs: 0 hardware Z, 1 exact Z (gl_FragDepth), 2 counters
+    std::map<int, VkPipeline> cache;
+};
+
+HwPipes makeHwPipes(Gpu &g)
+{
+    HwPipes P;
+    P.vs = g.module(compileRuntimeShader("gs_hw.vert", 0, {}));
+    P.fs[0] = g.module(compileRuntimeShader("gs_hw.frag", 1, {}));
+    P.fs[1] = g.module(compileRuntimeShader("gs_hw.frag", 1, {"GS_HW_EXACT_Z"}));
+    P.fs[2] = g.module(compileRuntimeShader("gs_hw.frag", 1, {"GS_HW_COUNT"}));
+    VkDescriptorSetLayoutBinding bs[7];
+    for (uint32_t i = 0; i < 7; ++i)
+        bs[i] = {i, i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dl.bindingCount = 7;
+    dl.pBindings = bs;
+    VKCHECK(vkCreateDescriptorSetLayout(g.dev, &dl, nullptr, &P.dsl));
+    VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    li.setLayoutCount = 1;
+    li.pSetLayouts = &P.dsl;
+    li.pushConstantRangeCount = 1;
+    li.pPushConstantRanges = &pr;
+    VKCHECK(vkCreatePipelineLayout(g.dev, &li, nullptr, &P.layout));
+    return P;
+}
+
+VkPipeline hwPipeline(Gpu &g, HwPipes &P, int key, int fsVariant)
+{
+    auto it = P.cache.find(key | fsVariant << 16);
+    if (it != P.cache.end())
+        return it->second;
+    VkPipelineShaderStageCreateInfo st[2]{};
+    st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, P.vs, "main"};
+    st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, P.fs[fsVariant], "main"};
+    const VkBool32 atest = (key >> 9) & 1;
+    const VkSpecializationMapEntry se{0, 0, sizeof(VkBool32)};
+    const VkSpecializationInfo si{1, &se, sizeof(atest), &atest};
+    st[1].pSpecializationInfo = &si;
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vp.viewportCount = vp.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    const int ztst = (key >> 6) & 3;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = (key >> 8) & 1;
+    ds.depthCompareOp = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS
+                        : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = VkColorComponentFlags((key >> 2) & 0xF);
+    const int blend = key & 3;
+    if (blend)
+    {
+        cba.blendEnable = VK_TRUE;
+        cba.srcColorBlendFactor = blend == 1 ? VK_BLEND_FACTOR_SRC1_COLOR : VK_BLEND_FACTOR_ONE;
+        cba.dstColorBlendFactor = blend == 1 ? VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR : VK_BLEND_FACTOR_ONE;
+        cba.colorBlendOp = VK_BLEND_OP_ADD;
+        cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE; // the PS2 writes As (or As | 0x80 with FBA) as is
+        cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        cba.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
+    VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cb.attachmentCount = 1;
+    cb.pAttachments = &cba;
+    const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dy.dynamicStateCount = 2;
+    dy.pDynamicStates = dyn;
+    const VkFormat colorFmt = VK_FORMAT_R8G8B8A8_UNORM;
+    VkPipelineRenderingCreateInfo ri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachmentFormats = &colorFmt;
+    ri.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT;
+    VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pi.pNext = &ri;
+    pi.stageCount = 2;
+    pi.pStages = st;
+    pi.pVertexInputState = &vi;
+    pi.pInputAssemblyState = &ia;
+    pi.pViewportState = &vp;
+    pi.pRasterizationState = &rs;
+    pi.pMultisampleState = &ms;
+    pi.pDepthStencilState = &ds;
+    pi.pColorBlendState = &cb;
+    pi.pDynamicState = &dy;
+    pi.layout = P.layout;
+    VkPipeline p;
+    VKCHECK(vkCreateGraphicsPipelines(g.dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p));
+    P.cache[key | fsVariant << 16] = p;
+    return p;
+}
+
+struct HwRun
+{
+    int key;
+    uint32_t seg, first, count;
+    VkRect2D scissor;
+};
+
+struct HwResult
+{
+    double ms[2] = {};
+    uint64_t passed = 0;
+    uint32_t count[4] = {};
+    std::vector<uint32_t> color[2];
+    size_t runs = 0, sprites = 0, tris = 0;
+};
+
+HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t S, uint32_t w1, uint32_t h1, int reps,
+               const std::vector<uint32_t> &initC, const std::vector<uint32_t> &initZ)
+{
+    const uint32_t W = w1 * S, H = h1 * S;
+    HwResult res;
+    // Records into the shaders' two arrays (staging references dropped: the segment's VRAM holds the upload), and
+    // the entry list in draw order, cut into runs of one pipeline, scissor and VRAM/CLUT segment.
+    std::vector<uint8_t> spr, tri;
+    std::vector<uint32_t> entries;
+    std::vector<HwRun> runs;
+    for (size_t p = 0, r = 0; p < rp.records.size(); ++r)
+    {
+        const bool isTri = rp.records[p] != 0;
+        const size_t n = isTri ? 256 : 112;
+        const uint8_t *rec = &rp.records[p + 1];
+        p += 1 + n;
+        uint32_t entry;
+        if (isTri)
+        {
+            entry = uint32_t(tri.size() / 256) | 0x80000000u;
+            tri.insert(tri.end(), rec, rec + n);
+        }
+        else
+        {
+            entry = uint32_t(spr.size() / 112);
+            const size_t base = spr.size();
+            spr.insert(spr.end(), rec, rec + n);
+            uint32_t off;
+            std::memcpy(&off, &spr[base + 104], 4); // stagingTexOff
+            off &= 0x7FFFFFFFu;
+            std::memcpy(&spr[base + 104], &off, 4);
+        }
+        const GSPrimitiveBatch &b = fr.batches[rp.recBatch[r]];
+        const GSScissorReg &sc = b.state.context.scissor;
+        VkRect2D rect;
+        rect.offset = {int32_t(std::min<uint32_t>(sc.x0 * S, W)), int32_t(std::min<uint32_t>(sc.y0 * S, H))};
+        rect.extent = {std::min<uint32_t>((uint32_t(sc.x1) + 1u) * S, W) - uint32_t(rect.offset.x),
+                       std::min<uint32_t>((uint32_t(sc.y1) + 1u) * S, H) - uint32_t(rect.offset.y)};
+        const int key = hwKey(b);
+        const uint32_t seg = rp.recSeg[r];
+        if (!runs.empty() && runs.back().key == key && runs.back().seg == seg &&
+            std::memcmp(&runs.back().scissor, &rect, sizeof(rect)) == 0)
+            ++runs.back().count;
+        else
+            runs.push_back({key, seg, uint32_t(entries.size()), 1u, rect});
+        entries.push_back(entry);
+    }
+    res.runs = runs.size();
+    res.sprites = spr.size() / 112;
+    res.tris = tri.size() / 256;
+    if (entries.empty())
+        return res;
+
+    const VkDeviceSize vramBytes = 4u << 20, clutBytes = 1024;
+    const size_t nseg = rp.vram.size();
+    const VkDeviceSize px = VkDeviceSize(W) * H * 4;
+    const VkBufferUsageFlags ssbo = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    Buf vramB = g.buffer(vramBytes * nseg, ssbo, false), clutB = g.buffer(clutBytes * nseg, ssbo, false);
+    Buf stagB = g.buffer(256, ssbo, false), sprB = g.buffer(std::max<size_t>(spr.size(), 112), ssbo, false);
+    Buf triB = g.buffer(std::max<size_t>(tri.size(), 256), ssbo, false), entB = g.buffer(entries.size() * 4, ssbo, false);
+    Buf cntB = g.buffer(64, ssbo, true);
+    Buf up = g.buffer(std::max<VkDeviceSize>({px, vramBytes, VkDeviceSize(spr.size()), VkDeviceSize(tri.size())}),
+                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT, true);
+    Buf initCb = g.buffer(px, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    Buf initDb = g.buffer(px, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false);
+    Buf rd = g.buffer(px, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    auto upload = [&](const void *data, VkDeviceSize n, const Buf &dst, VkDeviceSize dstOff) {
+        if (!n)
+            return;
+        std::memcpy(up.map, data, size_t(n));
+        g.begin();
+        VkBufferCopy c{0, dstOff, n};
+        vkCmdCopyBuffer(g.cb, up.b, dst.b, 1, &c);
+        g.submitWait();
+    };
+    for (size_t sgi = 0; sgi < nseg; ++sgi)
+    {
+        upload(rp.vram[sgi].data(), vramBytes, vramB, vramBytes * sgi);
+        upload(rp.clut[sgi].data(), clutBytes, clutB, clutBytes * sgi);
+    }
+    upload(spr.data(), spr.size(), sprB, 0);
+    upload(tri.data(), tri.size(), triB, 0);
+    upload(entries.data(), entries.size() * 4, entB, 0);
+    std::vector<float> initD(initZ.size());
+    for (size_t i = 0; i < initZ.size(); ++i)
+        initD[i] = float(double(initZ[i]) * 0x1p-32);
+    upload(initC.data(), px, initCb, 0);
+    upload(initD.data(), px, initDb, 0);
+
+    static Img color, depth;
+    static uint32_t imgW = 0, imgH = 0;
+    if (imgW != W || imgH != H)
+    {
+        // shortcut: images of an earlier size are leaked; frames of one capture share the size.
+        color = g.image(W, H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_IMAGE_ASPECT_COLOR_BIT);
+        depth = g.image(W, H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_ASPECT_DEPTH_BIT);
+        imgW = W;
+        imgH = H;
+    }
+    static VkDescriptorPool dpool = VK_NULL_HANDLE;
+    static VkDescriptorSet set = VK_NULL_HANDLE;
+    if (!dpool)
+    {
+        VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5}};
+        VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pi.maxSets = 1;
+        pi.poolSizeCount = 2;
+        pi.pPoolSizes = ps;
+        VKCHECK(vkCreateDescriptorPool(g.dev, &pi, nullptr, &dpool));
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = dpool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &P.dsl;
+        VKCHECK(vkAllocateDescriptorSets(g.dev, &ai, &set));
+    }
+    const VkDescriptorBufferInfo dbi[7] = {{vramB.b, 0, vramBytes}, {clutB.b, 0, clutBytes}, {stagB.b, 0, VK_WHOLE_SIZE},
+                                           {sprB.b, 0, VK_WHOLE_SIZE}, {triB.b, 0, VK_WHOLE_SIZE},
+                                           {entB.b, 0, VK_WHOLE_SIZE}, {cntB.b, 0, VK_WHOLE_SIZE}};
+    VkWriteDescriptorSet wr[7]{};
+    for (uint32_t i = 0; i < 7; ++i)
+    {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = set;
+        wr[i].dstBinding = i;
+        wr[i].descriptorCount = 1;
+        wr[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(g.dev, 7, wr, 0, nullptr);
+
+    const VkViewport vp{0, 0, float(W), float(H), 0, 1};
+    struct
+    {
+        float ndc[2];
+        uint32_t first, scale;
+    } pc{{2.0f / float(W), 2.0f / float(H)}, 0u, S};
+    auto timestamps = [&]() {
+        uint64_t t[2] = {};
+        VKCHECK(vkGetQueryPoolResults(g.dev, g.ts, 0, 2, sizeof(t), t, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+        return double(t[1] - t[0]) * g.tsPeriod * 1e-6;
+    };
+    // fs variant 0 / 1 timed reps times, then 2 (counters) once.
+    std::vector<double> times[2];
+    for (int rep = 0; rep < reps; ++rep)
+        for (int v = 0; v < 3; ++v)
+        {
+            if (v == 2 && rep != reps - 1)
+                continue;
+            const bool last = rep == reps - 1 && v < 2;
+            g.begin();
+            vkCmdResetQueryPool(g.cb, g.ts, 0, 2);
+            vkCmdResetQueryPool(g.cb, g.occ, 0, 1);
+            if (v == 2)
+                vkCmdFillBuffer(g.cb, cntB.b, 0, VK_WHOLE_SIZE, 0);
+            g.barrier(color.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            g.barrier(depth.i, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            g.copyIn(initCb, color.i, VK_IMAGE_ASPECT_COLOR_BIT, W, H);
+            g.copyIn(initDb, depth.i, VK_IMAGE_ASPECT_DEPTH_BIT, W, H);
+            g.barrier(color.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            g.barrier(depth.i, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL);
+            vkCmdWriteTimestamp(g.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.ts, 0);
+            VkRenderingAttachmentInfo ca{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            ca.imageView = color.v;
+            ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            ca.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            VkRenderingAttachmentInfo da = ca;
+            da.imageView = depth.v;
+            da.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
+            ri.renderArea = {{0, 0}, {W, H}};
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 1;
+            ri.pColorAttachments = &ca;
+            ri.pDepthAttachment = &da;
+            vkCmdBeginQuery(g.cb, g.occ, 0, VK_QUERY_CONTROL_PRECISE_BIT);
+            vkCmdBeginRendering(g.cb, &ri);
+            vkCmdSetViewport(g.cb, 0, 1, &vp);
+            int bound = -1;
+            uint32_t boundSeg = ~0u;
+            for (const HwRun &r : runs)
+            {
+                if (r.key != bound)
+                {
+                    vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, hwPipeline(g, P, r.key, v));
+                    bound = r.key;
+                }
+                if (r.seg != boundSeg)
+                {
+                    const uint32_t offs[2] = {uint32_t(vramBytes * r.seg), uint32_t(clutBytes * r.seg)};
+                    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, P.layout, 0, 1, &set, 2, offs);
+                    boundSeg = r.seg;
+                }
+                pc.first = r.first;
+                vkCmdPushConstants(g.cb, P.layout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+                vkCmdSetScissor(g.cb, 0, 1, &r.scissor);
+                vkCmdDraw(g.cb, r.count * 6u, 1, 0, 0);
+            }
+            vkCmdEndRendering(g.cb);
+            vkCmdEndQuery(g.cb, g.occ, 0);
+            vkCmdWriteTimestamp(g.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.ts, 1);
+            if (last)
+            {
+                g.barrier(color.i, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+                g.copyOut(color.i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_ASPECT_COLOR_BIT, rd, W, H);
+            }
+            g.submitWait();
+            if (v < 2)
+                times[v].push_back(timestamps());
+            if (last)
+            {
+                res.color[v].assign(static_cast<uint32_t *>(rd.map), static_cast<uint32_t *>(rd.map) + size_t(W) * H);
+                if (v == 0)
+                    VKCHECK(vkGetQueryPoolResults(g.dev, g.occ, 0, 1, 8, &res.passed, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+            }
+            if (v == 2)
+                std::memcpy(res.count, cntB.map, sizeof(res.count));
+        }
+    res.ms[0] = median(times[0]);
+    res.ms[1] = median(times[1]);
+    for (Buf *b : {&vramB, &clutB, &stagB, &sprB, &triB, &entB, &cntB, &up, &initCb, &initDb, &rd})
+        g.freeBuf(*b);
+    return res;
+}
+
+// One frame of --hw: main target = the most covered among eligible draws; every draw of that target and its Z
+// that hwKey takes is kept, the others reported by reason.
+void hwFrame(Gpu &g, HwPipes &P, const Frame &fr, uint32_t S, int reps, const std::string &outDir)
+{
+    std::map<Target, uint64_t> byTarget;
+    uint64_t covAll = 0;
+    std::vector<uint64_t> cov(fr.batches.size());
+    for (size_t i = 0; i < fr.batches.size(); ++i)
+    {
+        cov[i] = batchCoverage(fr.batches[i], S);
+        covAll += cov[i];
+        if (hwKey(fr.batches[i]) >= 0)
+            byTarget[targetOf(fr.batches[i].state.context)] += cov[i];
+    }
+    if (byTarget.empty())
+    {
+        std::printf("frame %d: nenhum draw elegivel (%zu draws)\n", fr.index, fr.batches.size());
+        return;
+    }
+    const Target tgt = std::max_element(byTarget.begin(), byTarget.end(), [](auto &a, auto &b) { return a.second < b.second; })->first;
+    std::vector<char> keep(fr.batches.size(), 0);
+    uint64_t covTarget = 0, covKept = 0, covWhy[kHwReasons] = {}, covOtherZ = 0;
+    uint32_t w1 = 0, h1 = 0;
+    size_t kept = 0;
+    for (size_t i = 0; i < fr.batches.size(); ++i)
+    {
+        const GSPrimitiveBatch &b = fr.batches[i];
+        const Target t = targetOf(b.state.context);
+        if (t.fbp != tgt.fbp || t.fbw != tgt.fbw || t.fpsm != tgt.fpsm)
+            continue;
+        covTarget += cov[i];
+        const int key = hwKey(b);
+        if (key < 0)
+        {
+            covWhy[-key] += cov[i];
+            continue;
+        }
+        if (t.zbp != tgt.zbp || t.zpsm != tgt.zpsm)
+        {
+            covOtherZ += cov[i];
+            continue;
+        }
+        keep[i] = 1;
+        ++kept;
+        covKept += cov[i];
+        w1 = std::max<uint32_t>(w1, uint32_t(b.state.context.scissor.x1) + 1u);
+        h1 = std::max<uint32_t>(h1, uint32_t(b.state.context.scissor.y1) + 1u);
+    }
+    w1 = std::min<uint32_t>(w1, tgt.fbw * 64u);
+    h1 = std::min<uint32_t>(h1, 1024u);
+    const uint32_t W = w1 * S, H = h1 * S;
+    GSCpuBackend view;
+    std::vector<uint8_t> vram = fr.vram;
+    view.Initialize(vram.data(), uint32_t(vram.size()));
+    std::vector<uint32_t> initC(size_t(W) * H), initZ(size_t(W) * H);
+    for (uint32_t y = 0; y < h1; ++y)
+        for (uint32_t x = 0; x < w1; ++x)
+        {
+            const uint32_t c = view.ReadVram(tgt.fpsm, tgt.fbp << 5, tgt.fbw, x, y);
+            const uint32_t z = view.ReadVram(tgt.zpsm, tgt.zbp << 5, tgt.fbw, x, y);
+            for (uint32_t j = 0; j < S; ++j)
+                for (uint32_t i = 0; i < S; ++i)
+                {
+                    initC[size_t(y * S + j) * W + x * S + i] = c;
+                    initZ[size_t(y * S + j) * W + x * S + i] = z;
+                }
+        }
+    HwReplay rp;
+    if (!hwbenchReplay(fr.vram, fr.clutState, fr.events, fr.batches, keep, S, tgt.fpsm, tgt.fbp << 5, tgt.fbw, w1, h1, rp))
+    {
+        std::printf("frame %d: referencia falhou\n", fr.index);
+        return;
+    }
+    const HwResult r = runHw(g, P, fr, rp, S, w1, h1, reps, initC, initZ);
+    const double all = double(std::max<uint64_t>(covAll, 1));
+    std::printf("frame %d: alvo fbp %x fbw %u psm %x zbp %x zpsm %x %ux%u | draws %zu de %zu, registros %zu spr + %zu tri, runs %zu, "
+                "segmentos %zu%s | subamostras M: quadro %.1f, alvo %.1f, banco %.1f, gravadas %.1f | fora:",
+                fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, tgt.zbp, tgt.zpsm, W, H, kept, fr.batches.size(), r.sprites, r.tris,
+                r.runs, rp.vram.size(), fr.clutState.empty() ? " (captura sem CLUT)" : "", covAll * 1e-6,
+                covTarget * 1e-6, covKept * 1e-6, r.passed * 1e-6);
+    for (int k = 1; k < kHwReasons; ++k)
+        if (covWhy[k])
+            std::printf(" %s %.2f%%", kHwReasonName[k], 100.0 * covWhy[k] / all);
+    if (covOtherZ)
+        std::printf(" outro-Z %.2f%%", 100.0 * covOtherZ / all);
+    std::printf(" | Z do raster %.3f ms, Z exato %.3f ms\n", r.ms[0], r.ms[1]);
+    std::printf("  contadores: amostras %.1f M, mistura com Cs-0,496/A' < 0: %u, A' > 1: %u, alpha test descartou %u\n",
+                r.count[0] * 1e-6, r.count[1], r.count[2], r.count[3]);
+    if (r.color[0].empty())
+        return;
+    std::printf("  %s\n  %s\n", fmtDiff("Z do raster x ref", compare(rp.refC, r.color[0], initC)).c_str(),
+                fmtDiff("Z exato x ref", compare(rp.refC, r.color[1], initC)).c_str());
+    writeImages(outDir, fr.index, w1, h1, S, rp.refC, r.color[0], r.color[1], "hw-zraster", "hw-zexato", "hw-zraster-diff",
+                "hw-zexato-diff");
+    std::fflush(stdout);
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -1294,6 +1843,8 @@ int main(int argc, char **argv)
             o.scale = uint32_t(std::atoi(argv[i + 1]));
         else if (k == "--reps")
             o.reps = std::atoi(argv[i + 1]);
+        else if (k == "--hw")
+            o.hw = std::atoi(argv[i + 1]) != 0;
         else if (k == "--todos")
             g_todos = std::atoi(argv[i + 1]) != 0;
         else if (k == "--every")
@@ -1316,6 +1867,9 @@ int main(int argc, char **argv)
     const std::string outDir = argv[2];
     Gpu g = initGpu();
     Pipes P = makePipes(g);
+    HwPipes HP;
+    if (o.hw)
+        HP = makeHwPipes(g);
     Frame fr;
     for (int index = 0; readFrame(f, index, fr); ++index)
     {
@@ -1323,6 +1877,11 @@ int main(int argc, char **argv)
                                              : std::find(o.frames.begin(), o.frames.end(), index) != o.frames.end();
         if (!wanted || fr.vram.size() != 4u * 1024u * 1024u)
             continue;
+        if (o.hw)
+        {
+            hwFrame(g, HP, fr, S, o.reps, outDir);
+            continue;
+        }
         const Kept k = selectDraws(fr, S);
         if (k.batches.empty() || k.w1 == 0 || k.h1 == 0)
         {

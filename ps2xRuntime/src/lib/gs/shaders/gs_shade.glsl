@@ -182,8 +182,9 @@ void gsShadeSprite(SpriteDraw d, int lx, int ly, int row, inout GsShade s)
 }
 
 // Triangle sample at p (1/16 px of the sample grid) with vertices a, b, c on the same grid and invArea matching it.
-// False when the sample is outside (the compute's coverage; the fragment path gets it from the raster).
-bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double invArea, inout GsShade s)
+// False when testCoverage and the sample is outside (the compute's coverage; the fragment path takes the raster's,
+// which matches it, and does not discard: a shader that may discard loses the early depth test).
+bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double invArea, bool testCoverage, inout GsShade s)
 {
     int winding = d.vx.w;
     ivec2 d0 = (c - b) * winding;
@@ -192,7 +193,7 @@ bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double 
     int64_t e0i = cross2d(d0, p - b);
     int64_t e1i = cross2d(d1, p - c);
     int64_t e2i = cross2d(d2, p - a);
-    if (!covered(e0i, d0) || !covered(e1i, d1) || !covered(e2i, d2))
+    if (testCoverage && (!covered(e0i, d0) || !covered(e1i, d1) || !covered(e2i, d2)))
         return false;
     precise double e0 = double(e0i);
     precise double e1 = double(e1i);

@@ -91,6 +91,17 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
     }
 }
 
+void GSVulkanBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint32_t cbp1)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous)
+        submitPendingUnlocked(false, true);
+    waitForInFlightUnlocked();
+    m_clutCbp = {cbp0, cbp1};
+    std::memcpy(m_cur.uploadStaging.mapped, clut, kClutBytes);
+    submitBufferCopyUnlocked(m_cur.uploadStaging.buffer, m_clutGpu.buffer, kClutBytes);
+}
+
 void GifArbiter::stateIo(ps2x::state::Archive &ar)
 {
     ar(m_queue, m_arena);

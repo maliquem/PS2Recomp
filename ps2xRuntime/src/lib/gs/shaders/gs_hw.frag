@@ -30,6 +30,9 @@ layout(push_constant, std430) uniform HwPush
     uint scale;
 } pc;
 
+// Pipelines of draws without an alpha test have no discard, so the early depth test stays on.
+layout(constant_id = 0) const bool kAlphaTest = true;
+
 layout(location = 0) flat in uint vEntry;
 layout(location = 0, index = 0) out vec4 o0;
 layout(location = 0, index = 1) out vec4 o1;
@@ -52,9 +55,7 @@ void main()
         ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
         ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
         ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
-        // The raster already chose the sample; the integer test only guards ties the GPU resolved the other way.
-        if (!gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, s))
-            discard;
+        gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, false, s);
     }
     else
     {
@@ -63,6 +64,10 @@ void main()
         gsShadeSprite(d, l.x, l.y, d.drawY0 + l.y, s);
     }
     gsTexture(s);
+#ifdef GS_HW_EXACT_Z
+    // The PS2's integer Z (D32_SFLOAT holds it exactly below 2^24) instead of the raster's interpolation.
+    gl_FragDepth = float(clampDepth((s.depthInfo >> 14u) & 0x3Fu, s.zVal)) * exp2(-32.0);
+#endif
 #ifdef GS_HW_COUNT
     atomicAdd(hwCount[0], 1u);
 #endif
@@ -75,7 +80,7 @@ void main()
         color.g = int(((s.fog * uint(color.g)) >> 8u) + ((invFog * uint(s.fogColor.g)) >> 8u));
         color.b = int(((s.fog * uint(color.b)) >> 8u) + ((invFog * uint(s.fogColor.b)) >> 8u));
     }
-    if (!passesAlphaTest(s.testLo, color.a)) // only AFAIL = KEEP is eligible
+    if (kAlphaTest && !passesAlphaTest(s.testLo, color.a)) // AFAIL = KEEP (the CPU's key turns kAlphaTest off for the rest)
     {
 #ifdef GS_HW_COUNT
         atomicAdd(hwCount[3], 1u);

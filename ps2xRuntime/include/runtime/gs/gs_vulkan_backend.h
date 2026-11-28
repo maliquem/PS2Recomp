@@ -64,6 +64,11 @@ public:
     uint32_t ScaledPagesForTests() const;
     bool ReadScaledForTests(uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h, std::vector<uint32_t> &out);
     uint32_t ScaledPlaneMismatchesForTests();
+    // Ficha gs-hibrido-b bench: the CLUT as a save state carries it, and every draw record built while keeping is on
+    // (one byte 0 sprite / 1 triangle, then the record: 112 or 256 bytes, the shaders' SpriteDraw / TriangleDraw).
+    void SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint32_t cbp1);
+    void KeepDrawRecordsForTests(bool on) { m_keepRecords = on; }
+    std::vector<uint8_t> TakeDrawRecordsForTests() { return std::move(m_keptRecords); }
 
 private:
     struct GpuBuffer
@@ -257,7 +262,7 @@ private:
     // Every CPU-side write to m_vram goes through this: the whole-VRAM copy to the GPU that follows also marks
     // every scaled plane stale (invariant 4).
     void markCpuVramDirtyUnlocked() const;
-    void captureBatchUnlocked(const GSPrimitiveBatch &batch) const; // PS2X_GS_CAPTURE
+    void captureEventUnlocked(char tag, const void *data, uint32_t size) const; // PS2X_GS_CAPTURE
     bool pushScaleExpandsUnlocked() const;
     bool ensureHostBuffer(GpuBuffer &buf, ps2vk::VkDeviceSize bytes, ps2vk::VkFlags usage, bool hostVisible);
     bool ensurePresentOutUnlocked(size_t bytes);
@@ -369,6 +374,8 @@ private:
     ps2vk::VkPipelineLayout m_tileSampleLayout = nullptr; // mode B: one subsample per workgroup row
     ps2vk::VkPipeline m_tileSamplePipeline = nullptr;
     bool m_sampleMode = false; // mode B at S > 1 (guarded by m_mutex)
+    bool m_keepRecords = false;
+    std::vector<uint8_t> m_keptRecords;
     ps2vk::VkPipelineLayout m_presentScaledLayout = nullptr;
     ps2vk::VkPipeline m_presentScaledPipeline = nullptr;
     ps2vk::VkPipelineLayout m_expandLayout = nullptr;

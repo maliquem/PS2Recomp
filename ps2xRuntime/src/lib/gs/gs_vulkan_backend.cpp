@@ -2550,6 +2550,13 @@ void GSVulkanBackend::Reset()
 void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (g_cap.active())
+    {
+        uint8_t regs[sizeof(tex0) + sizeof(texclut)];
+        std::memcpy(regs, &tex0, sizeof(tex0));
+        std::memcpy(regs + sizeof(tex0), &texclut, sizeof(texclut));
+        captureEventUnlocked('C', regs, static_cast<uint32_t>(sizeof(regs)));
+    }
     if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
         return;
 
@@ -2648,6 +2655,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    captureEventUnlocked('T', &command, static_cast<uint32_t>(sizeof(command)));
     flushPartialContiguousTransferUnlocked();
     m_transfer = command;
     m_transferState.x = command.trxpos.dsax;
@@ -2794,6 +2802,8 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (data)
+        captureEventUnlocked('U', data, sizeBytes);
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
         return;
     const uint32_t rrw = m_transfer.trxreg.rrw;
@@ -2982,17 +2992,24 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
-void GSVulkanBackend::captureBatchUnlocked(const GSPrimitiveBatch &batch) const
+// Capture (PS2X_GS_CAPTURE): per frame the 1x VRAM ('V') and CLUT state ('K': 1024 bytes + CBP cache) at the first
+// event, then CLUT loads ('C': TEX0 + TEXCLUT), transfers ('T' command, 'U' data) and draws ('B') in order.
+void GSVulkanBackend::captureEventUnlocked(char tag, const void *data, uint32_t size) const
 {
     if (!g_cap.active())
         return;
     if (!g_cap.snapped)
     {
         syncGpuToCpuUnlocked();
+        waitForInFlightUnlocked();
         g_cap.record('V', m_vram, kVramBytes);
+        std::array<uint8_t, 1024 + 8> clut{};
+        readClutUnlocked(clut.data());
+        std::memcpy(clut.data() + 1024, m_clutCbp.data(), 8);
+        g_cap.record('K', clut.data(), static_cast<uint32_t>(clut.size()));
         g_cap.snapped = true;
     }
-    g_cap.record('B', &batch, static_cast<uint32_t>(sizeof(batch)));
+    g_cap.record(tag, data, size);
 }
 
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
@@ -3000,7 +3017,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_vram || batch.vertexCount == 0u)
         return;
-    captureBatchUnlocked(batch);
+    captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
 
     switch (batch.state.prim.type)
     {
@@ -3316,6 +3333,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t idx = m_spriteCount++;
     static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[idx] = d;
+    if (m_keepRecords)
+    {
+        m_keptRecords.push_back(0u);
+        m_keptRecords.insert(m_keptRecords.end(), reinterpret_cast<const uint8_t *>(&d), reinterpret_cast<const uint8_t *>(&d + 1));
+    }
 
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
     if (g_stats.on)
@@ -3519,6 +3541,11 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t idx = m_triangleCount++;
     static_cast<GpuTriangleDraw *>(m_cur.triangleBuf.mapped)[idx] = d;
+    if (m_keepRecords)
+    {
+        m_keptRecords.push_back(1u);
+        m_keptRecords.insert(m_keptRecords.end(), reinterpret_cast<const uint8_t *>(&d), reinterpret_cast<const uint8_t *>(&d + 1));
+    }
 
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
     if (g_stats.on)
@@ -3577,7 +3604,7 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     batch.vertices[1].b = static_cast<uint8_t>(rgba >> 16u);
     batch.vertices[1].a = static_cast<uint8_t>(rgba >> 24u);
     g_hw.clears += g_stats.on;
-    captureBatchUnlocked(batch);
+    captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
     recordSpriteUnlocked(batch);
     return true;
 }

@@ -108,7 +108,7 @@ void main()
             ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
             ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
             ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
-            if (!gsShadeTriangle(d, p, a, b, c, invArea, s))
+            if (!gsShadeTriangle(d, p, a, b, c, invArea, true, s))
                 continue;
         }
         gsTexture(s);

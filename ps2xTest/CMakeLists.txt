@@ -120,6 +120,8 @@ if(WIN32) # LoadLibrary for vulkan-1 and shaderc
     add_executable(ps2x_hwbench src/hw_bench.cpp src/hw_bench_ref.cpp)
     target_include_directories(ps2x_hwbench PRIVATE ${CMAKE_SOURCE_DIR}/ps2xRuntime/include)
     target_link_libraries(ps2x_hwbench PRIVATE ps2_runtime Vulkan::Headers)
+    # --hw compiles the runtime's own shader sources (gs_hw.vert/.frag) at run time, with bench-only defines.
+    target_compile_definitions(ps2x_hwbench PRIVATE PS2X_GS_SHADER_DIR="${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs/shaders")
 endif()
 
 include("${CMAKE_SOURCE_DIR}/ps2xRuntime/cmake/ReleaseMode.cmake")
