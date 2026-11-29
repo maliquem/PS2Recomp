@@ -150,8 +150,7 @@ void gsShadeSprite(SpriteDraw d, int lx, int ly, int row, inout GsShade s)
     if (((s.frameInfo >> 26u) & 1u) != 0u)
     {
         bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
-        s.tbp0 = d.tbp0 & 0xFFFFu;
-        gsClutBase = (d.tbp0 >> 16u) << 8u;
+        s.tbp0 = d.tbp0;
         s.texMeta = d.texMeta;
         s.texDim = d.texDim;
         s.clampLo = d.clampLo;
@@ -266,8 +265,7 @@ bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double 
     if (((s.frameInfo >> 26u) & 1u) != 0u)
     {
         bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
-        s.tbp0 = d.tbp0 & 0xFFFFu;
-        gsClutBase = (d.tbp0 >> 16u) << 8u;
+        s.tbp0 = d.tbp0;
         s.texMeta = d.texMeta;
         s.texDim = d.texDim;
         s.clampLo = d.clampLo;
