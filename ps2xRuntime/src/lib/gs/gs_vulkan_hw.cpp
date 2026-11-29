@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <utility>
@@ -446,9 +447,15 @@ public:
                                  0, nullptr, 3, ib);
             layoutsReady = true;
         }
+        // PS2X_GS_HWSKIP (estudo 14, timing only: the image is wrong): bits 1 decode, 2 load, 4 runs, 8 store,
+        // 16 the barriers inside the batch, 32 the whole render pass.
+        static const unsigned skip = [] {
+            const char *v = std::getenv("PS2X_GS_HWSKIP");
+            return v ? unsigned(std::strtoul(v, nullptr, 0)) : 0u;
+        }();
         fullBarrier(cb);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-        if (bt.decodeCount)
+        if (bt.decodeCount && !(skip & 1u))
         {
             // One dispatch per run of textures with the same 8x8 group grid (z = the texture), so a big texture does
             // not size the grid of the small ones.
@@ -468,7 +475,8 @@ public:
                 vkCmdDispatch(cb, g.first, g.second, n);
                 first += n;
             }
-            fullBarrier(cb);
+            if (!(skip & 16u))
+                fullBarrier(cb);
         }
 
         SyncPush sp{{2.0f / float(VW), 2.0f / float(VH)}, 0u, S, {rx0, ry0, rx1, ry1}, bt.fbp, bt.fbw, bt.fpsm, bt.zbp,
@@ -478,39 +486,47 @@ public:
         rb.renderPass = pass;
         rb.framebuffer = fb;
         rb.renderArea = area;
-        vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
-        // Power-of-two viewport: 2 / size is exact in float, so vertices stay on the half-pixel grid (bench).
-        const VkViewport vp{0, 0, float(VW), float(VH), 0, 1};
-        vkCmdSetViewport(cb, 0, 1, &vp);
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, loadPipe);
-        vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
-        vkCmdSetScissor(cb, 0, 1, &area);
-        vkCmdDraw(cb, 6, 1, 0, 0);
-        int bound = -1;
-        for (uint32_t i = 0; i < bt.runCount; ++i)
+        if (!(skip & 32u))
         {
-            const Run &r = runs[bt.firstRun + i];
-            const int32_t x0 = std::max(r.x0, rx0), y0 = std::max(r.y0, ry0);
-            const int32_t x1 = std::min(r.x1, rx1), y1 = std::min(r.y1, ry1);
-            if (x1 <= x0 || y1 <= y0)
-                continue;
-            if (r.key != bound)
+            vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+            // Power-of-two viewport: 2 / size is exact in float, so vertices stay on the half-pixel grid (bench).
+            const VkViewport vp{0, 0, float(VW), float(VH), 0, 1};
+            vkCmdSetViewport(cb, 0, 1, &vp);
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, loadPipe);
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
+            vkCmdSetScissor(cb, 0, 1, &area);
+            if (!(skip & 2u))
+                vkCmdDraw(cb, 6, 1, 0, 0);
+            int bound = -1;
+            for (uint32_t i = 0; i < bt.runCount && !(skip & 4u); ++i)
             {
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(r.key));
-                bound = r.key;
+                const Run &r = runs[bt.firstRun + i];
+                const int32_t x0 = std::max(r.x0, rx0), y0 = std::max(r.y0, ry0);
+                const int32_t x1 = std::min(r.x1, rx1), y1 = std::min(r.y1, ry1);
+                if (x1 <= x0 || y1 <= y0)
+                    continue;
+                if (r.key != bound)
+                {
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(r.key));
+                    bound = r.key;
+                }
+                const DrawPush dp{{sp.ndc[0], sp.ndc[1]}, r.first, S};
+                vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(dp), &dp);
+                const VkRect2D sc{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
+                vkCmdSetScissor(cb, 0, 1, &sc);
+                vkCmdDraw(cb, r.count * 6u, 1, 0, 0);
             }
-            const DrawPush dp{{sp.ndc[0], sp.ndc[1]}, r.first, S};
-            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(dp), &dp);
-            const VkRect2D sc{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
-            vkCmdSetScissor(cb, 0, 1, &sc);
-            vkCmdDraw(cb, r.count * 6u, 1, 0, 0);
+            vkCmdEndRenderPass(cb);
         }
-        vkCmdEndRenderPass(cb);
-        fullBarrier(cb);
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, storePipe);
-        vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
-        vkCmdDispatch(cb, uint32_t(rx1 - rx0 + 15) / 16, uint32_t(ry1 - ry0 + 15) / 16, 1);
+        if (!(skip & 16u))
+            fullBarrier(cb);
+        if (!(skip & 8u))
+        {
+            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, storePipe);
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
+            vkCmdDispatch(cb, uint32_t(rx1 - rx0 + 15) / 16, uint32_t(ry1 - ry0 + 15) / 16, 1);
+        }
         fullBarrier(cb);
         return true;
     }

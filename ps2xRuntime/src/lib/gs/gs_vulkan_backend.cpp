@@ -598,7 +598,7 @@ struct GsStats
     int closeReason = kCloseSubmit;
     uint64_t presents = 0, submits = 0, batches[kCloseCount] = {}, barriers = 0, barExp = 0, barClut = 0, barRaw = 0, barWaw = 0,
              barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
-    uint64_t hwBatches = 0, hwDraws = 0, hwDecodes = 0; // GSScaleMode::Hardware: batches and draws on the raster
+    uint64_t hwBatches = 0, hwDraws = 0, hwDecodes = 0, hwRect = 0; // GSScaleMode::Hardware: batches and draws on the raster
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
     uint64_t tri = 0, triPx = 0, triBlend = 0, triZtest = 0, triZwrite = 0, triDate = 0;
     // State mix (estudo 12/13): which GS pixel states the drawn pixels use, keyed by the bits a hardware path cares about.
@@ -649,7 +649,7 @@ struct GsStats
                      " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu"
                      " | gpu %.2f ms in %llu submits, max %.2f ms"
                      " | wait inflight %.2f ms/%llu present %.2f ms/%llu sync %.2f ms/%llu"
-                     " | raster batches %llu draws %llu textures %llu\n",
+                     " | raster batches %llu draws %llu textures %llu rect1x %llu\n",
                      (unsigned long long)presents, (unsigned long long)submits, (unsigned long long)nb, (unsigned long long)batches[0],
                      (unsigned long long)batches[1], (unsigned long long)batches[2], (unsigned long long)batches[3], (unsigned long long)batches[4],
                      (unsigned long long)batches[5], (unsigned long long)batches[6], (unsigned long long)batches[7], (unsigned long long)batches[8],
@@ -665,7 +665,7 @@ struct GsStats
                      (unsigned long long)triZwrite, (unsigned long long)triDate,
                      gpuMs, (unsigned long long)gpuTimed, gpuMaxMs, waitMs[0], (unsigned long long)waits[0], waitMs[1],
                      (unsigned long long)waits[1], waitMs[2], (unsigned long long)waits[2], (unsigned long long)hwBatches,
-                     (unsigned long long)hwDraws, (unsigned long long)hwDecodes);
+                     (unsigned long long)hwDraws, (unsigned long long)hwDecodes, (unsigned long long)hwRect);
         std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> top(mix.begin(), mix.end());
         std::sort(top.begin(), top.end(), [](const auto &a, const auto &b) { return a.second.second > b.second.second; });
         std::fprintf(stderr, "[gs:mix] keys %zu", top.size());
@@ -2010,6 +2010,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
             ++g_stats.hwBatches;
             g_stats.hwDraws += m_batchDraws.size();
             g_stats.hwDecodes += m_hwOpen.decodeCount;
+            g_stats.hwRect += uint64_t(std::max(m_hwOpen.x1 - m_hwOpen.x0, 0)) * uint64_t(std::max(m_hwOpen.y1 - m_hwOpen.y0, 0));
         }
     }
     m_batchHw = -1;
