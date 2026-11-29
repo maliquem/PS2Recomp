@@ -175,6 +175,7 @@ private:
         TileBatch,
         ScaleFill,   // marks scaled pages [firstTile, firstTile + tileCount) stale in the page table
         ScaleExpand, // rebuilds page firstTile's scaled plane (slot tileCount) from the 1x page
+        HwStore,     // GSScaleMode::Hardware: m_hwSyncs[firstTile, firstTile + tileCount) of the target images into the planes
     };
 
     // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
@@ -292,6 +293,25 @@ private:
                            int y1) const;
     void hwDropOpenUnlocked() const;
     void hwClearSubmissionUnlocked() const;
+    // Ficha gs-hibrido-c passo 1, the persistent target images: which pages each holds newer than the planes, or as
+    // the planes have them, kept in the order of m_cmds (see gs_vulkan_backend.cpp, "Target images").
+    struct HwTarget
+    {
+        bool used = false;
+        uint32_t bp = 0, fbw = 0, psm = 0; // the buffer: FRAME (fbp, fpsm) of a color image, ZBUF of a depth image
+        PageMask fresh{}, newer{}; // fresh: the image holds the planes' content (or newer); newer: the planes are behind
+        uint64_t lastUse = 0;
+    };
+    void hwPagesUnlocked(const HwTarget &t, int32_t x0, int32_t y0, int32_t x1, int32_t y1, PageMask &out) const;
+    uint32_t hwRectsUnlocked(int i, const PageMask &pages) const;
+    // why (PS2X_GS_STATS [gs:hwsync]): store 0 compute, 1 evict color, 2 evict Z, 3 another image loads,
+    // 4 submission / present / tests; planes changed 0 compute, 1 expand, 2 upload / transfer, 3 another image draws.
+    bool hwStoreUnlocked(const PageMask &pages, int only, int except, int why, bool colorOnly = false) const;
+    void hwPlanesChangedUnlocked(const PageMask &pages, int except, int why) const;
+    int hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t psm) const;
+    void hwPrepareBatchUnlocked() const;
+    bool hwFlushImagesUnlocked(const PageMask &pages, bool full) const;
+    void hwResetTargetsUnlocked() const;
 
     void recordSpriteUnlocked(const GSPrimitiveBatch &batch);
     void recordTriangleUnlocked(const GSPrimitiveBatch &batch);
@@ -377,6 +397,7 @@ private:
 
     mutable PageMask m_batchWritePages{};
     mutable PageMask m_batchReadPages{};
+    mutable PageMask m_batchPlanePages{}; // pages whose planes the subsample pass reads or writes (frame, Z tested or written)
     mutable uint32_t m_batchFrameKey = 0xFFFFFFFFu;
     mutable bool m_batchReadsClut = false;
     mutable uint32_t m_batchEstimatedIndices = 0;
@@ -434,6 +455,9 @@ private:
     mutable std::vector<gshw::Batch> m_hwBatches;
     mutable std::vector<gshw::Run> m_hwRuns;
     mutable std::vector<gshw::Decode> m_hwDecodes;
+    mutable std::vector<gshw::Sync> m_hwSyncs; // this submission's loads and stores
+    mutable std::array<HwTarget, gshw::kTargets + gshw::kZTargets> m_hwTargets{}; // color images, then depth images
+    mutable uint64_t m_hwUse = 0u;
     mutable uint32_t m_hwEntryCount = 0u;
     mutable uint64_t m_hwBatchesTotal = 0u, m_hwDrawsTotal = 0u;
 };

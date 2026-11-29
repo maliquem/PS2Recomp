@@ -26,13 +26,27 @@ struct Decode
     uint32_t tbp0, texMeta, texDim, texaPacked, stagingTexOff, stagingTexRect;
 };
 static_assert(sizeof(Decode) == 40, "std430 stride of HwDecode");
-// One tile batch on one target: its runs, its textures and the rect the planes go in and out of the image.
+constexpr int kTargets = 4;  // color images alive at once (LRU in the backend), 1024x512 x S^2 RGBA8 each
+constexpr int kZTargets = 2; // depth images (D32), shared by the color images that use the same Z buffer
+
+// A rect of a target image and the planes it goes from or to (ficha gs-hibrido-c passo 1): whole pages of the target.
+struct Sync
+{
+    int32_t slot;               // the color image (kSyncColor) or the depth image (kSyncZ)
+    uint32_t flags;             // kSyncColor or kSyncZ
+    int32_t x0, y0, x1, y1;     // 1x pixels, end exclusive
+    uint32_t fbp, fbw, fpsm, zbp, zpsm; // as Batch
+};
+constexpr uint32_t kSyncZ = 1u, kSyncColor = 2u;
+// One tile batch on one target image: its runs, its textures and the rects loaded from the planes first.
 struct Batch
 {
     uint32_t fbp, fbw, fpsm, zbp, zpsm; // fbp / zbp in blocks, as frameInfo / depthInfo
-    bool z;                             // the batch tests or writes Z: Z goes in and out too
+    bool z;                             // the batch tests or writes Z
     int32_t x0, y0, x1, y1;             // 1x pixels, end exclusive
     uint32_t firstRun, runCount, firstDecode, decodeCount;
+    int32_t slot, zslot;                // the color image and the depth image (-1: the batch has no Z)
+    uint32_t firstLoad, loadCount;      // Syncs loaded from the planes at the start of the render pass
 };
 struct Buffers
 {
@@ -42,13 +56,19 @@ struct Buffers
 class Raster
 {
 public:
-    // imageW1x x imageH1x: the 1x area the target image covers (draws past it stay in the compute).
+    // imageW1x x imageH1x: the 1x area a target image covers (draws past it stay in the compute).
     static std::unique_ptr<Raster> Create(void *getInstanceProcAddr, void *instance, void *physicalDevice, void *device,
                                           uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why);
     virtual ~Raster() = default;
-    // Records one batch into cmd, outside any render pass: its textures into the atlas, the planes of its rect into
-    // the image, the runs, the image back into the planes. Barriers before, between and after cover every stage.
-    // false: nothing recorded (a pipeline failed to build); the caller draws the batch in the compute.
-    virtual bool record(void *cmd, const Buffers &b, const Batch &batch, const Run *runs, const Decode *decodes) = 0;
+    // Color image slot (or depth image slot, z) exists (made on first use); false: no memory. Slot 0 always exists.
+    virtual bool target(int slot, bool z) = 0;
+    // The pipeline of a draw key builds; false: the draw stays in the compute.
+    virtual bool pipeline(int key) = 0;
+    // Records one batch into cmd, outside any render pass: its textures into the atlas, then one render pass on the
+    // target image with the loads and the runs. Barriers before and after cover every stage. false: nothing recorded.
+    virtual bool record(void *cmd, const Buffers &b, const Batch &batch, const Run *runs, const Decode *decodes,
+                        const Sync *syncs) = 0;
+    // The rects syncs[first, first + count) of their target images back into the planes, between full barriers.
+    virtual void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) = 0;
 };
 } // namespace gshw

@@ -61,21 +61,30 @@ public:
     VkDevice dev = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem{};
     uint32_t S = 1, W = 0, H = 0, VW = 1, VH = 1;
-    Img color, depth, atlas;
+    // A persistent target image (ficha gs-hibrido-c passo 1), color or depth, and its store set.
+    struct Slot
+    {
+        Img img;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        bool made = false, ready = false; // ready: in GENERAL (the first command that uses it moves it there)
+    };
+    Slot colors[kTargets], depths[kZTargets];
+    VkFramebuffer fbs[kTargets][kZTargets]{}; // made on the first batch of the pair
+    Img atlas;
     VkSampler sampler = VK_NULL_HANDLE;
     VkRenderPass pass = VK_NULL_HANDLE;
-    VkFramebuffer fb = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE, dslColor = VK_NULL_HANDLE, dslDepth = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE, loadFs = VK_NULL_HANDLE,
                    storeCs = VK_NULL_HANDLE, decodeCs = VK_NULL_HANDLE;
-    VkPipeline loadPipe = VK_NULL_HANDLE, storePipe = VK_NULL_HANDLE, decodePipe = VK_NULL_HANDLE;
+    VkPipeline loadColorPipe = VK_NULL_HANDLE, loadZPipe = VK_NULL_HANDLE, storePipe = VK_NULL_HANDLE,
+               decodePipe = VK_NULL_HANDLE;
     std::map<int, VkPipeline> pipes;
     // One set per frame slot (keyed by its sprite buffer); rewritten when a buffer behind it changed, which happens
     // only while that slot records (its previous submission is done).
     std::vector<std::pair<Buffers, VkDescriptorSet>> sets;
-    bool layoutsReady = false;
+    bool atlasReady = false;
 
     ~RasterImpl() override
     {
@@ -84,7 +93,7 @@ public:
         vkDeviceWaitIdle(dev);
         for (auto &p : pipes)
             vkDestroyPipeline(dev, p.second, nullptr);
-        for (VkPipeline p : {loadPipe, storePipe, decodePipe})
+        for (VkPipeline p : {loadColorPipe, loadZPipe, storePipe, decodePipe})
             if (p)
                 vkDestroyPipeline(dev, p, nullptr);
         for (VkShaderModule m : {vs, fs, loadVs, loadFs, storeCs, decodeCs})
@@ -94,15 +103,23 @@ public:
             vkDestroyDescriptorPool(dev, pool, nullptr);
         if (layout)
             vkDestroyPipelineLayout(dev, layout, nullptr);
-        if (dsl)
-            vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
-        if (fb)
-            vkDestroyFramebuffer(dev, fb, nullptr);
+        for (VkDescriptorSetLayout l : {dsl, dslColor, dslDepth})
+            if (l)
+                vkDestroyDescriptorSetLayout(dev, l, nullptr);
+        for (auto &row : fbs)
+            for (VkFramebuffer f : row)
+                if (f)
+                    vkDestroyFramebuffer(dev, f, nullptr);
         if (pass)
             vkDestroyRenderPass(dev, pass, nullptr);
         if (sampler)
             vkDestroySampler(dev, sampler, nullptr);
-        for (Img *i : {&color, &depth, &atlas})
+        std::vector<Img *> imgs{&atlas};
+        for (Slot &t : colors)
+            imgs.push_back(&t.img);
+        for (Slot &t : depths)
+            imgs.push_back(&t.img);
+        for (Img *i : imgs)
         {
             if (i->view)
                 vkDestroyImageView(dev, i->view, nullptr);
@@ -166,7 +183,7 @@ public:
         return p;
     }
 
-    // key < 0: the load pipeline (planes into the image: no blend, depth ALWAYS written).
+    // key -1 / -2: the load pipelines, color only / Z only (planes into the image: no blend, depth ALWAYS written).
     VkPipeline graphics(int key)
     {
         const bool load = key < 0;
@@ -193,9 +210,9 @@ public:
         VkPipelineColorBlendAttachmentState cba{};
         if (load)
         {
-            ds.depthTestEnable = ds.depthWriteEnable = VK_TRUE;
+            ds.depthTestEnable = ds.depthWriteEnable = key == -2 ? VK_TRUE : VK_FALSE;
             ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-            cba.colorWriteMask = 0xF;
+            cba.colorWriteMask = key == -1 ? 0xF : 0;
         }
         else
         {
@@ -265,9 +282,7 @@ public:
             VW <<= 1;
         while (VH < H)
             VH <<= 1;
-        if (!image(color, W, H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT) ||
-            !image(depth, W, H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT) ||
-            !image(atlas, kAtlasSize, kAtlasSize, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+        if (!image(atlas, kAtlasSize, kAtlasSize, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
             return false;
         VkSamplerCreateInfo smp{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         smp.magFilter = smp.minFilter = VK_FILTER_NEAREST;
@@ -275,15 +290,15 @@ public:
         if (vkCreateSampler(dev, &smp, nullptr, &sampler) != VK_SUCCESS)
             return false;
 
-        // Both attachments stay in GENERAL (the store reads them as a storage image and a sampled depth); the batch
-        // loads its rect itself, so nothing is loaded from memory.
+        // Both attachments stay in GENERAL (the store reads them as a storage image and a sampled depth); the image
+        // lives across batches, so the render pass keeps what it holds.
         VkAttachmentDescription att[2]{};
         att[0].format = VK_FORMAT_R8G8B8A8_UNORM;
         att[1].format = VK_FORMAT_D32_SFLOAT;
         for (VkAttachmentDescription &a : att)
         {
             a.samples = VK_SAMPLE_COUNT_1_BIT;
-            a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -302,41 +317,40 @@ public:
         rp.pSubpasses = &sub;
         if (vkCreateRenderPass(dev, &rp, nullptr, &pass) != VK_SUCCESS)
             return false;
-        const VkImageView views[2] = {color.view, depth.view};
-        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-        fi.renderPass = pass;
-        fi.attachmentCount = 2;
-        fi.pAttachments = views;
-        fi.width = W;
-        fi.height = H;
-        fi.layers = 1;
-        if (vkCreateFramebuffer(dev, &fi, nullptr, &fb) != VK_SUCCESS)
-            return false;
 
-        // gs_hw.vert/.frag 0-5, 7, 8; gs_hw_load/store 0, 1, 6, 9, 11, 12; gs_hw_texdecode 0-2, 7, 10.
-        VkDescriptorSetLayoutBinding bs[13];
-        for (uint32_t i = 0; i < 13; ++i)
+        // Set 0: gs_hw.vert/.frag 0-5, 7, 8; gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
+        // Set 1 (one per color image), set 2 (one per depth image): gs_hw_store's image and depth.
+        VkDescriptorSetLayoutBinding bs[11];
+        for (uint32_t i = 0; i < 11; ++i)
             bs[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
-        bs[7].descriptorType = bs[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        bs[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bs[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dl.bindingCount = 13;
+        dl.bindingCount = 11;
         dl.pBindings = bs;
         if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dsl) != VK_SUCCESS)
             return false;
+        VkDescriptorSetLayoutBinding bi{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        dl.bindingCount = 1;
+        dl.pBindings = &bi;
+        if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dslColor) != VK_SUCCESS)
+            return false;
+        bi.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dslDepth) != VK_SUCCESS)
+            return false;
+        const VkDescriptorSetLayout setLayouts[3] = {dsl, dslColor, dslDepth};
         const VkPushConstantRange pr{VK_SHADER_STAGE_ALL, 0, 64};
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        li.setLayoutCount = 1;
-        li.pSetLayouts = &dsl;
+        li.setLayoutCount = 3;
+        li.pSetLayouts = setLayouts;
         li.pushConstantRangeCount = 1;
         li.pPushConstantRanges = &pr;
         if (vkCreatePipelineLayout(dev, &li, nullptr, &layout) != VK_SUCCESS)
             return false;
         const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * 4},
-                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2 * 4},
-                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 + kTargets},
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kZTargets}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pi.maxSets = 4;
+        pi.maxSets = 4 + kTargets + kZTargets;
         pi.poolSizeCount = 3;
         pi.pPoolSizes = ps;
         if (vkCreateDescriptorPool(dev, &pi, nullptr, &pool) != VK_SUCCESS)
@@ -351,11 +365,57 @@ public:
         decodeCs = module(kGsHwTexDecodeSpv, std::size(kGsHwTexDecodeSpv));
         if (!vs || !fs || !loadVs || !loadFs || !storeCs || !decodeCs)
             return false;
-        loadPipe = graphics(-1);
+        loadColorPipe = graphics(-1);
+        loadZPipe = graphics(-2);
         storePipe = compute(storeCs);
         decodePipe = compute(decodeCs);
-        return loadPipe && storePipe && decodePipe;
+        return loadColorPipe && loadZPipe && storePipe && decodePipe && target(0, false) && target(0, true);
     }
+
+    bool target(int i, bool z) override
+    {
+        Slot &t = z ? depths[i] : colors[i];
+        if (t.made)
+            return true;
+        if (t.img.image) // shortcut: a slot that failed once stays unmade (no retry per batch)
+            return false;
+        if (!(z ? image(t.img, W, H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)
+                : image(t.img, W, H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT)))
+            return false;
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = z ? &dslDepth : &dslColor;
+        if (vkAllocateDescriptorSets(dev, &ai, &t.set) != VK_SUCCESS)
+            return false;
+        const VkDescriptorImageInfo ii{z ? sampler : VK_NULL_HANDLE, t.img.view, VK_IMAGE_LAYOUT_GENERAL};
+        VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, t.set, 0, 0, 1,
+                                z ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+        wr.pImageInfo = &ii;
+        vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
+        t.made = true;
+        return true;
+    }
+
+    VkFramebuffer framebuffer(int c, int z)
+    {
+        VkFramebuffer &f = fbs[c][z];
+        if (f)
+            return f;
+        const VkImageView views[2] = {colors[c].img.view, depths[z].img.view};
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = pass;
+        fi.attachmentCount = 2;
+        fi.pAttachments = views;
+        fi.width = W;
+        fi.height = H;
+        fi.layers = 1;
+        if (vkCreateFramebuffer(dev, &fi, nullptr, &f) != VK_SUCCESS)
+            f = VK_NULL_HANDLE;
+        return f;
+    }
+
+    bool pipeline(int key) override { return drawPipe(key) != VK_NULL_HANDLE; }
 
     VkDescriptorSet setFor(const Buffers &b)
     {
@@ -377,26 +437,21 @@ public:
             it = sets.end() - 1;
         }
         it->first = b;
-        const uint64_t bufs[13] = {b.vram, b.clut, b.staging, b.sprites, b.tris, b.entries, b.scaleTable, 0, b.slots,
-                                   b.scalePool, b.decodes, 0, 0};
-        VkDescriptorBufferInfo bi[13]{};
-        VkWriteDescriptorSet wr[13]{};
-        for (uint32_t i = 0; i < 13; ++i)
+        const uint64_t bufs[11] = {b.vram, b.clut, b.staging, b.sprites, b.tris, b.entries, b.scaleTable, 0, b.slots,
+                                   b.scalePool, b.decodes};
+        VkDescriptorBufferInfo bi[11]{};
+        VkWriteDescriptorSet wr[11]{};
+        for (uint32_t i = 0; i < 11; ++i)
         {
             wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->second, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
             bi[i] = {reinterpret_cast<VkBuffer>(bufs[i]), 0, VK_WHOLE_SIZE};
             wr[i].pBufferInfo = &bi[i];
         }
-        const VkDescriptorImageInfo ii[3] = {{VK_NULL_HANDLE, atlas.view, VK_IMAGE_LAYOUT_GENERAL},
-                                             {VK_NULL_HANDLE, color.view, VK_IMAGE_LAYOUT_GENERAL},
-                                             {sampler, depth.view, VK_IMAGE_LAYOUT_GENERAL}};
-        wr[7].descriptorType = wr[11].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-        wr[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        wr[7].pBufferInfo = wr[11].pBufferInfo = wr[12].pBufferInfo = nullptr;
-        wr[7].pImageInfo = &ii[0];
-        wr[11].pImageInfo = &ii[1];
-        wr[12].pImageInfo = &ii[2];
-        vkUpdateDescriptorSets(dev, 13, wr, 0, nullptr);
+        const VkDescriptorImageInfo atlasInfo{VK_NULL_HANDLE, atlas.view, VK_IMAGE_LAYOUT_GENERAL};
+        wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        wr[7].pBufferInfo = nullptr;
+        wr[7].pImageInfo = &atlasInfo;
+        vkUpdateDescriptorSets(dev, 11, wr, 0, nullptr);
         return it->second;
     }
 
@@ -414,45 +469,96 @@ public:
                              nullptr, 0, nullptr);
     }
 
-    bool record(void *cmd, const Buffers &b, const Batch &bt, const Run *runs, const Decode *decodes) override
+    // PS2X_GS_HWSKIP (estudo 14, timing only: the image is wrong): bits 1 decode, 2 load, 4 runs, 8 store,
+    // 16 the barrier between the decode and the render pass, 32 the whole render pass.
+    static unsigned skipBits()
     {
-        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
-        const VkDescriptorSet set = setFor(b);
-        if (!set)
-            return false;
-        for (uint32_t i = 0; i < bt.runCount; ++i) // every pipeline before any command, so a failure falls back whole
-            if (!drawPipe(runs[bt.firstRun + i].key))
-                return false;
-        const int32_t rx0 = std::clamp<int32_t>(bt.x0 * int32_t(S), 0, int32_t(W));
-        const int32_t ry0 = std::clamp<int32_t>(bt.y0 * int32_t(S), 0, int32_t(H));
-        const int32_t rx1 = std::clamp<int32_t>(bt.x1 * int32_t(S), 0, int32_t(W));
-        const int32_t ry1 = std::clamp<int32_t>(bt.y1 * int32_t(S), 0, int32_t(H));
-        if (rx1 <= rx0 || ry1 <= ry0)
-            return true;
-        if (!layoutsReady)
-        {
-            VkImageMemoryBarrier ib[3]{};
-            const Img *imgs[3] = {&color, &depth, &atlas};
-            for (int i = 0; i < 3; ++i)
-            {
-                ib[i] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-                ib[i].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-                ib[i].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-                ib[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                ib[i].srcQueueFamilyIndex = ib[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                ib[i].image = imgs[i]->image;
-                ib[i].subresourceRange = {i == 1 ? VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT) : VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT), 0, 1, 0, 1};
-            }
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
-                                 0, nullptr, 3, ib);
-            layoutsReady = true;
-        }
-        // PS2X_GS_HWSKIP (estudo 14, timing only: the image is wrong): bits 1 decode, 2 load, 4 runs, 8 store,
-        // 16 the barriers inside the batch, 32 the whole render pass.
         static const unsigned skip = [] {
             const char *v = std::getenv("PS2X_GS_HWSKIP");
             return v ? unsigned(std::strtoul(v, nullptr, 0)) : 0u;
         }();
+        return skip;
+    }
+
+    // The atlas and a target's images go from UNDEFINED to GENERAL on their first use (the content is not kept).
+    void makeReady(VkCommandBuffer cb, Slot &t, Slot &d)
+    {
+        VkImageMemoryBarrier ib[3]{};
+        uint32_t n = 0;
+        auto add = [&](VkImage image, VkImageAspectFlags aspect) {
+            ib[n] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            ib[n].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            ib[n].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ib[n].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib[n].srcQueueFamilyIndex = ib[n].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib[n].image = image;
+            ib[n].subresourceRange = {aspect, 0, 1, 0, 1};
+            ++n;
+        };
+        if (!atlasReady)
+            add(atlas.image, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (!t.ready)
+            add(t.img.image, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (!d.ready)
+            add(d.img.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (n)
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                                 0, nullptr, n, ib);
+        atlasReady = t.ready = d.ready = true;
+    }
+
+    // A 1x rect in subsamples, clamped to the image; false when empty.
+    bool subRect(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t r[4]) const
+    {
+        r[0] = std::clamp<int32_t>(x0 * int32_t(S), 0, int32_t(W));
+        r[1] = std::clamp<int32_t>(y0 * int32_t(S), 0, int32_t(H));
+        r[2] = std::clamp<int32_t>(x1 * int32_t(S), 0, int32_t(W));
+        r[3] = std::clamp<int32_t>(y1 * int32_t(S), 0, int32_t(H));
+        return r[2] > r[0] && r[3] > r[1];
+    }
+
+    SyncPush syncPush(const Sync &s, const int32_t r[4]) const
+    {
+        return {{2.0f / float(VW), 2.0f / float(VH)}, 0u, S, {r[0], r[1], r[2], r[3]}, s.fbp, s.fbw, s.fpsm, s.zbp,
+                s.zpsm, s.flags};
+    }
+
+    bool record(void *cmd, const Buffers &b, const Batch &bt, const Run *runs, const Decode *decodes,
+                const Sync *syncs) override
+    {
+        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
+        const VkDescriptorSet set = setFor(b);
+        // A batch without Z draws over depth image 0 without reading or writing it (ztst ALWAYS or NEVER, no write).
+        const int zs = bt.zslot < 0 ? 0 : bt.zslot;
+        if (!set || bt.slot < 0 || bt.slot >= kTargets || !colors[bt.slot].made || zs >= kZTargets || !depths[zs].made)
+            return false;
+        Slot &t = colors[bt.slot];
+        const VkFramebuffer fb = framebuffer(bt.slot, zs);
+        if (!fb)
+            return false;
+        for (uint32_t i = 0; i < bt.runCount; ++i) // every pipeline before any command, so a failure falls back whole
+            if (!drawPipe(runs[bt.firstRun + i].key))
+                return false;
+        // The render area: the batch rect and the pages it loads.
+        int32_t area[4] = {int32_t(W), int32_t(H), 0, 0}, r[4];
+        auto grow = [&](const int32_t q[4]) {
+            area[0] = std::min(area[0], q[0]);
+            area[1] = std::min(area[1], q[1]);
+            area[2] = std::max(area[2], q[2]);
+            area[3] = std::max(area[3], q[3]);
+        };
+        if (subRect(bt.x0, bt.y0, bt.x1, bt.y1, r))
+            grow(r);
+        for (uint32_t i = 0; i < bt.loadCount; ++i)
+        {
+            const Sync &s = syncs[bt.firstLoad + i];
+            if (subRect(s.x0, s.y0, s.x1, s.y1, r))
+                grow(r);
+        }
+        if (area[2] <= area[0] || area[3] <= area[1])
+            return true;
+        const unsigned skip = skipBits();
+        makeReady(cb, t, depths[zs]);
         fullBarrier(cb);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         if (bt.decodeCount && !(skip & 1u))
@@ -479,56 +585,92 @@ public:
                 fullBarrier(cb);
         }
 
-        SyncPush sp{{2.0f / float(VW), 2.0f / float(VH)}, 0u, S, {rx0, ry0, rx1, ry1}, bt.fbp, bt.fbw, bt.fpsm, bt.zbp,
-                    bt.zpsm, bt.z ? 1u : 0u};
-        const VkRect2D area{{rx0, ry0}, {uint32_t(rx1 - rx0), uint32_t(ry1 - ry0)}};
-        VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        rb.renderPass = pass;
-        rb.framebuffer = fb;
-        rb.renderArea = area;
         if (!(skip & 32u))
         {
+            const VkRect2D full{{area[0], area[1]}, {uint32_t(area[2] - area[0]), uint32_t(area[3] - area[1])}};
+            VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rb.renderPass = pass;
+            rb.framebuffer = fb;
+            rb.renderArea = full;
             vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
             // Power-of-two viewport: 2 / size is exact in float, so vertices stay on the half-pixel grid (bench).
             const VkViewport vp{0, 0, float(VW), float(VH), 0, 1};
             vkCmdSetViewport(cb, 0, 1, &vp);
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, loadPipe);
-            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
-            vkCmdSetScissor(cb, 0, 1, &area);
-            if (!(skip & 2u))
+            // The pages whose planes are newer than the image come in first (one sync per color or Z rect).
+            VkPipeline bound = VK_NULL_HANDLE;
+            for (uint32_t i = 0; i < bt.loadCount && !(skip & 2u); ++i)
+            {
+                const Sync &s = syncs[bt.firstLoad + i];
+                if (!subRect(s.x0, s.y0, s.x1, s.y1, r))
+                    continue;
+                const VkPipeline p = (s.flags & kSyncColor) ? loadColorPipe : loadZPipe;
+                if (p != bound)
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, bound = p);
+                const SyncPush sp = syncPush(s, r);
+                vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
+                const VkRect2D sc{{r[0], r[1]}, {uint32_t(r[2] - r[0]), uint32_t(r[3] - r[1])}};
+                vkCmdSetScissor(cb, 0, 1, &sc);
                 vkCmdDraw(cb, 6, 1, 0, 0);
-            int bound = -1;
+            }
+            int boundKey = INT32_MIN;
             for (uint32_t i = 0; i < bt.runCount && !(skip & 4u); ++i)
             {
-                const Run &r = runs[bt.firstRun + i];
-                const int32_t x0 = std::max(r.x0, rx0), y0 = std::max(r.y0, ry0);
-                const int32_t x1 = std::min(r.x1, rx1), y1 = std::min(r.y1, ry1);
+                const Run &q = runs[bt.firstRun + i];
+                const int32_t x0 = std::max(q.x0, area[0]), y0 = std::max(q.y0, area[1]);
+                const int32_t x1 = std::min(q.x1, area[2]), y1 = std::min(q.y1, area[3]);
                 if (x1 <= x0 || y1 <= y0)
                     continue;
-                if (r.key != bound)
+                if (q.key != boundKey)
                 {
-                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(r.key));
-                    bound = r.key;
+                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(q.key));
+                    boundKey = q.key;
                 }
-                const DrawPush dp{{sp.ndc[0], sp.ndc[1]}, r.first, S};
+                const DrawPush dp{{2.0f / float(VW), 2.0f / float(VH)}, q.first, S};
                 vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(dp), &dp);
                 const VkRect2D sc{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
                 vkCmdSetScissor(cb, 0, 1, &sc);
-                vkCmdDraw(cb, r.count * 6u, 1, 0, 0);
+                vkCmdDraw(cb, q.count * 6u, 1, 0, 0);
             }
             vkCmdEndRenderPass(cb);
         }
-        if (!(skip & 16u))
-            fullBarrier(cb);
-        if (!(skip & 8u))
-        {
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, storePipe);
-            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
-            vkCmdDispatch(cb, uint32_t(rx1 - rx0 + 15) / 16, uint32_t(ry1 - ry0 + 15) / 16, 1);
-        }
         fullBarrier(cb);
         return true;
+    }
+
+    void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) override
+    {
+        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
+        const VkDescriptorSet set = setFor(b);
+        if (!set || (skipBits() & 8u))
+            return;
+        fullBarrier(cb);
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, storePipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+        // The shader reads one of the two; the other set is slot 0's (always made, ready once anything was drawn).
+        int bound[2] = {-1, -1};
+        for (uint32_t i = first; i < first + count; ++i)
+        {
+            const Sync &s = syncs[i];
+            const bool z = (s.flags & kSyncZ) != 0;
+            const Slot *own = z ? (s.slot >= 0 && s.slot < kZTargets ? &depths[s.slot] : nullptr)
+                                : (s.slot >= 0 && s.slot < kTargets ? &colors[s.slot] : nullptr);
+            int32_t r[4];
+            if (!own || !own->ready || !colors[0].ready || !depths[0].ready || !subRect(s.x0, s.y0, s.x1, s.y1, r))
+                continue; // a slot never drawn holds nothing newer than the planes
+            const int want[2] = {z ? 0 : s.slot, z ? s.slot : 0};
+            for (int k = 0; k < 2; ++k)
+                if (want[k] != bound[k])
+                {
+                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1u + k, 1,
+                                            k ? &depths[want[k]].set : &colors[want[k]].set, 0, nullptr);
+                    bound[k] = want[k];
+                }
+            const SyncPush sp = syncPush(s, r);
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
+            vkCmdDispatch(cb, uint32_t(r[2] - r[0] + 15) / 16, uint32_t(r[3] - r[1] + 15) / 16, 1);
+        }
+        fullBarrier(cb);
     }
 };
 } // namespace

@@ -15,7 +15,7 @@ layout(push_constant, std430) uniform HwSyncPush
     uint scale;
     ivec4 rect; // subsamples x0, y0, x1, y1 (end exclusive)
     uint fbp, fbw, fpsm, zbp, zpsm;
-    uint flags; // 1: Z too
+    uint flags; // 1: Z, 2: color (gshw::kSyncZ / kSyncColor)
 } pc;
 
 #define GS_NO_WRITE
@@ -32,7 +32,8 @@ void main()
     ivec2 px = X / S;
     ivec2 sub = X - px * S;
     gsSampleK = uint(sub.y * S + sub.x);
-    o = unpackUnorm4x8(readSampleFb(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y)));
+    // The pipeline masks what the flags leave out (color-only: no depth write; Z-only: no color write).
+    o = (pc.flags & 2u) != 0u ? unpackUnorm4x8(readSampleFb(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y))) : vec4(0.0);
     uint z = (pc.flags & 1u) != 0u ? readSampleFb(pc.zpsm, pc.zbp, pc.fbw, uint(px.x), uint(px.y)) : 0u;
     gl_FragDepth = float(z) * exp2(-32.0); // exact below 2^24 (Z32 is not eligible when tested or written)
 }

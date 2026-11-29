@@ -1,7 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
-// Ficha gs-hibrido-b: the batch rect of the target image (and its depth) back into mode B's planes. Untouched
+// Ficha gs-hibrido-c passo 1: a rect of a persistent target image (and / or its depth) back into mode B's planes. Untouched
 // subsamples go back as they came (gs_hw_load); the raster's depth rounds to the nearest integer Z.
 layout(local_size_x = 16, local_size_y = 16) in;
 
@@ -9,8 +9,8 @@ layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 6, std430) readonly buffer ScalePages { uint scalePages[]; };
 layout(binding = 9, std430) buffer ScalePool { uint scalePool[]; };
-layout(binding = 11, rgba8) readonly uniform image2D colorImg;
-layout(binding = 12) uniform sampler2D depthImg;
+layout(set = 1, binding = 0, rgba8) readonly uniform image2D colorImg; // one set per color image
+layout(set = 2, binding = 0) uniform sampler2D depthImg;                // one set per depth image
 // Push block shared by gs_hw_load and gs_hw_store (pc.scale: the GS_SAMPLE addressing reads it).
 layout(push_constant, std430) uniform HwSyncPush
 {
@@ -19,7 +19,7 @@ layout(push_constant, std430) uniform HwSyncPush
     uint scale;
     ivec4 rect; // subsamples x0, y0, x1, y1 (end exclusive)
     uint fbp, fbw, fpsm, zbp, zpsm;
-    uint flags; // 1: Z too
+    uint flags; // 1: Z, 2: color (gshw::kSyncZ / kSyncColor)
 } pc;
 
 #define GS_NO_WRITE
@@ -35,7 +35,8 @@ void main()
     ivec2 px = X / S;
     ivec2 sub = X - px * S;
     gsSampleK = uint(sub.y * S + sub.x);
-    writeSampleFb(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y), packUnorm4x8(imageLoad(colorImg, X)));
+    if ((pc.flags & 2u) != 0u)
+        writeSampleFb(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y), packUnorm4x8(imageLoad(colorImg, X)));
     if ((pc.flags & 1u) != 0u)
     {
         double z = min(round(double(texelFetch(depthImg, X, 0).r) * 4294967296.0lf), 4294967295.0lf);
