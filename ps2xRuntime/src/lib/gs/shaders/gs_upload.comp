@@ -13,6 +13,7 @@ layout(binding = 2, std430) readonly buffer Staging { uint staging[]; };
 // 0 = Host->Local upload (reads staging[] starting at stagingByteOffset)
 // 1 = Local->Local transfer (reads vram[] at src coords -> writes vram[] at dst coords)
 // 2 = LoadClut (reads vram[] -> writes clut[])
+// 3 = the live CLUT (256 words) into its ring slot at word dbp (lazy 1x replays read it there)
 layout(push_constant, std430) uniform TransferParams
 {
     uint mode;
@@ -110,6 +111,13 @@ void main()
             y = pc.rrh - y - 1u;
         uint val = readVram(pc.spsm, pc.sbp, max(pc.sbw, 1u), x + pc.ssax, y + pc.ssay);
         writeVram(pc.dpsm, pc.dbp, max(pc.dbw, 1u), x + pc.dsax, y + pc.dsay, val);
+        return;
+    }
+
+    if (pc.mode == 3u)
+    {
+        if (i < 256u)
+            clut[pc.dbp + i] = clut[i];
         return;
     }
 

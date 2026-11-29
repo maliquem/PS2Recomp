@@ -8,6 +8,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_pacing.h"
 #include "runtime/ps2_savestate.h"
@@ -769,6 +770,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.state().tBitEnabled =
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
                                      ps2x::prof::Scope profScope(ps2x::prof::PhaseVu1);
+                                     g_vu1ProgPc = startPC;
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
@@ -2288,6 +2290,7 @@ void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
     ps2TraceGuestWrite(rdram, GIF_TADR, 4u, tadr, 0u, "WRITE32", ctx);
     m_memory.writeIORegister(GIF_TADR, tadr);
     ps2TraceGuestWrite(rdram, GIF_CHCR, 4u, chcr, 0u, "WRITE32", ctx);
+    const GsSourceScope gsSrc{{3u, ~0u}}; // the native PATH3 chains feed the GS directly
     if (m_memory.tryProcessNativeGifImageUploadChain(m_gs, tadr, chcr))
     {
         drainCompletedDmacHandlers(rdram);

@@ -6,6 +6,7 @@
 #include "runtime/gs/gs_vulkan_hw.h"
 
 #include <array>
+#include <bitset>
 #include <atomic>
 #include <condition_variable>
 #include <map>
@@ -15,6 +16,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+// PS2X_GS_GPU: elements timed apart (11 sources x 6 state classes, gs_vulkan_backend.cpp).
+inline constexpr int kGsElemCells = 66;
 
 class GSVulkanBackend final : public GSRasterBackend
 {
@@ -78,6 +82,10 @@ public:
     std::vector<uint8_t> TakeDrawRecordsForTests() { return std::move(m_keptRecords); }
     // GSScaleMode::Hardware: batches and draws that ran on the GPU raster since Initialize.
     uint64_t RasterBatchesForTests() const { return m_hwBatchesTotal; }
+    // Ficha gs-hibrido-b passo 5: the 1x pass of mode B / C at S > 1 waits until something reads its blocks
+    // (PS2X_GS_LAZY1X, default 0 = runs with each batch: lazy measured slower at every level, 2026-11-29). Dropped: queued draws whose blocks were all redrawn.
+    void SetLazy1xForTests(int level) { m_lazyLevel = level; }
+    uint64_t Lazy1xDroppedForTests() const { return m_lazyDropped; }
     uint64_t RasterDrawsForTests() const { return m_hwDrawsTotal; }
     uint64_t RasterTextureHitsForTests() const { return m_hwTexHitsTotal; } // atlas reuses across batches
     struct HwShape // a draw's outline in 1/16 px: a triangle, or a sprite's rect (n = 4)
@@ -207,6 +215,9 @@ private:
         uint32_t tileCount = 0;
         uint32_t groupsX = 0;
         int32_t hwBatch = -1; // GSScaleMode::Hardware: index in m_hwBatches (the raster replaces the subsample pass)
+        bool skip1x = false;  // tile batch whose 1x pass waits in the lazy queue
+        bool only1x = false;  // replay of queued 1x draws (no subsample pass)
+        int32_t cellIdx = -1; // PS2X_GS_GPU: its draws' subsamples by element (GpuParts::cells), -1 none
         TransferPush transfer{};
     };
 
@@ -228,6 +239,18 @@ private:
     using PageMask = std::array<uint64_t, 8>;
 
     // Per-submission resources. Two slots let the EE record into one while the GPU runs the other.
+    // PS2X_GS_GPU: one command buffer's timestamps; cat[i] owns the GPU time between its queries i and i + 1.
+    // Elements: 11 sources (VU1 programs, PATH2, PATH3, untagged) x 6 state classes.
+    static constexpr int kElemCells = kGsElemCells;
+    struct GpuParts
+    {
+        uint32_t base = 0u, n = 0u;
+        uint8_t cur = 0u;
+        int32_t curCell = -1;
+        std::vector<uint8_t> cat;
+        std::vector<int32_t> seg;                            // the batch (cells index) of each part, -1 none
+        std::vector<std::array<float, kElemCells>> cells;    // per batch of the submission, subsamples by element
+    };
     struct FrameSlot
     {
         GpuBuffer uploadStaging{};
@@ -247,6 +270,7 @@ private:
         uint32_t scaleGen = 0u;                             // m_scaleGen its scaled sets point at
         uint32_t tsQuery = 0u;                              // PS2X_GS_STATS: first of its two timestamp queries
         bool tsPending = false;                             // its last raster submission wrote them
+        GpuParts parts{};                                   // PS2X_GS_GPU
     };
 
     bool initVulkan(std::string *outReason);
@@ -303,6 +327,38 @@ private:
 
     void flushPartialContiguousTransferUnlocked() const;
     void closeTileBatchUnlocked() const;
+    // Counting sort of draws into 16x16 tiles: headers and indices appended to m_cur; returns the tile count.
+    uint32_t binTilesUnlocked(const std::vector<BinnedDraw> &draws, uint32_t &firstTile, uint64_t *batchMax) const;
+
+    // Ficha gs-hibrido-b passo 5 (1x only when read). A lazy batch's draws wait here (bytes, tiles, blocks they write
+    // and read) until a reader of those blocks: texture, CLUT load, transfer, expand, present at 1x, readback, scale
+    // change. The flush replays the queue in order without the draws whose blocks are all redrawn later.
+    struct LazyRec
+    {
+        union Rec
+        {
+            GpuSpriteDraw s;
+            GpuTriangleDraw t;
+        } d;
+        bool tri = false, colorW = false, colorCover = false, colorR = false, zW = false, zCover = false, zR = false;
+        bool usesVramTex = false, readsClut = false, staging = false;
+        uint16_t tx0 = 0, ty0 = 0, tx1 = 0, ty1 = 0;
+        uint16_t fb0 = 0, fb1 = 0, z0 = 0, z1 = 0, tex0 = 0, tex1 = 0; // page ranges
+        uint32_t frameKey = 0, clutVer = 0;
+        // Blocks in the owning block list: color [c, c + cAny) then the whole ones [.., + cFull); Z the same.
+        uint32_t c = 0, cAny = 0, cFull = 0, z = 0, zAny = 0, zFull = 0;
+        uint32_t tiles = 0;
+    };
+    bool lazyActiveUnlocked() const;
+    // r: bytes, tiles, page ranges and texture fields set; adds the write/read flags and blocks of 1x rect [x0, x1] x
+    // [y0, y1] and queues it in the open batch's list (a draw that writes nothing is left out).
+    void lazyNoteDrawUnlocked(LazyRec &r, const GSDrawState &st, int x0, int y0, int x1, int y1) const;
+    void lazyFlushUnlocked(int cause) const;
+    void partBeginUnlocked(ps2vk::VkCommandBuffer cb, GpuParts &p) const;
+    void partSwitchUnlocked(ps2vk::VkCommandBuffer cb, GpuParts &p, int cat, int32_t cell = -1) const;
+    void partEndUnlocked(ps2vk::VkCommandBuffer cb, GpuParts &p) const;
+    void partReadUnlocked(GpuParts &p) const;
+    bool lazyHitsUnlocked(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) const;
     void materializeDeferredUploadsUnlocked(uint32_t firstPage, uint32_t lastPage, bool all) const;
     void emitUploadCmdUnlocked(const TransferPush &tr, uint32_t groupsX, uint32_t firstPage, uint32_t lastPage) const;
 
@@ -369,6 +425,9 @@ private:
     ps2vk::VkQueryPool m_tsPool = nullptr;
     double m_tsPeriodNs = 0.0;
     uint64_t m_tsMask = 0u;
+    ps2vk::VkQueryPool m_partPool = nullptr; // PS2X_GS_GPU: 3 x kPartCap timestamps (m_cur, m_spare, the present)
+    mutable GpuParts m_presentParts{};
+    mutable std::array<float, kElemCells> m_batchCells{}; // the open batch's subsamples by element
     GSHostGpuContext m_hostContext{};
     ps2vk::VkPhysicalDeviceMemoryProperties m_memProps{};
     std::string m_deviceName;
@@ -434,6 +493,22 @@ private:
     mutable uint32_t m_batchFrameKey = 0xFFFFFFFFu;
     mutable bool m_batchReadsClut = false;
     mutable uint32_t m_batchEstimatedIndices = 0;
+
+    int m_lazyLevel = 0; // PS2X_GS_LAZY1X: 1 queue (flush at CLUT loads and submissions), 2 + CLUT history,
+                         // 3 + across submissions, 4 + drops
+    mutable bool m_batchLazy = false; // the open batch's draws go to m_lazyOpen
+    mutable std::vector<LazyRec> m_lazyOpen, m_lazyQ, m_lazyTmp;
+    mutable std::vector<uint16_t> m_lazyOpenBlocks, m_lazyQBlocks, m_lazyFull;
+    mutable std::vector<uint8_t> m_lazyNeed;
+    mutable std::vector<BinnedDraw> m_lazyGroup;
+    mutable std::bitset<16384> m_lazyPendW;      // blocks queued draws write
+    mutable PageMask m_lazyPendPages{};          // pages queued draws write
+    mutable PageMask m_lazyReadPages{};          // pages queued draws read (texture, blend, DATE, Z test)
+    mutable uint32_t m_lazyOpenIdx = 0, m_lazyQIdx = 0, m_lazyQStaging = 0;
+    mutable uint32_t m_lazyQClutMin = 0, m_lazyQClutMax = 0; // CLUT versions of the queue's first and last readers
+    mutable bool m_lazyQClut = false;
+    mutable uint32_t m_clutVer = 0; // LoadClut count; m_clutGpu keeps old versions after the live one (ring)
+    mutable uint64_t m_lazyDropped = 0;
 
     // Etapa C2: scaled planes. Page p's plane is pool[(slot * S*S + sample) * 2048 + word] (S*S copies of the
     // page's words); the GPU page table maps page -> slot or 0xFFFFFFFF (stale: Present reads the 1x page).

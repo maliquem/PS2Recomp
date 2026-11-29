@@ -54,6 +54,10 @@ struct Buffers
     uint64_t vram, clut, staging, sprites, tris, entries, slots, decodes, scaleTable, scalePool;
 };
 
+// PS2X_GS_GPU: the backend's timestamp hook. record() calls it where the GPU time changes part (kPart*); null when off.
+enum : int { kPartDecode = 1, kPartLoad = 2, kPartRuns = 3 };
+inline void (*g_partHook)(void *cmd, int part) = nullptr;
+
 class Raster
 {
 public:

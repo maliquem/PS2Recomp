@@ -565,6 +565,8 @@ public:
         }
         const bool empty = area[2] <= area[0] || area[3] <= area[1]; // still decodes: the backend's cache keeps them
         const unsigned skip = skipBits();
+        if (g_partHook)
+            g_partHook(cb, kPartDecode);
         makeReady(cb, t, depths[zs]);
         fullBarrier(cb);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
@@ -608,6 +610,8 @@ public:
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
             // The pages whose planes are newer than the image come in first (one sync per color or Z rect).
             VkPipeline bound = VK_NULL_HANDLE;
+            if (g_partHook)
+                g_partHook(cb, kPartLoad);
             for (uint32_t i = 0; i < bt.loadCount && !(skip & 2u); ++i)
             {
                 const Sync &s = syncs[bt.firstLoad + i];
@@ -623,6 +627,8 @@ public:
                 vkCmdDraw(cb, 6, 1, 0, 0);
             }
             int boundKey = INT32_MIN;
+            if (g_partHook)
+                g_partHook(cb, kPartRuns);
             for (uint32_t i = 0; i < bt.runCount && !(skip & 4u); ++i)
             {
                 const Run &q = runs[bt.firstRun + i];

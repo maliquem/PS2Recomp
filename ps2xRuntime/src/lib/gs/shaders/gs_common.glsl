@@ -331,9 +331,13 @@ void writeVram(uint psm, uint bp, uint bw, uint x, uint y, uint value)
 
 #endif // GS_NO_WRITE
 
+// Words into clut[] of the CLUT the current draw reads: 0 the live one; a lazy 1x replay of a draw recorded before
+// later CLUT loads reads its version in the ring after it (ficha gs-hibrido-b passo 5, set from tbp0 >> 16).
+uint gsClutBase = 0u;
+
 uint readClutU16(uint idx)
 {
-    uint w = clut[idx >> 1u];
+    uint w = clut[gsClutBase + (idx >> 1u)];
     return (w >> ((idx & 1u) * 16u)) & 0xFFFFu;
 }
 

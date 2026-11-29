@@ -5294,6 +5294,165 @@ void register_ps2_gs_tests()
                 ruleC(GS_PSM_Z16S, kZbp[k] * 32u, 64u, 64u, "Z buffer " + std::to_string(k));
         });
 
+        tc.Run("GSVulkanBackend lazy 1x leaves the 1x VRAM and the planes of the eager 1x", [](TestCase &t)
+        {
+            // Ficha gs-hibrido-b passo 5: modes C and B at 4x with the 1x pass queued (CLUT ring, across submissions,
+            // drops) against it run with each batch: a Z-only draw read by a Z-tested draw into another frame and then
+            // cleared, CT24 and Z24 sprites over full writes (the top byte stays), a scissored cover, CLUT reloads, a
+            // texture over pending blocks, an upload over them and a page reinterpreted (its expansion reads the 1x).
+            for (const GSScaleMode mode : {GSScaleMode::Hardware, GSScaleMode::Sample})
+            {
+                const std::string name = mode == GSScaleMode::Hardware ? "mode C" : "mode B";
+                auto lazy = GSVulkanBackend::CreateIfAvailable();
+                auto eager = GSVulkanBackend::CreateIfAvailable();
+                if (!lazy || !eager || (mode == GSScaleMode::Hardware && !lazy->HardwareRasterAvailable()))
+                    continue;
+                std::vector<uint8_t> vL(PS2_GS_VRAM_SIZE, 0u), vE(PS2_GS_VRAM_SIZE, 0u);
+                lazy->Initialize(vL.data(), static_cast<uint32_t>(vL.size()));
+                eager->Initialize(vE.data(), static_cast<uint32_t>(vE.size()));
+                lazy->SetLazy1xForTests(4);
+                eager->SetLazy1xForTests(0);
+                lazy->SetRenderScale(4u, mode);
+                eager->SetRenderScale(4u, mode);
+                auto both = [&](auto &&fn) {
+                    fn(*lazy);
+                    fn(*eager);
+                };
+                auto upload = [&](uint32_t dbp, uint8_t psm, uint16_t w, uint16_t h, const std::vector<uint8_t> &d) {
+                    both([&](GSVulkanBackend &b) {
+                        GSTransferCommand tr{};
+                        tr.direction = 0u;
+                        tr.bitbltbuf = {0u, 0u, 0u, dbp, 1u, psm};
+                        tr.trxpos = {0u, 0u, 0u, 0u, 0u};
+                        tr.trxreg = {w, h};
+                        b.BeginTransfer(tr);
+                        b.UploadImage(d.data(), static_cast<uint32_t>(d.size()));
+                    });
+                };
+                const uint64_t zGequal = (1ull << 16u) | (2ull << 17u);
+                struct Sp
+                {
+                    uint32_t fbp = 10u;
+                    uint8_t fpsm = GS_PSM_CT32;
+                    uint32_t fbmsk = 0u;
+                    uint32_t zbp = 100u;
+                    uint8_t zpsm = GS_PSM_Z32;
+                    bool zmask = true;
+                    uint64_t test = (1ull << 16u) | (1ull << 17u);
+                    float x0 = 0.0f, y0 = 0.0f, x1 = 64.0f, y1 = 32.0f;
+                    uint32_t rgba = 0x80FFFFFFu;
+                    double z = 1000.0;
+                    bool abe = false;
+                    const GSTex0Reg *tex = nullptr;
+                    GSScissorReg sc{0u, 63u, 0u, 31u};
+                };
+                auto sprite = [&](const Sp &p) {
+                    GSPrimitiveBatch sp{};
+                    sp.vertexCount = 2u;
+                    sp.state.prim.type = GS_PRIM_SPRITE;
+                    sp.state.context.frame = {p.fbp, 1u, p.fpsm, p.fbmsk};
+                    sp.state.context.zbuf = {p.zbp, p.zpsm, p.zmask};
+                    sp.state.context.scissor = p.sc;
+                    sp.state.context.test = p.test;
+                    if (p.abe) // (Cs - Cd) * As + Cd
+                    {
+                        sp.state.prim.abe = true;
+                        sp.state.context.alpha = (1ull << 2u) | (1ull << 6u);
+                    }
+                    uint16_t u1 = 0u, v1 = 0u;
+                    if (p.tex)
+                    {
+                        sp.state.prim.tme = true;
+                        sp.state.prim.fst = true;
+                        sp.state.textureWidth = uint16_t(1u << p.tex->tw);
+                        sp.state.textureHeight = uint16_t(1u << p.tex->th);
+                        sp.state.context.tex0 = *p.tex;
+                        sp.state.context.clamp = 5ull;
+                        u1 = uint16_t(sp.state.textureWidth * 16u);
+                        v1 = uint16_t(sp.state.textureHeight * 16u);
+                    }
+                    const uint8_t r = uint8_t(p.rgba), g = uint8_t(p.rgba >> 8u), bl = uint8_t(p.rgba >> 16u), a = uint8_t(p.rgba >> 24u);
+                    sp.vertices[0] = {p.x0, p.y0, p.z, r, g, bl, a, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                    sp.vertices[1] = {p.x1, p.y1, p.z, r, g, bl, a, 1.0f, 0.0f, 0.0f, u1, v1, 0};
+                    both([&](GSVulkanBackend &b) { b.Submit(sp); });
+                };
+                auto palette = [](uint32_t seed) {
+                    std::vector<uint8_t> d(256u * 4u);
+                    for (uint32_t i = 0; i < 256u; ++i)
+                    {
+                        const uint32_t c = (i * 0x9E3779B1u) ^ seed;
+                        std::memcpy(&d[i * 4u], &c, 4u);
+                        d[i * 4u + 3u] = 0x80u;
+                    }
+                    return d;
+                };
+
+                // A frame and its Z cleared (color and Z covers), a draw redrawn whole (dropped).
+                sprite({.zmask = false, .rgba = 0x80102030u});
+                sprite({.fbp = 18u, .x0 = 4.0f, .y0 = 4.0f, .x1 = 40.0f, .y1 = 20.0f, .rgba = 0x80405060u});
+                sprite({.fbp = 18u, .rgba = 0x80708090u});
+                // A Z-only draw, a Z-tested draw into another frame reading it, then the Z cleared.
+                sprite({.fbmsk = 0xFFFFFFFFu, .zbp = 102u, .zmask = false, .z = 3000.0});
+                sprite({.fbp = 14u, .zbp = 102u, .test = zGequal, .x0 = 8.0f, .x1 = 40.0f, .rgba = 0x80A0B0C0u, .z = 4000.0});
+                sprite({.fbp = 14u, .zbp = 102u, .test = zGequal, .x0 = 24.0f, .x1 = 56.0f, .rgba = 0x8020A0F0u, .z = 2000.0});
+                sprite({.fbmsk = 0xFFFFFFFFu, .zbp = 102u, .zmask = false, .z = 500.0});
+                // CT24 over CT32 and Z24 over Z32: the top byte is not written.
+                sprite({.fbp = 16u, .rgba = 0x33445566u});
+                sprite({.fbp = 16u, .fpsm = GS_PSM_CT24, .x0 = 8.0f, .rgba = 0x80778899u});
+                sprite({.fbmsk = 0xFFFFFFFFu, .zbp = 104u, .zmask = false, .z = double(0x7F123456u)});
+                sprite({.fbmsk = 0xFFFFFFFFu, .zbp = 104u, .zpsm = GS_PSM_Z24, .zmask = false, .x0 = 16.0f, .z = double(0x111111u)});
+                // A scissored cover: what it does not reach stays.
+                sprite({.x0 = 2.0f, .y0 = 2.0f, .x1 = 30.0f, .y1 = 14.0f, .rgba = 0x80E0E000u});
+                sprite({.rgba = 0x800000E0u, .sc = {0u, 9u, 0u, 31u}});
+                // CLUT reloads: two 8-bit textures with two palettes at the same CBP, then a blend over both.
+                std::vector<uint8_t> idx(16u * 16u);
+                for (uint32_t i = 0; i < idx.size(); ++i)
+                    idx[i] = uint8_t(i * 7u);
+                upload(6600u, GS_PSM_T8, 16u, 16u, idx);
+                const GSTex0Reg t8{6600u, 1u, GS_PSM_T8, 4u, 4u, 1u, 0u, 6500u, GS_PSM_CT32, 0u, 0u, 1u};
+                for (uint32_t k = 0; k < 2u; ++k)
+                {
+                    upload(6500u, GS_PSM_CT32, 16u, 16u, palette(k * 0x5A5A5Au));
+                    both([&](GSVulkanBackend &b) { b.LoadClut(t8, GSTexClutReg{}); });
+                    sprite({.x0 = 20.0f + 20.0f * float(k), .x1 = 36.0f + 20.0f * float(k), .y1 = 16.0f, .rgba = 0x80808080u, .tex = &t8});
+                }
+                sprite({.x0 = 26.0f, .y0 = 4.0f, .x1 = 50.0f, .y1 = 12.0f, .rgba = 0x40FF4000u, .abe = true});
+                both([](GSVulkanBackend &b) { b.Sync(GSSyncReason::Finish); }); // the queue lives across this submission
+                // A texture over pending blocks.
+                sprite({.fbp = 20u, .x1 = 16.0f, .y1 = 16.0f, .rgba = 0x80C08040u});
+                const GSTex0Reg rt{20u * 32u, 1u, GS_PSM_CT32, 4u, 4u, 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+                sprite({.y0 = 16.0f, .x1 = 16.0f, .rgba = 0x80808080u, .tex = &rt});
+                // An upload over pending blocks.
+                sprite({.fbp = 22u, .rgba = 0x80336699u});
+                upload(22u * 32u, GS_PSM_CT32, 8u, 8u, std::vector<uint8_t>(8u * 8u * 4u, 0x5Au));
+                // A page drawn as CT32 then blended as CT16 (another Z, so another batch): its plane is rebuilt from 1x.
+                sprite({.fbp = 24u, .rgba = 0x80204060u});
+                sprite({.fbp = 24u, .fpsm = GS_PSM_CT16, .zbp = 106u, .x1 = 32.0f, .rgba = 0x40FFFFFFu, .abe = true});
+
+                std::vector<uint8_t> snapL, snapE;
+                lazy->SnapshotVram(snapL);
+                eager->SnapshotVram(snapE);
+                t.Equals(snapL == snapE, true, name + ": the lazy 1x must leave the eager 1x VRAM");
+                t.IsTrue(lazy->Lazy1xDroppedForTests() >= 1u, name + ": a draw redrawn whole must be dropped");
+                for (const uint32_t fbp : {10u, 14u, 16u, 18u, 20u, 22u, 24u})
+                {
+                    std::vector<uint32_t> pl, pe;
+                    t.IsTrue(lazy->ReadScaledForTests(GS_PSM_CT32, fbp * 32u, 1u, 64u, 32u, pl) &&
+                                 eager->ReadScaledForTests(GS_PSM_CT32, fbp * 32u, 1u, 64u, 32u, pe) && !pl.empty(),
+                             name + ": the planes must read back");
+                    t.Equals(pl == pe, true, name + ": the 4x planes of frame " + std::to_string(fbp) + " must equal the eager ones");
+                }
+                for (const uint32_t zbp : {100u, 102u, 104u})
+                {
+                    std::vector<uint32_t> pl, pe;
+                    t.IsTrue(lazy->ReadScaledForTests(GS_PSM_Z32, zbp * 32u, 1u, 64u, 32u, pl) &&
+                                 eager->ReadScaledForTests(GS_PSM_Z32, zbp * 32u, 1u, 64u, 32u, pe) && !pl.empty(),
+                             name + ": the Z planes must read back");
+                    t.Equals(pl == pe, true, name + ": the 4x planes of Z " + std::to_string(zbp) + " must equal the eager ones");
+                }
+            }
+        });
+
         tc.Run("GSVulkanBackend hardware texture cache follows uploads, CLUT loads and render targets", [](TestCase &t)
         {
             // Ficha gs-hibrido-c passo 3: a texture kept in the atlas across batches must be decoded again after its

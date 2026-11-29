@@ -1,4 +1,5 @@
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "ps2_prof.h"
@@ -33,6 +34,11 @@ namespace
 {
 constexpr uint32_t kVramBytes = GSMem::MEMORY_SIZE;
 constexpr uint32_t kClutBytes = 512u * sizeof(uint16_t);
+// Lazy 1x (ficha gs-hibrido-b passo 5): m_clutGpu holds the live CLUT and then this many older versions, so a queued
+// draw replays with the CLUT it was recorded with. Caps keep the queue's replay inside one submission's buffers.
+constexpr uint32_t kClutHist = 256u;
+constexpr uint32_t kLazyMaxRecs = 8192u;
+constexpr uint32_t kLazyMaxIdx = 24576u;
 constexpr uint32_t kStagingBytes = 16u * 1024u * 1024u;
 constexpr uint32_t kMaxSprites = 32768u;
 constexpr uint32_t kMaxTriangles = 32768u;
@@ -256,9 +262,10 @@ GsHw g_hw;
 struct GsHwB
 {
     using Blocks = std::bitset<16384>;
-    enum Cause { kTex, kClut, kCopy, kHost, kInput, kOver, kCompute, kCap, kCauses };
-    static constexpr const char *kCauseName[kCauses] = {"tex", "clut", "copy", "host", "input", "over", "compute", "cap"};
-    static constexpr size_t kQueueCap = 4096;
+    enum Cause { kTex, kClut, kCopy, kHost, kInput, kOver, kCompute, kCap, kSubmit, kPresent, kCauses };
+    static constexpr const char *kCauseName[kCauses] = {"tex", "clut", "copy", "host", "input", "over", "compute", "cap", "submit", "present1x"};
+    uint64_t also1x = 0;
+    static constexpr int kSims = 5;
 
     struct Pending
     {
@@ -267,7 +274,8 @@ struct GsHwB
     };
     struct Sim
     {
-        bool frozen = false, computePending = false;
+        bool frozen = false, computePending = false, perSubmit = false;
+        size_t cap = 4096;
         std::vector<Pending> q;
         Blocks w, r; // blocks written / read by pending draws (w rebuilt on drops)
         uint64_t flush[kCauses] = {}, depthSum = 0, depthMax = 0, flushes = 0, ranPx = 0, droppedPx = 0, allPx = 0;
@@ -317,19 +325,24 @@ struct GsHwB
         }
     };
 
-    Sim sim[3];
+    Sim sim[kSims];
     uint64_t presents = 0, cov = 0, covOk = 0, covWhy[kHwReasons] = {};
     uint64_t tgtSum = 0, tgtMax = 0, tgtSwitch = 0, tgtTopSum = 0, prevTarget = ~0ull;
     std::unordered_map<uint64_t, uint64_t> tgtCov; // this present: samples by target
 
     GsHwB()
     {
-        sim[1].frozen = sim[2].frozen = true;
-        sim[2].computePending = true;
+        // 3: 2 with a cap of several fields; 4: 3 flushed at every submission (a queue that never leaves it)
+        for (int i = 1; i < kSims; ++i)
+            sim[i].frozen = true;
+        sim[2].computePending = sim[3].computePending = sim[4].computePending = true;
+        sim[3].cap = sim[4].cap = 65536;
+        sim[4].perSubmit = true;
     }
 
     // Blocks of rect [x0, x1] x [y0, y1] of a buffer (psm, bp, bw); full: the blocks the rect covers whole.
-    static void rect(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, Blocks *any, Blocks *full)
+    template <class F>
+    static void forBlocks(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, F &&f)
     {
         x0 = std::max(x0, 0);
         y0 = std::max(y0, 0);
@@ -345,12 +358,18 @@ struct GsHwB
         for (int by = y0 - y0 % bhgt; by <= y1; by += bhgt)
             for (int bx = x0 - x0 % bwid; bx <= x1; bx += bwid)
             {
-                const uint32_t b = GSMem::BlockOf(p, bp, bw, uint32_t(bx), uint32_t(by));
-                if (any)
-                    any->set(b);
-                if (full && bx >= x0 && by >= y0 && bx + bwid - 1 <= x1 && by + bhgt - 1 <= y1)
-                    full->set(b);
+                f(GSMem::BlockOf(p, bp, bw, uint32_t(bx), uint32_t(by)) & 16383u,
+                  bx >= x0 && by >= y0 && bx + bwid - 1 <= x1 && by + bhgt - 1 <= y1);
             }
+    }
+    static void rect(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1, Blocks *any, Blocks *full)
+    {
+        forBlocks(psm, bp, bw, x0, y0, x1, y1, [&](uint32_t b, bool whole) {
+            if (any)
+                any->set(b);
+            if (full && whole)
+                full->set(b);
+        });
     }
     static std::vector<uint16_t> list(const Blocks &b)
     {
@@ -426,7 +445,9 @@ struct GsHwB
         if (tex)
             rect(c.tex0.psm, c.tex0.tbp0, c.tex0.tbw, u0, v0, u1, v1, &tr, nullptr);
         const bool atest = (t & 1u) && ((t >> 1) & 7u) != 1u;
-        const bool opaque = !st.prim.abe && fbmask == (c.frame.psm == GS_PSM_CT24 ? 0xFF000000u : 0u) && !atest && !((t >> 14) & 1u);
+        // A color cover may not skip a pixel: no Z test that can fail either.
+        const bool opaque = !st.prim.abe && fbmask == (c.frame.psm == GS_PSM_CT24 ? 0xFF000000u : 0u) && !atest && !((t >> 14) & 1u) &&
+                            !(((t >> 16) & 1u) && ztst != 1u);
         const bool zAlways = zw && ztst == 1u;
         const std::vector<uint16_t> listC = list(cw), listZ = list(zwb);
 
@@ -439,7 +460,7 @@ struct GsHwB
             // The compute's 8x path writes and reads the target where the 1x of pending draws must land first.
             if (!pending && ((cw | zwb | zr) & s.w).any())
                 s.run(kCompute);
-            if (pending && s.q.size() >= kQueueCap)
+            if (pending && s.q.size() >= s.cap)
                 s.run(kCap);
             if (sprite)
             {
@@ -496,6 +517,23 @@ struct GsHwB
                 s.run(kInput);
         }
     }
+    // The present's 1x dispatch (also1x: the black-output check at FBP 0, or the scale check) reads the display rect.
+    void display1x(uint32_t psm, uint32_t bp, uint32_t bw, int x, int y, int w, int h)
+    {
+        if (w <= 0 || h <= 0)
+            return;
+        Blocks b;
+        rect(psm, bp, bw, x, y, x + w - 1, y + h - 1, &b, nullptr);
+        for (Sim &s : sim)
+            if ((b & s.w).any())
+                s.run(kPresent);
+    }
+    void submit()
+    {
+        for (Sim &s : sim)
+            if (s.perSubmit)
+                s.run(kSubmit);
+    }
     void present()
     {
         ++presents;
@@ -520,7 +558,9 @@ struct GsHwB
                 std::fprintf(stderr, " %s %.1f%%", kHwReasonName[k], 100.0 * covWhy[k] / cov);
         std::fprintf(stderr, " | alvos/present %.2f max %llu, trocas %.1f, maior alvo %.1f%%\n", tgtSum / n,
                      (unsigned long long)tgtMax, tgtSwitch / n, cov ? 100.0 * tgtTopSum / cov : 0.0);
-        for (int i = 0; i < 3; ++i)
+        std::fprintf(stderr, "[gs:hwb] present com 1x %.2f/present\n", also1x / n);
+        also1x = 0;
+        for (int i = 0; i < kSims; ++i)
         {
             Sim &s = sim[i];
             std::fprintf(stderr, "[gs:hwb] sim%d descargas/present %.1f:", i, s.flushes / n);
@@ -538,6 +578,43 @@ struct GsHwB
     }
 };
 GsHwB g_hwb;
+
+// PS2X_GS_STATS=1: the lazy 1x queue's flushes by cause, and the share of queued draws dropped.
+struct GsLazyStats
+{
+    enum Cause { kTex, kClut, kRing, kCopy, kUpload, kExpand, kPresent, kSubmit, kOff, kCap, kOther, kCauses };
+    static constexpr const char *kName[kCauses] = {"tex", "clut", "anel", "copia", "upload", "expande", "present1x",
+                                                    "envio", "desligou", "teto", "outro"};
+    uint64_t flush[kCauses] = {}, recs = 0, dropped = 0;
+    void print(uint64_t presents)
+    {
+        if (!recs || !presents)
+            return;
+        std::fprintf(stderr, "[gs:lazy] descargas/present");
+        for (int k = 0; k < kCauses; ++k)
+            if (flush[k])
+                std::fprintf(stderr, " %s %.2f", kName[k], double(flush[k]) / double(presents));
+        std::fprintf(stderr, " | draws 1x/present %.0f caidos %.1f%%\n", double(recs) / double(presents), 100.0 * double(dropped) / double(recs));
+        *this = GsLazyStats{};
+    }
+};
+GsLazyStats g_lazy;
+
+// Whether a draw's texels can be blocks queued 1x draws write: the vertex box, or the whole side under REGION clamp
+// or repeat (they remap texels outside it).
+bool lazyTexHits(const std::bitset<16384> &w, const GSDrawState &st, std::initializer_list<const GSVertex *> vs)
+{
+    int u0 = 0, v0 = 0, u1 = 0, v1 = 0;
+    GsHwB::uvBox(st, vs, u0, v0, u1, v1);
+    const GSContext &c = st.context;
+    if ((c.clamp & 3u) >= 2u)
+        u0 = 0, u1 = std::max(int(st.textureWidth), 1) - 1;
+    if (((c.clamp >> 2u) & 3u) >= 2u)
+        v0 = 0, v1 = std::max(int(st.textureHeight), 1) - 1;
+    bool hit = false;
+    GsHwB::forBlocks(c.tex0.psm, c.tex0.tbp0, c.tex0.tbw, u0, v0, u1, v1, [&](uint32_t b, bool) { hit = hit || w.test(b); });
+    return hit;
+}
 
 // PS2X_GS_CAPTURE="file;first;count" (ficha gs-hibrido-a, banco do passo 4): from present #first, count frames of the
 // draw stream as submitted (Submit and ClearFramebuffer batches, raw GSPrimitiveBatch), each frame opened by the 1x
@@ -679,6 +756,7 @@ struct GsStats
                          (unsigned long long)hwStoreWhy[3], (unsigned long long)hwStoreWhy[4], (unsigned long long)hwDropWhy[0],
                          (unsigned long long)hwDropWhy[1], (unsigned long long)hwDropWhy[2], (unsigned long long)hwDropWhy[3]);
         g_hw.print();
+        g_lazy.print(g_hwb.presents);
         g_hwb.print();
         const bool keep = on;
         *this = GsStats{};
@@ -689,6 +767,124 @@ struct GsStats
 GsStats g_stats{[] { const char *v = std::getenv("PS2X_GS_STATS"); return v && *v == '1'; }()};
 // Records why the next closeTileBatchUnlocked() happens.
 void statClose(int reason) { g_stats.closeReason = reason; }
+// PS2X_GS_GPU=1 (pedido dela, 2026-11-29): once a second, the GPU time per frame by part, from timestamps written
+// at every change of part (bottom of pipe, so a part owns the time until its work ends), and the GPU's busy share.
+// The C raster's parts (decode, load, runs) come from gshw::g_partHook. Off by default; the image is untouched.
+enum GpuPart { kPOther, kPDecode, kPLoad, kPRuns, kPStore, kPExpand, kPSamples, kP1x, kPReadback, kPPresent1x,
+               kPPresentS, kPPresentCopy, kPCount };
+static_assert(kPDecode == gshw::kPartDecode && kPLoad == gshw::kPartLoad && kPRuns == gshw::kPartRuns);
+constexpr uint32_t kPartCap = 4096u;
+constexpr int kElemSrc = 11, kElemState = 6;
+static_assert(kElemSrc * kElemState == kGsElemCells);
+const char *const kElemSrcName[kElemSrc] = {"ModelA", "ModelB", "ModelC", "ModelD", "StdPoly", "CpSciPoly", "FEFF",
+                                            "PATH1-outro", "PATH2", "PATH3", "sem-caminho"};
+const char *const kElemStateName[kElemState] = {"transp-e1", "transp-outro", "aditivo", "sprite-peq", "sprite-grande",
+                                                "tri-opaco"};
+// The current packet's source (estudo 10, 2.2: entry PCs of the VU1 programs).
+int elemSource()
+{
+    const GsSource s = g_gsSource;
+    if (s.path == 2u)
+        return 8;
+    if (s.path == 3u)
+        return 9;
+    if (s.path != 1u)
+        return 10;
+    const uint32_t pc = s.vu1Pc;
+    return pc < 0x02d8u ? 0 : pc < 0x0620u ? 1 : pc < 0x08d0u ? 2 : pc <= 0x0d20u ? 3
+         : pc >= 0x1700u && pc < 0x1800u ? 5 : pc >= 0x1800u && pc < 0x1c00u ? 4 : pc >= 0x2000u && pc < 0x3000u ? 6 : 7;
+}
+// State class: estudo 13's state 1 (gouraud, no texture, (Cs-Cd)*As+Cd, Z GEQUAL read-only), other blends, additive
+// (Cs*X + Cd), opaque sprites under / from 64x64, opaque triangles.
+int elemState(bool sprite, const GSDrawState &st, uint64_t area)
+{
+    const GSContext &c = st.context;
+    const uint64_t t = c.test;
+    const uint32_t a = static_cast<uint32_t>(c.alpha & 0xFFu);
+    if (st.prim.abe)
+    {
+        if (!sprite && a == 0x44u && !st.prim.tme && st.prim.iip && !st.prim.fge && ((t >> 16) & 7u) == 5u && c.zbuf.zmask &&
+            !(t & 1u))
+            return 0;
+        return (((a >> 2) & 3u) == 2u && ((a >> 6) & 3u) == 1u) ? 2 : 1;
+    }
+    return sprite ? (area >= 4096u ? 4 : 3) : 5;
+}
+struct GsGpu
+{
+    bool on = false;
+    std::mutex m; // the submission thread reads its parts, the present thread its own
+    double ms[kPCount] = {};
+    double cellMs[kGsElemCells] = {}, cellSub[kGsElemCells] = {};
+    uint64_t frames = 0u, cut = 0u;
+    std::chrono::steady_clock::time_point last{};
+    void add(const double *partMs, const double *elemMs, const double *elemSub)
+    {
+        std::lock_guard<std::mutex> g(m);
+        for (int i = 0; i < kPCount; ++i)
+            ms[i] += partMs[i];
+        for (int i = 0; elemMs && i < kGsElemCells; ++i)
+            cellMs[i] += elemMs[i], cellSub[i] += elemSub[i];
+    }
+    void frame()
+    {
+        std::lock_guard<std::mutex> g(m);
+        ++frames;
+        const auto now = std::chrono::steady_clock::now();
+        if (last.time_since_epoch().count() == 0)
+            last = now;
+        const double wall = std::chrono::duration<double, std::milli>(now - last).count();
+        if (wall < 1000.0)
+            return;
+        double total = 0.0;
+        for (const double v : ms)
+            total += v;
+        const double f = 1.0 / double(frames);
+        std::fprintf(stderr, "[gs:gpu] quadros %llu | ms/quadro %.2f: outros %.2f decod %.2f carregar %.2f raster %.2f gravar %.2f"
+                             " expandir %.2f amostras %.2f 1x %.2f leitura %.2f present1x %.2f presentS %.2f copiaS %.2f |"
+                             " uso %.0f%% | cortes %llu\n",
+                     (unsigned long long)frames, total * f, ms[kPOther] * f, ms[kPDecode] * f, ms[kPLoad] * f, ms[kPRuns] * f,
+                     ms[kPStore] * f, ms[kPExpand] * f, ms[kPSamples] * f, ms[kP1x] * f, ms[kPReadback] * f,
+                     ms[kPPresent1x] * f, ms[kPPresentS] * f, ms[kPPresentCopy] * f, 100.0 * total / wall,
+                     (unsigned long long)cut);
+        std::string e;
+        char buf[96];
+        for (int i = 0; i < kGsElemCells; ++i)
+            if (cellSub[i] > 0.0 || cellMs[i] > 0.0)
+            {
+                std::snprintf(buf, sizeof(buf), " %s/%s %.3f %.3f", kElemSrcName[i / kElemState], kElemStateName[i % kElemState],
+                              cellMs[i] * f, cellSub[i] * f * 1.0e-6);
+                e += buf;
+            }
+        std::fprintf(stderr, "[gs:elem] quadros %llu | ms e M subamostras por quadro:%s\n", (unsigned long long)frames, e.c_str());
+        std::fill(std::begin(ms), std::end(ms), 0.0);
+        std::fill(std::begin(cellMs), std::end(cellMs), 0.0);
+        std::fill(std::begin(cellSub), std::end(cellSub), 0.0);
+        frames = cut = 0u;
+        last = now;
+    }
+};
+GsGpu g_gpu{[] { const char *v = std::getenv("PS2X_GS_GPU"); return v && (*v == '1' || *v == '2'); }()};
+// PS2X_GS_GPU=2: only the first and last timestamp of each command buffer (all in "outros"), to bound what the
+// timestamps between parts cost.
+const bool g_gpuCoarse = [] { const char *v = std::getenv("PS2X_GS_GPU"); return v && *v == '2'; }();
+// PS2X_GS_GPUDROP=<source bits> and PS2X_GS_GPUDROPST=<state bits> (timing only, the image is wrong): with PS2X_GS_GPU,
+// draws whose source and state are both in the masks are not drawn (an unset mask is every bit). Neither set: none.
+struct GpuDrop
+{
+    uint32_t src = ~0u, st = ~0u;
+    bool on = false;
+};
+const GpuDrop g_gpuDrop = [] {
+    GpuDrop d;
+    const char *a = std::getenv("PS2X_GS_GPUDROP"), *b = std::getenv("PS2X_GS_GPUDROPST");
+    if (a && *a)
+        d.src = uint32_t(std::strtoul(a, nullptr, 0)), d.on = true;
+    if (b && *b)
+        d.st = uint32_t(std::strtoul(b, nullptr, 0)), d.on = true;
+    return d;
+}();
+const GSVulkanBackend *g_partSelf = nullptr; // shortcut: one backend per process, upgrade if tests time two at once
 // PS2X_GS_STATS=t (ficha gs-hibrido-c passo 4): once a second, only the time the emulation thread spends in the
 // backend (entry to exit, the lock wait, the command recording), the fence waits and the GPU time, without the
 // counters of =1. shortcut: the sums race with the present thread's print (diagnosis only).
@@ -1031,6 +1227,8 @@ GSVulkanBackend::GSVulkanBackend()
     static_assert(offsetof(GpuTriangleDraw, rgba) == 160u);
     static_assert(sizeof(GpuTileHeader) == 16u);
     static_assert(sizeof(PresentPush) == 76u);
+    if (const char *v = std::getenv("PS2X_GS_LAZY1X"))
+        m_lazyLevel = std::clamp(std::atoi(v), 0, 4);
     m_cmds.reserve(512u);
     m_batchDraws.reserve(4096u);
     m_deferredUploads.reserve(16u);
@@ -1350,7 +1548,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     if (!createBuffer(m_vramGpu, kVramBytes,
                       ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
-        !createBuffer(m_clutGpu, kClutBytes,
+        !createBuffer(m_clutGpu, kClutBytes * (1u + kClutHist),
                       ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                       ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
         !createBuffer(m_presentOut, kInitialPresentBytes,
@@ -1553,6 +1751,23 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
         else
             m_tsPool = nullptr;
     }
+    if (g_gpu.on && selectedTsBits != 0u && tsPeriod > 0.0f)
+    {
+        ps2vk::VkQueryPoolCreateInfo partInfo{};
+        partInfo.sType = ps2vk::VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        partInfo.queryType = ps2vk::VK_QUERY_TYPE_TIMESTAMP;
+        partInfo.queryCount = 3u * kPartCap;
+        if (m_vk.vkCreateQueryPool(m_device, &partInfo, nullptr, &m_partPool) == ps2vk::VK_SUCCESS)
+        {
+            m_tsPeriodNs = tsPeriod;
+            m_tsMask = selectedTsBits >= 64u ? ~0ull : (1ull << selectedTsBits) - 1ull;
+            m_cur.parts.base = 0u;
+            m_spare.parts.base = kPartCap;
+            m_presentParts.base = 2u * kPartCap;
+        }
+        else
+            m_partPool = nullptr;
+    }
 
     return true;
 }
@@ -1570,6 +1785,9 @@ void GSVulkanBackend::destroyVulkan()
         if (m_presentFence) m_vk.vkDestroyFence(m_device, m_presentFence, nullptr);
         if (m_tsPool) m_vk.vkDestroyQueryPool(m_device, m_tsPool, nullptr);
         m_tsPool = nullptr;
+        if (m_partPool) m_vk.vkDestroyQueryPool(m_device, m_partPool, nullptr);
+        m_partPool = nullptr;
+        gshw::g_partHook = nullptr;
         if (m_cmdPool) m_vk.vkDestroyCommandPool(m_device, m_cmdPool, nullptr);
         releaseScaleResourcesUnlocked();
         if (m_scaleDescPool) m_vk.vkDestroyDescriptorPool(m_device, m_scaleDescPool, nullptr);
@@ -1782,6 +2000,8 @@ void GSVulkanBackend::waitForInFlightUnlocked() const
     if (StatWait w{0}; m_vk.vkWaitForFences(m_device, 1u, &m_spare.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_spare.fence);
     m_gpuInFlight = false;
+    if (m_spare.parts.n)
+        partReadUnlocked(m_spare.parts);
     if (m_spare.tsPending)
     {
         m_spare.tsPending = false;
@@ -1875,6 +2095,10 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
         statClose(kCloseUpload);
         closeTileBatchUnlocked();
     }
+    // Lazy 1x: queued draws write or read these pages first.
+    if (!m_lazyQ.empty() && (maskOverlapsRange(m_lazyPendPages, firstPage, lastPage) ||
+                             maskOverlapsRange(m_lazyReadPages, firstPage, lastPage)))
+        lazyFlushUnlocked(GsLazyStats::kUpload);
 
     const bool needBarrier = maskOverlapsRange(m_gpuWritePages, firstPage, lastPage) ||
                              maskOverlapsRange(m_gpuReadPages, firstPage, lastPage);
@@ -1967,20 +2191,12 @@ void GSVulkanBackend::flushPartialContiguousTransferUnlocked() const
     emitUploadCmdUnlocked(tr, (m_transferState.copiedPixels + 63u) / 64u, firstPage, lastPage);
 }
 
-void GSVulkanBackend::closeTileBatchUnlocked() const
+uint32_t GSVulkanBackend::binTilesUnlocked(const std::vector<BinnedDraw> &draws, uint32_t &firstTile, uint64_t *batchMax) const
 {
-    const int closeReason = g_stats.closeReason;
-    g_stats.closeReason = kCloseSubmit;
-    if (m_batchDraws.empty())
-    {
-        hwDropOpenUnlocked();
-        return;
-    }
-
-    // 2-pass counting sort of m_batchDraws into 8x8 screen tiles over the batch's tight tile bbox.
+    // 2-pass counting sort of draws into 8x8 screen tiles over the batch's tight tile bbox.
     uint32_t activeTileCount = 0u;
     uint32_t minTx = kTileGridW, minTy = kTileGridH, maxTx = 0u, maxTy = 0u;
-    for (const BinnedDraw &d : m_batchDraws)
+    for (const BinnedDraw &d : draws)
     {
         if (d.tx0 < minTx) minTx = d.tx0;
         if (d.ty0 < minTy) minTy = d.ty0;
@@ -1998,24 +2214,12 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     }
 
     if (activeTileCount == 0u)
-    {
-        hwDropOpenUnlocked();
-        m_batchDraws.clear();
-        m_batchScaleExpand.fill(0ull);
-        m_batchWritePages.fill(0ull);
-        m_batchReadPages.fill(0ull);
-        m_batchPlanePages.fill(0ull);
-        m_batchFrameKey = 0xFFFFFFFFu;
-        m_batchReadsClut = false;
-        m_batchEstimatedIndices = 0u;
-        return;
-    }
+        return 0u;
 
-    const uint32_t firstTile = m_tileHeaderCount;
+    firstTile = m_tileHeaderCount;
     GpuTileHeader *headers = static_cast<GpuTileHeader *>(m_cur.tileHeaderBuf.mapped);
     uint32_t *indices = static_cast<uint32_t *>(m_cur.tileIndexBuf.mapped);
     uint32_t curIndexOff = m_tileIndexCount;
-    uint64_t batchMax = 0u;
 
     for (uint32_t ty = minTy; ty <= maxTy; ++ty)
     {
@@ -2026,10 +2230,10 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
             if (c == 0u)
                 continue;
             m_tileCounts[rowBase + tx] = 0u;
-            if (g_stats.on)
+            if (batchMax)
             {
                 g_stats.pairs += c;
-                batchMax = std::max<uint64_t>(batchMax, c);
+                *batchMax = std::max<uint64_t>(*batchMax, c);
                 ++g_stats.hist[c == 1u ? 0 : c <= 4u ? 1 : c <= 16u ? 2 : c <= 64u ? 3 : c <= 256u ? 4 : c <= 1024u ? 5 : 6];
             }
             headers[m_tileHeaderCount++] = {tx, ty, curIndexOff, c};
@@ -2039,7 +2243,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     }
     m_tileIndexCount = curIndexOff;
 
-    for (const BinnedDraw &d : m_batchDraws)
+    for (const BinnedDraw &d : draws)
     {
         for (uint32_t ty = d.ty0; ty <= d.ty1; ++ty)
         {
@@ -2047,6 +2251,45 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
             for (uint32_t tx = d.tx0; tx <= d.tx1; ++tx)
                 indices[m_tileCursor[rowBase + tx]++] = d.encodedIdx;
         }
+    }
+
+    return activeTileCount;
+}
+
+void GSVulkanBackend::closeTileBatchUnlocked() const
+{
+    const int closeReason = g_stats.closeReason;
+    g_stats.closeReason = kCloseSubmit;
+    if (m_batchDraws.empty())
+    {
+        hwDropOpenUnlocked();
+        return;
+    }
+
+    // Lazy 1x: an expansion reads the 1x pages it rebuilds, so queued writes there land first (the queue only:
+    // this batch's own draws are not in it yet).
+    if (!m_lazyQ.empty() && masksOverlap(m_batchScaleExpand, m_lazyPendPages))
+        lazyFlushUnlocked(GsLazyStats::kExpand);
+    uint32_t firstTile = 0u;
+    uint64_t batchMax = 0u;
+    const uint32_t activeTileCount = binTilesUnlocked(m_batchDraws, firstTile, g_stats.on ? &batchMax : nullptr);
+
+    if (activeTileCount == 0u)
+    {
+        hwDropOpenUnlocked();
+        m_batchDraws.clear();
+        m_lazyOpen.clear();
+        m_lazyOpenBlocks.clear();
+        m_lazyOpenIdx = 0u;
+        m_batchScaleExpand.fill(0ull);
+        m_batchWritePages.fill(0ull);
+        m_batchReadPages.fill(0ull);
+        m_batchPlanePages.fill(0ull);
+        m_batchFrameKey = 0xFFFFFFFFu;
+        m_batchReadsClut = false;
+        m_batchEstimatedIndices = 0u;
+        m_batchCells.fill(0.0f);
+        return;
     }
 
     // Scaled planes the batch writes that are stale or reinterpreted get rebuilt from 1x first; the expansions sit
@@ -2059,6 +2302,10 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         hwStoreUnlocked(m_batchPlanePages, -1, -1, 0);
         hwPlanesChangedUnlocked(m_batchWritePages, -1, 0); // the pages it only reads (a tested Z) stay fresh
     }
+    // Lazy 1x: decided after the expansions (they take pool slots); an eager batch lands after the queue.
+    const bool lazy = m_batchLazy && lazyActiveUnlocked();
+    if (!lazy && !m_lazyQ.empty())
+        lazyFlushUnlocked(GsLazyStats::kOff);
     const bool needBarrier =
         expanded ||
         (m_batchReadsClut && m_gpuClutDirty) ||
@@ -2098,6 +2345,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
                          (m_sampleMode && (m_scaleSlotsUsed >= m_scaleMaxSlots || m_scaleSlotsUsed > m_scalePoolSlots));
     cmd.firstTile = firstTile;
     cmd.tileCount = activeTileCount;
+    cmd.skip1x = lazy;
     if (m_batchHw == 1)
     {
         m_hwOpen.runCount = static_cast<uint32_t>(m_hwRuns.size()) - m_hwOpen.firstRun;
@@ -2118,12 +2366,62 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     m_batchHw = -1;
     m_hwTexSeen.clear();
     m_hwTexNew.clear();
+    if (m_partPool)
+    {
+        cmd.cellIdx = static_cast<int32_t>(m_cur.parts.cells.size());
+        m_cur.parts.cells.push_back(m_batchCells);
+        m_batchCells.fill(0.0f);
+    }
     m_cmds.push_back(cmd);
 
     mergeMasks(m_gpuWritePages, m_batchWritePages);
     if (m_hwRaster)
         hwPagesWrittenUnlocked(m_batchWritePages, 1u);
     mergeMasks(m_gpuReadPages, m_batchReadPages);
+
+    if (lazy)
+    {
+        const uint32_t shift = static_cast<uint32_t>(m_lazyQBlocks.size());
+        m_lazyQBlocks.insert(m_lazyQBlocks.end(), m_lazyOpenBlocks.begin(), m_lazyOpenBlocks.end());
+        const uint16_t *blocks = m_lazyQBlocks.data();
+        for (LazyRec &r : m_lazyOpen)
+        {
+            r.c += shift;
+            r.z += shift;
+            if (r.colorW)
+            {
+                for (uint32_t k = 0; k < r.cAny; ++k)
+                    m_lazyPendW.set(blocks[r.c + k]);
+                setPageRange(m_lazyPendPages, r.fb0, r.fb1);
+            }
+            if (r.zW)
+            {
+                for (uint32_t k = 0; k < r.zAny; ++k)
+                    m_lazyPendW.set(blocks[r.z + k]);
+                setPageRange(m_lazyPendPages, r.z0, r.z1);
+            }
+            if (r.colorR)
+                setPageRange(m_lazyReadPages, r.fb0, r.fb1);
+            if (r.zR)
+                setPageRange(m_lazyReadPages, r.z0, r.z1);
+            if (r.usesVramTex)
+                setPageRange(m_lazyReadPages, r.tex0, r.tex1);
+            m_lazyQStaging += r.staging;
+            if (r.readsClut)
+            {
+                m_lazyQClutMin = m_lazyQClut ? m_lazyQClutMin : r.clutVer;
+                m_lazyQClutMax = r.clutVer;
+                m_lazyQClut = true;
+            }
+            m_lazyQIdx += r.tiles;
+        }
+        m_lazyQ.insert(m_lazyQ.end(), m_lazyOpen.begin(), m_lazyOpen.end());
+    }
+    m_lazyOpen.clear();
+    m_lazyOpenBlocks.clear();
+    m_lazyOpenIdx = 0u;
+    if (m_lazyQ.size() >= kLazyMaxRecs || m_lazyQIdx >= kLazyMaxIdx)
+        lazyFlushUnlocked(GsLazyStats::kCap);
 
     m_batchDraws.clear();
     m_batchWritePages.fill(0ull);
@@ -2134,10 +2432,278 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     m_batchEstimatedIndices = 0u;
 }
 
+bool GSVulkanBackend::lazyActiveUnlocked() const
+{
+    // Mode B / C at S > 1 with every written page in a plane: a page without one is read at 1x by the subsamples
+    // and the present (the readsOwnWrites condition of closeTileBatchUnlocked).
+    return m_lazyLevel > 0 && m_sampleMode && m_scale.load(std::memory_order_relaxed) > 1u && m_scaleTable.buffer &&
+           m_scaleSlotsUsed < m_scaleMaxSlots && m_scaleSlotsUsed <= m_scalePoolSlots;
+}
+
+bool GSVulkanBackend::lazyHitsUnlocked(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1) const
+{
+    bool hit = false;
+    GsHwB::forBlocks(psm, bp, bw, x0, y0, x1, y1, [&](uint32_t b, bool) { hit = hit || m_lazyPendW.test(b); });
+    return hit;
+}
+
+void GSVulkanBackend::lazyNoteDrawUnlocked(LazyRec &r, const GSDrawState &st, int x0, int y0, int x1, int y1) const
+{
+    const GSContext &c = st.context;
+    const uint32_t t = static_cast<uint32_t>(c.test);
+    const uint32_t ztst = (t >> 17u) & 3u, afail = (t >> 12u) & 3u;
+    const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu, fbmsk = c.frame.fbmsk;
+    const bool aCanFail = (t & 1u) && ((t >> 1u) & 7u) != 1u, date = (t >> 14u) & 1u, ct24 = fpsm == GS_PSM_CT24;
+    // As writeGsPixel (gs_common.glsl): ZTST alone gates the Z test (ZTE is not read) and NEVER draws nothing.
+    r.colorW = ztst != 0u && (fbmsk | (ct24 ? 0xFF000000u : 0u)) != 0xFFFFFFFFu;
+    r.zW = ztst != 0u && !c.zbuf.zmask;
+    if (!r.colorW && !r.zW)
+        return;
+    r.colorR = st.prim.abe || fbmsk != 0u || (date && (fpsm == GS_PSM_CT32 || fpsm == GS_PSM_CT16 || fpsm == GS_PSM_CT16S)) ||
+               (aCanFail && afail == 3u && fpsm == GS_PSM_CT32);
+    r.zR = ztst >= 2u;
+    // A cover writes every pixel of its whole blocks with nothing read: a sprite no test can skip a pixel of.
+    const bool always = !r.tri && !aCanFail && !date && ztst == 1u;
+    r.colorCover = always && r.colorW && !st.prim.abe && fbmsk == 0u && !ct24;
+    r.zCover = always && r.zW && zpsm != GS_PSM_Z24;
+    const uint32_t fbw = std::max<uint32_t>(c.frame.fbw, 1u);
+    auto add = [&](uint32_t psm, uint32_t bp, bool cover, uint32_t &off, uint32_t &nAny, uint32_t &nFull) {
+        off = static_cast<uint32_t>(m_lazyOpenBlocks.size());
+        m_lazyFull.clear();
+        GsHwB::forBlocks(psm, bp, fbw, x0, y0, x1, y1, [&](uint32_t b, bool whole) {
+            m_lazyOpenBlocks.push_back(static_cast<uint16_t>(b));
+            if (cover && whole)
+                m_lazyFull.push_back(static_cast<uint16_t>(b));
+        });
+        nAny = static_cast<uint32_t>(m_lazyOpenBlocks.size()) - off;
+        nFull = static_cast<uint32_t>(m_lazyFull.size());
+        m_lazyOpenBlocks.insert(m_lazyOpenBlocks.end(), m_lazyFull.begin(), m_lazyFull.end());
+    };
+    if (r.colorW || r.colorR)
+        add(fpsm, GSInternal::framePageBaseToBlock(c.frame.fbp), r.colorCover, r.c, r.cAny, r.cFull);
+    if (r.zW || r.zR)
+        add(zpsm, GSInternal::framePageBaseToBlock(c.zbuf.zbp), r.zCover, r.z, r.zAny, r.zFull);
+    m_lazyOpenIdx += r.tiles;
+    m_lazyOpen.push_back(r);
+}
+
+void GSVulkanBackend::lazyFlushUnlocked(int cause) const
+{
+    if (m_lazyQ.empty())
+        return;
+    const size_t n = m_lazyQ.size();
+    const uint16_t *blocks = m_lazyQBlocks.data();
+    m_lazyNeed.assign(n, 1u);
+    if (m_lazyLevel >= 4)
+    {
+        // Backward over the queue: a draw runs when a block it writes is read later or ends in VRAM; a cover hides
+        // the earlier writes of its whole blocks.
+        std::bitset<16384> live;
+        live.set();
+        for (size_t i = n; i-- > 0;)
+        {
+            const LazyRec &r = m_lazyQ[i];
+            bool need = false;
+            for (uint32_t k = 0; !need && r.colorW && k < r.cAny; ++k)
+                need = live.test(blocks[r.c + k]);
+            for (uint32_t k = 0; !need && r.zW && k < r.zAny; ++k)
+                need = live.test(blocks[r.z + k]);
+            m_lazyNeed[i] = need;
+            for (uint32_t k = 0; k < r.cFull; ++k)
+                live.reset(blocks[r.c + r.cAny + k]);
+            for (uint32_t k = 0; k < r.zFull; ++k)
+                live.reset(blocks[r.z + r.zAny + k]);
+            if (!need)
+                continue;
+            for (uint32_t k = 0; r.colorR && k < r.cAny; ++k)
+                live.set(blocks[r.c + k]);
+            for (uint32_t k = 0; r.zR && k < r.zAny; ++k)
+                live.set(blocks[r.z + k]);
+        }
+    }
+
+    // Replay in order, copied into this submission's buffers, in groups kept apart by the batch rules (a texture
+    // over the group's writes, a write over its textures, another target over its pages). The CLUT is per draw:
+    // tbp0 >> 16 is the ring slot + 1 of an older version (the shader's gsClutBase), 0 the live one.
+    m_lazyGroup.clear();
+    PageMask gW{}, gR{}, gTex{};
+    uint32_t gKey = 0xFFFFFFFFu;
+    bool first = true;
+    uint64_t ran = 0u;
+    auto emit = [&]() {
+        if (m_lazyGroup.empty())
+            return;
+        uint32_t firstTile = 0u;
+        const uint32_t tiles = binTilesUnlocked(m_lazyGroup, firstTile, nullptr);
+        if (tiles != 0u)
+        {
+            // The first group also orders the CLUT ring and live CLUT it reads after their writers.
+            const bool needBarrier = first || masksOverlap(gR, m_gpuWritePages) || masksOverlap(gW, m_gpuWritePages) ||
+                                     masksOverlap(gW, m_gpuReadPages);
+            if (needBarrier)
+            {
+                m_gpuWritePages.fill(0ull);
+                m_gpuReadPages.fill(0ull);
+                m_gpuClutDirty = false;
+            }
+            PendingCmd cmd{};
+            cmd.kind = CmdKind::TileBatch;
+            cmd.barrierBefore = needBarrier;
+            cmd.only1x = true;
+            cmd.firstTile = firstTile;
+            cmd.tileCount = tiles;
+            m_cmds.push_back(cmd);
+            mergeMasks(m_gpuWritePages, gW);
+            mergeMasks(m_gpuReadPages, gR);
+            if (m_hwRaster) // a texture decoded since the batch closed read the old 1x: it goes stale now
+                hwPagesWrittenUnlocked(gW, 1u);
+            first = false;
+        }
+        m_lazyGroup.clear();
+        gW = gR = gTex = PageMask{};
+        gKey = 0xFFFFFFFFu;
+    };
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (!m_lazyNeed[i])
+            continue;
+        const LazyRec &r = m_lazyQ[i];
+        PageMask fz{}, w{};
+        setPageRange(fz, r.fb0, r.fb1);
+        setPageRange(fz, r.z0, r.z1);
+        if (r.colorW)
+            setPageRange(w, r.fb0, r.fb1);
+        if (r.zW)
+            setPageRange(w, r.z0, r.z1);
+        if (!m_lazyGroup.empty() &&
+            ((r.usesVramTex && maskOverlapsRange(gW, r.tex0, r.tex1)) || masksOverlap(w, gTex) ||
+             (r.frameKey != gKey && (masksOverlap(fz, gW) || masksOverlap(fz, gR)))))
+            emit();
+        const uint32_t clutSlot = (r.readsClut && r.clutVer != m_clutVer) ? (1u + r.clutVer % kClutHist) << 16u : 0u;
+        uint32_t enc = 0u;
+        if (r.tri)
+        {
+            GpuTriangleDraw d = r.d.t;
+            d.tbp0 |= clutSlot;
+            enc = m_triangleCount++;
+            static_cast<GpuTriangleDraw *>(m_cur.triangleBuf.mapped)[enc] = d;
+            enc |= 0x80000000u;
+        }
+        else
+        {
+            GpuSpriteDraw d = r.d.s;
+            d.tbp0 |= clutSlot;
+            enc = m_spriteCount++;
+            static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[enc] = d;
+        }
+        m_lazyGroup.push_back({enc, r.tx0, r.ty0, r.tx1, r.ty1});
+        mergeMasks(gW, w);
+        if (r.colorR)
+            setPageRange(gR, r.fb0, r.fb1);
+        if (r.zR)
+            setPageRange(gR, r.z0, r.z1);
+        if (r.usesVramTex)
+        {
+            setPageRange(gR, r.tex0, r.tex1);
+            setPageRange(gTex, r.tex0, r.tex1);
+        }
+        gKey = r.frameKey;
+        ++ran;
+    }
+    emit();
+
+    ++g_lazy.flush[cause];
+    g_lazy.recs += n;
+    g_lazy.dropped += n - ran;
+    m_lazyDropped += n - ran;
+    m_lazyQ.clear();
+    m_lazyQBlocks.clear();
+    m_lazyPendW.reset();
+    m_lazyPendPages.fill(0ull);
+    m_lazyReadPages.fill(0ull);
+    m_lazyQIdx = m_lazyQStaging = 0u;
+    m_lazyQClut = false;
+}
+
 // Records and submits the present dispatch on its own command buffer and fence. Does not wait: the
 // caller waits on m_presentFence after releasing m_mutex. Caller holds m_presentMutex and m_mutex.
 // scale > 1 writes the (width*scale)x(height*scale) frame into m_presentScaled (read back into
 // m_presentScaledReadback when readbackScaled); the 1x frame goes to m_presentOut when scale == 1 or also1x.
+void GSVulkanBackend::partBeginUnlocked(ps2vk::VkCommandBuffer cb, GpuParts &p) const
+{
+    p.n = 0u;
+    if (!m_partPool)
+        return;
+    p.cur = kPOther;
+    p.curCell = -1;
+    p.cat.resize(kPartCap);
+    p.seg.resize(kPartCap);
+    m_vk.vkCmdResetQueryPool(cb, m_partPool, p.base, kPartCap);
+    m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_partPool, p.base);
+    p.n = 1u;
+}
+
+void GSVulkanBackend::partSwitchUnlocked(ps2vk::VkCommandBuffer cb, GpuParts &p, int cat, int32_t cell) const
+{
+    if (p.n == 0u || (p.cur == cat && p.curCell == cell) || g_gpuCoarse)
+        return;
+    if (p.n + 1u < kPartCap) // the last query is kept for partEndUnlocked
+    {
+        p.cat[p.n - 1u] = p.cur;
+        p.seg[p.n - 1u] = p.curCell;
+        m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_partPool, p.base + p.n);
+        ++p.n;
+    }
+    else
+        ++g_gpu.cut; // the rest of the buffer goes to the part before the cut
+    p.cur = static_cast<uint8_t>(cat);
+    p.curCell = cell;
+}
+
+void GSVulkanBackend::partEndUnlocked(ps2vk::VkCommandBuffer cb, GpuParts &p) const
+{
+    if (p.n == 0u)
+        return;
+    p.cat[p.n - 1u] = p.cur;
+    p.seg[p.n - 1u] = p.curCell;
+    m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_partPool, p.base + p.n);
+    ++p.n;
+}
+
+// After the command buffer's fence: its parts into g_gpu.
+void GSVulkanBackend::partReadUnlocked(GpuParts &p) const
+{
+    const uint32_t n = p.n;
+    p.n = 0u;
+    thread_local uint64_t t[kPartCap]; // the emulation thread reads submissions, the present thread its own
+    if (n < 2u || m_vk.vkGetQueryPoolResults(m_device, m_partPool, p.base, n, n * sizeof(uint64_t), t, sizeof(uint64_t),
+                                             ps2vk::VK_QUERY_RESULT_64_BIT) != ps2vk::VK_SUCCESS)
+    {
+        p.cells.clear();
+        return;
+    }
+    double ms[kPCount] = {}, elemMs[kElemCells] = {}, elemSub[kElemCells] = {};
+    for (uint32_t i = 0; i + 1u < n; ++i)
+    {
+        const double d = static_cast<double>((t[i + 1u] - t[i]) & m_tsMask) * m_tsPeriodNs * 1.0e-6;
+        ms[p.cat[i]] += d;
+        // A batch's GPU time goes to its elements by their share of its subsamples.
+        if (p.seg[i] < 0 || static_cast<size_t>(p.seg[i]) >= p.cells.size())
+            continue;
+        const auto &cl = p.cells[p.seg[i]];
+        double sum = 0.0;
+        for (const float v : cl)
+            sum += v;
+        for (int k = 0; sum > 0.0 && k < kElemCells; ++k)
+            elemMs[k] += d * cl[k] / sum;
+    }
+    for (const auto &cl : p.cells)
+        for (int k = 0; k < kElemCells; ++k)
+            elemSub[k] += cl[k];
+    p.cells.clear();
+    g_gpu.add(ms, elemMs, elemSub);
+}
+
 bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height,
                                             uint32_t scale, bool also1x, bool readbackScaled) const
 {
@@ -2146,6 +2712,9 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     ++g_stats.presents;
     if (g_times.on)
         timesTick();
+    if (g_gpu.on)
+        g_gpu.frame();
+    partBeginUnlocked(m_presentCmdBuf, m_presentParts);
     if (g_stats.on)
     {
         g_hw.frameEnd();
@@ -2172,6 +2741,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     {
         PresentPush push1 = presentPush;
         push1.scale = 1u;
+        partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresent1x);
         m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentPipeline);
         m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentLayout, 0u, 1u, &m_presentDescSet, 0u, nullptr);
         m_vk.vkCmdPushConstants(m_presentCmdBuf, m_presentLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &push1);
@@ -2183,6 +2753,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     {
         PresentPush pushS = presentPush;
         pushS.scale = scale;
+        partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentS);
         const uint32_t outW = width * scale, outH = height * scale;
         const ps2vk::VkDeviceSize outBytes = static_cast<ps2vk::VkDeviceSize>(outW) * outH * 4u;
         m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentScaledPipeline);
@@ -2191,6 +2762,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         m_vk.vkCmdDispatch(m_presentCmdBuf, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
         if (readbackScaled)
         {
+            partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentCopy);
             ps2vk::VkMemoryBarrier toCopy{};
             toCopy.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             toCopy.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
@@ -2203,6 +2775,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         }
     }
     // Extension point: post-processing passes over the scaled output go here, on this present-only command buffer.
+    partEndUnlocked(m_presentCmdBuf, m_presentParts);
 
     if (m_vk.vkEndCommandBuffer(m_presentCmdBuf) != ps2vk::VK_SUCCESS)
         return false;
@@ -2230,6 +2803,10 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         all.fill(~0ull);
         hwStoreUnlocked(all, -1, -1, 4, true);
     }
+    // Lazy 1x: a readback reads every block; staging is reused by the next submission; level < 3 keeps the queue
+    // inside one submission.
+    if (!m_lazyQ.empty() && (copyVramToReadback || m_lazyQStaging != 0u || m_lazyLevel < 3))
+        lazyFlushUnlocked(GsLazyStats::kSubmit);
 
     if (m_cmds.empty() && !copyVramToReadback && !m_cpuVramDirtyForGpu)
     {
@@ -2247,6 +2824,16 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         m_vk.vkCmdResetQueryPool(cb, m_tsPool, m_cur.tsQuery, 2u);
         m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, m_tsPool, m_cur.tsQuery);
     }
+    if (m_partPool)
+    {
+        partBeginUnlocked(cb, m_cur.parts);
+        g_partSelf = this;
+        gshw::g_partHook = [](void *c, int k) {
+            g_partSelf->partSwitchUnlocked(static_cast<ps2vk::VkCommandBuffer>(c), g_partSelf->m_cur.parts, k,
+                                           g_partSelf->m_cur.parts.curCell);
+        };
+    }
+    auto part = [&](int k, int32_t cell = -1) { partSwitchUnlocked(cb, m_cur.parts, k, cell); };
 
     const uint32_t scale = m_scale.load(std::memory_order_relaxed);
     const bool scaled = scale > 1u && m_scaleTable.buffer != nullptr;
@@ -2302,6 +2889,12 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     ps2vk::VkPipeline boundPipeline = nullptr;
     for (const PendingCmd &cmd : m_cmds)
     {
+        part(cmd.kind == CmdKind::HwStore       ? kPStore
+             : cmd.kind == CmdKind::ScaleExpand ? kPExpand
+             : cmd.kind == CmdKind::TileBatch && (cmd.only1x || !scaled) ? kP1x
+             : cmd.kind == CmdKind::TileBatch   ? (cmd.hwBatch >= 0 && m_hwRaster && m_sampleMode ? kPDecode : kPSamples)
+                                                : kPOther,
+             cmd.kind == CmdKind::TileBatch ? cmd.cellIdx : -1);
         if (cmd.barrierBefore)
             emitComputeBarrier();
 
@@ -2333,6 +2926,17 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 m_vk.vkCmdDispatch(cb, (scale * scale * kPageWords) / 256u, 1u, 1u);
             }
         }
+        else if (cmd.kind == CmdKind::TileBatch && cmd.only1x)
+        {
+            if (boundPipeline != m_tilePipeline)
+            {
+                m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tilePipeline);
+                m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tileLayout, 0u, 1u, &m_cur.tileDescSet, 0u, nullptr);
+                boundPipeline = m_tilePipeline;
+            }
+            m_vk.vkCmdPushConstants(cb, m_tileLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(uint32_t), &cmd.firstTile);
+            m_vk.vkCmdDispatch(cb, cmd.tileCount, 1u, 1u);
+        }
         else if (cmd.kind == CmdKind::TileBatch && scaled && m_sampleMode)
         {
             // Mode B: the subsamples (one per workgroup row), then the unchanged 1x pass. Samples go first so a batch
@@ -2352,6 +2956,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             }
             else if (skip != 2)
             {
+                part(kPSamples, cmd.cellIdx);
                 if (cmd.hwBatch >= 0 && m_hwRaster) // its textures were never decoded
                     hwTexFlushUnlocked(); // shortcut: later batches of this submission may still hit them; the
                                           // failure is already logged (no memory, a pipeline), upgrade if it happens
@@ -2362,8 +2967,9 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 m_vk.vkCmdDispatch(cb, cmd.tileCount, scale * scale, 1u);
                 boundPipeline = m_tileSamplePipeline;
             }
-            if (skip == 1)
+            if (skip == 1 || cmd.skip1x)
                 continue;
+            part(kP1x, cmd.cellIdx);
             if (cmd.readsOwnWrites)
                 emitComputeBarrier();
             m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_tilePipeline);
@@ -2413,6 +3019,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
 
     if (copyVramToReadback)
     {
+        part(kPReadback);
         ps2vk::VkBufferMemoryBarrier vramToTransfer{};
         vramToTransfer.sType = ps2vk::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         vramToTransfer.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT | ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2445,6 +3052,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                                   0u, 0u, nullptr, 1u, &readbackHost, 0u, nullptr);
     }
 
+    partEndUnlocked(cb, m_cur.parts);
     if (m_tsPool)
         m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_tsPool, m_cur.tsQuery + 1u);
     if (m_vk.vkEndCommandBuffer(cb) != ps2vk::VK_SUCCESS)
@@ -2456,6 +3064,8 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     submitInfo.pCommandBuffers = &m_cur.cmdBuf;
     const ps2vk::VkResult submitRes = m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence);
     ++m_submitSerial;
+    if (g_stats.on)
+        g_hwb.submit();
     m_cmds.clear();
     m_gpuWritePages.fill(0ull);
     m_gpuReadPages.fill(0ull);
@@ -2492,7 +3102,7 @@ void GSVulkanBackend::syncGpuToCpuUnlocked() const
     if (!m_vram)
         return;
     if (!m_gpuVramDirtyForCpu && m_cmds.empty() && m_batchDraws.empty() && m_deferredUploads.empty() &&
-        !m_activeTransferContiguous && !m_gpuInFlight)
+        !m_activeTransferContiguous && !m_gpuInFlight && m_lazyQ.empty())
         return;
     submitPendingUnlocked(true, true);
     ++m_cpuSyncs;
@@ -2868,6 +3478,13 @@ void GSVulkanBackend::invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t
 
 void GSVulkanBackend::markCpuVramDirtyUnlocked() const
 {
+    // The whole-VRAM copy goes before the next submission's commands, so queued 1x draws land before it. CPU writes
+    // follow a readback (which flushed), so this only guards.
+    if (!m_lazyQ.empty())
+    {
+        lazyFlushUnlocked(GsLazyStats::kOther);
+        submitPendingUnlocked(false, false);
+    }
     m_cpuVramDirtyForGpu = true;
     for (HwTarget &t : m_hwTargets) // the images keep their slots; every page is reloaded
         t.fresh = t.newer = PageMask{};
@@ -2912,6 +3529,8 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
         return;
 
     // Drain: everything recorded lands with the current planes, then they are dropped.
+    closeTileBatchUnlocked();
+    lazyFlushUnlocked(GsLazyStats::kOther);
     submitPendingUnlocked(false, true);
     waitForInFlightUnlocked();
     releaseScaleResourcesUnlocked();
@@ -3047,6 +3666,17 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_cpuFallback.Initialize(vram, vramSize);
     m_cmds.clear();
     m_batchDraws.clear();
+    m_lazyOpen.clear();
+    m_lazyOpenBlocks.clear();
+    m_lazyOpenIdx = 0u;
+    m_lazyQ.clear();
+    m_lazyQBlocks.clear();
+    m_lazyPendW.reset();
+    m_lazyPendPages.fill(0ull);
+    m_lazyReadPages.fill(0ull);
+    m_lazyQIdx = m_lazyQStaging = 0u;
+    m_lazyQClut = false;
+    m_clutVer = 0u;
     m_deferredUploads.clear();
     m_stagingOffset = 0u;
     m_spriteCount = 0u;
@@ -3088,6 +3718,8 @@ void GSVulkanBackend::Reset()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
+    closeTileBatchUnlocked();
+    lazyFlushUnlocked(GsLazyStats::kOther);
     if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_gpuInFlight)
         submitPendingUnlocked(false, true);
     m_cpuFallback.Reset();
@@ -3193,6 +3825,30 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         statClose(kCloseClut);
         closeTileBatchUnlocked();
     }
+    // Lazy 1x: the load reads 1x blocks queued draws may write; the live CLUT queued readers use is kept in the ring.
+    if (!m_lazyQ.empty())
+    {
+        const bool reads = m_lazyLevel < 2 ||
+                           (maskOverlapsRange(m_lazyPendPages, clutFirst, clutLast) &&
+                            (tex0.csm != 0u ? lazyHitsUnlocked(tex0.cpsm, tex0.cbp, std::max<uint32_t>(texclut.cbw, 1u),
+                                                               int(texclut.cou) << 4, int(texclut.cov),
+                                                               (int(texclut.cou) << 4) + int(entryCount) - 1, int(texclut.cov))
+                                            : lazyHitsUnlocked(tex0.cpsm, tex0.cbp, 1u, 0, 0, fourBit ? 7 : 15, fourBit ? 1 : 15)));
+        if (reads)
+            lazyFlushUnlocked(GsLazyStats::kClut);
+        else if (m_lazyQClut && m_lazyQClutMin + kClutHist <= m_clutVer) // its ring slot still serves a queued draw
+            lazyFlushUnlocked(GsLazyStats::kRing);
+        if (m_lazyQClut && m_lazyQClutMax == m_clutVer)
+        {
+            PendingCmd snap{};
+            snap.kind = CmdKind::Upload;
+            snap.barrierBefore = m_gpuClutDirty; // the readers' batch already ordered it after the load
+            snap.groupsX = kClutBytes / 4u / 64u;
+            snap.transfer.mode = 3u;
+            snap.transfer.dbp = (1u + m_clutVer % kClutHist) * (kClutBytes / 4u);
+            m_cmds.push_back(snap);
+        }
+    }
 
     const bool needBarrier = !m_cmds.empty();
     if (needBarrier)
@@ -3246,6 +3902,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
     m_cmds.push_back(cmd);
     setPageRange(m_gpuReadPages, clutFirst, clutLast);
     m_gpuClutDirty = true;
+    ++m_clutVer;
 }
 
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
@@ -3349,6 +4006,14 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
             statClose(kCloseCopy);
             closeTileBatchUnlocked();
         }
+        // Lazy 1x: the copy reads blocks queued draws write, or writes pages they write or read.
+        if (!m_lazyQ.empty() &&
+            ((maskOverlapsRange(m_lazyPendPages, srcFirst, srcLast) &&
+              lazyHitsUnlocked(command.bitbltbuf.spsm, command.bitbltbuf.sbp, std::max<uint32_t>(command.bitbltbuf.sbw, 1u),
+                               int(command.trxpos.ssax), int(command.trxpos.ssay),
+                               int(command.trxpos.ssax + command.trxreg.rrw) - 1, int(command.trxpos.ssay + command.trxreg.rrh) - 1)) ||
+             maskOverlapsRange(m_lazyPendPages, dstFirst, dstLast) || maskOverlapsRange(m_lazyReadPages, dstFirst, dstLast)))
+            lazyFlushUnlocked(GsLazyStats::kCopy);
 
         const bool needBarrier = maskOverlapsRange(m_gpuWritePages, srcFirst, srcLast) ||
                                  maskOverlapsRange(m_gpuWritePages, dstFirst, dstLast) ||
@@ -4281,9 +4946,16 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(drawY1 >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_spriteCount >= kMaxSprites || m_hwDecodes.size() >= kMaxHwDecodes ||
-        m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
-        m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
+    if (m_lazyQ.size() + m_lazyOpen.size() >= kLazyMaxRecs || m_lazyQIdx + m_lazyOpenIdx >= kLazyMaxIdx)
+    {
+        statClose(kCloseFull);
+        closeTileBatchUnlocked(); // the queue past its cap flushes there
+    }
+    // A flush replays every queued draw into this submission's buffers: their room is kept.
+    const uint32_t lazyRecs = static_cast<uint32_t>(m_lazyQ.size() + m_lazyOpen.size()), lazyIdx = m_lazyQIdx + m_lazyOpenIdx;
+    if (m_spriteCount + lazyRecs >= kMaxSprites || m_triangleCount + lazyRecs > kMaxTriangles ||
+        m_hwDecodes.size() >= kMaxHwDecodes || m_tileHeaderCount + kTileGridSize + lazyIdx > kMaxTileHeaders ||
+        m_tileIndexCount + m_batchEstimatedIndices + tileSpan + lazyIdx > kMaxTileIndices)
     {
         statClose(kCloseFull);
         submitPendingUnlocked(false, false);
@@ -4403,6 +5075,10 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         statClose((usesVramTex && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
+    // Lazy 1x: the texture reads blocks queued draws write (the subsamples read the 1x texture now).
+    if (!m_lazyQ.empty() && usesVramTex && maskOverlapsRange(m_lazyPendPages, texFirst, texLast) &&
+        lazyTexHits(m_lazyPendW, state, {&v0, &v1}))
+        lazyFlushUnlocked(GsLazyStats::kTex);
     uint32_t hwSlot = 0u;
     const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, hwSlot);
 
@@ -4460,7 +5136,31 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         m_keptRecords.insert(m_keptRecords.end(), reinterpret_cast<const uint8_t *>(&d), reinterpret_cast<const uint8_t *>(&d + 1));
     }
 
+    if (m_partPool)
+    {
+        const uint64_t area = uint64_t(std::max(drawX1 - drawX0, 0)) * uint64_t(std::max(drawY1 - drawY0, 0));
+        const uint32_t s = m_scale.load(std::memory_order_relaxed);
+        const int src = elemSource(), st = elemState(true, state, area);
+        if (g_gpuDrop.on && ((g_gpuDrop.src >> src) & 1u) && ((g_gpuDrop.st >> st) & 1u))
+            return;
+        m_batchCells[src * kElemState + st] += float(area * s * s);
+    }
+    if (m_batchDraws.empty())
+        m_batchLazy = lazyActiveUnlocked();
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
+    if (m_batchLazy)
+    {
+        LazyRec r{};
+        r.d.s = d;
+        r.tx0 = tx0, r.ty0 = ty0, r.tx1 = tx1, r.ty1 = ty1, r.tiles = tileSpan;
+        r.fb0 = uint16_t(fbFirst), r.fb1 = uint16_t(fbLast), r.z0 = uint16_t(zFirst), r.z1 = uint16_t(zLast);
+        r.usesVramTex = usesVramTex, r.tex0 = uint16_t(texFirst), r.tex1 = uint16_t(texLast);
+        r.readsClut = usesVramTex && isIndexedPsm(ctx.tex0.psm);
+        r.staging = (stagingTexOff & 0x80000000u) != 0u;
+        r.frameKey = frameKey;
+        r.clutVer = m_clutVer;
+        lazyNoteDrawUnlocked(r, state, drawX0, drawY0, drawX1, drawY1);
+    }
     if (hwKey >= 0)
         hwAddDrawUnlocked(idx, hwKey, hwSlot, state, binX0, binY0, drawX1, drawY1,
                           HwShape{{ex0, ex1, ex1, ex0}, {ey0, ey0, ey1, ey1}, 4});
@@ -4555,9 +5255,15 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(maxY >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_triangleCount >= kMaxTriangles || m_hwDecodes.size() >= kMaxHwDecodes ||
-        m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
-        m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
+    if (m_lazyQ.size() + m_lazyOpen.size() >= kLazyMaxRecs || m_lazyQIdx + m_lazyOpenIdx >= kLazyMaxIdx)
+    {
+        statClose(kCloseFull);
+        closeTileBatchUnlocked(); // the queue past its cap flushes there
+    }
+    const uint32_t lazyRecs = static_cast<uint32_t>(m_lazyQ.size() + m_lazyOpen.size()), lazyIdx = m_lazyQIdx + m_lazyOpenIdx;
+    if (m_triangleCount + lazyRecs >= kMaxTriangles || m_spriteCount + lazyRecs > kMaxSprites ||
+        m_hwDecodes.size() >= kMaxHwDecodes || m_tileHeaderCount + kTileGridSize + lazyIdx > kMaxTileHeaders ||
+        m_tileIndexCount + m_batchEstimatedIndices + tileSpan + lazyIdx > kMaxTileIndices)
     {
         statClose(kCloseFull);
         submitPendingUnlocked(false, false);
@@ -4601,6 +5307,9 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         statClose((state.prim.tme && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
+    if (!m_lazyQ.empty() && state.prim.tme && maskOverlapsRange(m_lazyPendPages, texFirst, texLast) &&
+        lazyTexHits(m_lazyPendW, state, {&v0, &v1, &v2}))
+        lazyFlushUnlocked(GsLazyStats::kTex);
     uint32_t hwSlot = 0u;
     const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, hwSlot);
 
@@ -4681,7 +5390,34 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         m_keptRecords.insert(m_keptRecords.end(), reinterpret_cast<const uint8_t *>(&d), reinterpret_cast<const uint8_t *>(&d + 1));
     }
 
+    if (m_partPool)
+    {
+        // 12.4 cross product / 2 in 1x pixels, at most the clipped bounding box.
+        const double tri = std::abs(double(x1 - x0) * double(y2 - y0) - double(x2 - x0) * double(y1 - y0)) / 512.0;
+        const double box = double(std::max(maxX - minX + 1, 0)) * double(std::max(maxY - minY + 1, 0));
+        const uint64_t area = uint64_t(std::min(tri, box));
+        const uint32_t s = m_scale.load(std::memory_order_relaxed);
+        const int src = elemSource(), st = elemState(false, state, area);
+        if (g_gpuDrop.on && ((g_gpuDrop.src >> src) & 1u) && ((g_gpuDrop.st >> st) & 1u))
+            return;
+        m_batchCells[src * kElemState + st] += float(area * s * s);
+    }
+    if (m_batchDraws.empty())
+        m_batchLazy = lazyActiveUnlocked();
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
+    if (m_batchLazy)
+    {
+        LazyRec r{};
+        r.d.t = d;
+        r.tri = true;
+        r.tx0 = tx0, r.ty0 = ty0, r.tx1 = tx1, r.ty1 = ty1, r.tiles = tileSpan;
+        r.fb0 = uint16_t(fbFirst), r.fb1 = uint16_t(fbLast), r.z0 = uint16_t(zFirst), r.z1 = uint16_t(zLast);
+        r.usesVramTex = state.prim.tme, r.tex0 = uint16_t(texFirst), r.tex1 = uint16_t(texLast);
+        r.readsClut = state.prim.tme && isIndexedPsm(ctx.tex0.psm);
+        r.frameKey = frameKey;
+        r.clutVer = m_clutVer;
+        lazyNoteDrawUnlocked(r, state, minX, minY, maxX, maxY);
+    }
     if (hwKey >= 0)
         hwAddDrawUnlocked(idx | 0x80000000u, hwKey, hwSlot, state, binX0, binY0, maxX, maxY,
                           HwShape{{x0, x1, x2, 0}, {y0, y1, y2, 0}, 3});
@@ -4777,7 +5513,11 @@ void GSVulkanBackend::Sync(GSSyncReason reason)
     std::lock_guard<std::mutex> lock(m_mutex);
     ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (reason == GSSyncReason::DebugReadback || reason == GSSyncReason::Reset)
+    {
+        closeTileBatchUnlocked();
+        lazyFlushUnlocked(GsLazyStats::kOther);
         submitPendingUnlocked(false, true);
+    }
     else if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
     {
         statClose(kCloseSync);
@@ -5112,6 +5852,17 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     };
     markCircuitPages(push.crt1);
     markCircuitPages(push.crt2);
+    // The black-output CPU fallback below must read this field's VRAM: m_presentHold keeps the EE's submissions out
+    // until it is decided.
+    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
+    // Lazy 1x: a present at 1x (a movie, the fallback check, the scale check) reads the display's 1x blocks.
+    if (scale <= 1u || mayFallback || scaleCheck)
+    {
+        if (m_batchLazy && !m_batchDraws.empty())
+            closeTileBatchUnlocked(); // its draws join the queue
+        if (!m_lazyQ.empty() && masksOverlap(displayPages, m_lazyPendPages))
+            lazyFlushUnlocked(GsLazyStats::kPresent);
+    }
     // C hybrid: what the target images drew over the display goes back to the planes the scaled present reads.
     const bool hwStored = scale > 1u && hwFlushImagesUnlocked(displayPages, false);
 
@@ -5134,9 +5885,6 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     // Pending work that touches the display goes first; queue order puts the present after it.
     if (displayDirtyInPending)
         submitPendingUnlocked(false, false);
-    // The black-output CPU fallback below must read this field's VRAM: m_presentHold keeps the EE's submissions out
-    // until it is decided.
-    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
     const size_t bytesScaled = bytes1x * scale * scale;
     // Outputs replaced or dropped (scale change) before the previous present may still be read by the host's copy
@@ -5147,6 +5895,13 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     m_presentGarbage.clear();
     const ps2vk::VkBuffer oldScaledOut = m_presentScaled.buffer;
     const bool also1x = mayFallback || scaleCheck;
+    if (g_stats.on && also1x && scale > 1u)
+    {
+        ++g_hwb.also1x;
+        for (const PresentCircuitPush *c : {&push.crt1, &push.crt2})
+            g_hwb.display1x(c->psm, c->baseBlock, c->pitch != 0u ? c->pitch : 10u, int(c->originX), int(c->originY),
+                            int(c->width), int(c->height));
+    }
     const bool readbackScaled = !gpuOut || scaleCheck;
     bool outputsReady = (scale > 1u && !also1x) || ensurePresentOutUnlocked(bytes1x);
     if (scale > 1u)
@@ -5202,6 +5957,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (StatWait w{1}; submitted &&
         m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_presentFence);
+    if (submitted && m_presentParts.n)
+        partReadUnlocked(m_presentParts);
 
     if (!gpuOut && submitted)
     {
