@@ -1,6 +1,7 @@
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
 #include "runtime/gs/ps2_gs_common.h"
+#include "ps2_prof.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/gs_hw_key.h"
 
@@ -2874,6 +2875,7 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     scale = std::clamp(scale, 1u, 8u);
     std::lock_guard<std::mutex> presentLock(m_presentMutex);
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_device)
         return;
     // The scaled output of a 640x512 display must fit one image on the host.
@@ -2936,6 +2938,7 @@ bool GSVulkanBackend::ReadScaledForTests(uint32_t psm, uint32_t base, uint32_t b
     PageMask all;
     all.fill(~0ull);
     hwFlushImagesUnlocked(all, true); // the target images' newer pages into the planes read here
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     syncGpuToCpuUnlocked();
     const uint32_t scale = m_scale.load(std::memory_order_relaxed);
     const uint32_t n = scale * scale;
@@ -2971,6 +2974,7 @@ bool GSVulkanBackend::ReadScaledForTests(uint32_t psm, uint32_t base, uint32_t b
 uint32_t GSVulkanBackend::ScaledPagesForTests() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     return m_scaleSlotsUsed;
 }
 
@@ -2979,6 +2983,7 @@ uint32_t GSVulkanBackend::ScaledPagesForTests() const
 uint32_t GSVulkanBackend::ScaledPlaneMismatchesForTests()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     const uint32_t scale = m_scale.load(std::memory_order_relaxed);
     if (scale <= 1u || !m_scalePool.buffer || !m_vram)
         return 0u;
@@ -3016,6 +3021,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
         throw std::invalid_argument("GS Vulkan backend requires at least 4 MiB of VRAM");
 
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     waitForInFlightUnlocked();
     m_vram = vram;
     m_vramSize = vramSize;
@@ -3062,6 +3068,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 void GSVulkanBackend::Reset()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_gpuInFlight)
         submitPendingUnlocked(false, true);
     m_cpuFallback.Reset();
@@ -3084,6 +3091,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
     const TimeIn timed{kTClut};
     std::lock_guard<std::mutex> lock(m_mutex);
     timed.locked();
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (g_cap.active())
     {
         uint8_t regs[sizeof(tex0) + sizeof(texclut)];
@@ -3226,6 +3234,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
     const TimeIn timed{kTTransfer};
     std::lock_guard<std::mutex> lock(m_mutex);
     timed.locked();
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     captureEventUnlocked('T', &command, static_cast<uint32_t>(sizeof(command)));
     flushPartialContiguousTransferUnlocked();
     m_transfer = command;
@@ -3388,6 +3397,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     const TimeIn timed{kTUpload};
     std::lock_guard<std::mutex> lock(m_mutex);
     timed.locked();
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (data)
         captureEventUnlocked('U', data, sizeBytes);
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
@@ -3603,6 +3613,7 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     const TimeIn timed{kTSubmit};
     std::lock_guard<std::mutex> lock(m_mutex);
     timed.locked();
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_vram || batch.vertexCount == 0u)
         return;
     captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
@@ -4695,6 +4706,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
 bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_vram || context.frame.fbw == 0u || !isPresentablePsm(context.frame.psm))
         return false;
 
@@ -4726,6 +4738,7 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 void GSVulkanBackend::Flush()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
     {
         statClose(kCloseFlush);
@@ -4741,6 +4754,7 @@ void GSVulkanBackend::TextureFlush()
 void GSVulkanBackend::Sync(GSSyncReason reason)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (reason == GSSyncReason::DebugReadback || reason == GSSyncReason::Reset)
         submitPendingUnlocked(false, true);
     else if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
@@ -4982,6 +4996,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     // keep recording into m_cur meanwhile.
     std::lock_guard<std::mutex> presentLock(m_presentMutex);
     std::unique_lock<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_vram)
     {
         result.pixels.clear();
@@ -5074,8 +5089,13 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled);
+    if (submitted)
+        ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
     if (!mayFallback)
+    {
         lock.unlock();
+        ps2x::prof::t_phase.phase = profLock.prev;
+    }
 
     if (StatWait w{1}; submitted &&
         m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
@@ -5139,7 +5159,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             }
         }
         if (!anyNonBlack)
+        {
+            ps2x::prof::count(ps2x::prof::CntFallbackTaken);
             return presentCpuFallbackUnlocked(request, gpuOut);
+        }
     }
 
     if (scale > 1u)
@@ -5165,6 +5188,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
 uint32_t GSVulkanBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     const uint32_t n = m_cpuFallback.ConsumeLocalToHostBytes(dst, maxBytes);
     m_transferState.localToHostPendingBytes = m_cpuFallback.GetTransferSnapshot().localToHostPendingBytes;
     return n;
@@ -5173,6 +5197,7 @@ uint32_t GSVulkanBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxByte
 uint32_t GSVulkanBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     syncGpuToCpuUnlocked();
     return m_cpuFallback.ReadVram(psm, base, bw, x, y);
 }
@@ -5180,6 +5205,7 @@ uint32_t GSVulkanBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uin
 void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     syncGpuToCpuUnlocked();
     m_cpuFallback.WriteVram(psm, base, bw, x, y, value);
     markCpuVramDirtyUnlocked();
@@ -5188,6 +5214,7 @@ void GSVulkanBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32
 void GSVulkanBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     syncGpuToCpuUnlocked();
     if (!m_vram || m_vramSize == 0u)
     {
@@ -5200,5 +5227,6 @@ void GSVulkanBackend::SnapshotVram(std::vector<uint8_t> &out) const
 GSTransferSnapshot GSVulkanBackend::GetTransferSnapshot() const
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     return m_transferState;
 }
