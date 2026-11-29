@@ -9,8 +9,10 @@
 #include "runtime/gs/gs_vulkan_shaders.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace gshw
@@ -238,7 +240,11 @@ public:
         pi.layout = layout;
         pi.renderPass = pass;
         VkPipeline p = VK_NULL_HANDLE;
-        vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p);
+        if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p) != VK_SUCCESS)
+        {
+            std::fprintf(stderr, "[gs:hw] pipeline for key 0x%x failed: its batches stay in the compute\n", unsigned(key));
+            p = VK_NULL_HANDLE;
+        }
         return p;
     }
 
@@ -407,18 +413,21 @@ public:
                              nullptr, 0, nullptr);
     }
 
-    void record(void *cmd, const Buffers &b, const Batch &bt, const Run *runs, const Decode *decodes) override
+    bool record(void *cmd, const Buffers &b, const Batch &bt, const Run *runs, const Decode *decodes) override
     {
         const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
         const VkDescriptorSet set = setFor(b);
         if (!set)
-            return;
+            return false;
+        for (uint32_t i = 0; i < bt.runCount; ++i) // every pipeline before any command, so a failure falls back whole
+            if (!drawPipe(runs[bt.firstRun + i].key))
+                return false;
         const int32_t rx0 = std::clamp<int32_t>(bt.x0 * int32_t(S), 0, int32_t(W));
         const int32_t ry0 = std::clamp<int32_t>(bt.y0 * int32_t(S), 0, int32_t(H));
         const int32_t rx1 = std::clamp<int32_t>(bt.x1 * int32_t(S), 0, int32_t(W));
         const int32_t ry1 = std::clamp<int32_t>(bt.y1 * int32_t(S), 0, int32_t(H));
         if (rx1 <= rx0 || ry1 <= ry0)
-            return;
+            return true;
         if (!layoutsReady)
         {
             VkImageMemoryBarrier ib[3]{};
@@ -441,18 +450,23 @@ public:
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         if (bt.decodeCount)
         {
-            int32_t mw = 1, mh = 1;
-            for (uint32_t i = 0; i < bt.decodeCount; ++i)
-            {
-                mw = std::max(mw, decodes[bt.firstDecode + i].w);
-                mh = std::max(mh, decodes[bt.firstDecode + i].h);
-            }
+            // One dispatch per run of textures with the same 8x8 group grid (z = the texture), so a big texture does
+            // not size the grid of the small ones.
             vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, decodePipe);
-            for (uint32_t first = 0; first < bt.decodeCount; first += 65535u)
+            auto groups = [&](uint32_t i) {
+                const Decode &d = decodes[bt.firstDecode + i];
+                return std::pair<uint32_t, uint32_t>(uint32_t(d.w + 7) / 8u, uint32_t(d.h + 7) / 8u);
+            };
+            for (uint32_t first = 0; first < bt.decodeCount;)
             {
+                const auto g = groups(first);
+                uint32_t n = 1;
+                while (first + n < bt.decodeCount && n < 65535u && groups(first + n) == g)
+                    ++n;
                 const uint32_t push = bt.firstDecode + first;
                 vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, 4, &push);
-                vkCmdDispatch(cb, uint32_t(mw + 7) / 8, uint32_t(mh + 7) / 8, std::min(bt.decodeCount - first, 65535u));
+                vkCmdDispatch(cb, g.first, g.second, n);
+                first += n;
             }
             fullBarrier(cb);
         }
@@ -483,10 +497,7 @@ public:
                 continue;
             if (r.key != bound)
             {
-                const VkPipeline p = drawPipe(r.key);
-                if (!p)
-                    continue;
-                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(r.key));
                 bound = r.key;
             }
             const DrawPush dp{{sp.ndc[0], sp.ndc[1]}, r.first, S};
@@ -501,6 +512,7 @@ public:
         vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
         vkCmdDispatch(cb, uint32_t(rx1 - rx0 + 15) / 16, uint32_t(ry1 - ry0 + 15) / 16, 1);
         fullBarrier(cb);
+        return true;
     }
 };
 } // namespace

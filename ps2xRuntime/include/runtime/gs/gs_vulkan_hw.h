@@ -48,6 +48,7 @@ public:
     virtual ~Raster() = default;
     // Records one batch into cmd, outside any render pass: its textures into the atlas, the planes of its rect into
     // the image, the runs, the image back into the planes. Barriers before, between and after cover every stage.
-    virtual void record(void *cmd, const Buffers &b, const Batch &batch, const Run *runs, const Decode *decodes) = 0;
+    // false: nothing recorded (a pipeline failed to build); the caller draws the batch in the compute.
+    virtual bool record(void *cmd, const Buffers &b, const Batch &batch, const Run *runs, const Decode *decodes) = 0;
 };
 } // namespace gshw

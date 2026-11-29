@@ -58,7 +58,9 @@ layout(location = 0) flat in uint vEntry;
 layout(location = 1) flat in vec4 vInv; // triangles: invArea and invAreaSample as fp32 pairs
 #ifdef GS_HW_HWINTERP
 layout(location = 2) noperspective in vec4 vCol;
+#ifndef GS_HW_HYBRID // the hybrid's textured triangles take the exact weights (main), so it has no vTex
 layout(location = 3) noperspective in vec4 vTex; // FST: U, V (1/16 texel); else S, T, Q
+#endif
 layout(location = 4) noperspective in float vFog;
 // Estudo C (the game's GS_HW_GAME): gsShadeTriangle with the GPU's interpolation of the vertex values, not the exact weights.
 void gsShadeTriangleHw(TriangleDraw d, inout GsShade s)
@@ -74,6 +76,7 @@ void gsShadeTriangleHw(TriangleDraw d, inout GsShade s)
     s.color = iip ? clamp(ivec4(vCol), 0, 255) : unpackRgba(d.rgba.z);
     s.fog = uint(clamp(int(vFog), 0, 255));
     s.fogColor = ivec3(d.fogColor & 255u, (d.fogColor >> 8u) & 255u, (d.fogColor >> 16u) & 255u);
+#ifndef GS_HW_HYBRID
     if (((s.frameInfo >> 26u) & 1u) == 0u)
         return;
     bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
@@ -110,6 +113,7 @@ void gsShadeTriangleHw(TriangleDraw d, inout GsShade s)
         s.fy = sv - float(s.v0);
         s.texMode = 2;
     }
+#endif
 }
 #endif
 #ifdef GS_HW_BMIN

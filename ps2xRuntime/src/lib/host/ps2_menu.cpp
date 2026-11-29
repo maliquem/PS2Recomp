@@ -366,8 +366,8 @@ namespace
                 ps2cfg::save();
             };
             // Ficha gs-hibrido-b: mode B (compute) or C (eligible draws on the GPU raster), switched live to compare.
-            // Mode A (replicate) stays a test-only setting.
-            if (mode != GSScaleMode::Replicate &&
+            // Mode A (replicate) stays a test-only setting; without the raster (no dual-source blend) C would run as B.
+            if (mode != GSScaleMode::Replicate && gs.hardwareRasterAvailable() &&
                 std::none_of(items.begin(), items.end(), [](const Item &it) { return it.label.en == "Rasterizer"; }))
             {
                 Item raster{};
@@ -382,9 +382,10 @@ namespace
                     ps2cfg::setString("video.gs_scale_mode", i == 1 ? "hw" : "sample");
                     ps2cfg::save();
                 };
+                // After the scale's GPU hint, which belongs to the resolution row.
                 const auto at = std::find_if(items.begin(), items.end(),
-                                             [](const Item &it) { return it.label.en == "Internal resolution"; });
-                items.insert(at + 1, std::move(raster));
+                                             [](const Item &it) { return it.label.en == "High scales need a strong GPU"; });
+                items.insert(at == items.end() ? at : at + 1, std::move(raster));
             }
             return;
         }

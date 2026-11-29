@@ -34,6 +34,8 @@ public:
     // scale 1..8, safe to call between frames from any thread; backends without scaled planes stay at 1x.
     virtual void SetRenderScale(uint32_t scale, GSScaleMode mode) { (void)scale; (void)mode; }
     virtual uint32_t RenderScale() const { return 1u; }
+    // GSScaleMode::Hardware runs (else it falls back to Sample).
+    virtual bool HardwareRasterAvailable() const { return false; }
 
     virtual ~GSRasterBackend() = default;
 

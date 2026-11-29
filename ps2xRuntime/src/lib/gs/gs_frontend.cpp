@@ -646,6 +646,12 @@ uint32_t GS::renderScale() const
     return m_backend ? m_backend->RenderScale() : 1u;
 }
 
+bool GS::hardwareRasterAvailable() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_backend && m_backend->HardwareRasterAvailable();
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,

@@ -1274,6 +1274,25 @@ std::string fmtDiff(const char *name, const Diff &d)
     return buf;
 }
 
+// PS2X_HW_CROP "frame:x,y;...": the 1x center of the photo crop for that frame (false: none given for it).
+bool cropCenter(int frame, int &cx, int &cy)
+{
+    const char *at = std::getenv("PS2X_HW_CROP");
+    for (std::string e = at ? at : ""; !e.empty();)
+    {
+        const size_t semi = e.find(';');
+        int f = -1, x = 0, y = 0;
+        if (std::sscanf(e.substr(0, semi).c_str(), "%d:%d,%d", &f, &x, &y) == 3 && f == frame)
+        {
+            cx = x;
+            cy = y;
+            return true;
+        }
+        e = semi == std::string::npos ? "" : e.substr(semi + 1);
+    }
+    return false;
+}
+
 void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, uint32_t S, const std::vector<uint32_t> &ref,
                  const std::vector<uint32_t> &a, const std::vector<uint32_t> &c, const char *nameA = "a-rop",
                  const char *nameC = "c-rop-cor-shader", const char *diffA = "a-diff", const char *diffC = "c-diff")
@@ -1316,18 +1335,11 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
     auto crop = [&](const std::vector<uint32_t> &img) {
         const uint32_t cw = std::min<uint32_t>(W, 960), ch = std::min<uint32_t>(h1 * S, 540);
         uint32_t x0 = (W - cw) / 2, y0 = (h1 * S - ch) / 2;
-        if (const char *at = std::getenv("PS2X_HW_CROP")) // "frame:x,y;..." (1x center of the crop), for photos
-            for (std::string e = at; !e.empty();)
-            {
-                const size_t semi = e.find(';');
-                int f = -1, cx = 0, cy = 0;
-                if (std::sscanf(e.substr(0, semi).c_str(), "%d:%d,%d", &f, &cx, &cy) == 3 && f == frame)
-                {
-                    x0 = uint32_t(std::clamp<int>(cx * int(S) - int(cw) / 2, 0, int(W - cw)));
-                    y0 = uint32_t(std::clamp<int>(cy * int(S) - int(ch) / 2, 0, int(h1 * S - ch)));
-                }
-                e = semi == std::string::npos ? "" : e.substr(semi + 1);
-            }
+        if (int cx = 0, cy = 0; cropCenter(frame, cx, cy))
+        {
+            x0 = uint32_t(std::clamp<int>(cx * int(S) - int(cw) / 2, 0, int(W - cw)));
+            y0 = uint32_t(std::clamp<int>(cy * int(S) - int(ch) / 2, 0, int(h1 * S - ch)));
+        }
         std::vector<uint8_t> o(size_t(cw) * ch * 3);
         for (uint32_t y = 0; y < ch; ++y)
             for (uint32_t x = 0; x < cw; ++x)
@@ -2436,10 +2448,11 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
     uint64_t same = 0, near4 = 0, far16 = 0;
     int worst = 0;
     std::vector<uint32_t> dif(b.size());
+    const int channels = tgt.fpsm == 0u ? 4 : 3; // PSMCT32 keeps alpha, which later blends and alpha tests read
     for (size_t i = 0; i < b.size(); ++i)
     {
         int m = 0;
-        for (int k = 0; k < 3; ++k)
+        for (int k = 0; k < channels; ++k)
             m = std::max(m, std::abs(int((b[i] >> (8 * k)) & 255u) - int((c[i] >> (8 * k)) & 255u)));
         same += m == 0;
         near4 += m <= 4;
@@ -2451,10 +2464,9 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
     std::printf("frame %d: alvo fbp %x fbw %u psm %x %ux%u | B x C: iguais %.2f%%, <=4 %.2f%%, >16 %.3f%%, max %d\n",
                 fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, w1 * S, h1 * S, 100.0 * same / n, 100.0 * near4 / n,
                 100.0 * far16 / n, worst);
-    // PNGs at full resolution: the 1x crop of PS2X_HW_CROP's center (x,y) when set, else the top left 160x112.
+    // PNGs at full resolution: the 1x crop around PS2X_HW_CROP's center for this frame, else the top left 160x112.
     int cx = 0, cy = 0;
-    if (const char *v = std::getenv("PS2X_HW_CROP"))
-        std::sscanf(v, "%d,%d", &cx, &cy);
+    cropCenter(fr.index, cx, cy);
     const uint32_t cw = std::min<uint32_t>(160u, w1), ch = std::min<uint32_t>(112u, h1);
     const uint32_t x0 = uint32_t(std::clamp<int>(cx - int(cw / 2), 0, int(w1 - cw))) * S;
     const uint32_t y0 = uint32_t(std::clamp<int>(cy - int(ch / 2), 0, int(h1 - ch))) * S;

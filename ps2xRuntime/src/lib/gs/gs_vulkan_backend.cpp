@@ -2217,11 +2217,11 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 const char *v = std::getenv("PS2X_GS_SKIP");
                 return !v ? 0 : std::strcmp(v, "1x") == 0 ? 1 : std::strcmp(v, "samples") == 0 ? 2 : 0;
             }();
-            if (skip != 2 && cmd.hwBatch >= 0 && m_hwRaster)
+            // C hybrid: the batch's subsamples on the GPU raster (planes in and out of the target image); it binds its
+            // own pipelines and sets, with barriers on both sides. false (a pipeline failed): the compute draws it.
+            if (skip != 2 && cmd.hwBatch >= 0 && m_hwRaster &&
+                m_hwRaster->record(cb, hwBufs, m_hwBatches[cmd.hwBatch], m_hwRuns.data(), m_hwDecodes.data()))
             {
-                // C hybrid: the batch's subsamples on the GPU raster (planes in and out of the target image); it
-                // binds its own pipelines and sets, with barriers on both sides.
-                m_hwRaster->record(cb, hwBufs, m_hwBatches[cmd.hwBatch], m_hwRuns.data(), m_hwDecodes.data());
                 boundPipeline = nullptr;
             }
             else if (skip != 2)
@@ -2734,6 +2734,15 @@ void GSVulkanBackend::markCpuVramDirtyUnlocked() const
             sp.valid = false;
         m_scaleFillAllPending = true;
     }
+}
+
+bool GSVulkanBackend::HardwareRasterAvailable() const
+{
+#if PS2X_GS_HW
+    return m_hwCapable;
+#else
+    return false;
+#endif
 }
 
 void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)

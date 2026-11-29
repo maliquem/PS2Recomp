@@ -5206,6 +5206,16 @@ void register_ps2_gs_tests()
                 t.Equals(run.backend->RenderScale(), s, "SetRenderScale must take effect");
                 scaled.push_back(std::move(run));
             }
+            // Ficha gs-hibrido-b: mode C (eligible batches on the GPU raster) at 4x beside mode B's 4x run, compared
+            // to it by rule (c) below; only where the device has the raster.
+            ScaledRun hwRun{GSVulkanBackend::CreateIfAvailable(), std::vector<uint8_t>(PS2_GS_VRAM_SIZE, 0u), 4u, true};
+            if (hwRun.backend && hwRun.backend->HardwareRasterAvailable())
+            {
+                hwRun.backend->Initialize(hwRun.vram.data(), static_cast<uint32_t>(hwRun.vram.size()));
+                hwRun.backend->SetRenderScale(4u, GSScaleMode::Hardware);
+            }
+            else
+                hwRun.backend.reset();
 
             auto runOnBoth = [&](auto &&fn)
             {
@@ -5213,6 +5223,8 @@ void register_ps2_gs_tests()
                 fn(*vkBackend);
                 for (ScaledRun &run : scaled)
                     fn(*run.backend);
+                if (hwRun.backend)
+                    fn(*hwRun.backend);
             };
 
             // 1. Host->Local uploads across PSMCT32, PSMT8, PSMT4, PSMCT16 and PSMZ16S.
@@ -5601,6 +5613,34 @@ void register_ps2_gs_tests()
                 }
                 t.Equals(run.backend->ScaledPlaneMismatchesForTests(), 0u,
                          "every scaled plane (color, Z, off screen) must equal its 1x page (" + std::to_string(run.scale) + "x)");
+            }
+            if (hwRun.backend)
+            {
+                // Mode C: the same 1x VRAM (its 1x pass is mode B's), and the framebuffer's subsamples within rule (c)
+                // of mode B's: >= 90% identical, at most 4 levels in any channel, alpha included.
+                std::vector<uint8_t> snapHw;
+                hwRun.backend->SnapshotVram(snapHw);
+                cpuBackend.SnapshotVram(snapCpu);
+                t.Equals(snapHw == snapCpu, true, "mode C must leave the 1x VRAM unchanged");
+                t.IsTrue(hwRun.backend->RasterBatchesForTests() > 0u, "mode C must draw some batches on the raster");
+                const auto b4 = std::find_if(scaled.begin(), scaled.end(), [](const ScaledRun &r) { return r.scale == 4u && r.sample; });
+                std::vector<uint32_t> imgB, imgC;
+                t.IsTrue(b4 != scaled.end() && b4->backend->ReadScaledForTests(GS_PSM_CT32, 320u, 10u, 640u, 224u, imgB) &&
+                             hwRun.backend->ReadScaledForTests(GS_PSM_CT32, 320u, 10u, 640u, 224u, imgC) && imgB.size() == imgC.size(),
+                         "mode B and C 4x framebuffers must read back");
+                size_t same = 0u;
+                int worst = 0;
+                for (size_t i = 0u; i < imgB.size() && imgB.size() == imgC.size(); ++i)
+                {
+                    int m = 0;
+                    for (int k = 0; k < 4; ++k)
+                        m = std::max(m, std::abs(int((imgB[i] >> (8 * k)) & 255u) - int((imgC[i] >> (8 * k)) & 255u)));
+                    same += m == 0;
+                    worst = std::max(worst, m);
+                }
+                t.IsTrue(!imgB.empty() && same * 10u >= imgB.size() * 9u, "mode C must match mode B on >= 90% of subsamples (" +
+                                                                           std::to_string(same) + " of " + std::to_string(imgB.size()) + ")");
+                t.IsTrue(worst <= 4, "mode C must stay within 4 levels of mode B (max " + std::to_string(worst) + ")");
             }
 
             cpuBackend.SnapshotVram(snapCpu);
