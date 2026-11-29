@@ -19,7 +19,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstring>
 #include <cctype>
 #include <cmath>
 #include <map>
@@ -534,11 +533,7 @@ namespace ps2x::iop::detail
             if (physicalAddress(cpu.pc) - codeHookLow < codeHookSpan)
                 runCodeHooks(cpu);
 
-            // An import stub starts with jr ra: check that word straight from RAM (pc is in RAM here) before decode.
-            uint32_t word;
-            std::memcpy(&word, memory.ram().data() + (physicalAddress(cpu.pc) & ~3u), sizeof(word));
-            if (word == 0x03E00008u)
-                if (const auto import = imports.decode(cpu.pc))
+            if (const auto import = imports.decode(cpu.pc))
             {
                 const ImportDisposition disposition = dispatchImport(*import, cpu);
                 ++totalInstructions;

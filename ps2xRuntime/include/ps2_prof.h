@@ -37,7 +37,6 @@ namespace ps2x::prof
         CntEeGsCsr,          // EE reads of GS CSR
         CntVu1CodeRebuild,   // VU1 decode cache rebuilt (code memory changed)
         CntVu1EntryBuild,    // fast-path graph built for a new entry
-        CntVu1NewCode,       // with PS2X_VU1_DUMP: code images not seen before
         CntPresentHoldPark,  // EE submissions parked while a present waits on its fence (ficha passo 1)
         CntPresentHoldParkUs,// their time parked, in us
         CntVu1JitCompile,    // VU1 entry graphs compiled to x64 (ficha passo 2)

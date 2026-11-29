@@ -7,9 +7,7 @@
 #include "ps2_prof.h"
 
 #include <bit>
-#include <cstdio>
 #include <cstdlib>
-#include <string>
 #include <cstddef>
 #include <cstring>
 #include <vector>
@@ -742,8 +740,7 @@ namespace
             }
         }
 
-        void pair(const VU1Interpreter::FastPair &p, const VU1Interpreter::FastNode &n,
-                  const VU1Interpreter::FastPair *fastBase)
+        void pair(const VU1Interpreter::FastPair &p, const VU1Interpreter::FastNode &n)
         {
             const bool lowerFirst = (p.flags & kFastFlagShadowLowerFirst) != 0u;
             if (n.macProducer)
@@ -758,7 +755,6 @@ namespace
                 lower(p);
                 return;
             }
-            (void)fastBase;
             if (lowerFirst)
             {
                 lower(p);
@@ -805,237 +801,6 @@ namespace
         e.u8(0x5E);
         e.u8(0x5B);
         e.u8(0xC3);
-    }
-
-    // AOT x JIT study (PS2X_VU1_AOTDUMP=<dir>): writes the C++ an ahead-of-time generator would emit for one
-    // entry's node graph, so its compile time can be measured. Not used by the game.
-    template <class Nodes, class Pair, class OldViReg>
-    void dumpAotText(const char *dir, uint64_t hash, uint32_t entryPair, uint32_t entry, const Nodes &nodes,
-                     const Pair *fast, OldViReg oldViReg)
-    {
-        char path[1024];
-        std::snprintf(path, sizeof(path), "%s/vu1aot_%016llx_%04x.cpp", dir, static_cast<unsigned long long>(hash),
-                      entryPair);
-        std::FILE *f = std::fopen(path, "wb");
-        if (!f)
-            return;
-        std::fprintf(f, "#include <immintrin.h>\n#include <cstdint>\n#include <cstring>\n"
-                        "struct alignas(16) Ctx { __m128 vf[32]; __m128 acc; int32_t vi[16]; uint64_t cycles, issueCycle, "
-                        "profPairs, xgkickIssueCycle, macIssue[8]; uint32_t macValue[8], macCount, xgkickIssued, xgkickSourceQword; "
-                        "float q, iReg; uint32_t clip, exitKind, exitNode, exitTaken; int32_t delayOldVi; void *helperObj; "
-                        "void (*helperUpper)(void *, const void *); void (*helperLower)(void *, const void *); "
-                        "void (*helperProducer)(void *, uint32_t); uint8_t *vuData; uint64_t budgetEnd; uint32_t dataMask; };\n"
-                        "static inline __m128 bl(__m128 a, __m128 b, int m) { switch (m) {");
-        for (int m = 0; m < 16; ++m)
-            std::fprintf(f, " case %d: return _mm_blend_ps(a, b, %d);", m, m);
-        std::fprintf(f, " } return a; }\n");
-        std::fprintf(f, "extern \"C\" void vu1aot_%016llx_%04x(Ctx *c)\n{\n", static_cast<unsigned long long>(hash), entryPair);
-        std::fprintf(f, "    __m128 vf[32]; std::memcpy(vf, c->vf, sizeof(vf)); __m128 acc = c->acc; int32_t vi[16];"
-                        " std::memcpy(vi, c->vi, sizeof(vi)); float q = c->q, iR = c->iReg; uint32_t clip = c->clip;\n"
-                        "    uint64_t cy = c->cycles, np = c->profPairs; const uint64_t be = c->budgetEnd; uint8_t *d = c->vuData;"
-                        " const uint32_t m = c->dataMask; int tk = 0;\n"
-                        "#define SYNC_OUT std::memcpy(c->vf, vf, sizeof(vf)); c->acc = acc; std::memcpy(c->vi, vi, sizeof(vi)); c->q = q; c->iReg = iR; c->clip = clip;\n"
-                        "#define SYNC_IN std::memcpy(vf, c->vf, sizeof(vf)); acc = c->acc; std::memcpy(vi, c->vi, sizeof(vi)); q = c->q; iR = c->iReg; clip = c->clip;\n"
-                        "    goto N%u;\n", entry);
-        auto store = [&](const std::string &dst, const std::string &r, uint8_t dest)
-        {
-            if (dest == 0u)
-                return;
-            if (dest == 0xFu)
-                std::fprintf(f, "    %s = %s;\n", dst.c_str(), r.c_str());
-            else
-                std::fprintf(f, "    %s = bl(%s, %s, %u);\n", dst.c_str(), dst.c_str(), r.c_str(), blendImm(dest));
-        };
-        auto vfs = [](uint32_t r) { return "vf[" + std::to_string(r) + "]"; };
-        auto vis = [](uint32_t r) { return "vi[" + std::to_string(r) + "]"; };
-        auto helper = [&](const char *fn, const std::string &arg)
-        {
-            std::fprintf(f, "    SYNC_OUT c->issueCycle = cy - 1; c->%s(c->helperObj, %s); SYNC_IN\n", fn, arg.c_str());
-        };
-        auto upper = [&](const Pair &p)
-        {
-            if (p.upperOp == FU_NOP || p.uDest == 0u)
-                return;
-            const UpperForm u = upperForm(p.upperOp);
-            const std::string S = vfs(p.uFs);
-            if (u.valid)
-            {
-                std::string T = u.t == T_BC ? "_mm_shuffle_ps(" + vfs(p.uFt) + ", " + vfs(p.uFt) + ", " + std::to_string(p.uAux * 0x55u) + ")"
-                                : u.t == T_Q ? "_mm_set1_ps(q)" : u.t == T_I ? "_mm_set1_ps(iR)" : vfs(p.uFt);
-                static const char *ops[] = {"_mm_add_ps", "_mm_sub_ps", "_mm_mul_ps", "_mm_max_ps", "_mm_min_ps"};
-                std::string r = u.arith <= A_MIN ? std::string(ops[u.arith]) + "(" + S + ", " + T + ")"
-                                : std::string(u.arith == A_MADD ? "_mm_add_ps" : "_mm_sub_ps") + "(acc, _mm_mul_ps(" + S + ", " + T + "))";
-                store(u.toAcc ? "acc" : vfs(p.uFd), r, p.uDest);
-                return;
-            }
-            switch (p.upperOp)
-            {
-            case FU_OPMULA:
-            case FU_OPMSUB:
-            {
-                std::string prod = "_mm_mul_ps(_mm_shuffle_ps(" + S + ", " + S + ", 0xC9), _mm_shuffle_ps(" + vfs(p.uFt) + ", " + vfs(p.uFt) + ", 0xD2))";
-                std::string r = p.upperOp == FU_OPMULA ? prod : "_mm_sub_ps(acc, " + prod + ")";
-                if (p.uDest & 1u)
-                    r = "_mm_blend_ps(" + r + ", _mm_setzero_ps(), 8)";
-                store(p.upperOp == FU_OPMULA ? "acc" : vfs(p.uFd), r, p.uDest);
-                return;
-            }
-            case FU_ITOF0: case FU_ITOF4: case FU_ITOF12: case FU_ITOF15:
-            {
-                std::string r = "_mm_cvtepi32_ps(_mm_castps_si128(" + S + "))";
-                if (p.upperOp != FU_ITOF0)
-                    r = "_mm_mul_ps(" + r + ", _mm_set1_ps(" + (p.upperOp == FU_ITOF4 ? "0.0625f" : p.upperOp == FU_ITOF12 ? "(1.0f/4096.0f)" : "(1.0f/32768.0f)") + "))";
-                store(vfs(p.uFd), r, p.uDest);
-                return;
-            }
-            case FU_FTOI0: case FU_FTOI4: case FU_FTOI12: case FU_FTOI15:
-            {
-                std::string x = p.upperOp == FU_FTOI0 ? S : "_mm_mul_ps(" + S + ", _mm_set1_ps(" + (p.upperOp == FU_FTOI4 ? "16.0f" : p.upperOp == FU_FTOI12 ? "4096.0f" : "32768.0f") + "))";
-                std::fprintf(f, "    { __m128i t = _mm_cvttps_epi32(%s); __m128i o = _mm_andnot_si128(_mm_srai_epi32(_mm_castps_si128(%s), 31), _mm_cmpeq_epi32(t, _mm_set1_epi32(INT32_MIN)));\n",
-                             x.c_str(), S.c_str());
-                std::fprintf(f, "      __m128 r = _mm_castsi128_ps(_mm_xor_si128(t, o));\n");
-                store("  " + vfs(p.uFd), "r", p.uDest);
-                std::fprintf(f, "    }\n");
-                return;
-            }
-            case FU_ABS:
-                store(vfs(p.uFd), "_mm_castsi128_ps(_mm_min_epi32(_mm_and_si128(_mm_castps_si128(" + S + "), _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7F7FFFFF)))", p.uDest);
-                return;
-            case FU_CLIPw:
-                std::fprintf(f, "    { uint32_t w; std::memcpy(&w, (const char *)&%s + 12, 4); int32_t lim = (w & 0x7F800000u) ? (int32_t)(w & 0x7FFFFFFFu) : 0x007FFFFF; uint32_t fl = 0;\n"
-                                "      for (int k = 0; k < 3; ++k) { uint32_t s; std::memcpy(&s, (const char *)&%s + 4 * k, 4); fl |= (uint32_t)((int32_t)s > lim) << (2 * k); fl |= (uint32_t)((int32_t)(s ^ 0x80000000u) > lim) << (2 * k + 1); }\n"
-                                "      clip = ((clip << 6) | fl) & 0xFFFFFFu; }\n",
-                             vfs(p.uFt).c_str(), S.c_str());
-                return;
-            default:
-            {
-                char arg[64];
-                std::snprintf(arg, sizeof(arg), "(const void *)0x%llXull", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&p)));
-                helper("helperUpper", arg);
-                return;
-            }
-            }
-        };
-        auto addr = [&](const Pair &p, bool imm)
-        {
-            std::fprintf(f, "    a = ((uint32_t)(%s%s) << 4) & m;\n", vis(p.lReg2).c_str(),
-                         imm ? (" + " + std::to_string(p.imm)).c_str() : "");
-        };
-        auto lower = [&](const Pair &p, const void *pairPtr)
-        {
-            std::fprintf(f, "    {\n    uint32_t a; (void)a;\n");
-            const std::string ld = "_mm_loadu_ps((const float *)(d + a))";
-            switch (p.lowerOp)
-            {
-            case FL_NOP: case FL_WAITQ: break;
-            case FL_LOI: std::fprintf(f, "    { uint32_t b = 0x%08Xu; std::memcpy(&iR, &b, 4); }\n", normalizeOperandBits(p.imm24)); break;
-            case FL_LQ: addr(p, true); if (p.lReg1 && p.lDest) store(vfs(p.lReg1), ld, p.lDest); break;
-            case FL_SQ: addr(p, true); std::fprintf(f, "    _mm_storeu_ps((float *)(d + a), bl(%s, %s, %u));\n", ld.c_str(), vfs(p.lReg1).c_str(), blendImm(p.lDest)); break;
-            case FL_LQI: case FL_LQD: case FL_SQI: case FL_SQD:
-            {
-                const bool dec = p.lowerOp == FL_LQD || p.lowerOp == FL_SQD;
-                if (dec && p.lReg2) std::fprintf(f, "    %s = (int16_t)(%s - 1);\n", vis(p.lReg2).c_str(), vis(p.lReg2).c_str());
-                addr(p, false);
-                if (p.lowerOp == FL_LQI || p.lowerOp == FL_LQD) { if (p.lReg1 && p.lDest) store(vfs(p.lReg1), ld, p.lDest); }
-                else std::fprintf(f, "    _mm_storeu_ps((float *)(d + a), bl(%s, %s, %u));\n", ld.c_str(), vfs(p.lReg1).c_str(), blendImm(p.lDest));
-                if (!dec && p.lReg2) std::fprintf(f, "    %s = (int16_t)(%s + 1);\n", vis(p.lReg2).c_str(), vis(p.lReg2).c_str());
-                break;
-            }
-            case FL_ILW: case FL_ILWR:
-                if (p.lReg1) { addr(p, p.lowerOp == FL_ILW); std::fprintf(f, "    { int16_t v; std::memcpy(&v, d + a + %u, 2); %s = v; }\n", (p.lDest & 8u) ? 0u : (p.lDest & 4u) ? 4u : (p.lDest & 2u) ? 8u : 12u, vis(p.lReg1).c_str()); }
-                break;
-            case FL_ISW: case FL_ISWR:
-                addr(p, p.lowerOp == FL_ISW);
-                for (uint32_t k = 0; k < 4; ++k)
-                    if (p.lDest & (8u >> k)) std::fprintf(f, "    { uint32_t v = (uint16_t)%s; std::memcpy(d + a + %u, &v, 4); }\n", vis(p.lReg1).c_str(), k * 4u);
-                break;
-            case FL_MOVE: store(vfs(p.lReg1), vfs(p.lReg2), p.lDest); break;
-            case FL_MR32: store(vfs(p.lReg1), "_mm_shuffle_ps(" + vfs(p.lReg2) + ", " + vfs(p.lReg2) + ", 0x39)", p.lDest); break;
-            case FL_MTIR: if (p.lReg1) std::fprintf(f, "    { int16_t v; std::memcpy(&v, (const char *)&%s + %u, 2); %s = v; }\n", vfs(p.lReg2).c_str(), p.lDest * 4u, vis(p.lReg1).c_str()); break;
-            case FL_MFIR: if (p.lReg1) store(vfs(p.lReg1), "_mm_castsi128_ps(_mm_set1_epi32((int16_t)" + vis(p.lReg2) + "))", p.lDest); break;
-            case FL_IADD: case FL_ISUB: case FL_IAND: case FL_IOR:
-                if (p.lReg1) std::fprintf(f, "    %s = (int16_t)(%s %s %s);\n", vis(p.lReg1).c_str(), vis(p.lReg2).c_str(),
-                                          p.lowerOp == FL_IADD ? "+" : p.lowerOp == FL_ISUB ? "-" : p.lowerOp == FL_IAND ? "&" : "|", vis(p.lReg3).c_str());
-                break;
-            case FL_IADDI: case FL_IADDIU: case FL_ISUBIU:
-                if (p.lReg1) std::fprintf(f, "    %s = (int16_t)(%s + %d);\n", vis(p.lReg1).c_str(), vis(p.lReg2).c_str(), p.lowerOp == FL_ISUBIU ? -int(p.imm) : int(p.imm));
-                break;
-            case FL_FCAND: std::fprintf(f, "    vi[1] = (clip & 0x%Xu) != 0;\n", p.imm24); break;
-            case FL_FCEQ: std::fprintf(f, "    vi[1] = (clip & 0xFFFFFFu) == 0x%Xu;\n", p.imm24); break;
-            case FL_FCOR: std::fprintf(f, "    vi[1] = (clip | 0x%Xu) == 0xFFFFFFu;\n", p.imm24); break;
-            case FL_FCSET: std::fprintf(f, "    clip = 0x%Xu;\n", p.imm24); break;
-            case FL_B: std::fprintf(f, "    tk = 1;\n"); break;
-            case FL_IBEQ: std::fprintf(f, "    tk = (int16_t)%s == (int16_t)%s;\n", vis(p.lReg1).c_str(), vis(p.lReg2).c_str()); break;
-            case FL_IBNE: std::fprintf(f, "    tk = (int16_t)%s != (int16_t)%s;\n", vis(p.lReg1).c_str(), vis(p.lReg2).c_str()); break;
-            case FL_IBLTZ: std::fprintf(f, "    tk = (int16_t)%s < 0;\n", vis(p.lReg1).c_str()); break;
-            case FL_IBGTZ: std::fprintf(f, "    tk = (int16_t)%s > 0;\n", vis(p.lReg1).c_str()); break;
-            case FL_IBLEZ: std::fprintf(f, "    tk = (int16_t)%s <= 0;\n", vis(p.lReg1).c_str()); break;
-            case FL_IBGEZ: std::fprintf(f, "    tk = (int16_t)%s >= 0;\n", vis(p.lReg1).c_str()); break;
-            default:
-            {
-                char arg[64];
-                std::snprintf(arg, sizeof(arg), "(const void *)0x%llXull", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pairPtr)));
-                helper("helperLower", arg);
-                break;
-            }
-            }
-            std::fprintf(f, "    }\n");
-        };
-        auto pairText = [&](const Pair &p, const auto &n)
-        {
-            const bool lowerFirst = (p.flags & kFastFlagShadowLowerFirst) != 0u;
-            if (n.macProducer)
-            {
-                if (lowerFirst) lower(p, &p);
-                helper("helperProducer", std::to_string(n.pair) + "u");
-                if (!lowerFirst) lower(p, &p);
-                return;
-            }
-            if (lowerFirst) { lower(p, &p); upper(p); }
-            else { upper(p); lower(p, &p); }
-        };
-
-        std::vector<uint8_t> seen(nodes.size(), 0u);
-        std::vector<uint32_t> work{entry};
-        uint32_t emitted = 0;
-        while (!work.empty())
-        {
-            const uint32_t n = work.back();
-            work.pop_back();
-            if (n >= nodes.size() || seen[n])
-                continue;
-            seen[n] = 1u;
-            ++emitted;
-            const auto &node = nodes[n];
-            const Pair &p = fast[node.pair];
-            std::fprintf(f, "N%u:\n    if (cy + %u > be) { c->exitKind = 0; c->exitNode = %u; goto out; }\n    cy += %u; ++np;\n",
-                         n, node.cycleStep, n, node.cycleStep);
-            pairText(p, node);
-            if ((p.flags & (kFastFlagIsBranch | kFastFlagEBit)) == 0u)
-            {
-                std::fprintf(f, "    goto N%u;\n", node.next);
-                work.push_back(node.next);
-                continue;
-            }
-            const auto &dn = nodes[node.next];
-            const bool ebit = (p.flags & kFastFlagEBit) != 0u;
-            std::fprintf(f, "    if (cy + %u > be) { c->exitKind = 1; c->exitNode = %u; c->exitTaken = %s; goto out; }\n    cy += %u; ++np;\n",
-                         dn.cycleStep, n, ebit ? "0" : "tk", dn.cycleStep);
-            const int oldVi = ebit ? oldViReg(dn.pair) : -1;
-            if (oldVi > 0)
-                std::fprintf(f, "    c->delayOldVi = vi[%d];\n", oldVi);
-            pairText(fast[dn.pair], dn);
-            if (ebit)
-            {
-                std::fprintf(f, "    c->exitKind = 2; c->exitNode = %u; goto out;\n", n);
-                continue;
-            }
-            std::fprintf(f, "    if (tk) goto N%u;\n    goto N%u;\n", dn.nextTaken, dn.next);
-            work.push_back(dn.nextTaken);
-            work.push_back(dn.next);
-        }
-        std::fprintf(f, "out:\n    SYNC_OUT c->cycles = cy; c->profPairs = np;\n}\n// nodes %u\n", emitted);
-        std::fclose(f);
     }
 
     bool hasSse41()
@@ -1102,13 +867,11 @@ bool VU1Interpreter::compileFastJit(uint32_t entryPair, std::vector<uint8_t> &ou
         // Emit a chain of fallthrough nodes.
         while (label[n] < 0)
         {
-            if (n >= nodeCount)
-                return false;
             label[n] = static_cast<int64_t>(out.size());
             const FastNode &node = nodes[n];
             const FastPair &p = m_fastCodeCache[node.pair];
             budget(node.cycleStep, FastExitBudget, n, false);
-            pe.pair(p, node, m_fastCodeCache);
+            pe.pair(p, node);
 
             if ((p.flags & (kFastFlagIsBranch | kFastFlagEBit)) == 0u)
             {
@@ -1139,7 +902,7 @@ bool VU1Interpreter::compileFastJit(uint32_t entryPair, std::vector<uint8_t> &ou
                     e.movMEax(kOffOldVi, 0);
                 }
             }
-            pe.pair(delay, dn, m_fastCodeCache);
+            pe.pair(delay, dn);
             if (ebit)
             {
                 stubs.push_back({FastExitEnd, n, false, e.jmp32()});
@@ -1202,15 +965,6 @@ void *VU1Interpreter::fastJitBody(uint32_t entryPair)
 
     static const bool supported = hasSse41();
     prog.jitStatus[entryPair] = 2u;
-    static const char *aotDir = std::getenv("PS2X_VU1_AOTDUMP");
-    if (aotDir && *aotDir)
-        dumpAotText(aotDir, prog.hash, entryPair, m_fastEntryNode[entryPair], *m_fastNodes, m_fastCodeCache,
-                    [&](uint32_t pair) -> int
-                    {
-                        const InstructionUsage &u = m_decodedCodeCache[pair].lowerUsage;
-                        const uint32_t w = u.delaysNextBranchRead ? (u.viWrite & ~1u) : 0u;
-                        return w ? static_cast<int>(std::countr_zero(w)) : -1;
-                    });
     if (!supported)
         return nullptr;
 
@@ -1255,18 +1009,7 @@ void *VU1Interpreter::fastJitBody(uint32_t entryPair)
 
     std::vector<uint8_t> code;
     std::vector<uint32_t> exitJumps;
-    LARGE_INTEGER t0, t1, freq;
-    QueryPerformanceCounter(&t0);
     const bool compiled = compileFastJit(entryPair, code, exitJumps);
-    QueryPerformanceCounter(&t1);
-    if (aotDir && *aotDir)
-    {
-        // AOT x JIT study: the first-run hitch of one entry is this compile time.
-        QueryPerformanceFrequency(&freq);
-        std::fprintf(stderr, "[vu1 jit] prog %016llx entry 0x%04x: %zu bytes in %.1f us\n",
-                     static_cast<unsigned long long>(prog.hash), entryPair, code.size(),
-                     1e6 * double(t1.QuadPart - t0.QuadPart) / double(freq.QuadPart));
-    }
     if (!compiled)
         return nullptr;
     FastJitArena &arena = *m_fastJit;

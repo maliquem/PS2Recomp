@@ -5,7 +5,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <new>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -29,63 +28,6 @@ namespace ps2x::prof
 #pragma comment(lib, "dbghelp.lib")
 #pragma comment(lib, "winmm.lib")
 extern "C" __declspec(dllimport) unsigned int __stdcall timeBeginPeriod(unsigned int);
-
-// Estudo 15 achado 7 (page faults): during the prof window, every C++ allocation of 256 KB or more records its call
-// stack (a block that big comes straight from VirtualAlloc, so each one faults its pages in again).
-namespace ps2x::prof
-{
-    struct BigAlloc
-    {
-        uint64_t frames[8];
-        uint64_t count;
-        uint64_t bytes;
-    };
-    constexpr int kBigAllocSlots = 64;
-    BigAlloc g_bigAllocs[kBigAllocSlots];
-    std::atomic<bool> g_bigAllocOn{false};
-    std::atomic_flag g_bigAllocLock = ATOMIC_FLAG_INIT;
-
-    void noteBigAlloc(size_t n)
-    {
-        void *fr[8] = {};
-        CaptureStackBackTrace(2, 8, fr, nullptr);
-        uint64_t key[8];
-        for (int i = 0; i < 8; ++i)
-            key[i] = reinterpret_cast<uint64_t>(fr[i]);
-        while (g_bigAllocLock.test_and_set(std::memory_order_acquire))
-        {
-        }
-        for (BigAlloc &b : g_bigAllocs)
-        {
-            if (b.count != 0u && std::memcmp(b.frames, key, sizeof(key)) != 0)
-                continue;
-            if (b.count == 0u)
-                std::memcpy(b.frames, key, sizeof(key));
-            ++b.count;
-            b.bytes += n;
-            break;
-        }
-        g_bigAllocLock.clear(std::memory_order_release);
-    }
-}
-
-// Same as the CRT's: malloc, the new handler, bad_alloc. Only adds the trace above.
-void *operator new(size_t n)
-{
-    if (n >= (256u << 10) && ps2x::prof::g_bigAllocOn.load(std::memory_order_relaxed))
-        ps2x::prof::noteBigAlloc(n);
-    for (;;)
-    {
-        if (void *p = std::malloc(n ? n : 1))
-            return p;
-        std::new_handler h = std::get_new_handler();
-        if (!h)
-            throw std::bad_alloc();
-        h();
-    }
-}
-void operator delete(void *p) noexcept { std::free(p); }
-void operator delete(void *p, size_t) noexcept { std::free(p); }
 
 namespace ps2x::prof
 {
@@ -308,10 +250,6 @@ namespace ps2x::prof
             PROCESS_MEMORY_COUNTERS pm0{};
             GetProcessMemoryInfo(GetCurrentProcess(), &pm0, sizeof(pm0));
             const uint64_t f0 = fields();
-            g_bigAllocOn.store(true);
-            // PS2X_PROF_BIGALLOC_TEST=1: one known 512 KB allocation in the window proves the tracer fires.
-            if (const char *t = std::getenv("PS2X_PROF_BIGALLOC_TEST"); t && *t == '1')
-                delete new std::vector<char>(512u << 10);
             uint64_t c0[CntCount];
             for (int k = 0; k < CntCount; ++k)
                 c0[k] = g_counters[k].load();
@@ -379,7 +317,6 @@ namespace ps2x::prof
             if (timer)
                 CloseHandle(timer);
             QueryPerformanceCounter(&q1);
-            g_bigAllocOn.store(false);
             const uint64_t f1 = fields();
             uint64_t c1[CntCount];
             for (int k = 0; k < CntCount; ++k)
@@ -426,26 +363,12 @@ namespace ps2x::prof
             static const char *kCounterNames[CntCount] = {"present", "present_mayFallback", "present_fallbackTaken",
                                                            "vu1_fast_runs", "vu1_fast_pairs", "vu1_slow_runs", "vu1_slow_pairs",
                                                            "vu0_runs", "vu0_pairs", "ee_vu1_mem", "ee_vif1_stat", "ee_gs_csr",
-                                                           "vu1_code_rebuild", "vu1_entry_build", "vu1_new_code",
+                                                           "vu1_code_rebuild", "vu1_entry_build",
                                                            "present_hold_park", "present_hold_park_us",
                                                            "vu1_jit_compile", "vu1_jit_runs", "vu1_budget_exits", "vu1_check_diff"};
             for (int k = 0; k < CntCount; ++k)
                 std::fprintf(f, "# counter %s %llu (%.3f per field)\n", kCounterNames[k], (unsigned long long)(c1[k] - c0[k]),
                              nFields > 0 ? double(c1[k] - c0[k]) / nFields : 0.0);
-            for (const BigAlloc &b : g_bigAllocs)
-            {
-                if (b.count == 0u)
-                    continue;
-                std::fprintf(f, "# big alloc %.3f per field, %.0f KB each:", nFields > 0 ? double(b.count) / nFields : 0.0,
-                             double(b.bytes) / double(b.count) / 1024.0);
-                for (uint64_t rip : b.frames)
-                    if (rip)
-                    {
-                        const Sym &sy = syms[symOf(rip)];
-                        std::fprintf(f, " %s!%s", sy.module.c_str(), sy.name.c_str());
-                    }
-                std::fprintf(f, "\n");
-            }
             // Per thread: CPU from GetThreadTimes; the split by function comes from the samples (wall time).
             std::vector<size_t> order(thr.size());
             for (size_t i = 0; i < order.size(); ++i)
