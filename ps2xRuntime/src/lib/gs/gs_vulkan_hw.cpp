@@ -190,8 +190,9 @@ public:
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, load ? loadVs : vs, "main"};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-              load ? loadFs : ((key >> 9) & 1) ? fsExactZ : fs, "main"}; // alpha test: the exact Z (gs_hw.frag)
-        const VkBool32 sc[4] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32((key >> 11) & 1),
+              load ? loadFs : ((key >> 9) & 1) && !(skipBits() & 64u) ? fsExactZ : fs, "main"}; // alpha test: the exact Z (gs_hw.frag)
+        const bool single = (key & kKeySingle) != 0 || (!load && (skipBits() & 256u) && (key & 3) == 1);
+        const VkBool32 sc[4] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single),
                                 VkBool32((key & kKeyFail) != 0)}; // kAlphaTest, kTex, kSingle, kAlphaFail
         const VkSpecializationMapEntry se[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
         const VkSpecializationInfo si{4, se, sizeof(sc), sc};
@@ -228,7 +229,6 @@ public:
             const int blend = key & 3;
             if (blend)
             {
-                const bool single = (key & kKeySingle) != 0;
                 cba.blendEnable = VK_TRUE;
                 cba.srcColorBlendFactor = blend == 2 ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC1_COLOR;
                 cba.dstColorBlendFactor = blend == 2 ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
@@ -307,7 +307,9 @@ public:
             a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        const VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_GENERAL}, dref{1, VK_IMAGE_LAYOUT_GENERAL};
+        const bool opt = (skipBits() & 1024u) != 0; // the subpass in the attachment layouts (the pass moves them and back)
+        const VkAttachmentReference cref{0, opt ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
+            dref{1, opt ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
         VkSubpassDescription sub{};
         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sub.colorAttachmentCount = 1;
@@ -478,7 +480,9 @@ public:
     }
 
     // PS2X_GS_HWSKIP (estudo 14, timing only: the image is wrong): bits 1 decode, 2 load, 4 runs, 8 store,
-    // 16 the barrier between the decode and the render pass, 32 the whole render pass.
+    // 16 the barrier between the decode and the render pass, 32 the whole render pass. Estudo 17: 64 alpha-test
+    // pipelines without the exact Z, 128 no second (failing) pass, 256 every dual blend as one source, 512 no full
+    // barrier around a batch, 1024 the subpass in the attachment layouts (this one keeps the image right).
     static unsigned skipBits()
     {
         static const unsigned skip = [] {
@@ -568,7 +572,8 @@ public:
         if (g_partHook)
             g_partHook(cb, kPartDecode);
         makeReady(cb, t, depths[zs]);
-        fullBarrier(cb);
+        if (!(skip & 512u))
+            fullBarrier(cb);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         if (bt.decodeCount && !(skip & 1u))
         {
@@ -590,7 +595,7 @@ public:
                 vkCmdDispatch(cb, g.first, g.second, n);
                 first += n;
             }
-            if (!(skip & 16u))
+            if (!(skip & (16u | 512u)))
                 fullBarrier(cb);
         }
         if (empty)
@@ -642,7 +647,7 @@ public:
                 vkCmdSetScissor(cb, 0, 1, &sc);
                 // A two-pass run (no two of its draws overlap: the backend splits the runs) draws the passing samples,
                 // then the failing ones.
-                for (const int k : {q.key, (q.key >> 12) & 3 ? q.key | kKeyFail : INT32_MIN})
+                for (const int k : {q.key, ((q.key >> 12) & 3) && !(skip & 128u) ? q.key | kKeyFail : INT32_MIN})
                 {
                     if (k == INT32_MIN)
                         continue;
@@ -656,7 +661,8 @@ public:
             }
             vkCmdEndRenderPass(cb);
         }
-        fullBarrier(cb);
+        if (!(skip & 512u))
+            fullBarrier(cb);
         return true;
     }
 

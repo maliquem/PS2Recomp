@@ -612,7 +612,7 @@ struct GsStats
                            (t & 0xFu) << 38 | ((t >> 12) & 3u) << 42 | ((t >> 14) & 3u) << 44 | uint64_t(c.frame.fbmsk != 0) << 46 |
                            uint64_t(c.zbuf.zmask) << 47 | uint64_t(c.fba & 1u) << 48 | uint64_t(st.pabe) << 49 |
                            uint64_t(st.colclamp & 1u) << 50 | uint64_t(st.dthe & 1u) << 51 | uint64_t(st.prim.fge) << 52 |
-                           uint64_t(texIsFb) << 53 | uint64_t(st.prim.iip) << 54;
+                           uint64_t(texIsFb) << 53 | uint64_t(st.prim.iip) << 54 | ((t >> 4) & 0xFFu) << 55; // 55-62: AREF (estudo 17)
         auto &e = mix[k];
         ++e.first;
         e.second += px;
@@ -1485,26 +1485,28 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
         destroyVulkan();
         return false;
     }
+    // PS2X_GS_BUFMEM=1 (estudo 17, A/B): the per-frame draw buffers in device-local host-visible memory.
+    const ps2vk::VkFlags kFrameMem = std::getenv("PS2X_GS_BUFMEM") ? (kHostVisCoh | ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) : kHostCached;
     FrameSlot *const slots[2] = {&m_cur, &m_spare};
     for (FrameSlot *slot : slots)
     {
         if (!createBuffer(slot->uploadStaging, kStagingBytes,
                           ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          kHostVisCoh, kHostCached) ||
+                          kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->spriteBuf, static_cast<ps2vk::VkDeviceSize>(kMaxSprites) * sizeof(GpuSpriteDraw),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->triangleBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTriangles) * sizeof(GpuTriangleDraw),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->tileHeaderBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTileHeaders) * sizeof(GpuTileHeader),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->tileIndexBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTileIndices) * sizeof(uint32_t),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->hwEntryBuf, static_cast<ps2vk::VkDeviceSize>(kMaxSprites + kMaxTriangles) * 4u,
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->hwSlotBuf, static_cast<ps2vk::VkDeviceSize>(kHwSlotWords) * 4u,
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->hwDecodeBuf, static_cast<ps2vk::VkDeviceSize>(kMaxHwDecodes) * sizeof(gshw::Decode),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached))
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem))
         {
             if (outReason) *outReason = "Vulkan buffer allocation failed";
             destroyVulkan();
