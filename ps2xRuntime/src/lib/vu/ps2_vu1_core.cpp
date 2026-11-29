@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 #include <ps2_log.h>
+#include "ps2_prof.h"
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -1422,6 +1423,35 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
     for (uint32_t i = 0; i < pairCount; ++i)
         m_decodedCodeCache[i] = decodeInstructionPair(vuCode, i * 8u);
+    if (m_unit == Unit::VU1)
+    {
+        ps2x::prof::count(ps2x::prof::CntVu1CodeRebuild);
+        // Estudo 15: PS2X_VU1_DUMP=<dir> writes each VU1 code image once, named by its FNV-1a hash.
+        static const char *dumpDir = std::getenv("PS2X_VU1_DUMP");
+        if (dumpDir && *dumpDir)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < codeSize; ++i)
+                h = (h ^ vuCode[i]) * 1099511628211ull;
+            static std::vector<uint64_t> seen;
+            if (std::find(seen.begin(), seen.end(), h) == seen.end())
+            {
+                seen.push_back(h);
+                ps2x::prof::count(ps2x::prof::CntVu1NewCode);
+                char path[1024];
+                std::snprintf(path, sizeof(path), "%s/vu1_%016llx.bin", dumpDir, static_cast<unsigned long long>(h));
+                std::error_code ec;
+                std::filesystem::create_directories(dumpDir, ec);
+                if (std::FILE *f = std::fopen(path, "wb"))
+                {
+                    std::fwrite(vuCode, 1, codeSize, f);
+                    std::fclose(f);
+                }
+                else
+                    std::fprintf(stderr, "[vu1] dump: cannot write %s\n", path);
+            }
+        }
+    }
 
     m_fastEntryStatus.fill(0u);
     m_fastNodes.clear();
@@ -1537,6 +1567,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         isFastEntryEligible(m_state.pc / 8u, pairCount))
     {
         m_viBranchBackupValid = false;
+        ps2x::prof::count(ps2x::prof::CntVu1FastRuns);
         runFastDirect(vuData, dataSize, pairCount, budgetEnd);
         if (useVuRounding && previousRoundingMode != -1)
             std::fesetround(previousRoundingMode);
@@ -1544,9 +1575,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     }
 
     bool programEnded = false;
+    uint64_t profPairs = 0u;
+    ps2x::prof::count(m_unit == Unit::VU1 ? ps2x::prof::CntVu1SlowRuns : ps2x::prof::CntVu0Runs);
     // advanceOneCycle commits pending writes before the next pair issues.
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
+        ++profPairs;
         if (m_state.pc + 8u > codeSize)
             break;
 
@@ -1730,6 +1764,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (programEnded)
             break;
     }
+    ps2x::prof::g_counters[m_unit == Unit::VU1 ? ps2x::prof::CntVu1SlowPairs : ps2x::prof::CntVu0Pairs].fetch_add(profPairs, std::memory_order_relaxed);
 
     if (programEnded)
     {
@@ -2599,6 +2634,7 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
 
     m_fastEntryNode[entryPair] = base;
     m_fastEntryStatus[entryPair] = 1u;
+    ps2x::prof::count(ps2x::prof::CntVu1EntryBuild);
     return true;
 }
 
@@ -3334,6 +3370,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
 
     bool programEnded = false;
     uint8_t terminalTailLatency = 0u;
+    uint64_t profPairs = 0u;
 
     for (;;)
     {
@@ -3348,6 +3385,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         }
 
         issueCycle = nextCycles - 1u;
+        ++profPairs;
         const bool taken = execPair(p, n);
         cycles = nextCycles;
 
@@ -3383,6 +3421,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             (p.flags & kFastFlagEBit) != 0u && delayLower.delaysNextBranchRead ? (delayLower.viWrite & ~1u) : 0u;
         const int32_t delayOldVi = delayViWrite != 0u ? vi[std::countr_zero(delayViWrite)] : 0;
         issueCycle = cycles + dn.cycleStep - 1u;
+        ++profPairs;
         (void)execPair(delay, dn);
         cycles += dn.cycleStep;
 
@@ -3403,6 +3442,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         nodeIdx = taken ? dn.nextTaken : dn.next;
     }
 
+    ps2x::prof::g_counters[ps2x::prof::CntVu1FastPairs].fetch_add(profPairs, std::memory_order_relaxed);
     // Write back local register state.
 #if defined(__SSE2__) || defined(_M_X64)
     for (uint32_t r = 1u; r < 32u; ++r)

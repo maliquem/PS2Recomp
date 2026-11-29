@@ -65,6 +65,8 @@ void GifArbiter::drain()
         const auto &pkt = m_queue[i];
         if (pkt.size != 0u)
         {
+            // PATH1 is drained right after its XGKICK (drainImmediately): the program that kicked it is the last MSCAL's.
+            const GsSourceScope gsSrc{{static_cast<uint8_t>(pkt.pathId), pkt.pathId == GifPathId::Path1 ? g_vu1ProgPc : ~0u}};
             m_processFn(base + pkt.offset, pkt.size);
         }
     }

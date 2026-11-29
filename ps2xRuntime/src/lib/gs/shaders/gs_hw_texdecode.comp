@@ -1,0 +1,54 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+// Ficha gs-hibrido-b: the textures of one batch into the atlas (workgroup z = the texture), with the compute's own
+// sampler (sampleUnifiedTexel: swizzle, CLUT, TEXA), so a draw reading the atlas gets the texels the compute reads.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
+layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
+layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
+layout(binding = 7, rgba8) writeonly uniform image2D gsTexImg;
+
+#define GS_NO_WRITE
+#include "gs_common.glsl"
+#include "gs_shade.glsl"
+
+struct HwDecode
+{
+    ivec2 origin, size;
+    uint tbp0, texMeta, texDim, texaPacked, stagingTexOff, stagingTexRect;
+};
+layout(binding = 10, std430) readonly buffer HwDecodes { HwDecode decodes[]; };
+
+layout(push_constant, std430) uniform DecodePush
+{
+    uint firstDecode;
+} pc;
+
+void main()
+{
+    HwDecode d = decodes[pc.firstDecode + gl_WorkGroupID.z];
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(t, d.size)))
+        return;
+    if ((d.stagingTexOff & 0x80000000u) != 0u)
+    {
+        // A deferred upload in staging: only its rect exists (the sprite that reads it stays inside).
+        ivec2 r0 = ivec2(d.stagingTexRect & 0x7FFu, (d.stagingTexRect >> 11u) & 0x7FFu);
+        if (any(lessThan(t, r0)) || t.x >= r0.x + int((d.stagingTexRect >> 22u) & 0x3FFu))
+            return;
+    }
+    uint tbw = max(d.texMeta & 0x3Fu, 1u);
+    uint tpsm = (d.texMeta >> 6u) & 0x3Fu;
+    uint csm = (d.texMeta >> 15u) & 1u;
+    uint csa = (d.texMeta >> 16u) & 0x1Fu;
+    uint cpsm = (d.texMeta >> 21u) & 0x3Fu;
+    // REGION_CLAMP to the decoded rect: the identity inside it (the draw wraps before reading the atlas).
+    uint clampLo = 2u | (2u << 2u) | (uint(d.size.x - 1) << 14u);
+    uint clampHi = uint(d.size.y - 1) << 2u;
+    imageStore(gsTexImg, d.origin + t,
+               unpackUnorm4x8(sampleUnifiedTexel(d.tbp0, tbw, tpsm, int(d.texDim & 0xFFFFu), int(d.texDim >> 16u),
+                                                 clampLo, clampHi, d.texaPacked, cpsm, csm, csa, d.stagingTexOff,
+                                                 d.stagingTexRect, t.x, t.y)));
+}

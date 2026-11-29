@@ -454,6 +454,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_vfs.cpp
     src/lib/ps2_runtime.cpp
     src/lib/ps2_vif1_interpreter.cpp
+    src/lib/ps2_prof.cpp
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
@@ -578,10 +579,12 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/host/ps2_input.cpp
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp
+        src/lib/gs/gs_vulkan_hw.cpp # ficha gs-hibrido-b: the GPU raster path (Khronos headers)
     )
+    target_compile_definitions(ps2_runtime PRIVATE PS2X_GS_HW=1)
     target_include_directories(ps2_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/host
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
-    target_link_libraries(ps2_runtime PUBLIC toml11::toml11 RmlUi::Core)
+    target_link_libraries(ps2_runtime PUBLIC toml11::toml11 RmlUi::Core Vulkan::Headers)
     # Portuguese UI literals: UTF-8 source, kept out of unity batches so /utf-8 stays per file.
     set_source_files_properties(src/lib/host/ps2_input.cpp src/lib/host/ps2_menu.cpp PROPERTIES
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>" SKIP_UNITY_BUILD_INCLUSION TRUE)
@@ -652,6 +655,15 @@ if(CMAKE_BUILD_TYPE STREQUAL "Release" OR CMAKE_BUILD_TYPE STREQUAL "RelWithDebI
             )
         endif()
     endif()
+endif()
+
+# Estudo 15: the block above never runs under a multi-config generator (CMAKE_BUILD_TYPE is empty), so Release
+# builds got plain /O2. These flags keep float results as they are (no /fp:fast, no /arch:AVX2).
+option(PS2X_RELEASE_FLAGS "Release: /GL /Gy /Gw /GS- on the runtime and the IOP, LTCG at the link" OFF)
+if(MSVC AND PS2X_RELEASE_FLAGS)
+    foreach(PS2X_FAST_TARGET IN ITEMS ps2_runtime ps2_iop)
+        target_compile_options(${PS2X_FAST_TARGET} PRIVATE $<$<CONFIG:Release>:/GL /Gy /Gw /GS->)
+    endforeach()
 endif()
 
 # Kept from the raylib host (WinAPI CloseWindow clash); generated recomp code may still rely on it.

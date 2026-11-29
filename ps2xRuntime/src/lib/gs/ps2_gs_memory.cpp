@@ -220,6 +220,34 @@ namespace GSMem
         PixelStorageTraits<P4>::InitPageLookupTable(PageTableP4, BlockTableP4, ColumnTable4);
     }
 
+    template<PixelStorageMode psm, typename TableT>
+    static u32 blockOf(const TableT& table, u32 bp, u32 bw, u32 x, u32 y)
+    {
+        const u32 pixel = PixelStorageTraits<psm>::Address(table, bp, bw, x, y);
+        return ((pixel * UnpackedBitWidth(psm) / 8u) & (MEMORY_SIZE - 1u)) >> 8u;
+    }
+
+    u32 BlockOf(u32 psm, u32 bp, u32 bw, u32 x, u32 y)
+    {
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32: return blockOf<C32>(PageTableC32, bp, bw, x, y);
+        case C24: return blockOf<C24>(PageTableC32, bp, bw, x, y);
+        case C16: return blockOf<C16>(PageTableC16, bp, bw, x, y);
+        case C16S: return blockOf<C16S>(PageTableC16S, bp, bw, x, y);
+        case P8: return blockOf<P8>(PageTableP8, bp, bw, x, y);
+        case P4: return blockOf<P4>(PageTableP4, bp, bw, x, y);
+        case P8H: return blockOf<P8H>(PageTableC32, bp, bw, x, y);
+        case P4HL: return blockOf<P4HL>(PageTableC32, bp, bw, x, y);
+        case P4HH: return blockOf<P4HH>(PageTableC32, bp, bw, x, y);
+        case Z32: return blockOf<Z32>(PageTableZ32, bp, bw, x, y);
+        case Z24: return blockOf<Z24>(PageTableZ32, bp, bw, x, y);
+        case Z16: return blockOf<Z16>(PageTableZ16, bp, bw, x, y);
+        case Z16S: return blockOf<Z16S>(PageTableZ16S, bp, bw, x, y);
+        default: return (bp & 16383u);
+        }
+    }
+
     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y)
     {
         switch (static_cast<PixelStorageMode>(psm & 0x3Fu))

@@ -35,6 +35,9 @@ public:
     void stateIo(ps2x::state::Archive &ar) override;
     // Present straight from the VRAM given to Initialize, without the snapshot (the caller owns that VRAM).
     PresentationFrame PresentFromLocalMemory(const GSPresentationRequest &request);
+    // Ficha gs-hibrido-b bench: the CLUT (512 x 16 bits, the GPU backend's layout) and its CBP cache.
+    const std::array<uint16_t, 512> &ClutForTests() const { return m_clut; }
+    void SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint32_t cbp1);
 
 private:
     void ResetUnlocked();

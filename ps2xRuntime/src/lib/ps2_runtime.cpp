@@ -1,5 +1,6 @@
 #include "ps2_runtime.h"
 #include "ps2_log.h"
+#include "ps2_prof.h"
 #include "ps2_stubs.h"
 #include "ps2_fmv.h"
 #include "ps2_syscalls.h"
@@ -7,6 +8,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_pacing.h"
 #include "runtime/ps2_savestate.h"
@@ -767,6 +769,8 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     ps2x::prof::Scope profScope(ps2x::prof::PhaseVu1);
+                                     g_vu1ProgPc = startPC;
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
@@ -785,6 +789,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
                                      m_vu1.state().tBitEnabled =
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
+                                     ps2x::prof::Scope profScope(ps2x::prof::PhaseVu1);
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
@@ -1555,6 +1560,7 @@ void PS2Runtime::executeVU0Microprogram(uint8_t *rdram, R5900Context *ctx, uint3
 
     m_vu0.reset();
     copyVu0ContextToState(ctx, m_vu0.state());
+    ps2x::prof::Scope profScope(ps2x::prof::PhaseVu0);
     m_vu0.execute(vu0Code, PS2_VU0_CODE_SIZE,
                   vu0Data, PS2_VU0_DATA_SIZE,
                   m_gs, &m_memory,
@@ -2284,6 +2290,7 @@ void PS2Runtime::kickGifDmaChainFromMMIO(uint8_t *rdram,
     ps2TraceGuestWrite(rdram, GIF_TADR, 4u, tadr, 0u, "WRITE32", ctx);
     m_memory.writeIORegister(GIF_TADR, tadr);
     ps2TraceGuestWrite(rdram, GIF_CHCR, 4u, chcr, 0u, "WRITE32", ctx);
+    const GsSourceScope gsSrc{{3u, ~0u}}; // the native PATH3 chains feed the GS directly
     if (m_memory.tryProcessNativeGifImageUploadChain(m_gs, tadr, chcr))
     {
         drainCompletedDmacHandlers(rdram);
@@ -2456,6 +2463,7 @@ void PS2Runtime::HandleIntegerOverflow(R5900Context *ctx)
 
 void PS2Runtime::run()
 {
+    ps2x::prof::registerMainThread();
     m_stopRequested.store(false, std::memory_order_relaxed);
     ps2_stubs::resetSifState();
     resetIop();
@@ -2487,6 +2495,7 @@ void PS2Runtime::run()
     std::thread gameThread([&]()
                            {
         ThreadNaming::SetCurrentThreadName("GameThread");
+        ps2x::prof::registerGameThread();
         try
         {
             m_eeScheduler->reset(m_memory.getRDRAM(), m_cpuContext);

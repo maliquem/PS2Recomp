@@ -18,6 +18,14 @@ SHADERS = (
     ('kGsPresentScaledSpv', 'gs_present.comp', 'GS_PRESENT_SCALED'),
     ('kGsScaleExpandSpv', 'gs_scale.comp'),
     ('kGsTileRasterSampleSpv', 'gs_tile_raster.comp', 'GS_SAMPLE'),
+    # Ficha gs-hibrido-b: mode B on the GPU's raster (draw records shared with the compute).
+    ('kGsHwVertSpv', 'gs_hw.vert', 'GS_HW_GAME'),
+    ('kGsHwFragSpv', 'gs_hw.frag', 'GS_HW_GAME'),
+    ('kGsHwFragExactZSpv', 'gs_hw.frag', 'GS_HW_GAME_EXACT_Z'),
+    ('kGsHwLoadVertSpv', 'gs_hw_load.vert'),
+    ('kGsHwLoadFragSpv', 'gs_hw_load.frag'),
+    ('kGsHwStoreSpv', 'gs_hw_store.comp'),
+    ('kGsHwTexDecodeSpv', 'gs_hw_texdecode.comp'),
 )
 
 
@@ -103,7 +111,10 @@ def find_shaderc_library():
         'Neither glslc nor shaderc_shared was found. Install Vulkan SDK (glslc) or set SHADERC_DLL.')
 
 
-def compile_with_shaderc(source_bytes, name):
+STAGES = {'.comp': ('compute', 2), '.vert': ('vertex', 0), '.frag': ('fragment', 1)}
+
+
+def compile_with_shaderc(source_bytes, name, kind=2):
     dll_path = find_shaderc_library()
     s = c.CDLL(str(dll_path))
     for key, result, args in (
@@ -126,7 +137,7 @@ def compile_with_shaderc(source_bytes, name):
     opts = s.shaderc_compile_options_initialize()
     s.shaderc_compile_options_set_optimization_level(opts, 2)  # performance
     try:
-        res = s.shaderc_compile_into_spv(compiler, source_bytes, len(source_bytes), 2, name.encode(), b'main', opts)
+        res = s.shaderc_compile_into_spv(compiler, source_bytes, len(source_bytes), kind, name.encode(), b'main', opts)
         try:
             if s.shaderc_result_get_compilation_status(res) != 0:
                 raise RuntimeError(f'{name}: ' + s.shaderc_result_get_error_message(res).decode())
@@ -140,6 +151,7 @@ def compile_with_shaderc(source_bytes, name):
 
 def compile_shader(filename, define=None):
     common = (SHADERS_DIR / 'gs_common.glsl').read_bytes()
+    shade = (SHADERS_DIR / 'gs_shade.glsl').read_bytes()
     src = (SHADERS_DIR / filename).read_bytes()
     if define:
         head, sep, rest = src.partition(b'\n')
@@ -148,13 +160,14 @@ def compile_shader(filename, define=None):
     # Expand #include "gs_common.glsl" so both shaderc (without includer) and glslc work identically.
     expanded = src.replace(b'#extension GL_GOOGLE_include_directive : require\n', b'').replace(
         b'#extension GL_GOOGLE_include_directive : require\r\n', b'').replace(
-        b'#include "gs_common.glsl"', common)
+        b'#include "gs_common.glsl"', common).replace(b'#include "gs_shade.glsl"', shade)
+    stage, kind = STAGES[Path(filename).suffix]
     glslc = shutil.which('glslc')
     if glslc:
-        p = subprocess.run([glslc, '-O', '-fshader-stage=compute', '-o', '-', '-'],
+        p = subprocess.run([glslc, '-O', f'-fshader-stage={stage}', '-o', '-', '-'],
                            input=expanded, capture_output=True, check=True)
         return p.stdout
-    return compile_with_shaderc(expanded, filename)
+    return compile_with_shaderc(expanded, filename, kind)
 
 
 def main():

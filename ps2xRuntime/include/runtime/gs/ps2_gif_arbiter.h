@@ -17,6 +17,22 @@ enum class GifPathId : uint8_t
     Path3 = 3,
 };
 
+// PS2X_GS_GPU (diagnosis): where the GS packet being processed came from. path 0 = not tagged; for PATH1 also the
+// entry PC (bytes) of the VU1 program that kicked it. g_vu1ProgPc is the last MSCAL's.
+struct GsSource
+{
+    uint8_t path = 0u;
+    uint32_t vu1Pc = ~0u;
+};
+inline GsSource g_gsSource{};
+inline uint32_t g_vu1ProgPc = ~0u;
+struct GsSourceScope
+{
+    GsSource prev = g_gsSource;
+    explicit GsSourceScope(GsSource s) { g_gsSource = s; }
+    ~GsSourceScope() { g_gsSource = prev; }
+};
+
 struct GifArbiterPacket
 {
     GifPathId pathId;

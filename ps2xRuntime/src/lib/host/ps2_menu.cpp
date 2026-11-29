@@ -350,7 +350,9 @@ namespace
             // Same source as ps2host::openWindow. The menu keeps the requested value: renderScale() is what the
             // backend applied.
             static int scale = 1;
+            static GSScaleMode mode = GSScaleMode::Sample;
             scale = std::clamp(ps2cfg::envInt("PS2X_GS_SCALE", "video.gs_scale", 1), 1, 8);
+            mode = gsScaleModeByName(ps2cfg::envString("PS2X_GS_SCALE_MODE", "video.gs_scale_mode", "sample").c_str());
             row.kind = Kind::Choice;
             row.choices.clear();
             for (int s = 1; s <= 8; ++s)
@@ -358,12 +360,33 @@ namespace
             row.getIndex = [] { return scale - 1; };
             row.setIndex = [&gs](int i) {
                 scale = i + 1;
-                const bool sample = !(std::getenv("PS2X_GS_SCALE_MODE") && std::strcmp(std::getenv("PS2X_GS_SCALE_MODE"), "replicate") == 0);
-                gs.setRenderScale(static_cast<uint32_t>(scale), sample ? GSScaleMode::Sample : GSScaleMode::Replicate);
+                gs.setRenderScale(static_cast<uint32_t>(scale), mode);
                 std::fprintf(stderr, "[menu] gs_scale=%d (backend %ux)\n", scale, gs.renderScale());
                 ps2cfg::setInt("video.gs_scale", scale);
                 ps2cfg::save();
             };
+            // Ficha gs-hibrido-b: mode B (compute) or C (eligible draws on the GPU raster), switched live to compare.
+            // Mode A (replicate) stays a test-only setting; without the raster (no dual-source blend) C would run as B.
+            if (mode != GSScaleMode::Replicate && gs.hardwareRasterAvailable() &&
+                std::none_of(items.begin(), items.end(), [](const Item &it) { return it.label.en == "Rasterizer"; }))
+            {
+                Item raster{};
+                raster.kind = Kind::Choice;
+                raster.label = {"Rasterizer", "Rasterizador"};
+                raster.choices = {{"Compute (B)", "Compute (B)"}, {"Hardware (C)", "Hardware (C)"}};
+                raster.getIndex = [] { return mode == GSScaleMode::Hardware ? 1 : 0; };
+                raster.setIndex = [&gs](int i) {
+                    mode = i == 1 ? GSScaleMode::Hardware : GSScaleMode::Sample;
+                    gs.setRenderScale(static_cast<uint32_t>(scale), mode);
+                    std::fprintf(stderr, "[menu] gs_scale_mode=%s\n", i == 1 ? "hw" : "sample");
+                    ps2cfg::setString("video.gs_scale_mode", i == 1 ? "hw" : "sample");
+                    ps2cfg::save();
+                };
+                // After the scale's GPU hint, which belongs to the resolution row.
+                const auto at = std::find_if(items.begin(), items.end(),
+                                             [](const Item &it) { return it.label.en == "High scales need a strong GPU"; });
+                items.insert(at == items.end() ? at : at + 1, std::move(raster));
+            }
             return;
         }
     }

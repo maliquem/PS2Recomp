@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <cstring>
 #include <stdexcept>
 
 namespace
@@ -35,6 +36,14 @@ void GSCpuBackend::stateIo(ps2x::state::Archive &ar)
         m_clutLutValid = false;
         m_texturePageCache.Invalidate();
     }
+}
+
+void GSCpuBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint32_t cbp1)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    std::memcpy(m_clut.data(), clut, sizeof(m_clut));
+    m_clutCbp = {cbp0, cbp1};
+    m_clutLutValid = false;
 }
 
 void GS::stateIo(ps2x::state::Archive &ar)

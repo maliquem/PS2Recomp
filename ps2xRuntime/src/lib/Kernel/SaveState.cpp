@@ -5,6 +5,7 @@
 // options from PS2X_* variables, hotkeys, slot files and the safe-point work on the EE thread.
 
 #include "ps2_runtime.h"
+#include "ps2_prof.h"
 #include "ps2_host_backend.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_memory.h"
@@ -889,6 +890,7 @@ namespace ps2x::savestate
                         loadPayload(rt, readFile(resolveLoadTarget(s.opt.loadAtStart)));
                         s.vpsRestart.store(true, std::memory_order_relaxed);
                         say("Loaded state " + s.opt.loadAtStart + " (field " + std::to_string(rt.eeScheduler().currentVSyncTick()) + ")");
+                        ps2x::prof::start([&rt] { return rt.eeScheduler().currentVSyncTick(); });
                         if (!s.opt.hashLog.empty())
                         {
                             s.hashOut.open(s.opt.hashLog, std::ios::trunc);
