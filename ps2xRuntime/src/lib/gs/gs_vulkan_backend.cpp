@@ -3528,8 +3528,8 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
         key |= gshw::kKeyTex;
     else if (key >= 0 && (key & 3) == 1 && ((c.alpha >> 4u) & 3u) == 0u && !(c.fba & 1u) && !st.pabe && maxAlpha <= 128u)
         key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
-    if (key >= 0 && !m_hwRaster->pipeline(key)) // a pipeline that fails keeps the draw in the compute (logged once)
-        key = -1;
+    if (key >= 0 && (!m_hwRaster->pipeline(key) || (((key >> 12) & 3) && !m_hwRaster->pipeline(key | gshw::kKeyFail))))
+        key = -1; // a pipeline that fails keeps the draw in the compute (logged once)
     const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
     const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
     const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
@@ -3596,10 +3596,42 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
     return key;
 }
 
+// Two convex outlines share an inner point: no edge of either separates them. Touching does not count: the raster
+// gives a sample on a shared edge to one side only, so the strips of a mesh stay in one two-pass run.
+bool GSVulkanBackend::hwShapesOverlap(const HwShape &a, const HwShape &b)
+{
+    auto separated = [](const HwShape &p, const HwShape &q) {
+        for (int i = 0; i < p.n; ++i)
+        {
+            const int j = (i + 1) % p.n;
+            const int64_t nx = int64_t(p.y[j]) - p.y[i], ny = int64_t(p.x[i]) - p.x[j];
+            if (nx == 0 && ny == 0)
+                continue;
+            int64_t pLo = INT64_MAX, pHi = INT64_MIN, qLo = INT64_MAX, qHi = INT64_MIN;
+            for (int k = 0; k < p.n; ++k)
+            {
+                const int64_t d = nx * p.x[k] + ny * p.y[k];
+                pLo = std::min(pLo, d);
+                pHi = std::max(pHi, d);
+            }
+            for (int k = 0; k < q.n; ++k)
+            {
+                const int64_t d = nx * q.x[k] + ny * q.y[k];
+                qLo = std::min(qLo, d);
+                qHi = std::max(qHi, d);
+            }
+            if (pHi <= qLo || qHi <= pLo) // touching edges share no pixel center
+                return true;
+        }
+        return false;
+    };
+    return !separated(a, b) && !separated(b, a);
+}
+
 // The draw just recorded (encodedIdx: record index | triangle bit) into the open raster batch; [x0, x1] x [y0, y1]:
-// the 1x pixels it can reach (its bins).
+// the 1x pixels it can reach (its bins); shape: its outline, for the runs of two-pass keys.
 void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0,
-                                        int y0, int x1, int y1) const
+                                        int y0, int x1, int y1, const HwShape &shape) const
 {
     const int32_t S = static_cast<int32_t>(m_scale.load(std::memory_order_relaxed));
     const GSContext &c = st.context;
@@ -3609,11 +3641,23 @@ void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t s
     const int32_t sx0 = static_cast<int32_t>(c.scissor.x0) * S, sy0 = static_cast<int32_t>(c.scissor.y0) * S;
     const int32_t sx1 = (static_cast<int32_t>(c.scissor.x1) + 1) * S, sy1 = (static_cast<int32_t>(c.scissor.y1) + 1) * S;
     gshw::Run *last = m_hwRuns.size() > m_hwOpen.firstRun ? &m_hwRuns.back() : nullptr;
-    if (last && last->key == key && last->x0 == sx0 && last->y0 == sy0 && last->x1 == sx1 && last->y1 == sy1 &&
-        last->first + last->count == m_hwEntryCount)
+    // A two-pass run draws all its passing samples before its failing ones: exact while none of its draws overlap.
+    const bool twoPass = ((key >> 12) & 3) != 0;
+    bool join = last && last->key == key && last->x0 == sx0 && last->y0 == sy0 && last->x1 == sx1 && last->y1 == sy1 &&
+                last->first + last->count == m_hwEntryCount;
+    constexpr size_t kMaxGroup = 64; // shortcut: the overlap test is O(n^2) per run, a grid when longer runs pay
+    if (join && twoPass)
+        for (size_t i = 0; join && i < m_hwGroup.size(); ++i)
+            join = m_hwGroup.size() < kMaxGroup && !hwShapesOverlap(m_hwGroup[i], shape);
+    if (join)
         ++last->count;
     else
+    {
         m_hwRuns.push_back({key, m_hwEntryCount, 1u, sx0, sy0, sx1, sy1});
+        m_hwGroup.clear();
+    }
+    if (twoPass)
+        m_hwGroup.push_back(shape);
     ++m_hwEntryCount;
     m_hwOpen.x0 = std::min(m_hwOpen.x0, x0);
     m_hwOpen.y0 = std::min(m_hwOpen.y0, y0);
@@ -4163,7 +4207,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
-        hwAddDrawUnlocked(idx, hwKey, hwSlot, state, binX0, binY0, drawX1, drawY1);
+        hwAddDrawUnlocked(idx, hwKey, hwSlot, state, binX0, binY0, drawX1, drawY1,
+                          HwShape{{ex0, ex1, ex1, ex0}, {ey0, ey0, ey1, ey1}, 4});
     if (g_stats.on)
     {
         g_stats.draw(true, static_cast<uint64_t>(drawW) * drawH, ((ex0 | ex1 | ey0 | ey1) & 15) == 0, state.prim.abe,
@@ -4383,7 +4428,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
 
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
-        hwAddDrawUnlocked(idx | 0x80000000u, hwKey, hwSlot, state, binX0, binY0, maxX, maxY);
+        hwAddDrawUnlocked(idx | 0x80000000u, hwKey, hwSlot, state, binX0, binY0, maxX, maxY,
+                          HwShape{{x0, x1, x2, 0}, {y0, y1, y2, 0}, 3});
     if (g_stats.on)
     {
         g_stats.draw(false, static_cast<uint64_t>(area * winding) / 512u, false, state.prim.abe, ctx.test, ctx.zbuf.zmask);

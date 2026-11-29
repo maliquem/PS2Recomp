@@ -11,6 +11,10 @@ layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 
+#ifdef GS_HW_GAME_EXACT_Z // the backend's alpha-test pipelines: the PS2's integer Z and exact weights (they discard,
+#define GS_HW_GAME              // so the early depth test is off anyway); a GEQUAL over a coplanar Z then matches
+#define GS_HW_EXACT_Z
+#endif
 #ifdef GS_HW_GAME // the backend's variant (estudo B x C, decision C hybrid): GPU-interpolated color and fog,
 #define GS_HW_HWINTERP // exact weights where a texel is chosen, textures from the backend's atlas
 #define GS_HW_HYBRID
@@ -50,6 +54,8 @@ layout(constant_id = 1) const bool kTex = true; // false: the draw has no TME, t
 // The dual blend (Cs - Cd) * As + Cd as one source (SRC_ALPHA x INV_SRC_ALPHA, A' out in the alpha, the written alpha
 // As/255 by CONSTANT_ALPHA 128/255): C = As, no FBA, no PABE and As <= 128 (the CPU's key bit 11).
 layout(constant_id = 2) const bool kSingle = false;
+// Second pass of an AFAIL draw (FB_ONLY, ZB_ONLY, RGB_ONLY): the failing samples, with the pipeline's AFAIL writes.
+layout(constant_id = 3) const bool kAlphaFail = false;
 #ifndef GS_HW_BIAS
 #define GS_HW_BIAS 0.49609375
 #endif
@@ -203,7 +209,12 @@ void main()
         else
             gsShadeTriangleMin(d, p, a, b, c, first ? vInv.xy : vInv.zw, s);
 #elif defined(GS_HW_HWINTERP) && defined(GS_HW_HYBRID) // estudo C hybrid: exact weights only where a texel is chosen
-        if (kTex)
+#ifdef GS_HW_EXACT_Z
+        const bool exact = true; // its Z needs the weights; the alpha test then sees the compute's alpha too
+#else
+        const bool exact = kTex;
+#endif
+        if (exact)
             gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
         else
             gsShadeTriangleHw(d, s);
@@ -243,7 +254,7 @@ void main()
         color.g = int(((s.fog * uint(color.g)) >> 8u) + ((invFog * uint(s.fogColor.g)) >> 8u));
         color.b = int(((s.fog * uint(color.b)) >> 8u) + ((invFog * uint(s.fogColor.b)) >> 8u));
     }
-    if (kAlphaTest && !passesAlphaTest(s.testLo, color.a)) // AFAIL = KEEP (the CPU's key turns kAlphaTest off for the rest)
+    if (kAlphaTest && passesAlphaTest(s.testLo, color.a) == kAlphaFail) // AFAIL KEEP drops; a two-pass key splits
     {
 #ifdef GS_HW_COUNT
         atomicAdd(hwCount[3], 1u);

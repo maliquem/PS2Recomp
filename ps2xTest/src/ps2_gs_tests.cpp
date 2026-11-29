@@ -5169,6 +5169,20 @@ void register_ps2_gs_tests()
             });
         });
 
+        tc.Run("GSVulkanBackend::hwShapesOverlap splits overlapping draws only", [](TestCase &t)
+        {
+            using S = GSVulkanBackend::HwShape;
+            const S a{{0, 160, 0, 0}, {0, 0, 160, 0}, 3}, shareEdge{{160, 160, 0, 0}, {0, 160, 160, 0}, 3};
+            const S cross{{80, 240, 80, 0}, {-80, 80, 80, 0}, 3}, far{{400, 500, 400, 0}, {0, 0, 100, 0}, 3};
+            const S rect{{160, 320, 320, 160}, {0, 0, 160, 160}, 4}, rectIn{{16, 48, 48, 16}, {16, 16, 48, 48}, 4};
+            t.Equals(GSVulkanBackend::hwShapesOverlap(a, shareEdge), false, "triangles sharing an edge");
+            t.Equals(GSVulkanBackend::hwShapesOverlap(a, cross), true, "crossing triangles");
+            t.Equals(GSVulkanBackend::hwShapesOverlap(a, far), false, "disjoint triangles");
+            t.Equals(GSVulkanBackend::hwShapesOverlap(a, rect), false, "triangle touching a rect at a vertex");
+            t.Equals(GSVulkanBackend::hwShapesOverlap(rectIn, a), true, "rect inside a triangle");
+            t.Equals(GSVulkanBackend::hwShapesOverlap(shareEdge, rect), false, "triangle and rect sharing an edge");
+        });
+
         tc.Run("GSVulkanBackend matches GSCpuBackend byte-for-byte on uploads, CLUT, sprites, triangles and present", [](TestCase &t)
         {
             std::string reason;

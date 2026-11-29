@@ -77,6 +77,13 @@ public:
     // GSScaleMode::Hardware: batches and draws that ran on the GPU raster since Initialize.
     uint64_t RasterBatchesForTests() const { return m_hwBatchesTotal; }
     uint64_t RasterDrawsForTests() const { return m_hwDrawsTotal; }
+    struct HwShape // a draw's outline in 1/16 px: a triangle, or a sprite's rect (n = 4)
+    {
+        int32_t x[4], y[4];
+        int n;
+    };
+    // Two outlines share an inner point (touching does not count): a two-pass raster run splits there.
+    static bool hwShapesOverlap(const HwShape &a, const HwShape &b);
 
 private:
     struct GpuBuffer
@@ -290,7 +297,7 @@ private:
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
                             uint32_t stagingTexRect, uint32_t &slot) const;
     void hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0, int x1,
-                           int y1) const;
+                           int y1, const HwShape &shape) const;
     void hwDropOpenUnlocked() const;
     void hwClearSubmissionUnlocked() const;
     // Ficha gs-hibrido-c passo 1, the persistent target images: which pages each holds newer than the planes, or as
@@ -456,6 +463,7 @@ private:
     mutable std::vector<gshw::Run> m_hwRuns;
     mutable std::vector<gshw::Decode> m_hwDecodes;
     mutable std::vector<gshw::Sync> m_hwSyncs; // this submission's loads and stores
+    mutable std::vector<HwShape> m_hwGroup;    // the last run's draws when its key takes two passes (none overlap)
     mutable std::array<HwTarget, gshw::kTargets + gshw::kZTargets> m_hwTargets{}; // color images, then depth images
     mutable uint64_t m_hwUse = 0u;
     mutable uint32_t m_hwEntryCount = 0u;

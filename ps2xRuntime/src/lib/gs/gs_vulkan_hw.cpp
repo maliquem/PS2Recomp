@@ -76,7 +76,7 @@ public:
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE, dslColor = VK_NULL_HANDLE, dslDepth = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE, loadFs = VK_NULL_HANDLE,
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, fsExactZ = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE, loadFs = VK_NULL_HANDLE,
                    storeCs = VK_NULL_HANDLE, decodeCs = VK_NULL_HANDLE;
     VkPipeline loadColorPipe = VK_NULL_HANDLE, loadZPipe = VK_NULL_HANDLE, storePipe = VK_NULL_HANDLE,
                decodePipe = VK_NULL_HANDLE;
@@ -96,7 +96,7 @@ public:
         for (VkPipeline p : {loadColorPipe, loadZPipe, storePipe, decodePipe})
             if (p)
                 vkDestroyPipeline(dev, p, nullptr);
-        for (VkShaderModule m : {vs, fs, loadVs, loadFs, storeCs, decodeCs})
+        for (VkShaderModule m : {vs, fs, fsExactZ, loadVs, loadFs, storeCs, decodeCs})
             if (m)
                 vkDestroyShaderModule(dev, m, nullptr);
         if (pool)
@@ -189,10 +189,12 @@ public:
         const bool load = key < 0;
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, load ? loadVs : vs, "main"};
-        st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, load ? loadFs : fs, "main"};
-        const VkBool32 sc[3] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32((key >> 11) & 1)}; // kAlphaTest, kTex, kSingle
-        const VkSpecializationMapEntry se[3] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}};
-        const VkSpecializationInfo si{3, se, sizeof(sc), sc};
+        st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
+              load ? loadFs : ((key >> 9) & 1) ? fsExactZ : fs, "main"}; // alpha test: the exact Z (gs_hw.frag)
+        const VkBool32 sc[4] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32((key >> 11) & 1),
+                                VkBool32((key & kKeyFail) != 0)}; // kAlphaTest, kTex, kSingle, kAlphaFail
+        const VkSpecializationMapEntry se[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+        const VkSpecializationInfo si{4, se, sizeof(sc), sc};
         if (!load)
             st[1].pSpecializationInfo = &si;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -218,10 +220,11 @@ public:
         {
             const int ztst = (key >> 6) & 3;
             ds.depthTestEnable = VK_TRUE;
-            ds.depthWriteEnable = (key >> 8) & 1;
+            const int afail = (key & kKeyFail) ? (key >> 12) & 3 : 0; // the failing samples write what AFAIL keeps
+            ds.depthWriteEnable = ((key >> 8) & 1) && (afail == 0 || afail == 2);
             ds.depthCompareOp = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS
                                 : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
-            cba.colorWriteMask = VkColorComponentFlags((key >> 2) & 0xF);
+            cba.colorWriteMask = VkColorComponentFlags(afail == 2 ? 0 : ((key >> 2) & 0xF) & (afail == 3 ? 0x7 : 0xF));
             const int blend = key & 3;
             if (blend)
             {
@@ -359,11 +362,12 @@ public:
         using namespace ps2vk_shaders;
         vs = module(kGsHwVertSpv, std::size(kGsHwVertSpv));
         fs = module(kGsHwFragSpv, std::size(kGsHwFragSpv));
+        fsExactZ = module(kGsHwFragExactZSpv, std::size(kGsHwFragExactZSpv));
         loadVs = module(kGsHwLoadVertSpv, std::size(kGsHwLoadVertSpv));
         loadFs = module(kGsHwLoadFragSpv, std::size(kGsHwLoadFragSpv));
         storeCs = module(kGsHwStoreSpv, std::size(kGsHwStoreSpv));
         decodeCs = module(kGsHwTexDecodeSpv, std::size(kGsHwTexDecodeSpv));
-        if (!vs || !fs || !loadVs || !loadFs || !storeCs || !decodeCs)
+        if (!vs || !fs || !fsExactZ || !loadVs || !loadFs || !storeCs || !decodeCs)
             return false;
         loadColorPipe = graphics(-1);
         loadZPipe = graphics(-2);
@@ -621,16 +625,23 @@ public:
                 const int32_t x1 = std::min(q.x1, area[2]), y1 = std::min(q.y1, area[3]);
                 if (x1 <= x0 || y1 <= y0)
                     continue;
-                if (q.key != boundKey)
-                {
-                    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(q.key));
-                    boundKey = q.key;
-                }
                 const DrawPush dp{{2.0f / float(VW), 2.0f / float(VH)}, q.first, S};
                 vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(dp), &dp);
                 const VkRect2D sc{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
                 vkCmdSetScissor(cb, 0, 1, &sc);
-                vkCmdDraw(cb, q.count * 6u, 1, 0, 0);
+                // A two-pass run (no two of its draws overlap: the backend splits the runs) draws the passing samples,
+                // then the failing ones.
+                for (const int k : {q.key, (q.key >> 12) & 3 ? q.key | kKeyFail : INT32_MIN})
+                {
+                    if (k == INT32_MIN)
+                        continue;
+                    if (k != boundKey)
+                    {
+                        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(k));
+                        boundKey = k;
+                    }
+                    vkCmdDraw(cb, q.count * 6u, 1, 0, 0);
+                }
             }
             vkCmdEndRenderPass(cb);
         }

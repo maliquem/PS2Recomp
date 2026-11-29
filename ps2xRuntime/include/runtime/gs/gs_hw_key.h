@@ -14,9 +14,9 @@ enum GsHwReason
     kHwZ32,       // Z32 tested or written (D32_SFLOAT holds z * 2^-32 exactly only below 2^24)
     kHwDate,      // destination alpha test
     kHwFbmsk,     // partial FBMSK byte
-    kHwAtst,      // alpha test FB_ONLY with a Z write
-    kHwAtstZb,    // alpha test ZB_ONLY
-    kHwAtstRgb,   // alpha test RGB_ONLY (CT32, or CT24 with a Z write)
+    kHwAtst,      // (unused since gs-hibrido-c passo 2: AFAIL draws take two passes) alpha test FB_ONLY with a Z write
+    kHwAtstZb,    // (unused) alpha test ZB_ONLY
+    kHwAtstRgb,   // (unused) alpha test RGB_ONLY (CT32, or CT24 with a Z write)
     kHwBlend,     // blend other than (Cs - Cd) * C + Cd or Cs * C + Cd, or C = Ad
     kHwPabe,      // PABE with the additive blend
     kHwDither,    // DTHE
@@ -29,7 +29,9 @@ inline const char *const kHwReasonName[kHwReasons] = {"",      "prim",          
                                                       "pabe",  "dither",        "wrap",    "tex-fb"};
 
 // Key bits: 0-1 blend (0 off, 1 dual (Cs-Cd)*A'+Cd, 2 add Cs*A'+Cd), 2-5 color write mask RGBA, 6-7 ztst, 8 zwrite,
-// 9 alpha test with AFAIL KEEP (the fragment shader's discard). primOk: a triangle or sprite with its vertices.
+// 9 alpha test with AFAIL KEEP (the fragment shader's discard), 12-13 AFAIL of a two-pass draw (1 FB_ONLY, 2 ZB_ONLY,
+// 3 RGB_ONLY: the passing samples first with bit 9, then the failing ones with AFAIL's writes, gs_vulkan_hw.h kKeyFail).
+// primOk: a triangle or sprite with its vertices.
 inline int gsHwKey(const GSDrawState &st, bool primOk)
 {
     const GSContext &c = st.context;
@@ -53,16 +55,17 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
         else if (byte != 0u)
             return -kHwFbmsk;
     }
-    // Alpha test: a failed sample is dropped (AFAIL KEEP), or FB_ONLY / RGB_ONLY on CT24 without a Z write are
-    // the same as passing.
+    // Alpha test: a failed sample is dropped (AFAIL KEEP, or ZB_ONLY without a Z write), FB_ONLY / RGB_ONLY on CT24
+    // without a Z write are the same as passing, and the rest write what AFAIL keeps in a second pass.
     bool atest = false;
+    uint32_t twoPass = 0u;
     if ((t & 1u) && ((t >> 1) & 7u) != 1u)
     {
         const uint32_t afail = uint32_t((t >> 12) & 3u);
         const bool asPass = (afail == 1u || (afail == 3u && c.frame.psm == GS_PSM_CT24)) && !zwrite;
-        if (afail != 0u && !asPass)
-            return afail == 1u ? -kHwAtst : afail == 2u ? -kHwAtstZb : -kHwAtstRgb;
-        atest = afail == 0u;
+        atest = !asPass;
+        if (afail != 0u && !asPass && !(afail == 2u && !zwrite))
+            twoPass = afail;
     }
     int blend = 0;
     if (st.prim.abe)
@@ -80,5 +83,5 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
         return -kHwDither;
     if (st.prim.tme && c.tex0.tbp0 == c.frame.fbp * 32u)
         return -kHwTexFb;
-    return blend | int(mask) << 2 | int(ztst) << 6 | int(zwrite) << 8 | int(atest) << 9;
+    return blend | int(mask) << 2 | int(ztst) << 6 | int(zwrite) << 8 | int(atest) << 9 | int(twoPass) << 12;
 }
