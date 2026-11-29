@@ -7,11 +7,13 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <map>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 class GSVulkanBackend final : public GSRasterBackend
@@ -257,10 +259,21 @@ private:
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
     PresentationFrame presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
+    // The VRAM (and mode B planes) the CPU fallback reads instead of m_vram: a copy taken at the present.
+    struct FallbackView
+    {
+        uint8_t *vram = nullptr;
+        const ScalePage *pages = nullptr; // null: no planes (the 1x expansion)
+        uint32_t slots = 0u;
+    };
     bool presentSamplesUnlocked(const GSPresentationRequest &request, const PresentationFrame &frame, uint32_t scale,
-                            uint32_t *out);
+                            uint32_t *out, const FallbackView *view);
     uint32_t presentScaleUnlocked(const GSPresentationRequest &request, uint32_t width, uint32_t height) const;
-    PresentationFrame presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
+    PresentationFrame presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut,
+                                                 const FallbackView *view = nullptr);
+    bool presentHeldFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut, uint32_t scale,
+                                     PresentationFrame &out);
+    void waitPresentHoldUnlocked() const;
 
     // Etapa C2 (render scale) helpers.
     bool ensureScalePipelinesUnlocked();
@@ -306,6 +319,15 @@ private:
     // Serializes Present() so the UI thread can wait on m_presentFence without holding m_mutex.
     // Lock order: m_presentMutex, then m_mutex.
     std::mutex m_presentMutex;
+    // While a present that may fall back to the CPU waits on its fence without m_mutex, submissions from other threads
+    // wait here (recording goes on), so the fallback sees the VRAM of the present (estudo 15, ficha cpu-ee-vu1 passo 1).
+    mutable bool m_presentHold = false;
+    mutable std::thread::id m_presentHoldOwner{};
+    mutable uint32_t m_presentHoldParked = 0u; // submissions waiting on the hold, resumed before any other
+    mutable std::condition_variable_any m_presentHoldCv;
+    GpuBuffer m_fallbackVram{};
+    std::array<ScalePage, 512> m_fallbackPages{};
+    uint32_t m_fallbackSlots = 0u;
     ps2vk::Dispatch m_vk{};
     ps2vk::VkInstance m_instance = nullptr;
     ps2vk::VkPhysicalDevice m_physicalDevice = nullptr;
