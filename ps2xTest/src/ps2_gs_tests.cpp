@@ -5185,6 +5185,115 @@ void register_ps2_gs_tests()
             t.Equals(GSVulkanBackend::hwShapesOverlap(shareEdge, rect), false, "triangle and rect sharing an edge");
         });
 
+        tc.Run("GSVulkanBackend mode C matches mode B with AFAIL two-pass draws and more targets than its images", [](TestCase &t)
+        {
+            // Ficha gs-hibrido-c (revisão): 5 color targets and 3 Z buffers take turns (the raster keeps 4 and 2, so
+            // images go back to the planes and are reused), and textured sprites fail an alpha test with KEEP,
+            // FB_ONLY, ZB_ONLY and RGB_ONLY (two passes on the raster). The 1x VRAM must equal the CPU's; the 4x
+            // color and Z planes stay within rule (c) of mode B's.
+            auto hw = GSVulkanBackend::CreateIfAvailable();
+            auto smp = GSVulkanBackend::CreateIfAvailable();
+            if (!hw || !smp || !hw->HardwareRasterAvailable())
+                return;
+            std::vector<uint8_t> vCpu(PS2_GS_VRAM_SIZE, 0u), vHw(PS2_GS_VRAM_SIZE, 0u), vSmp(PS2_GS_VRAM_SIZE, 0u);
+            GSCpuBackend cpu;
+            cpu.Initialize(vCpu.data(), static_cast<uint32_t>(vCpu.size()));
+            hw->Initialize(vHw.data(), static_cast<uint32_t>(vHw.size()));
+            smp->Initialize(vSmp.data(), static_cast<uint32_t>(vSmp.size()));
+            hw->SetRenderScale(4u, GSScaleMode::Hardware);
+            smp->SetRenderScale(4u, GSScaleMode::Sample);
+            auto all = [&](auto &&fn) {
+                fn(static_cast<GSRasterBackend &>(cpu));
+                fn(static_cast<GSRasterBackend &>(*hw));
+                fn(static_cast<GSRasterBackend &>(*smp));
+            };
+
+            // A 16x16 CT32 texture whose alpha is 0x20 or 0x60 in 2x2 checks: a GEQUAL 0x40 test passes and fails.
+            std::vector<uint8_t> tex(16u * 16u * 4u);
+            for (uint32_t y = 0; y < 16u; ++y)
+                for (uint32_t x = 0; x < 16u; ++x)
+                {
+                    uint8_t *px = &tex[(y * 16u + x) * 4u];
+                    px[0] = uint8_t(x * 16u);
+                    px[1] = uint8_t(y * 16u);
+                    px[2] = uint8_t(255u - x * 8u);
+                    px[3] = ((x ^ y) & 2u) ? 0x60u : 0x20u;
+                }
+            all([&](GSRasterBackend &b) {
+                GSTransferCommand tr{};
+                tr.direction = 0u;
+                tr.bitbltbuf = {0u, 0u, 0u, 6400u, 1u, GS_PSM_CT32};
+                tr.trxpos = {0u, 0u, 0u, 0u, 0u};
+                tr.trxreg = {16u, 16u};
+                b.BeginTransfer(tr);
+                b.UploadImage(tex.data(), static_cast<uint32_t>(tex.size()));
+            });
+
+            const uint32_t kFbp[5] = {10u, 12u, 14u, 16u, 18u}, kZbp[3] = {100u, 102u, 104u};
+            const GSTex0Reg texA{6400u, 1u, GS_PSM_CT32, 4u, 4u, 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+            for (int round = 0; round < 3; ++round)
+                for (int k = 0; k < 5; ++k)
+                {
+                    GSPrimitiveBatch sp{};
+                    sp.vertexCount = 2u;
+                    sp.state.prim.type = GS_PRIM_SPRITE;
+                    sp.state.context.frame = {kFbp[k], 1u, GS_PSM_CT32, 0u};
+                    sp.state.context.zbuf = {kZbp[k % 3], GS_PSM_Z16S, false};
+                    sp.state.context.scissor = {0u, 63u, 0u, 31u};
+                    if (round == 0) // the target's first draw: a flat clear of color and Z
+                    {
+                        sp.state.context.test = (1ull << 16u) | (1ull << 17u); // ZTE, ZTST ALWAYS
+                        const uint8_t r = uint8_t(k * 40), bl = uint8_t(200 - k * 30);
+                        sp.vertices[0] = {0.0f, 0.0f, 1000.0, r, 80, bl, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                        sp.vertices[1] = {64.0f, 32.0f, 1000.0, r, 80, bl, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                        all([&](GSRasterBackend &b) { b.Submit(sp); });
+                    }
+                    const uint64_t afail = uint64_t((k + round) % 4); // KEEP, FB_ONLY, ZB_ONLY, RGB_ONLY
+                    sp.state.prim.tme = true;
+                    sp.state.prim.fst = true;
+                    sp.state.textureWidth = 16u;
+                    sp.state.textureHeight = 16u;
+                    sp.state.context.tex0 = texA;
+                    sp.state.context.clamp = 5ull;
+                    // ATE, ATST GEQUAL, AREF 0x40, AFAIL, ZTE, ZTST GEQUAL
+                    sp.state.context.test = 1ull | (5ull << 1u) | (0x40ull << 4u) | (afail << 12u) | (1ull << 16u) | (2ull << 17u);
+                    const float x0 = 4.0f + float(round * 8), y0 = 2.0f + float(round * 4);
+                    const double z = 2000.0 + round * 500.0 + k * 100.0;
+                    sp.vertices[0] = {x0, y0, z, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                    sp.vertices[1] = {x0 + 24.0f, y0 + 20.0f, z, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 256, 256, 0};
+                    all([&](GSRasterBackend &b) { b.Submit(sp); });
+                }
+
+            std::vector<uint8_t> snapCpu, snapHw;
+            cpu.SnapshotVram(snapCpu);
+            hw->SnapshotVram(snapHw);
+            t.Equals(snapHw == snapCpu, true, "mode C must leave the 1x VRAM of the CPU backend");
+            t.IsTrue(hw->RasterBatchesForTests() >= 15u, "the textured sprites must draw on the raster");
+            auto ruleC = [&](uint32_t psm, uint32_t base, uint32_t w, uint32_t h, const std::string &what) {
+                std::vector<uint32_t> b, c;
+                t.IsTrue(smp->ReadScaledForTests(psm, base, 1u, w, h, b) && hw->ReadScaledForTests(psm, base, 1u, w, h, c) &&
+                             b.size() == c.size() && !b.empty(),
+                         what + ": the 4x planes must read back");
+                size_t same = 0u;
+                int worst = 0;
+                for (size_t i = 0; i < b.size() && b.size() == c.size(); ++i)
+                {
+                    int m = 0;
+                    for (int k = 0; k < 4; ++k)
+                        m = std::max(m, std::abs(int((b[i] >> (8 * k)) & 255u) - int((c[i] >> (8 * k)) & 255u)));
+                    same += m == 0;
+                    worst = std::max(worst, m);
+                }
+                t.IsTrue(same * 10u >= b.size() * 9u, what + ": >= 90% of subsamples equal to mode B (" + std::to_string(same) +
+                                                          " of " + std::to_string(b.size()) + ")");
+                t.IsTrue(worst <= 4, what + ": within 4 levels of mode B (max " + std::to_string(worst) + ")");
+            };
+            for (int k = 0; k < 5; ++k)
+                ruleC(GS_PSM_CT32, kFbp[k] * 32u, 64u, 32u, "color target " + std::to_string(k));
+            for (int k = 0; k < 3; ++k)
+                ruleC(GS_PSM_Z16S, kZbp[k] * 32u, 64u, 64u, "Z buffer " + std::to_string(k));
+        });
+
         tc.Run("GSVulkanBackend hardware texture cache follows uploads, CLUT loads and render targets", [](TestCase &t)
         {
             // Ficha gs-hibrido-c passo 3: a texture kept in the atlas across batches must be decoded again after its

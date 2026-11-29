@@ -397,6 +397,10 @@ public:
                                 z ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
         wr.pImageInfo = &ii;
         vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
+        // Its framebuffers now: record() must not fail after the backend counted a batch as drawn in the image.
+        for (int j = 0; j < (z ? kTargets : kZTargets); ++j)
+            if ((z ? colors[j] : depths[j]).made && !(z ? framebuffer(j, i) : framebuffer(i, j)))
+                return false;
         t.made = true;
         return true;
     }

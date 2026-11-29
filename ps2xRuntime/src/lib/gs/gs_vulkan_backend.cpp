@@ -318,7 +318,7 @@ struct GsHwB
     };
 
     Sim sim[3];
-    uint64_t presents = 0, cov = 0, covOk = 0, covOk2 = 0, covWhy[kHwReasons] = {};
+    uint64_t presents = 0, cov = 0, covOk = 0, covWhy[kHwReasons] = {};
     uint64_t tgtSum = 0, tgtMax = 0, tgtSwitch = 0, tgtTopSum = 0, prevTarget = ~0ull;
     std::unordered_map<uint64_t, uint64_t> tgtCov; // this present: samples by target
 
@@ -401,16 +401,9 @@ struct GsHwB
         const int key = gsHwKey(st, primOk);
         cov += covered;
         if (key >= 0)
-        {
             covOk += covered;
-            covOk2 += covered;
-        }
         else
-        {
             covWhy[-key] += covered;
-            if (-key == kHwAtstRgb || -key == kHwAtst)
-                covOk2 += covered;
-        }
         const uint64_t t = c.test;
         const uint32_t fbw = std::max<uint32_t>(c.frame.fbw, 1u), ztst = uint32_t((t >> 17) & 3u);
         const bool zread = ((t >> 16) & 1u) && ztst >= 2u, zw = !c.zbuf.zmask && ((t >> 16) & 1u) && ztst != 0u;
@@ -520,8 +513,8 @@ struct GsHwB
         if (!presents)
             return;
         const double n = double(presents);
-        std::fprintf(stderr, "[gs:hwb] presents %llu | cobertura %.1f M/present: elegivel %.1f%%, com AFAIL %.1f%% | fora:",
-                     (unsigned long long)presents, cov / (1e6 * n), cov ? 100.0 * covOk / cov : 0.0, cov ? 100.0 * covOk2 / cov : 0.0);
+        std::fprintf(stderr, "[gs:hwb] presents %llu | cobertura %.1f M/present: elegivel %.1f%% | fora:",
+                     (unsigned long long)presents, cov / (1e6 * n), cov ? 100.0 * covOk / cov : 0.0);
         for (int k = 1; k < kHwReasons; ++k)
             if (covWhy[k])
                 std::fprintf(stderr, " %s %.1f%%", kHwReasonName[k], 100.0 * covWhy[k] / cov);
@@ -540,7 +533,7 @@ struct GsHwB
             std::fill(std::begin(s.flush), std::end(s.flush), 0ull);
             s.depthSum = s.depthMax = s.flushes = s.ranPx = s.droppedPx = s.allPx = 0;
         }
-        presents = cov = covOk = covOk2 = tgtSum = tgtMax = tgtSwitch = tgtTopSum = 0;
+        presents = cov = covOk = tgtSum = tgtMax = tgtSwitch = tgtTopSum = 0;
         std::fill(std::begin(covWhy), std::end(covWhy), 0ull);
     }
 };
@@ -711,7 +704,7 @@ GsTimes g_times{[] { const char *v = std::getenv("PS2X_GS_STATS"); return v && *
 struct TimeIn
 {
     int slot;
-    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point t0 = g_times.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     void locked() const // the lock is taken: the wait so far goes to kTLock
     {
         if (g_times.on)
@@ -2064,7 +2057,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     if (m_hwRaster && m_batchHw != 1)
     {
         hwStoreUnlocked(m_batchPlanePages, -1, -1, 0);
-        hwPlanesChangedUnlocked(m_batchPlanePages, -1, 0);
+        hwPlanesChangedUnlocked(m_batchWritePages, -1, 0); // the pages it only reads (a tested Z) stay fresh
     }
     const bool needBarrier =
         expanded ||
@@ -4142,6 +4135,8 @@ void GSVulkanBackend::hwTexFlushUnlocked() const
     g_stats.hwTexFlush += g_stats.on && !m_hwTexCache.empty();
     m_hwTexCache.clear();
     m_hwTexNew.clear();
+    // The CLUT may have changed without a LoadClut (a state load, a CPU draw): new textures go under a fresh signature.
+    m_hwClutSig.fill(mix64(++m_hwClutResets));
 }
 
 // The CLUT groups (16 u16 entries) a texture reads, as gs_common.glsl lookupClut: a superset for CT32 8-bit.

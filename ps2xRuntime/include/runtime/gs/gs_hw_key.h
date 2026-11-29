@@ -14,9 +14,6 @@ enum GsHwReason
     kHwZ32,       // Z32 tested or written (D32_SFLOAT holds z * 2^-32 exactly only below 2^24)
     kHwDate,      // destination alpha test
     kHwFbmsk,     // partial FBMSK byte
-    kHwAtst,      // (unused since gs-hibrido-c passo 2: AFAIL draws take two passes) alpha test FB_ONLY with a Z write
-    kHwAtstZb,    // (unused) alpha test ZB_ONLY
-    kHwAtstRgb,   // (unused) alpha test RGB_ONLY (CT32, or CT24 with a Z write)
     kHwBlend,     // blend other than (Cs - Cd) * C + Cd or Cs * C + Cd, or C = Ad
     kHwPabe,      // PABE with the additive blend
     kHwDither,    // DTHE
@@ -24,9 +21,8 @@ enum GsHwReason
     kHwTexFb,     // the texture is the framebuffer
     kHwReasons
 };
-inline const char *const kHwReasonName[kHwReasons] = {"",      "prim",          "fpsm",    "z32",      "date",
-                                                      "fbmsk", "atst-fb-com-z", "atst-zb", "atst-rgb", "blend",
-                                                      "pabe",  "dither",        "wrap",    "tex-fb"};
+inline const char *const kHwReasonName[kHwReasons] = {"",      "prim",  "fpsm",   "z32",  "date", "fbmsk",
+                                                      "blend", "pabe",  "dither", "wrap", "tex-fb"};
 
 // Key bits: 0-1 blend (0 off, 1 dual (Cs-Cd)*A'+Cd, 2 add Cs*A'+Cd), 2-5 color write mask RGBA, 6-7 ztst, 8 zwrite,
 // 9 alpha test with AFAIL KEEP (the fragment shader's discard), 12-13 AFAIL of a two-pass draw (1 FB_ONLY, 2 ZB_ONLY,
