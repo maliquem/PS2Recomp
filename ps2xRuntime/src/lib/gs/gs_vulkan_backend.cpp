@@ -3065,7 +3065,6 @@ void GSVulkanBackend::Reset()
     if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_gpuInFlight)
         submitPendingUnlocked(false, true);
     m_cpuFallback.Reset();
-    m_fbp0Drawn = false;
     m_clutCbp.fill(0u);
     m_transfer = {};
     m_transfer.direction = 3u;
@@ -5041,9 +5040,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (displayDirtyInPending)
         submitPendingUnlocked(false, false);
     // The black-output CPU fallback below must read this field's VRAM, so keep the EE out until it is decided.
-    constexpr uint32_t kFbp0Recheck = 64u; // a FBP 0 that goes black again gets the CPU image within ~1 s
-    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2) &&
-                             (!m_fbp0Drawn || ++m_fbp0Presents % kFbp0Recheck == 0u);
+    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
     const size_t bytesScaled = bytes1x * scale * scale;
     // Outputs replaced or dropped (scale change) before the previous present may still be read by the host's copy
@@ -5141,7 +5138,6 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 }
             }
         }
-        m_fbp0Drawn = anyNonBlack;
         if (!anyNonBlack)
             return presentCpuFallbackUnlocked(request, gpuOut);
     }
