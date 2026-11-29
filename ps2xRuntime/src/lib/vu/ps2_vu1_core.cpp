@@ -1423,6 +1423,35 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
     for (uint32_t i = 0; i < pairCount; ++i)
         m_decodedCodeCache[i] = decodeInstructionPair(vuCode, i * 8u);
+    if (m_unit == Unit::VU1)
+    {
+        ps2x::prof::count(ps2x::prof::CntVu1CodeRebuild);
+        // Estudo 15: PS2X_VU1_DUMP=<dir> writes each VU1 code image once, named by its FNV-1a hash.
+        static const char *dumpDir = std::getenv("PS2X_VU1_DUMP");
+        if (dumpDir && *dumpDir)
+        {
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < codeSize; ++i)
+                h = (h ^ vuCode[i]) * 1099511628211ull;
+            static std::vector<uint64_t> seen;
+            if (std::find(seen.begin(), seen.end(), h) == seen.end())
+            {
+                seen.push_back(h);
+                ps2x::prof::count(ps2x::prof::CntVu1NewCode);
+                char path[1024];
+                std::snprintf(path, sizeof(path), "%s/vu1_%016llx.bin", dumpDir, static_cast<unsigned long long>(h));
+                std::error_code ec;
+                std::filesystem::create_directories(dumpDir, ec);
+                if (std::FILE *f = std::fopen(path, "wb"))
+                {
+                    std::fwrite(vuCode, 1, codeSize, f);
+                    std::fclose(f);
+                }
+                else
+                    std::fprintf(stderr, "[vu1] dump: cannot write %s\n", path);
+            }
+        }
+    }
 
     m_fastEntryStatus.fill(0u);
     m_fastNodes.clear();
@@ -2605,6 +2634,7 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
 
     m_fastEntryNode[entryPair] = base;
     m_fastEntryStatus[entryPair] = 1u;
+    ps2x::prof::count(ps2x::prof::CntVu1EntryBuild);
     return true;
 }
 

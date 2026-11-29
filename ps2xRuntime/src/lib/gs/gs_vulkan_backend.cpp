@@ -4540,7 +4540,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
-    if (!mayFallback)
+    // Estudo 15, medida só: PS2X_PRESENT_NOLOCK solta a trava antes da fence também com mayFallback (teto do ganho;
+    // o fallback, se vier, lê a VRAM depois do trabalho que o EE gravou nesse meio tempo).
+    static const bool presentNoLockTest = std::getenv("PS2X_PRESENT_NOLOCK") != nullptr;
+    if (!mayFallback || presentNoLockTest)
     {
         lock.unlock();
         ps2x::prof::t_phase.phase = profLock.prev;
@@ -4608,6 +4611,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         }
         if (!anyNonBlack)
         {
+            if (!lock.owns_lock())
+                lock.lock();
             ps2x::prof::count(ps2x::prof::CntFallbackTaken);
             return presentCpuFallbackUnlocked(request, gpuOut);
         }

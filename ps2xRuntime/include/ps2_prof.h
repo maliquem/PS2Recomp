@@ -35,6 +35,9 @@ namespace ps2x::prof
         CntEeVu1Mem,         // EE loads/stores into VU1 code or data memory (PS2Memory slow path)
         CntEeVif1Stat,       // EE reads of VIF1_STAT
         CntEeGsCsr,          // EE reads of GS CSR
+        CntVu1CodeRebuild,   // VU1 decode cache rebuilt (code memory changed)
+        CntVu1EntryBuild,    // fast-path graph built for a new entry
+        CntVu1NewCode,       // with PS2X_VU1_DUMP: code images not seen before
         CntCount
     };
     extern std::atomic<uint64_t> g_counters[CntCount];

@@ -361,7 +361,8 @@ namespace ps2x::prof
 
             static const char *kCounterNames[CntCount] = {"present", "present_mayFallback", "present_fallbackTaken",
                                                            "vu1_fast_runs", "vu1_fast_pairs", "vu1_slow_runs", "vu1_slow_pairs",
-                                                           "vu0_runs", "vu0_pairs", "ee_vu1_mem", "ee_vif1_stat", "ee_gs_csr"};
+                                                           "vu0_runs", "vu0_pairs", "ee_vu1_mem", "ee_vif1_stat", "ee_gs_csr",
+                                                           "vu1_code_rebuild", "vu1_entry_build", "vu1_new_code"};
             for (int k = 0; k < CntCount; ++k)
                 std::fprintf(f, "# counter %s %llu (%.3f per field)\n", kCounterNames[k], (unsigned long long)(c1[k] - c0[k]),
                              nFields > 0 ? double(c1[k] - c0[k]) / nFields : 0.0);
