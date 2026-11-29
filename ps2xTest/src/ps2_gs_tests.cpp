@@ -5183,6 +5183,103 @@ void register_ps2_gs_tests()
             t.Equals(GSVulkanBackend::hwShapesOverlap(shareEdge, rect), false, "triangle and rect sharing an edge");
         });
 
+        tc.Run("GSVulkanBackend hardware texture cache follows uploads, CLUT loads and render targets", [](TestCase &t)
+        {
+            // Ficha gs-hibrido-c passo 3: a texture kept in the atlas across batches must be decoded again after its
+            // pages, its CLUT or its render target change.
+            auto b = GSVulkanBackend::CreateIfAvailable();
+            if (!b || !b->HardwareRasterAvailable())
+                return;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            b->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            b->SetRenderScale(4u, GSScaleMode::Hardware);
+
+            auto upload = [&](uint32_t dbp, uint32_t dbw, uint32_t psm, uint32_t w, uint32_t h, const std::vector<uint8_t> &d) {
+                GSTransferCommand tr{};
+                tr.direction = 0u;
+                tr.bitbltbuf = {0u, 0u, 0u, dbp, static_cast<uint8_t>(dbw), static_cast<uint8_t>(psm)};
+                tr.trxpos = {0u, 0u, 0u, 0u, 0u};
+                tr.trxreg = {static_cast<uint16_t>(w), static_cast<uint16_t>(h)};
+                b->BeginTransfer(tr);
+                b->UploadImage(d.data(), static_cast<uint32_t>(d.size()));
+            };
+            auto solid = [](uint32_t rgba, size_t n) {
+                std::vector<uint8_t> d(n * 4u);
+                for (size_t i = 0; i < n; ++i)
+                    std::memcpy(&d[i * 4u], &rgba, 4u);
+                return d;
+            };
+            // A 16x16 sprite at x on frame fbp (pages), textured with tex0 (tme) or flat rgba.
+            auto sprite = [&](uint32_t fbp, uint32_t fbw, float x, bool tme, const GSTex0Reg &tex0, uint32_t rgba) {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.prim.tme = tme;
+                sp.state.prim.fst = true;
+                sp.state.textureWidth = 16u;
+                sp.state.textureHeight = 16u;
+                sp.state.context.frame = {fbp, fbw, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {80u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, static_cast<uint16_t>(fbw * 64u - 1u), 0u, 31u};
+                sp.state.context.test = (1ull << 17u); // ZTST ALWAYS
+                sp.state.context.clamp = 5ull;
+                sp.state.context.tex0 = tex0;
+                const uint8_t r = uint8_t(rgba), g = uint8_t(rgba >> 8), bl = uint8_t(rgba >> 16), a = uint8_t(rgba >> 24);
+                const uint8_t c = tme ? 128u : r, cg = tme ? 128u : g, cb = tme ? 128u : bl, ca = tme ? 128u : a;
+                sp.vertices[0] = {x, 0.0f, 0.0, c, cg, cb, ca, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                sp.vertices[1] = {x + 16.0f, 16.0f, 0.0, c, cg, cb, ca, 1.0f, 0.0f, 0.0f, 256, 256, 0};
+                b->Submit(sp);
+            };
+            const GSTex0Reg none{};
+            // CT24 over a CT32 upload: a CT32 sprite would read the upload from staging, which the cache never keeps.
+            const GSTex0Reg texA{6400u, 1u, GS_PSM_CT24, 4u, 4u, 1u, 0u, 0u, 0u, 0u, 0u, 0u};
+            const GSTex0Reg texR{800u, 1u, GS_PSM_CT32, 4u, 4u, 1u, 0u, 0u, 0u, 0u, 0u, 0u}; // frame fbp 25
+            const GSTex0Reg texP{6720u, 2u, GS_PSM_T8, 4u, 4u, 1u, 0u, 7040u, GS_PSM_CT32, 0u, 0u, 1u};
+            const uint32_t kA = 0x80332211u, kB = 0x80665544u, kC1 = 0x80998877u, kC2 = 0x80CCBBAAu, kD = 0x80102030u,
+                           kE = 0x80405060u;
+            auto other = [&] { sprite(40u, 1u, 0.0f, false, none, 0x80010101u); }; // another target: the batch closes
+
+            upload(6400u, 1u, GS_PSM_CT32, 16u, 16u, solid(kA, 256u));
+            sprite(0u, 2u, 0.0f, true, texA, 0u);
+            other();
+            const uint64_t hits0 = b->RasterTextureHitsForTests();
+            sprite(0u, 2u, 16.0f, true, texA, 0u); // the same pages: the atlas copy
+            t.IsTrue(b->RasterTextureHitsForTests() > hits0, "an unchanged texture is reused across batches");
+            upload(6400u, 1u, GS_PSM_CT32, 16u, 16u, solid(kB, 256u));
+            sprite(0u, 2u, 32.0f, true, texA, 0u);
+
+            // T8, every index 0, through a CT32 CLUT at block 7040.
+            upload(6720u, 2u, GS_PSM_T8, 16u, 16u, std::vector<uint8_t>(256u, 0u));
+            upload(7040u, 1u, GS_PSM_CT32, 16u, 16u, solid(kC1, 256u));
+            b->LoadClut(texP, {});
+            sprite(0u, 2u, 48.0f, true, texP, 0u);
+            other();
+            b->LoadClut(texP, {}); // the same palette again
+            const uint64_t hits1 = b->RasterTextureHitsForTests();
+            sprite(0u, 2u, 64.0f, true, texP, 0u);
+            t.IsTrue(b->RasterTextureHitsForTests() > hits1, "a reload of the same CLUT keeps the texture");
+            upload(7040u, 1u, GS_PSM_CT32, 16u, 16u, solid(kC2, 256u));
+            b->LoadClut(texP, {});
+            sprite(0u, 2u, 80.0f, true, texP, 0u);
+
+            // A render target read as a texture, drawn again, read again.
+            sprite(25u, 1u, 0.0f, false, none, kD);
+            sprite(0u, 2u, 96.0f, true, texR, 0u);
+            sprite(25u, 1u, 0.0f, false, none, kE);
+            sprite(0u, 2u, 112.0f, true, texR, 0u);
+
+            std::vector<uint32_t> img;
+            t.IsTrue(b->ReadScaledForTests(GS_PSM_CT32, 0u, 2u, 128u, 16u, img), "read the 4x planes");
+            const std::pair<float, uint32_t> want[] = {{0.0f, kA & 0xFFFFFFu}, {16.0f, kA & 0xFFFFFFu}, {32.0f, kB & 0xFFFFFFu}, {48.0f, kC1},
+                                                      {64.0f, kC1}, {80.0f, kC2}, {96.0f, kD}, {112.0f, kE}};
+            for (const auto &[x, c] : want)
+            {
+                const size_t px = static_cast<size_t>(x) + 8u, py = 8u; // the sprite's middle, subsample (1, 2)
+                const uint32_t got = img.size() == 128u * 16u * 16u ? img[(py * 4u + 2u) * 128u * 4u + px * 4u + 1u] : 0u;
+                t.Equals(got, c, "sprite at x " + std::to_string(int(x)));
+            }
+        });
+
         tc.Run("GSVulkanBackend matches GSCpuBackend byte-for-byte on uploads, CLUT, sprites, triangles and present", [](TestCase &t)
         {
             std::string reason;

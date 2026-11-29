@@ -77,6 +77,7 @@ public:
     // GSScaleMode::Hardware: batches and draws that ran on the GPU raster since Initialize.
     uint64_t RasterBatchesForTests() const { return m_hwBatchesTotal; }
     uint64_t RasterDrawsForTests() const { return m_hwDrawsTotal; }
+    uint64_t RasterTextureHitsForTests() const { return m_hwTexHitsTotal; } // atlas reuses across batches
     struct HwShape // a draw's outline in 1/16 px: a triangle, or a sprite's rect (n = 4)
     {
         int32_t x[4], y[4];
@@ -319,6 +320,9 @@ private:
     void hwPrepareBatchUnlocked() const;
     bool hwFlushImagesUnlocked(const PageMask &pages, bool full) const;
     void hwResetTargetsUnlocked() const;
+    void hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why) const; // the texture cache's page versions
+    void hwTexFlushUnlocked() const;                          // the texture cache forgets every entry
+    uint64_t hwClutReadSigUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csa) const;
 
     void recordSpriteUnlocked(const GSPrimitiveBatch &batch);
     void recordTriangleUnlocked(const GSPrimitiveBatch &batch);
@@ -457,8 +461,29 @@ private:
     std::unique_ptr<gshw::Raster> m_hwRaster; // set while GSScaleMode::Hardware is on
     mutable int m_batchHw = -1;               // open batch: -1 no draws, 0 compute, 1 raster
     mutable gshw::Batch m_hwOpen{};
-    mutable int32_t m_hwAtlasX = 0, m_hwAtlasY = 0, m_hwShelf = 0;
+    struct HwShelf
+    {
+        int32_t x = 0, y = 0, h = 0; // y from the half's top
+    };
+    // The atlas's shelf allocators: [0] the cache's top half, kept across batches; [1] the bottom half, the open
+    // batch's scratch for staging textures (never cached, so they do not spread over the cache's texels).
+    mutable std::array<HwShelf, 2> m_hwShelf{};
     mutable std::map<std::array<uint32_t, 8>, uint32_t> m_hwTexSeen; // open batch: texture fields -> atlas origin
+    // Texture cache (ficha gs-hibrido-c passo 3): a decoded texture stays in the atlas across batches and submissions
+    // while no page it reads is written after its decode. Key: the decode fields without the staging words, plus the
+    // CLUT groups it reads. m_hwTexNew: the open batch's entries, gone with it when it closes empty.
+    struct HwTex
+    {
+        uint32_t slot, first, last, stamp; // atlas origin, pages read (first..last, wrapping), m_hwGenTick at decode
+    };
+    using HwTexKey = std::array<uint32_t, 8>;
+    mutable std::map<HwTexKey, HwTex> m_hwTexCache;
+    mutable std::vector<HwTexKey> m_hwTexNew;
+    mutable std::array<uint32_t, 512> m_hwPageGen{}; // per page: m_hwGenTick of its last write
+    mutable std::array<uint8_t, 512> m_hwPageWhy{};  // per page: its last writer (stats: 0 upload, 1 batch, 2 copy)
+    mutable uint32_t m_hwGenTick = 0u;
+    mutable std::array<uint64_t, 32> m_hwClutSig{}; // per 16 CLUT u16 entries: what last wrote them
+    mutable uint64_t m_hwClutResets = 0u;
     mutable std::vector<gshw::Batch> m_hwBatches;
     mutable std::vector<gshw::Run> m_hwRuns;
     mutable std::vector<gshw::Decode> m_hwDecodes;
@@ -467,5 +492,5 @@ private:
     mutable std::array<HwTarget, gshw::kTargets + gshw::kZTargets> m_hwTargets{}; // color images, then depth images
     mutable uint64_t m_hwUse = 0u;
     mutable uint32_t m_hwEntryCount = 0u;
-    mutable uint64_t m_hwBatchesTotal = 0u, m_hwDrawsTotal = 0u;
+    mutable uint64_t m_hwBatchesTotal = 0u, m_hwDrawsTotal = 0u, m_hwTexHitsTotal = 0u;
 };

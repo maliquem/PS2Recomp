@@ -559,8 +559,7 @@ public:
             if (subRect(s.x0, s.y0, s.x1, s.y1, r))
                 grow(r);
         }
-        if (area[2] <= area[0] || area[3] <= area[1])
-            return true;
+        const bool empty = area[2] <= area[0] || area[3] <= area[1]; // still decodes: the backend's cache keeps them
         const unsigned skip = skipBits();
         makeReady(cb, t, depths[zs]);
         fullBarrier(cb);
@@ -588,6 +587,8 @@ public:
             if (!(skip & 16u))
                 fullBarrier(cb);
         }
+        if (empty)
+            return true;
 
         if (!(skip & 32u))
         {

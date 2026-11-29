@@ -172,7 +172,8 @@ bool hwbenchMode(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t> 
     }
     const bool ok = ref->ReadScaledForTests(psm, base, bw, w, h, out);
     if (mode == GSScaleMode::Hardware)
-        std::printf("  raster: %llu lotes, %llu draws de %zu\n", (unsigned long long)ref->RasterBatchesForTests(),
-                    (unsigned long long)ref->RasterDrawsForTests(), batches.size());
+        std::printf("  raster: %llu lotes, %llu draws de %zu, texturas do cache %llu\n", (unsigned long long)ref->RasterBatchesForTests(),
+                    (unsigned long long)ref->RasterDrawsForTests(), batches.size(),
+                    (unsigned long long)ref->RasterTextureHitsForTests());
     return ok;
 }
