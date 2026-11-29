@@ -445,6 +445,10 @@ private:
     mutable uint64_t m_scaleGarbageSerial = 0u;
     std::vector<GpuBuffer> m_presentGarbage;
     std::vector<GpuBuffer> m_presentGarbagePrev;
+    // The black-output fallback at FBP 0 keeps the EE out through the present's GPU wait: once such a field came out
+    // drawn, only one present in kFbp0Recheck checks again (ficha gs-hibrido-c passo 4).
+    bool m_fbp0Drawn = false;
+    uint32_t m_fbp0Presents = 0u;
     mutable std::array<ScalePage, 512> m_scalePages{};
     mutable PageMask m_batchScaleExpand{};
     mutable uint32_t m_scaleSlotsUsed = 0u;

@@ -598,8 +598,8 @@ struct GsStats
     int closeReason = kCloseSubmit;
     uint64_t presents = 0, submits = 0, batches[kCloseCount] = {}, barriers = 0, barExp = 0, barClut = 0, barRaw = 0, barWaw = 0,
              barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
-    uint64_t hwBatches = 0, hwDraws = 0, hwDecodes = 0, hwTexHits = 0, hwRect = 0;
-    uint64_t hwTexMiss[5] = {}, hwTexFlush = 0, hwTexDrop = 0; // misses: staging, new key, stale by upload/batch/copy // GSScaleMode::Hardware: batches and draws on the raster
+    uint64_t hwBatches = 0, hwDraws = 0, hwDecodes = 0, hwTexHits = 0, hwRect = 0; // GSScaleMode::Hardware: batches and draws on the raster
+    uint64_t hwTexMiss[5] = {}, hwTexFlush = 0, hwTexDrop = 0; // misses: staging, new key, stale by upload/batch/copy
     uint64_t hwLoad = 0, hwStore = 0, hwSync = 0, hwStoreWhy[5] = {}, hwDropWhy[4] = {}; // subsamples loaded into / stored from the target images (hwSync: scratch)
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
     uint64_t tri = 0, triPx = 0, triBlend = 0, triZtest = 0, triZwrite = 0, triDate = 0;
@@ -695,6 +695,56 @@ struct GsStats
 GsStats g_stats{[] { const char *v = std::getenv("PS2X_GS_STATS"); return v && *v == '1'; }()};
 // Records why the next closeTileBatchUnlocked() happens.
 void statClose(int reason) { g_stats.closeReason = reason; }
+// PS2X_GS_STATS=t (ficha gs-hibrido-c passo 4): once a second, only the time the emulation thread spends in the
+// backend (entry to exit, the lock wait, the command recording), the fence waits and the GPU time, without the
+// counters of =1. shortcut: the sums race with the present thread's print (diagnosis only).
+enum { kTSubmit, kTUpload, kTTransfer, kTClut, kTRecord, kTLock, kTCount };
+struct GsTimes
+{
+    bool on = false;
+    double ms[kTCount] = {};
+    uint64_t n[kTCount] = {};
+    std::chrono::steady_clock::time_point last{};
+};
+GsTimes g_times{[] { const char *v = std::getenv("PS2X_GS_STATS"); return v && *v == 't'; }()};
+struct TimeIn
+{
+    int slot;
+    std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+    void locked() const // the lock is taken: the wait so far goes to kTLock
+    {
+        if (g_times.on)
+            g_times.ms[kTLock] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+    ~TimeIn()
+    {
+        if (!g_times.on)
+            return;
+        g_times.ms[slot] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        ++g_times.n[slot];
+    }
+};
+void timesTick()
+{
+    const auto now = std::chrono::steady_clock::now();
+    if (g_times.last.time_since_epoch().count() == 0)
+        g_times.last = now;
+    if (now - g_times.last < std::chrono::seconds(1))
+        return;
+    g_times.last = now;
+    const double *m = g_times.ms;
+    std::fprintf(stderr, "[gs:times] presents %llu submits %llu | ms/s: submit %.1f (%llu) upload %.1f (%llu) transfer %.1f clut %.1f"
+                         " record %.1f lock %.1f | wait inflight %.1f present %.1f sync %.1f | gpu %.1f in %llu\n",
+                 (unsigned long long)g_stats.presents, (unsigned long long)g_stats.submits, m[kTSubmit],
+                 (unsigned long long)g_times.n[kTSubmit], m[kTUpload], (unsigned long long)g_times.n[kTUpload], m[kTTransfer],
+                 m[kTClut], m[kTRecord], m[kTLock], g_stats.waitMs[0], g_stats.waitMs[1], g_stats.waitMs[2], g_stats.gpuMs,
+                 (unsigned long long)g_stats.gpuTimed);
+    g_times = GsTimes{true, {}, {}, now};
+    g_stats.presents = g_stats.submits = g_stats.gpuTimed = 0u;
+    g_stats.gpuMs = 0.0;
+    for (int i = 0; i < 3; ++i)
+        g_stats.waitMs[i] = 0.0, g_stats.waits[i] = 0u;
+}
 // Times a fence wait into g_stats.waitMs[site] when PS2X_GS_STATS is on.
 struct StatWait
 {
@@ -702,7 +752,7 @@ struct StatWait
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     ~StatWait()
     {
-        if (!g_stats.on)
+        if (!g_stats.on && !g_times.on)
             return;
         g_stats.waitMs[site] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         ++g_stats.waits[site];
@@ -2076,6 +2126,8 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
     ++g_stats.presents;
+    if (g_times.on)
+        timesTick();
     if (g_stats.on)
     {
         g_hw.frameEnd();
@@ -2146,6 +2198,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
 
 void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const
 {
+    const TimeIn timed{kTRecord};
     // Flush any partial contiguous transfer, deferred scratch uploads, and open tile batch before submitting.
     flushPartialContiguousTransferUnlocked();
     materializeDeferredUploadsUnlocked(0u, 511u, true);
@@ -3012,6 +3065,7 @@ void GSVulkanBackend::Reset()
     if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_gpuInFlight)
         submitPendingUnlocked(false, true);
     m_cpuFallback.Reset();
+    m_fbp0Drawn = false;
     m_clutCbp.fill(0u);
     m_transfer = {};
     m_transfer.direction = 3u;
@@ -3028,7 +3082,9 @@ void GSVulkanBackend::Reset()
 
 void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
+    const TimeIn timed{kTClut};
     std::lock_guard<std::mutex> lock(m_mutex);
+    timed.locked();
     if (g_cap.active())
     {
         uint8_t regs[sizeof(tex0) + sizeof(texclut)];
@@ -3168,7 +3224,9 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
 
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 {
+    const TimeIn timed{kTTransfer};
     std::lock_guard<std::mutex> lock(m_mutex);
+    timed.locked();
     captureEventUnlocked('T', &command, static_cast<uint32_t>(sizeof(command)));
     flushPartialContiguousTransferUnlocked();
     m_transfer = command;
@@ -3328,7 +3386,9 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 
 void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
+    const TimeIn timed{kTUpload};
     std::lock_guard<std::mutex> lock(m_mutex);
+    timed.locked();
     if (data)
         captureEventUnlocked('U', data, sizeBytes);
     if (!data || sizeBytes == 0u || !m_vram || m_transferState.direction != 0u)
@@ -3541,7 +3601,9 @@ void GSVulkanBackend::captureEventUnlocked(char tag, const void *data, uint32_t 
 
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 {
+    const TimeIn timed{kTSubmit};
     std::lock_guard<std::mutex> lock(m_mutex);
+    timed.locked();
     if (!m_vram || batch.vertexCount == 0u)
         return;
     captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
@@ -4979,7 +5041,9 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (displayDirtyInPending)
         submitPendingUnlocked(false, false);
     // The black-output CPU fallback below must read this field's VRAM, so keep the EE out until it is decided.
-    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
+    constexpr uint32_t kFbp0Recheck = 64u; // a FBP 0 that goes black again gets the CPU image within ~1 s
+    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2) &&
+                             (!m_fbp0Drawn || ++m_fbp0Presents % kFbp0Recheck == 0u);
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
     const size_t bytesScaled = bytes1x * scale * scale;
     // Outputs replaced or dropped (scale change) before the previous present may still be read by the host's copy
@@ -5077,6 +5141,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 }
             }
         }
+        m_fbp0Drawn = anyNonBlack;
         if (!anyNonBlack)
             return presentCpuFallbackUnlocked(request, gpuOut);
     }
