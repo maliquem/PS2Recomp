@@ -424,7 +424,8 @@ namespace ps2x::prof
                                                            "vu1_fast_runs", "vu1_fast_pairs", "vu1_slow_runs", "vu1_slow_pairs",
                                                            "vu0_runs", "vu0_pairs", "ee_vu1_mem", "ee_vif1_stat", "ee_gs_csr",
                                                            "vu1_code_rebuild", "vu1_entry_build", "vu1_new_code",
-                                                           "present_hold_park", "present_hold_park_us"};
+                                                           "present_hold_park", "present_hold_park_us",
+                                                           "vu1_jit_compile", "vu1_jit_runs", "vu1_budget_exits", "vu1_check_diff"};
             for (int k = 0; k < CntCount; ++k)
                 std::fprintf(f, "# counter %s %llu (%.3f per field)\n", kCounterNames[k], (unsigned long long)(c1[k] - c0[k]),
                              nFields > 0 ? double(c1[k] - c0[k]) / nFields : 0.0);
