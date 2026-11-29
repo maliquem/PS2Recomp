@@ -309,6 +309,9 @@ namespace ps2x::prof
             GetProcessMemoryInfo(GetCurrentProcess(), &pm0, sizeof(pm0));
             const uint64_t f0 = fields();
             g_bigAllocOn.store(true);
+            // PS2X_PROF_BIGALLOC_TEST=1: one known 512 KB allocation in the window proves the tracer fires.
+            if (const char *t = std::getenv("PS2X_PROF_BIGALLOC_TEST"); t && *t == '1')
+                delete new std::vector<char>(512u << 10);
             uint64_t c0[CntCount];
             for (int k = 0; k < CntCount; ++k)
                 c0[k] = g_counters[k].load();

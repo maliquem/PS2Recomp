@@ -2578,6 +2578,10 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
 // upgrade with sseClampVuInf on FMAC ops if a game feeds raw Inf/NaN bit patterns into eligible VU1 loops.
 void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t pairCount, uint64_t budgetEnd)
 {
+    // PS2X_VU1_CHECK_BUDGET=<cycles> (test only): caps each fast run so the JIT's budget exits and the resume are compared.
+    static const uint64_t checkBudget = [] { const char *v = std::getenv("PS2X_VU1_CHECK_BUDGET"); return v && *v ? std::strtoull(v, nullptr, 10) : 0ull; }();
+    if (checkBudget != 0u)
+        budgetEnd = std::min(budgetEnd, m_cycle + checkBudget);
 #if defined(__SSE2__) || defined(_M_X64)
     ScopedVuMxcsr mxcsrGuard;
     FastCtx c;
