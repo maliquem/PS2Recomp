@@ -1,5 +1,6 @@
 #include "Common.h"
 #include "Pad.h"
+#include <chrono>
 
 namespace ps2_stubs
 {
@@ -304,7 +305,17 @@ namespace ps2_stubs
             {
                 // The last value read stays while the harness rewrites the file (empty for an instant).
                 static unsigned pressed = 0, lx = kPadAnalogCenter, ly = kPadAnalogCenter;
-                if (std::FILE *f = std::fopen(padFile, "rb"))
+                // Re-read at most every 2 ms of wall time: the game polls many times a field and fopen costs ~0,3 ms/field
+                // (the harness changes the file every 100 ms or more).
+                static std::chrono::steady_clock::time_point nextRead{};
+                const auto now = std::chrono::steady_clock::now();
+                std::FILE *f = nullptr;
+                if (now >= nextRead)
+                {
+                    nextRead = now + std::chrono::milliseconds(2);
+                    f = std::fopen(padFile, "rb");
+                }
+                if (f)
                 {
                     unsigned p = 0, x = kPadAnalogCenter, y = kPadAnalogCenter;
                     if (std::fscanf(f, "%x %x %x", &p, &x, &y) >= 1)
