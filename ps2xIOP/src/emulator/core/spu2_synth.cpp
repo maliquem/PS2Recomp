@@ -9,6 +9,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include "ps2x/state_archive.h"
 
 namespace ps2x::iop::detail
@@ -84,12 +87,44 @@ namespace ps2x::iop::detail
             -1, 0, 2, 0, -10, 0, 35, 0, -103, 0, 266, 0, -616, 0, 1332, 0, -2960, 0, 10246, 16384,
             10246, 0, -2960, 0, 1332, 0, -616, 0, 266, 0, -103, 0, 35, 0, -10, 0, 2, 0, -1};
 
+        // The taps times the gain (1 in, 2 out), clamped as the hardware does, padded to 40 with a zero.
+        struct ReverbCoefs
+        {
+            alignas(16) int16_t c[2][40] = {};
+            ReverbCoefs()
+            {
+                for (int g = 0; g < 2; ++g)
+                    for (int i = 0; i < kReverbTaps; ++i)
+                        c[g][i] = static_cast<int16_t>(std::min(kReverbDown[i] * (g + 1), 0x7FFF));
+            }
+        };
+        const ReverbCoefs g_reverbCoefs;
+
+        // line holds 128 samples (the 64 of the ring twice), so the 40 read from index <= 63 stay inside.
         int32_t reverbFilter(const int16_t *line, uint32_t pos, int gain)
         {
             const uint32_t index = (pos - kReverbTaps) & 63u;
+            const int16_t *k = g_reverbCoefs.c[gain - 1];
+#if defined(_M_X64) || defined(__SSE2__)
+            // madd: each 32-bit lane is line[i]*k[i] + line[i+1]*k[i+1]; at most one of each pair is large except
+            // taps 18/19 (|sum| <= 32768 * 53259 < 2^31), so the lanes are exact; the sum goes on in 64 bits.
+            __m128i lo = _mm_setzero_si128(), hi = _mm_setzero_si128();
+            for (int v = 0; v < 5; ++v)
+            {
+                const __m128i p = _mm_madd_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i *>(line + index + 8 * v)),
+                                                 _mm_load_si128(reinterpret_cast<const __m128i *>(k + 8 * v)));
+                const __m128i sign = _mm_srai_epi32(p, 31);
+                lo = _mm_add_epi64(lo, _mm_unpacklo_epi32(p, sign));
+                hi = _mm_add_epi64(hi, _mm_unpackhi_epi32(p, sign));
+            }
+            __m128i sum = _mm_add_epi64(lo, hi);
+            sum = _mm_add_epi64(sum, _mm_unpackhi_epi64(sum, sum));
+            const int64_t out = _mm_cvtsi128_si64(sum);
+#else
             int64_t out = 0;
             for (int i = 0; i < kReverbTaps; ++i)
-                out += line[index + static_cast<uint32_t>(i)] * std::min(kReverbDown[i] * gain, 0x7FFF);
+                out += line[index + static_cast<uint32_t>(i)] * k[i];
+#endif
             return clamp16(out >> 15);
         }
 
@@ -717,14 +752,24 @@ namespace ps2x::iop::detail
             area = buf.data();
         }
         const uint32_t r = m_busTicks[static_cast<size_t>(bus)] & 1u;
-        const int64_t base = rv.areaPos % size; // the game may have shrunk the area
+        const int64_t base = rv.areaPos < size ? rv.areaPos : rv.areaPos % size; // the game may have shrunk the area
         if (r != 0u)
-            rv.areaPos = static_cast<uint32_t>((base + 1) % size);
+            rv.areaPos = static_cast<uint32_t>(base + 1 == size ? 0 : base + 1);
         // Offsets below the position (sameDst - 1, a destination minus its size) arrive wrapped: signed.
+        // Almost always within one area of it: wrap by one add or subtract, % only beyond that.
+        const int64_t sz = size;
         const auto index = [&](uint32_t offset) -> uint32_t
         {
-            const int64_t rel = (base + static_cast<int32_t>(offset)) % static_cast<int64_t>(size);
-            return static_cast<uint32_t>(rel < 0 ? rel + size : rel);
+            int64_t rel = base + static_cast<int32_t>(offset);
+            if (rel >= sz)
+                rel = rel < 2 * sz ? rel - sz : rel % sz;
+            else if (rel < 0)
+            {
+                rel = rel >= -sz ? rel + sz : rel % sz;
+                if (rel < 0)
+                    rel += sz;
+            }
+            return static_cast<uint32_t>(rel);
         };
         const auto get = [&](uint32_t offset) -> int32_t
         {
