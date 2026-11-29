@@ -5,6 +5,8 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 #include <vector>
 
 class GS;
@@ -183,7 +185,10 @@ private:
                 return nullptr;
             const auto index = std::countr_zero(freeSlots);
             occupied |= 1u << index;
-            entries[index] = {};
+            // memset, not "= {}": the padding goes into the save state and the determinism hash (vu0/vu1 parts), and
+            // a copied temporary leaves stack garbage there.
+            static_assert(std::is_trivially_copyable_v<Entry>);
+            std::memset(&entries[index], 0, sizeof(Entry));
             return &entries[index];
         }
 

@@ -76,8 +76,8 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 void VU1Interpreter::resetScheduler()
 {
     m_flagPipeline.clear();
-    m_fdiv = {};
-    m_efu = {};
+    std::memset(&m_fdiv, 0, sizeof(m_fdiv)); // padding goes into the state hash
+    std::memset(m_efu.data(), 0, sizeof(m_efu));
     m_storePipeline.clear();
     m_vfWritePipeline.clear();
     m_viWritePipeline.clear();
@@ -715,7 +715,7 @@ void VU1Interpreter::commitReadyPipelines()
         m_state.q = m_fdiv.value;
         const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
         m_state.status = (m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
-        m_fdiv = {};
+        std::memset(&m_fdiv, 0, sizeof(m_fdiv)); // padding goes into the state hash
     }
 
     for (ScalarPipelineEntry &entry : m_efu)
@@ -723,7 +723,7 @@ void VU1Interpreter::commitReadyPipelines()
         if (entry.valid && entry.readyCycle <= m_cycle)
         {
             m_state.p = entry.value;
-            entry = {};
+            std::memset(&entry, 0, sizeof(entry));
         }
     }
 
