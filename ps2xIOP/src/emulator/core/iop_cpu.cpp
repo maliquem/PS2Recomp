@@ -1,6 +1,7 @@
 #include "iop_cpu.h"
 #include "iop_memory.h"
 
+#include <cstring>
 #include <limits>
 
 namespace ps2x::iop::detail
@@ -55,7 +56,14 @@ namespace ps2x::iop::detail
     bool IopCpuCore::executeInstruction(IopCpuState &cpu)
     {
         const uint32_t pc = cpu.pc;
-        const uint32_t instruction = m_memory.read32(pc);
+        // Fetch: straight from RAM when the pc is there (always, in practice), the generic read32 otherwise.
+        uint32_t instruction;
+        const uint32_t phys = pc & 0x1FFFFFFFu;
+        const std::span<const uint8_t> ram = m_memory.ram();
+        if ((phys & 3u) == 0u && phys + 3u < ram.size())
+            std::memcpy(&instruction, ram.data() + phys, sizeof(instruction));
+        else
+            instruction = m_memory.read32(pc);
         const bool wasDelaySlot = cpu.branchPending;
         const uint32_t priorBranchTarget = cpu.branchTarget;
 
