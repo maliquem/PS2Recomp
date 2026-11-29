@@ -18,6 +18,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <atomic>
 #include <bitset>
 #include <unordered_map>
 #include <unordered_set>
@@ -704,6 +705,7 @@ const char *const kElemSrcName[kElemSrc] = {"ModelA", "ModelB", "ModelC", "Model
 const char *const kElemStateName[kElemState] = {"transp-e1", "transp-outro", "aditivo", "sprite-peq", "sprite-grande",
                                                 "tri-opaco"};
 // The current packet's source (estudo 10, 2.2: entry PCs of the VU1 programs).
+// shortcut: Shadow Hearts' VU1 program PCs and names; move to a per-game table if another recomp times elements.
 int elemSource()
 {
     const GsSource s = g_gsSource;
@@ -739,7 +741,8 @@ struct GsGpu
     std::mutex m; // the submission thread reads its parts, the present thread its own
     double ms[kPCount] = {};
     double cellMs[kGsElemCells] = {}, cellSub[kGsElemCells] = {};
-    uint64_t frames = 0u, cut = 0u;
+    uint64_t frames = 0u;
+    std::atomic<uint64_t> cut{0u}; // the emulation and present threads count cuts outside m
     std::chrono::steady_clock::time_point last{};
     void add(const double *partMs, const double *elemMs, const double *elemSub)
     {
@@ -769,7 +772,7 @@ struct GsGpu
                      (unsigned long long)frames, total * f, ms[kPOther] * f, ms[kPDecode] * f, ms[kPLoad] * f, ms[kPRuns] * f,
                      ms[kPStore] * f, ms[kPExpand] * f, ms[kPSamples] * f, ms[kP1x] * f, ms[kPReadback] * f,
                      ms[kPPresent1x] * f, ms[kPPresentS] * f, ms[kPPresentCopy] * f, 100.0 * total / wall,
-                     (unsigned long long)cut);
+                     (unsigned long long)cut.exchange(0u));
         std::string e;
         char buf[96];
         for (int i = 0; i < kGsElemCells; ++i)
@@ -783,7 +786,7 @@ struct GsGpu
         std::fill(std::begin(ms), std::end(ms), 0.0);
         std::fill(std::begin(cellMs), std::end(cellMs), 0.0);
         std::fill(std::begin(cellSub), std::end(cellSub), 0.0);
-        frames = cut = 0u;
+        frames = 0u;
         last = now;
     }
 };

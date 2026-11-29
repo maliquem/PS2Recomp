@@ -327,7 +327,6 @@ namespace ps2x::savestate
             uint64_t selftestFields = 120;
             std::filesystem::path hashLog;
             uint64_t hashFields = 300;
-            uint64_t hashEvery = 1; // PS2X_SAVESTATE_HASH_EVERY: only every Nth field (and the last); hashing reads the GS 1x
             bool turboAtStart = false;
             bool padHotkeys = true; // PS2X_PAD_HOTKEYS=0 frees L3 combos for games that use them
             uint64_t turboFrom = 0, turboTo = 0; // turbo on for fields [from, to) (tests)
@@ -540,7 +539,6 @@ namespace ps2x::savestate
             if (const char *h = std::getenv("PS2X_SAVESTATE_HASH_LOG"); h && *h)
                 o.hashLog = h;
             o.hashFields = envU64("PS2X_SAVESTATE_HASH_FIELDS", 300);
-            o.hashEvery = std::max<uint64_t>(envU64("PS2X_SAVESTATE_HASH_EVERY", 1), 1);
             o.turboAtStart = envU64("PS2X_TURBO", 0) != 0;
             o.padHotkeys = envU64("PS2X_PAD_HOTKEYS", 1) != 0;
             if (const char *r = std::getenv("PS2X_TURBO_FIELDS"); r && *r)
@@ -783,14 +781,11 @@ namespace ps2x::savestate
             // Determinism log (cross-process check): hashes of the fields after a save or a load.
             if (s.hashOut.is_open() && tick > s.hashFrom && tick <= s.hashTo)
             {
-                if (tick == s.hashTo || (tick - s.hashFrom) % s.opt.hashEvery == 0)
-                {
-                    const MachineHash h = machineHash(rt);
-                    s.hashOut << tick << ' ' << std::hex << h.total;
-                    for (uint64_t part : h.part)
-                        s.hashOut << ' ' << part;
-                    s.hashOut << std::dec << '\n';
-                }
+                const MachineHash h = machineHash(rt);
+                s.hashOut << tick << ' ' << std::hex << h.total;
+                for (uint64_t part : h.part)
+                    s.hashOut << ' ' << part;
+                s.hashOut << std::dec << '\n';
                 if (tick == s.hashTo)
                 {
                     s.hashOut.close();
