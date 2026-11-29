@@ -305,14 +305,14 @@ namespace ps2_stubs
             {
                 // The last value read stays while the harness rewrites the file (empty for an instant).
                 static unsigned pressed = 0, lx = kPadAnalogCenter, ly = kPadAnalogCenter;
-                // Re-read at most every 2 ms of wall time: the game polls many times a field and fopen costs ~0,3 ms/field
-                // (the harness changes the file every 100 ms or more).
+                // Re-read at most every 50 ms of wall time: each fopen costs ~60 us and the game polls about once a field;
+                // the harness changes the file every 100 ms or more.
                 static std::chrono::steady_clock::time_point nextRead{};
                 const auto now = std::chrono::steady_clock::now();
                 std::FILE *f = nullptr;
                 if (now >= nextRead)
                 {
-                    nextRead = now + std::chrono::milliseconds(2);
+                    nextRead = now + std::chrono::milliseconds(50);
                     f = std::fopen(padFile, "rb");
                 }
                 if (f)
