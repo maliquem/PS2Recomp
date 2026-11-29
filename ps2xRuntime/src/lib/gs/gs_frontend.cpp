@@ -3,6 +3,7 @@
 #include "runtime/gs/ps2_gs_common.h"
 #include "ps2_log.h"
 #include "runtime/ps2_memory.h"
+#include "ps2_prof.h"
 #include <atomic>
 #include <algorithm>
 #include <cmath>
@@ -583,6 +584,7 @@ void GS::storeLatchedFrameInfo(std::vector<uint8_t> &&pixels, uint32_t width, ui
 
 void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie)
 {
+    ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     GSPresentationRequest request{};
     if (!buildHostPresentationRequest(fullFrameHeight, movie, request))
         return;
@@ -605,6 +607,7 @@ void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie)
 
 bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out, bool movie)
 {
+    ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     out = GSGpuFrame{};
     GSPresentationRequest request{};
     if (!buildHostPresentationRequest(fullFrameHeight, movie, request))
@@ -704,6 +707,7 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!data || sizeBytes < 16 || !m_backend)
         return;
@@ -848,6 +852,7 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            const uint8_t *data,
                            uint32_t sizeBytes)
 {
+    ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
@@ -1126,6 +1131,7 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
 }

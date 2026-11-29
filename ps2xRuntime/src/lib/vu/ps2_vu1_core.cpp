@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 #include <ps2_log.h>
+#include "ps2_prof.h"
 
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -1537,6 +1538,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         isFastEntryEligible(m_state.pc / 8u, pairCount))
     {
         m_viBranchBackupValid = false;
+        ps2x::prof::count(ps2x::prof::CntVu1FastRuns);
         runFastDirect(vuData, dataSize, pairCount, budgetEnd);
         if (useVuRounding && previousRoundingMode != -1)
             std::fesetround(previousRoundingMode);
@@ -1544,9 +1546,12 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     }
 
     bool programEnded = false;
+    uint64_t profPairs = 0u;
+    ps2x::prof::count(m_unit == Unit::VU1 ? ps2x::prof::CntVu1SlowRuns : ps2x::prof::CntVu0Runs);
     // advanceOneCycle commits pending writes before the next pair issues.
     while (m_cycle < budgetEnd && !m_stopRequested)
     {
+        ++profPairs;
         if (m_state.pc + 8u > codeSize)
             break;
 
@@ -1730,6 +1735,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         if (programEnded)
             break;
     }
+    ps2x::prof::g_counters[m_unit == Unit::VU1 ? ps2x::prof::CntVu1SlowPairs : ps2x::prof::CntVu0Pairs].fetch_add(profPairs, std::memory_order_relaxed);
 
     if (programEnded)
     {
@@ -3334,6 +3340,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
 
     bool programEnded = false;
     uint8_t terminalTailLatency = 0u;
+    uint64_t profPairs = 0u;
 
     for (;;)
     {
@@ -3348,6 +3355,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         }
 
         issueCycle = nextCycles - 1u;
+        ++profPairs;
         const bool taken = execPair(p, n);
         cycles = nextCycles;
 
@@ -3383,6 +3391,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             (p.flags & kFastFlagEBit) != 0u && delayLower.delaysNextBranchRead ? (delayLower.viWrite & ~1u) : 0u;
         const int32_t delayOldVi = delayViWrite != 0u ? vi[std::countr_zero(delayViWrite)] : 0;
         issueCycle = cycles + dn.cycleStep - 1u;
+        ++profPairs;
         (void)execPair(delay, dn);
         cycles += dn.cycleStep;
 
@@ -3403,6 +3412,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         nodeIdx = taken ? dn.nextTaken : dn.next;
     }
 
+    ps2x::prof::g_counters[ps2x::prof::CntVu1FastPairs].fetch_add(profPairs, std::memory_order_relaxed);
     // Write back local register state.
 #if defined(__SSE2__) || defined(_M_X64)
     for (uint32_t r = 1u; r < 32u; ++r)
