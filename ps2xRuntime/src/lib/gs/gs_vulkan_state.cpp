@@ -18,6 +18,7 @@ namespace
 
 void GSVulkanBackend::readClutUnlocked(uint8_t *out) const
 {
+    waitPresentHoldUnlocked();
     // The CLUT lives only on the GPU: copy it into the (idle) readback buffer and wait.
     if (!beginCmdUnlocked(m_cur.cmdBuf))
         throw std::runtime_error("GS Vulkan: CLUT readback failed");

@@ -15,7 +15,9 @@
 #include "runtime/gs/ps2_gs_psmt8.h"
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
+#include "ps2_prof.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -5992,6 +5994,56 @@ void register_ps2_gs_tests()
             ui.join();
             t.Equals(vramMatchesCpu(), true, "VRAM after flushes racing a UI-thread Present must match CPU");
             t.Equals(presentMatchesCpu(300u), true, "Present after the race must match the CPU present");
+
+            // The same race with a black display at fbp 0, read from DBY 1200 (pages 375-510, never drawn): every
+            // Present takes the CPU fallback outside m_mutex while the EE thread records, and EE submissions wait for
+            // its copy of VRAM.
+            GSPresentationRequest blackReq = req;
+            blackReq.dispfb1 = (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u) | (1200ull << 43u);
+            // The CPU present looks at the context frames when the display is black: point them at blank pages too.
+            blackReq.contextFrames[0] = blackReq.contextFrames[1] = {400u, 1u, GS_PSM_CT32, 0u};
+            const std::vector<uint8_t> blackRef = cpuBackend.Present(blackReq).pixels;
+            const uint64_t fallbacksBefore = ps2x::prof::g_counters[ps2x::prof::CntFallbackTaken].load();
+            // The fallback composes another frame (contextFrames) while a draw is still pending in the Vulkan
+            // backend: the VRAM copy taken at the present must hold it.
+            GSPresentationRequest ctxReq = blackReq;
+            ctxReq.contextFrames[0] = {10u, 10u, GS_PSM_CT32, 0u};
+            for (GSRasterBackend *b : {static_cast<GSRasterBackend *>(&cpuBackend), static_cast<GSRasterBackend *>(vkBackend.get())})
+                b->Submit(blendSprite(4.0f, 2.0f, 20.0f, 6.0f, 200u, 40u, 90u));
+            const PresentationFrame ctxVk = vkBackend->Present(ctxReq);
+            t.IsTrue(ctxVk.width != 0u && ctxVk.pixels == cpuBackend.Present(ctxReq).pixels,
+                     "the fallback Present must read the draws recorded before it");
+            std::atomic<bool> stopBlack{false};
+            std::atomic<uint32_t> blackPresents{0u};
+            std::atomic<bool> blackOk{true};
+            std::thread uiBlack([&]()
+            {
+                GSPresentationRequest r = blackReq;
+                while (!stopBlack.load())
+                {
+                    r.vsyncTick = 0u;
+                    blackPresents.fetch_add(1u);
+                    if (vkBackend->Present(r).pixels != blackRef)
+                        blackOk.store(false);
+                }
+            });
+            while (blackPresents.load() == 0u)
+                std::this_thread::yield();
+            for (uint32_t i = 0u; i < 200u; ++i)
+            {
+                for (GSRasterBackend *b : {static_cast<GSRasterBackend *>(&cpuBackend), static_cast<GSRasterBackend *>(vkBackend.get())})
+                    b->Submit(blendSprite(static_cast<float>(i % 40u), static_cast<float>(i % 20u), 24.0f, 12.0f,
+                                          static_cast<uint8_t>(i * 5u), static_cast<uint8_t>(i * 9u), 120u));
+                vkBackend->Flush();
+            }
+            stopBlack.store(true);
+            uiBlack.join();
+            t.IsTrue(!blackRef.empty(), "the black fbp 0 display composes a field on the CPU");
+            t.IsTrue(blackOk.load(), "every fallback Present racing the EE thread must compose the black field");
+            t.IsTrue(ps2x::prof::g_counters[ps2x::prof::CntFallbackTaken].load() > fallbacksBefore,
+                     "the black display must take the CPU fallback");
+            t.Equals(vramMatchesCpu(), true, "VRAM after flushes racing fallback Presents must match CPU");
+            t.Equals(presentMatchesCpu(301u), true, "Present after the fallback race must match the CPU present");
         });
     });
 }

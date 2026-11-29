@@ -38,6 +38,8 @@ namespace ps2x::prof
         CntVu1CodeRebuild,   // VU1 decode cache rebuilt (code memory changed)
         CntVu1EntryBuild,    // fast-path graph built for a new entry
         CntVu1NewCode,       // with PS2X_VU1_DUMP: code images not seen before
+        CntPresentHoldPark,  // EE submissions parked while a present waits on its fence (ficha passo 1)
+        CntPresentHoldParkUs,// their time parked, in us
         CntCount
     };
     extern std::atomic<uint64_t> g_counters[CntCount];

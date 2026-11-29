@@ -1606,6 +1606,7 @@ void GSVulkanBackend::destroyVulkan()
         if (m_descLayout7) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout7, nullptr);
         if (m_descLayout3) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout3, nullptr);
         destroyBuffer(m_vramReadback);
+        destroyBuffer(m_fallbackVram);
         destroyBuffer(m_presentOut);
         for (FrameSlot *slot : slots)
         {
@@ -1822,8 +1823,31 @@ bool GSVulkanBackend::beginCmdUnlocked(ps2vk::VkCommandBuffer cmd) const
     return true;
 }
 
+// The wait releases m_mutex inside the caller, which may have staged data on m_cur for this submission: a parked
+// submission resumes before anyone else submits (m_presentHoldParked), and the hold owner never submits on m_cur.
+void GSVulkanBackend::waitPresentHoldUnlocked() const
+{
+    if (m_presentHold && std::this_thread::get_id() != m_presentHoldOwner)
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        ++m_presentHoldParked;
+        while (m_presentHold)
+            m_presentHoldCv.wait(m_mutex);
+        --m_presentHoldParked;
+        m_presentHoldCv.notify_all();
+        ps2x::prof::count(ps2x::prof::CntPresentHoldPark);
+        ps2x::prof::g_counters[ps2x::prof::CntPresentHoldParkUs].fetch_add(
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count()),
+            std::memory_order_relaxed);
+        return;
+    }
+    while (m_presentHoldParked != 0u && !m_presentHold)
+        m_presentHoldCv.wait(m_mutex);
+}
+
 void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst, ps2vk::VkDeviceSize size) const
 {
+    waitPresentHoldUnlocked();
     if (!beginCmdUnlocked(m_cur.cmdBuf))
         return;
     const ps2vk::VkBufferCopy copy{0u, 0u, size};
@@ -2200,6 +2224,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
 void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const
 {
     const TimeIn timed{kTRecord};
+    waitPresentHoldUnlocked();
     // Flush any partial contiguous transfer, deferred scratch uploads, and open tile batch before submitting.
     flushPartialContiguousTransferUnlocked();
     materializeDeferredUploadsUnlocked(0u, 511u, true);
@@ -2641,6 +2666,7 @@ void GSVulkanBackend::updateScaledSlotSetsUnlocked(FrameSlot &slot) const
 void GSVulkanBackend::submitFillUnlocked(ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize offset, ps2vk::VkDeviceSize size,
                                          uint32_t value) const
 {
+    waitPresentHoldUnlocked();
     if (!beginCmdUnlocked(m_cur.cmdBuf))
         return;
     m_vk.vkCmdFillBuffer(m_cur.cmdBuf, buffer, offset, size, value);
@@ -4791,10 +4817,21 @@ uint32_t GSVulkanBackend::presentScaleUnlocked(const GSPresentationRequest &requ
     return scale;
 }
 
-PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut)
+PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut,
+                                                             const FallbackView *view)
 {
-    syncGpuToCpuUnlocked();
-    PresentationFrame frame = m_cpuFallback.Present(request);
+    PresentationFrame frame;
+    if (view)
+    {
+        thread_local GSCpuBackend heldBackend;
+        heldBackend.Initialize(view->vram, kVramBytes);
+        frame = heldBackend.PresentFromLocalMemory(request);
+    }
+    else
+    {
+        syncGpuToCpuUnlocked();
+        frame = m_cpuFallback.Present(request);
+    }
     // At S > 1 the output keeps its S x size from one field to the next: each 1x pixel becomes an SxS block (mode A),
     // or subsample k of each pixel is the same CPU present over the VRAM as subsample k sees it (mode B).
     const uint32_t scale = presentScaleUnlocked(request, frame.width, frame.height);
@@ -4809,7 +4846,7 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
             std::memcpy(out, frame.pixels.data(), frame.pixels.size());
             return;
         }
-        if (m_sampleMode && presentSamplesUnlocked(request, frame, scale, reinterpret_cast<uint32_t *>(out)))
+        if (m_sampleMode && presentSamplesUnlocked(request, frame, scale, reinterpret_cast<uint32_t *>(out), view))
             return;
         for (uint32_t y = 0u; y < frame.height; ++y)
         {
@@ -4855,26 +4892,33 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
 // (up to the pool size, ~176 MB at 8x) stays until the scale changes; upgrade to a GPU present of the CPU's chosen
 // sources if the fallback turns up outside scene changes.
 bool GSVulkanBackend::presentSamplesUnlocked(const GSPresentationRequest &request, const PresentationFrame &frame,
-                                         uint32_t scale, uint32_t *out)
+                                         uint32_t scale, uint32_t *out, const FallbackView *held)
 {
     const uint32_t n = scale * scale;
     const uint64_t slotBytes = static_cast<uint64_t>(kPageBytes) * n;
-    const uint32_t slots = std::min(m_scaleSlotsUsed, m_scalePoolSlots);
-    if (slots == 0u || !m_scalePool.buffer ||
-        !ensureHostBuffer(m_scaleCpuCopy, slotBytes * slots, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+    // held: the pool is already in m_scaleCpuCopy (presentHeldFallbackUnlocked).
+    const uint32_t slots = held ? held->slots : std::min(m_scaleSlotsUsed, m_scalePoolSlots);
+    if (slots == 0u || !m_scalePool.buffer || (held && !held->pages))
         return false;
-    submitBufferCopyUnlocked(m_scalePool.buffer, m_scaleCpuCopy.buffer, slotBytes * slots);
+    if (!held)
+    {
+        if (!ensureHostBuffer(m_scaleCpuCopy, slotBytes * slots, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+            return false;
+        submitBufferCopyUnlocked(m_scalePool.buffer, m_scaleCpuCopy.buffer, slotBytes * slots);
+    }
     const uint8_t *pool = static_cast<const uint8_t *>(m_scaleCpuCopy.mapped);
+    const ScalePage *pages = held ? held->pages : m_scalePages.data();
+    const uint8_t *vram = held ? held->vram : m_vram;
     thread_local std::vector<uint8_t> view;
     thread_local GSCpuBackend viewBackend;
-    view.assign(m_vram, m_vram + kVramBytes);
+    view.assign(vram, vram + kVramBytes);
     viewBackend.Initialize(view.data(), static_cast<uint32_t>(view.size()));
     const uint32_t w = frame.width, h = frame.height;
     for (uint32_t k = 0u; k < n; ++k)
     {
         for (uint32_t page = 0u; page < kScalePageCount; ++page)
         {
-            const ScalePage &sp = m_scalePages[page];
+            const ScalePage &sp = pages[page];
             if (sp.valid && sp.slot < slots)
                 std::memcpy(view.data() + static_cast<size_t>(page) * kPageBytes,
                             pool + (static_cast<size_t>(sp.slot) * n + k) * kPageBytes, kPageBytes);
@@ -4891,6 +4935,47 @@ bool GSVulkanBackend::presentSamplesUnlocked(const GSPresentationRequest &reques
                 row[static_cast<size_t>(x) * scale] = src[static_cast<size_t>(y) * w + x];
         }
     }
+    return true;
+}
+
+// The black-output fallback of a present that held the EE's submissions (m_presentHold): the VRAM and the mode B
+// pool are copied on the present's command buffer, after the work queued before the present, and the CPU present
+// reads that copy while the EE keeps recording. m_vram and its dirty flags stay as the EE left them. False: the copy
+// failed (device lost), and the present keeps its GPU output.
+bool GSVulkanBackend::presentHeldFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut, uint32_t scale,
+                                                  PresentationFrame &out)
+{
+    const uint64_t slotBytes = static_cast<uint64_t>(kPageBytes) * scale * scale;
+    const uint32_t slots = scale > 1u && m_sampleMode ? std::min(m_fallbackSlots, m_scalePoolSlots) : 0u;
+    const bool pool = slots != 0u && m_scalePool.buffer &&
+                      ensureHostBuffer(m_scaleCpuCopy, slotBytes * slots, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    // m_fallbackVram exists: the hold is only taken once it is allocated (presentImpl).
+    if (!beginCmdUnlocked(m_presentCmdBuf))
+        return false;
+    const ps2vk::VkBufferCopy vramCopy{0u, 0u, kVramBytes};
+    m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_fallbackVram.buffer, 1u, &vramCopy);
+    if (pool)
+    {
+        const ps2vk::VkBufferCopy poolCopy{0u, 0u, slotBytes * slots};
+        m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_scalePool.buffer, m_scaleCpuCopy.buffer, 1u, &poolCopy);
+    }
+    ps2vk::VkMemoryBarrier toHost{};
+    toHost.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    toHost.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+    toHost.dstAccessMask = ps2vk::VK_ACCESS_HOST_READ_BIT;
+    m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_PIPELINE_STAGE_HOST_BIT,
+                              0u, 1u, &toHost, 0u, nullptr, 0u, nullptr);
+    ps2vk::VkSubmitInfo submitInfo{};
+    submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submitInfo.commandBufferCount = 1u;
+    submitInfo.pCommandBuffers = &m_presentCmdBuf;
+    if (m_vk.vkEndCommandBuffer(m_presentCmdBuf) != ps2vk::VK_SUCCESS ||
+        m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_presentFence) != ps2vk::VK_SUCCESS ||
+        m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) != ps2vk::VK_SUCCESS)
+        return false;
+    m_vk.vkResetFences(m_device, 1u, &m_presentFence);
+    const FallbackView view{static_cast<uint8_t *>(m_fallbackVram.mapped), pool ? m_fallbackPages.data() : nullptr, slots};
+    out = presentCpuFallbackUnlocked(request, gpuOut, &view);
     return true;
 }
 
@@ -5054,7 +5139,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     // Pending work that touches the display goes first; queue order puts the present after it.
     if (displayDirtyInPending)
         submitPendingUnlocked(false, false);
-    // The black-output CPU fallback below must read this field's VRAM, so keep the EE out until it is decided.
+    // The black-output CPU fallback below must read this field's VRAM: m_presentHold keeps the EE's submissions out
+    // until it is decided.
     const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
     const size_t bytesScaled = bytes1x * scale * scale;
@@ -5091,10 +5177,28 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
-    // Estudo 15, medida só: PS2X_PRESENT_NOLOCK solta a trava antes da fence também com mayFallback (teto do ganho;
-    // o fallback, se vier, lê a VRAM depois do trabalho que o EE gravou nesse meio tempo).
-    static const bool presentNoLockTest = std::getenv("PS2X_PRESENT_NOLOCK") != nullptr;
-    if (!mayFallback || presentNoLockTest)
+    // PS2X_GS_FALLBACK_CHECK=old|new (tests): every possible fallback is taken, by the old path (m_mutex kept through
+    // the fence) or the held one; the two runs must hash alike.
+    static const int fallbackCheck = []
+    {
+        const char *v = std::getenv("PS2X_GS_FALLBACK_CHECK");
+        return !v ? 0 : std::strcmp(v, "old") == 0 ? 1 : std::strcmp(v, "new") == 0 ? 2 : 0;
+    }();
+    const bool hold = mayFallback && submitted && fallbackCheck != 1 &&
+                      ensureHostBuffer(m_fallbackVram, kVramBytes, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    if (hold)
+    {
+        // What the fallback would read: everything recorded before the present goes to the queue now.
+        submitPendingUnlocked(false, false);
+        if (scale > 1u && m_sampleMode)
+        {
+            m_fallbackPages = m_scalePages;
+            m_fallbackSlots = m_scaleSlotsUsed;
+        }
+        m_presentHold = true;
+        m_presentHoldOwner = std::this_thread::get_id();
+    }
+    if (hold || !mayFallback)
     {
         lock.unlock();
         ps2x::prof::t_phase.phase = profLock.prev;
@@ -5161,12 +5265,25 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 }
             }
         }
+        anyNonBlack = anyNonBlack && fallbackCheck == 0;
         if (!anyNonBlack)
-        {
-            if (!lock.owns_lock())
-                lock.lock();
             ps2x::prof::count(ps2x::prof::CntFallbackTaken);
-            return presentCpuFallbackUnlocked(request, gpuOut);
+        if (!hold)
+        {
+            // m_mutex was kept through the fence (no copy buffer, or the old path under test).
+            if (!anyNonBlack)
+                return presentCpuFallbackUnlocked(request, gpuOut);
+        }
+        else
+        {
+            lock.lock();
+            PresentationFrame fallback;
+            const bool fellBack = !anyNonBlack && presentHeldFallbackUnlocked(request, gpuOut, scale, fallback);
+            m_presentHold = false;
+            lock.unlock();
+            m_presentHoldCv.notify_all();
+            if (fellBack)
+                return fallback;
         }
     }
 
