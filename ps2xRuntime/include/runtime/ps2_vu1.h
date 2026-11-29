@@ -5,7 +5,13 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <memory>
+#include <type_traits>
 #include <vector>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 class GS;
 namespace ps2x::state
@@ -183,7 +189,10 @@ private:
                 return nullptr;
             const auto index = std::countr_zero(freeSlots);
             occupied |= 1u << index;
-            entries[index] = {};
+            // memset, not "= {}": the padding goes into the save state and the determinism hash (vu0/vu1 parts), and
+            // a copied temporary leaves stack garbage there.
+            static_assert(std::is_trivially_copyable_v<Entry>);
+            std::memset(&entries[index], 0, sizeof(Entry));
             return &entries[index];
         }
 
@@ -240,6 +249,8 @@ private:
         }
     };
 
+public:
+    // Fast-path types, public so the JIT emitter (ps2_vu1_jit.cpp, anonymous namespace) can name them.
     struct FastPair
     {
         uint8_t upperOp = 0;
@@ -270,6 +281,54 @@ private:
         bool macProducer = false; // its MAC flags are read by a later FMEQ/FMAND/FMOR
     };
 
+#if defined(__SSE2__) || defined(_M_X64)
+    using FastVec = __m128;
+#else
+    using FastVec = float[4];
+#endif
+
+    // How a fast run left its loop; the shared epilogue reads it, so the interpreter loop and the JIT end alike.
+    enum FastExit : uint32_t
+    {
+        FastExitBudget = 0,      // budget ran out before exitNode
+        FastExitBudgetDelay = 1, // budget ran out before the delay slot of branch/E-bit node exitNode
+        FastExitEnd = 2,         // E-bit node exitNode and its delay slot ran
+    };
+
+    // State of one fast run. Everything up to helperObj is compared bit for bit by PS2X_VU1_CHECK.
+    struct alignas(16) FastCtx
+    {
+        FastVec vf[32];
+        FastVec acc;
+        int32_t vi[16];
+        uint64_t cycles;
+        uint64_t issueCycle;
+        uint64_t profPairs;
+        uint64_t xgkickIssueCycle;
+        uint64_t macIssue[8];
+        uint32_t macValue[8];
+        uint32_t macCount;
+        uint32_t xgkickIssued;
+        uint32_t xgkickSourceQword;
+        float q;
+        float iReg;
+        uint32_t clip;
+        uint32_t exitKind;
+        uint32_t exitNode;
+        uint32_t exitTaken;
+        int32_t delayOldVi;
+        // Not compared: inputs and helper entry points (the JIT calls back into the interpreter's ops).
+        void *helperObj;
+        void (*helperUpper)(void *obj, const void *pair);
+        void (*helperLower)(void *obj, const void *pair);
+        void (*helperProducer)(void *obj, uint32_t pairIdx);
+        uint8_t *vuData;
+        uint64_t budgetEnd;
+        uint32_t dataMask;
+    };
+
+private:
+
     static constexpr uint32_t kFmacLatency = 4u;
     static constexpr uint32_t kMaxFlagEntries = 8u;
     static constexpr uint32_t kMaxPendingStores = 8u;
@@ -279,11 +338,36 @@ private:
 
     Unit m_unit;
     VU1State m_state;
-    std::array<DecodedInstructionPair, kMaxDecodedPairs> m_decodedCodeCache{};
-    std::array<FastPair, kMaxDecodedPairs> m_fastCodeCache{};
-    std::array<uint8_t, kMaxDecodedPairs> m_fastEntryStatus{};
-    std::array<uint32_t, kMaxDecodedPairs> m_fastEntryNode{};
-    std::vector<FastNode> m_fastNodes;
+    // Everything derived from one code image; kept per image so a re-uploaded program is not decoded again.
+    struct CodeProgram
+    {
+        std::vector<uint8_t> code;
+        uint64_t hash = 0;
+        uint64_t lastUse = 0;
+        std::array<DecodedInstructionPair, kMaxDecodedPairs> decoded{};
+        std::array<FastPair, kMaxDecodedPairs> fast{};
+        std::array<uint8_t, kMaxDecodedPairs> entryStatus{};
+        std::array<uint32_t, kMaxDecodedPairs> entryNode{};
+        std::vector<FastNode> nodes;
+        std::array<void *, kMaxDecodedPairs> jitBody{}; // native code of an entry's graph (ps2_vu1_jit.cpp)
+        std::array<uint8_t, kMaxDecodedPairs> jitStatus{}; // 0 not tried, 1 compiled, 2 failed
+    };
+    struct FastJitArena;
+    struct FastJitArenaDeleter
+    {
+        void operator()(FastJitArena *arena) const;
+    };
+    std::unique_ptr<FastJitArena, FastJitArenaDeleter> m_fastJit;
+    static constexpr size_t kMaxCodePrograms = 32u;
+    std::vector<std::unique_ptr<CodeProgram>> m_codePrograms;
+    uint64_t m_codeProgramUse = 0;
+    CodeProgram *m_activeProgram = nullptr;
+    // Views into the active CodeProgram.
+    DecodedInstructionPair *m_decodedCodeCache = nullptr;
+    FastPair *m_fastCodeCache = nullptr;
+    uint8_t *m_fastEntryStatus = nullptr;
+    uint32_t *m_fastEntryNode = nullptr;
+    std::vector<FastNode> *m_fastNodes = nullptr;
     const uint8_t *m_cachedVuCode = nullptr;
     const PS2Memory *m_cachedMemory = nullptr;
     uint32_t m_cachedCodeSize = 0;
@@ -333,6 +417,9 @@ private:
     bool buildFastPair(const DecodedInstructionPair &decoded, uint32_t pairIndex, uint32_t pairCount, FastPair &out) const;
     bool isFastEntryEligible(uint32_t entryPair, uint32_t pairCount);
     void runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t pairCount, uint64_t budgetEnd);
+    void *fastJitBody(uint32_t entryPair);
+    bool compileFastJit(uint32_t entryPair, std::vector<uint8_t> &out, std::vector<uint32_t> &exitJumps);
+    void runFastJit(FastCtx &ctx, void *body);
 
     void execUpper(uint32_t instr);
     void execLower(uint32_t instr, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory, uint32_t upperInstr);

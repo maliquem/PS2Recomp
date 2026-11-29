@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <utility>
 #include "ps2x/state_archive.h"
 
@@ -48,7 +49,15 @@ namespace ps2x::iop::detail
 
     std::optional<IopImportCall> IopImportRegistry::decode(uint32_t pc) const
     {
-        if (m_memory.read32(pc) != 0x03E00008u)
+        // Runs before every IOP instruction: test the jr ra of a stub straight from RAM (where the pc always is).
+        uint32_t first;
+        const uint32_t phys = IopMemory::physicalAddress(pc);
+        const std::span<const uint8_t> ram = m_memory.ram();
+        if ((phys & 3u) == 0u && phys + 3u < ram.size())
+            std::memcpy(&first, ram.data() + phys, sizeof(first));
+        else
+            first = m_memory.read32(pc);
+        if (first != 0x03E00008u)
             return std::nullopt;
         const uint32_t delay = m_memory.read32(pc + 4u);
         if ((delay & 0xFFFF0000u) != 0x24000000u)

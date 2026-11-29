@@ -37,9 +37,12 @@ namespace ps2x::prof
         CntEeGsCsr,          // EE reads of GS CSR
         CntVu1CodeRebuild,   // VU1 decode cache rebuilt (code memory changed)
         CntVu1EntryBuild,    // fast-path graph built for a new entry
-        CntVu1NewCode,       // with PS2X_VU1_DUMP: code images not seen before
         CntPresentHoldPark,  // EE submissions parked while a present waits on its fence (ficha passo 1)
         CntPresentHoldParkUs,// their time parked, in us
+        CntVu1JitCompile,    // VU1 entry graphs compiled to x64 (ficha passo 2)
+        CntVu1JitRuns,       // fast runs taken by the JIT
+        CntVu1BudgetExits,   // fast runs that stopped on the cycle budget (not at the E-bit)
+        CntVu1CheckDiff,     // PS2X_VU1_CHECK: runs where the JIT and the interpreter differ
         CntCount
     };
     extern std::atomic<uint64_t> g_counters[CntCount];

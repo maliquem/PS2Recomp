@@ -458,6 +458,7 @@ add_library(ps2_runtime STATIC
     src/lib/vu/ps2_vu1_core.cpp
     src/lib/vu/ps2_vu1_upper.cpp
     src/lib/vu/ps2_vu1_lower.cpp
+    src/lib/vu/ps2_vu1_jit.cpp
     src/lib/games_database.cpp
 )
 
@@ -659,7 +660,7 @@ endif()
 
 # Estudo 15: the block above never runs under a multi-config generator (CMAKE_BUILD_TYPE is empty), so Release
 # builds got plain /O2. These flags keep float results as they are (no /fp:fast, no /arch:AVX2).
-option(PS2X_RELEASE_FLAGS "Release: /GL /Gy /Gw /GS- on the runtime and the IOP, LTCG at the link" OFF)
+option(PS2X_RELEASE_FLAGS "Release: /GL /Gy /Gw /GS- on the runtime and the IOP, LTCG at the link" ON)
 if(MSVC AND PS2X_RELEASE_FLAGS)
     foreach(PS2X_FAST_TARGET IN ITEMS ps2_runtime ps2_iop)
         target_compile_options(${PS2X_FAST_TARGET} PRIVATE $<$<CONFIG:Release>:/GL /Gy /Gw /GS->)

@@ -3,6 +3,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/ps2_memory.h"
 #include "ps2_vu1_detail.h"
+#include "ps2_vu1_fast.h"
 
 #include <algorithm>
 #include <bit>
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <limits>
@@ -76,8 +78,8 @@ VU1Interpreter::VU1Interpreter(Unit unit)
 void VU1Interpreter::resetScheduler()
 {
     m_flagPipeline.clear();
-    m_fdiv = {};
-    m_efu = {};
+    std::memset(&m_fdiv, 0, sizeof(m_fdiv)); // padding goes into the state hash
+    std::memset(m_efu.data(), 0, sizeof(m_efu));
     m_storePipeline.clear();
     m_vfWritePipeline.clear();
     m_viWritePipeline.clear();
@@ -715,7 +717,7 @@ void VU1Interpreter::commitReadyPipelines()
         m_state.q = m_fdiv.value;
         const uint32_t currentDi = m_fdiv.statusDi & 0x30u;
         m_state.status = (m_state.status & 0xFCFu) | currentDi | (currentDi << 6);
-        m_fdiv = {};
+        std::memset(&m_fdiv, 0, sizeof(m_fdiv)); // padding goes into the state hash
     }
 
     for (ScalarPipelineEntry &entry : m_efu)
@@ -723,7 +725,7 @@ void VU1Interpreter::commitReadyPipelines()
         if (entry.valid && entry.readyCycle <= m_cycle)
         {
             m_state.p = entry.value;
-            entry = {};
+            std::memset(&entry, 0, sizeof(entry));
         }
     }
 
@@ -1420,41 +1422,66 @@ VU1Interpreter::DecodedInstructionPair VU1Interpreter::decodeInstructionPair(con
 void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize,
                                              const PS2Memory *memory, uint64_t generation)
 {
+    // A re-uploaded image reuses its decoded pairs and entry graphs; the full compare keeps a hash clash harmless.
+    const auto sameImage = [&](const CodeProgram &p)
+    { return p.code.size() == codeSize && std::memcmp(p.code.data(), vuCode, codeSize) == 0; };
+    CodeProgram *prog = (m_activeProgram && sameImage(*m_activeProgram)) ? m_activeProgram : nullptr;
+    uint64_t hash = 0x9E3779B97F4A7C15ull ^ codeSize;
+    if (!prog)
+    {
+        for (uint32_t i = 0; i + 8u <= codeSize; i += 8u)
+        {
+            uint64_t w = 0;
+            std::memcpy(&w, vuCode + i, sizeof(w));
+            hash = (hash ^ w) * 0x100000001B3ull;
+            hash ^= hash >> 29;
+        }
+        for (const auto &p : m_codePrograms)
+            if (p->hash == hash && sameImage(*p))
+                prog = p.get();
+    }
+    if (prog)
+    {
+        prog->lastUse = ++m_codeProgramUse;
+        m_activeProgram = prog;
+        m_decodedCodeCache = prog->decoded.data();
+        m_fastCodeCache = prog->fast.data();
+        m_fastEntryStatus = prog->entryStatus.data();
+        m_fastEntryNode = prog->entryNode.data();
+        m_fastNodes = &prog->nodes;
+        m_cachedVuCode = vuCode;
+        m_cachedMemory = memory;
+        m_cachedCodeSize = codeSize;
+        m_cachedCodeGeneration = generation;
+        m_decodedCodeCacheValid = true;
+        return;
+    }
+    if (m_codePrograms.size() >= kMaxCodePrograms)
+    {
+        auto oldest = std::min_element(m_codePrograms.begin(), m_codePrograms.end(),
+                                       [](const auto &a, const auto &b) { return a->lastUse < b->lastUse; });
+        m_codePrograms.erase(oldest);
+    }
+    m_codePrograms.push_back(std::make_unique<CodeProgram>());
+    prog = m_codePrograms.back().get();
+    prog->code.assign(vuCode, vuCode + codeSize);
+    prog->hash = hash;
+    prog->lastUse = ++m_codeProgramUse;
+    m_activeProgram = prog;
+    m_decodedCodeCache = prog->decoded.data();
+    m_fastCodeCache = prog->fast.data();
+    m_fastEntryStatus = prog->entryStatus.data();
+    m_fastEntryNode = prog->entryNode.data();
+    m_fastNodes = &prog->nodes;
+
     const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
     for (uint32_t i = 0; i < pairCount; ++i)
         m_decodedCodeCache[i] = decodeInstructionPair(vuCode, i * 8u);
     if (m_unit == Unit::VU1)
     {
         ps2x::prof::count(ps2x::prof::CntVu1CodeRebuild);
-        // Estudo 15: PS2X_VU1_DUMP=<dir> writes each VU1 code image once, named by its FNV-1a hash.
-        static const char *dumpDir = std::getenv("PS2X_VU1_DUMP");
-        if (dumpDir && *dumpDir)
-        {
-            uint64_t h = 1469598103934665603ull;
-            for (uint32_t i = 0; i < codeSize; ++i)
-                h = (h ^ vuCode[i]) * 1099511628211ull;
-            static std::vector<uint64_t> seen;
-            if (std::find(seen.begin(), seen.end(), h) == seen.end())
-            {
-                seen.push_back(h);
-                ps2x::prof::count(ps2x::prof::CntVu1NewCode);
-                char path[1024];
-                std::snprintf(path, sizeof(path), "%s/vu1_%016llx.bin", dumpDir, static_cast<unsigned long long>(h));
-                std::error_code ec;
-                std::filesystem::create_directories(dumpDir, ec);
-                if (std::FILE *f = std::fopen(path, "wb"))
-                {
-                    std::fwrite(vuCode, 1, codeSize, f);
-                    std::fclose(f);
-                }
-                else
-                    std::fprintf(stderr, "[vu1] dump: cannot write %s\n", path);
-            }
-        }
     }
 
-    m_fastEntryStatus.fill(0u);
-    m_fastNodes.clear();
     m_cachedVuCode = vuCode;
     m_cachedMemory = memory;
     m_cachedCodeSize = codeSize;
@@ -1480,7 +1507,7 @@ const VU1Interpreter::DecodedInstructionPair *VU1Interpreter::getDecodedCodeCach
     {
         rebuildDecodedCodeCache(vuCode, codeSize, memory, generation);
     }
-    return m_decodedCodeCache.data();
+    return m_decodedCodeCache;
 }
 
 void VU1Interpreter::reportReservedInstruction(bool upper, uint32_t instruction)
@@ -1781,123 +1808,7 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
 
 namespace
 {
-    enum FastUpperOp : uint8_t
-    {
-        FU_NOP = 0,
-        FU_ADDbc,
-        FU_SUBbc,
-        FU_MADDbc,
-        FU_MSUBbc,
-        FU_MAXbc,
-        FU_MINIbc,
-        FU_MULbc,
-        FU_MULq,
-        FU_MAXi,
-        FU_MULi,
-        FU_MINIi,
-        FU_ADDq,
-        FU_MADDq,
-        FU_ADDi,
-        FU_MADDi,
-        FU_SUBq,
-        FU_MSUBq,
-        FU_SUBi,
-        FU_MSUBi,
-        FU_ADD,
-        FU_MADD,
-        FU_MUL,
-        FU_MAX,
-        FU_SUB,
-        FU_MSUB,
-        FU_OPMSUB,
-        FU_MINI,
-        FU_ADDAbc,
-        FU_SUBAbc,
-        FU_MADDAbc,
-        FU_MSUBAbc,
-        FU_MULAbc,
-        FU_MULAq,
-        FU_MULAi,
-        FU_ADDAq,
-        FU_MADDAq,
-        FU_ADDAi,
-        FU_MADDAi,
-        FU_SUBAq,
-        FU_MSUBAq,
-        FU_SUBAi,
-        FU_MSUBAi,
-        FU_ADDA,
-        FU_MADDA,
-        FU_MULA,
-        FU_SUBA,
-        FU_MSUBA,
-        FU_OPMULA,
-        FU_ITOF0,
-        FU_ITOF4,
-        FU_ITOF12,
-        FU_ITOF15,
-        FU_FTOI0,
-        FU_FTOI4,
-        FU_FTOI12,
-        FU_FTOI15,
-        FU_ABS,
-        FU_CLIPw
-    };
-
-    enum FastLowerOp : uint8_t
-    {
-        FL_NOP = 0,
-        FL_LOI,
-        FL_LQ,
-        FL_SQ,
-        FL_ILW,
-        FL_ISW,
-        FL_LQI,
-        FL_SQI,
-        FL_LQD,
-        FL_SQD,
-        FL_ILWR,
-        FL_ISWR,
-        FL_MOVE,
-        FL_MR32,
-        FL_MTIR,
-        FL_MFIR,
-        FL_IADD,
-        FL_ISUB,
-        FL_IADDI,
-        FL_IAND,
-        FL_IOR,
-        FL_IADDIU,
-        FL_ISUBIU,
-        FL_DIV,
-        FL_SQRT,
-        FL_RSQRT,
-        FL_WAITQ,
-        FL_FCEQ,
-        FL_FCAND,
-        FL_FCOR,
-        FL_B,
-        FL_IBEQ,
-        FL_IBNE,
-        FL_IBLTZ,
-        FL_IBGTZ,
-        FL_IBLEZ,
-        FL_IBGEZ,
-        FL_XTOP,
-        FL_XITOP,
-        FL_XGKICK,
-        FL_FCSET,
-        FL_FMEQ,
-        FL_FMAND,
-        FL_FMOR
-    };
-
-    constexpr uint8_t kFastFlagEBit = 1u << 0;
-    constexpr uint8_t kFastFlagShadowLowerFirst = 1u << 1;
-    constexpr uint8_t kFastFlagIsBranch = 1u << 2;
-    constexpr uint8_t kFastFlagUncondBranch = 1u << 3;
-    constexpr uint8_t kFastFlagReadsQ = 1u << 4;
-    constexpr uint8_t kFastFlagIsStore = 1u << 5;
+    using namespace ps2x::vu1fast;
 
     inline int32_t fastVuFloatToInt(float value, float scale)
     {
@@ -2620,14 +2531,14 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
         }
     }
 
-    const uint32_t base = static_cast<uint32_t>(m_fastNodes.size());
+    const uint32_t base = static_cast<uint32_t>(m_fastNodes->size());
     for (FastNode node : nodes)
     {
         if (node.next != kNoNode)
             node.next += base;
         if (node.nextTaken != kNoNode)
             node.nextTaken += base;
-        m_fastNodes.push_back(node);
+        m_fastNodes->push_back(node);
     }
     for (uint32_t r = 0u; r < reachableCount; ++r)
         m_fastCodeCache[reachableList[r]] = staged[reachableList[r]];
@@ -2642,13 +2553,20 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
 // upgrade with sseClampVuInf on FMAC ops if a game feeds raw Inf/NaN bit patterns into eligible VU1 loops.
 void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t pairCount, uint64_t budgetEnd)
 {
+    // PS2X_VU1_CHECK_BUDGET=<cycles> (test only): caps each fast run so the JIT's budget exits and the resume are compared.
+    static const uint64_t checkBudget = [] { const char *v = std::getenv("PS2X_VU1_CHECK_BUDGET"); return v && *v ? std::strtoull(v, nullptr, 10) : 0ull; }();
+    if (checkBudget != 0u)
+        budgetEnd = std::min(budgetEnd, m_cycle + checkBudget);
 #if defined(__SSE2__) || defined(_M_X64)
     ScopedVuMxcsr mxcsrGuard;
-    alignas(16) __m128 vf[32];
+    FastCtx c;
+    std::memset(&c, 0, sizeof(c));
+    auto &vf = c.vf;
+    auto &acc = c.acc;
     for (uint32_t r = 0u; r < 32u; ++r)
         vf[r] = _mm_loadu_ps(m_state.vf[r]);
     vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
-    __m128 acc = _mm_loadu_ps(m_state.acc);
+    acc = _mm_loadu_ps(m_state.acc);
 
     auto getLaneF = [&](uint8_t reg, uint8_t lane) -> float
     {
@@ -2663,42 +2581,52 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         return tmp[lane];
     };
 #else
-    alignas(16) float vf[32][4];
+    FastCtx c;
+    std::memset(&c, 0, sizeof(c));
+    auto &vf = c.vf;
+    auto &acc = c.acc;
     std::memcpy(vf, m_state.vf, sizeof(vf));
     vf[0][0] = 0.0f; vf[0][1] = 0.0f; vf[0][2] = 0.0f; vf[0][3] = 1.0f;
-    float acc[4];
     std::memcpy(acc, m_state.acc, sizeof(acc));
 
     auto getLaneF = [&](uint8_t reg, uint8_t lane) -> float { return vf[reg][lane]; };
     auto getLaneU32 = [&](uint8_t reg, uint8_t lane) -> uint32_t { return std::bit_cast<uint32_t>(vf[reg][lane]); };
 #endif
 
-    int32_t vi[16];
+    auto &vi = c.vi;
     std::memcpy(vi, m_state.vi, sizeof(vi));
     vi[0] = 0;
 
-    float q = m_state.q;
-    float iReg = m_state.i;
-    uint32_t clip = m_state.clip;
+    float &q = c.q;
+    float &iReg = c.iReg;
+    uint32_t &clip = c.clip;
+    q = m_state.q;
+    iReg = m_state.i;
+    clip = m_state.clip;
     const uint32_t dataMask = dataSize - 1u;
-    uint64_t cycles = m_cycle;
+    c.dataMask = dataMask;
+    c.vuData = vuData;
+    c.budgetEnd = budgetEnd;
+    uint64_t &cycles = c.cycles;
+    cycles = m_cycle;
     uint32_t pcIdx = m_state.pc / 8u;
-    const FastPair *fast = m_fastCodeCache.data();
-    const FastNode *nodes = m_fastNodes.data();
-    uint32_t nodeIdx = m_fastEntryNode[pcIdx];
-    uint64_t issueCycle = cycles; // cycle the current pair issues on, after its stall
+    const FastPair *fast = m_fastCodeCache;
+    const FastNode *nodes = m_fastNodes->data();
+    const uint32_t entryNode = m_fastEntryNode[pcIdx];
+    uint64_t &issueCycle = c.issueCycle; // cycle the current pair issues on, after its stall
+    issueCycle = cycles;
 
     // MAC results of the producer nodes, newest last; a reader takes the newest one already through the pipeline.
     // shortcut: unmarked FMACs keep no flags and m_state.mac is not written back, so a slow run that reads MAC
     // before its first FMAC sees a stale value. Keeping the last FMAC's operands to compute it at the end cost
     // 0.2 ms per field on the battle models (2026-11-27); do it if such a reader shows up.
-    std::array<uint64_t, 8> macIssue{};
-    std::array<uint32_t, 8> macValue{};
-    uint32_t macCount = 0u;
+    auto &macIssue = c.macIssue;
+    auto &macValue = c.macValue;
+    uint32_t &macCount = c.macCount;
 
-    bool xgkickIssued = false;
-    uint64_t xgkickIssueCycle = 0u;
-    uint32_t xgkickSourceQword = 0u;
+    uint32_t &xgkickIssued = c.xgkickIssued;
+    uint64_t &xgkickIssueCycle = c.xgkickIssueCycle;
+    uint32_t &xgkickSourceQword = c.xgkickSourceQword;
 
     auto execFastUpper = [&](const FastPair &p)
     {
@@ -3287,7 +3215,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
                 vi[p.lReg1] = static_cast<int16_t>(m_state.itop & 0x3FFu);
             return false;
         case FL_XGKICK:
-            xgkickIssued = true;
+            xgkickIssued = 1u;
             xgkickIssueCycle = issueCycle;
             xgkickSourceQword = static_cast<uint16_t>(vi[p.lReg1]);
             return false;
@@ -3368,81 +3296,188 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         return (p.lowerOp != FL_NOP) ? execFastLower(p) : false;
     };
 
+    // Runs the node graph from entryNode until the budget or the program end; leaves the exit in c.
+    auto interpLoop = [&]()
+    {
+        uint32_t nodeIdx = entryNode;
+        for (;;)
+        {
+            const FastNode &n = nodes[nodeIdx];
+            const FastPair &p = fast[n.pair];
+            const uint64_t nextCycles = cycles + n.cycleStep;
+            if (nextCycles > budgetEnd)
+            {
+                c.exitKind = FastExitBudget;
+                c.exitNode = nodeIdx;
+                return;
+            }
+
+            issueCycle = nextCycles - 1u;
+            ++c.profPairs;
+            const bool taken = execPair(p, n);
+            cycles = nextCycles;
+
+            if ((p.flags & (kFastFlagIsBranch | kFastFlagEBit)) == 0u)
+            {
+                nodeIdx = n.next;
+                continue;
+            }
+
+            const FastNode &dn = nodes[n.next];
+            const uint32_t delayIdx = dn.pair;
+            const FastPair &delay = fast[delayIdx];
+            if (cycles + dn.cycleStep > budgetEnd)
+            {
+                c.exitKind = FastExitBudgetDelay;
+                c.exitNode = nodeIdx;
+                c.exitTaken = taken ? 1u : 0u;
+                return;
+            }
+            // Like the slow path, the program's last pair leaves the old VI for a branch right after a resume.
+            const InstructionUsage &delayLower = m_decodedCodeCache[delayIdx].lowerUsage;
+            const uint32_t delayViWrite =
+                (p.flags & kFastFlagEBit) != 0u && delayLower.delaysNextBranchRead ? (delayLower.viWrite & ~1u) : 0u;
+            if (delayViWrite != 0u)
+                c.delayOldVi = vi[std::countr_zero(delayViWrite)];
+            issueCycle = cycles + dn.cycleStep - 1u;
+            ++c.profPairs;
+            (void)execPair(delay, dn);
+            cycles += dn.cycleStep;
+
+            if ((p.flags & kFastFlagEBit) != 0u)
+            {
+                c.exitKind = FastExitEnd;
+                c.exitNode = nodeIdx;
+                return;
+            }
+
+            nodeIdx = taken ? dn.nextTaken : dn.next;
+        }
+    };
+
+    // The JIT calls the interpreter's own ops for the rare ones through these captureless thunks.
+    struct HelperRefs
+    {
+        decltype(&execFastUpper) upper;
+        decltype(&execFastLower) lower;
+        decltype(&execProducerUpper) producer;
+    };
+    HelperRefs helperRefs{&execFastUpper, &execFastLower, &execProducerUpper};
+    c.helperObj = &helperRefs;
+    c.helperUpper = [](void *o, const void *p) { (*static_cast<HelperRefs *>(o)->upper)(*static_cast<const FastPair *>(p)); };
+    c.helperLower = [](void *o, const void *p) { (void)(*static_cast<HelperRefs *>(o)->lower)(*static_cast<const FastPair *>(p)); };
+    c.helperProducer = [](void *o, uint32_t pairIdx) { (*static_cast<HelperRefs *>(o)->producer)(pairIdx); };
+
+    // The JIT is on by default (CHECK 0 diffs and hash equal on train, slot2, vilão and ataque, 2026-11-29); PS2X_VU1_JIT=0 turns it off.
+    // PS2X_VU1_CHECK=1 runs both from the same state and keeps the interpreter's result.
+    static const bool jitOn = [] { const char *v = std::getenv("PS2X_VU1_JIT"); return !(v && *v == '0'); }();
+    static const bool checkOn = [] { const char *v = std::getenv("PS2X_VU1_CHECK"); return v && *v == '1'; }();
+    void *jitBody = jitOn ? fastJitBody(pcIdx) : nullptr;
+    if (jitBody && checkOn)
+    {
+        FastCtx start;
+        std::memcpy(&start, &c, sizeof(c));
+        const std::vector<uint8_t> dataStart(vuData, vuData + dataSize);
+        VU1State stateStart;
+        std::memcpy(&stateStart, &m_state, sizeof(m_state));
+        const auto flagStart = m_flagPipeline;
+        runFastJit(c, jitBody);
+        FastCtx jit;
+        std::memcpy(&jit, &c, sizeof(c));
+        const std::vector<uint8_t> dataJit(vuData, vuData + dataSize);
+        VU1State stateJit;
+        std::memcpy(&stateJit, &m_state, sizeof(m_state));
+        std::memcpy(&c, &start, sizeof(c));
+        std::memcpy(vuData, dataStart.data(), dataSize);
+        std::memcpy(&m_state, &stateStart, sizeof(m_state));
+        m_flagPipeline = flagStart;
+        interpLoop();
+        const auto firstDiff = [](const void *a, const void *b, size_t n) -> long long
+        {
+            const auto *x = static_cast<const uint8_t *>(a);
+            const auto *y = static_cast<const uint8_t *>(b);
+            for (size_t i = 0; i < n; ++i)
+                if (x[i] != y[i])
+                    return static_cast<long long>(i);
+            return -1;
+        };
+        jit.issueCycle = c.issueCycle; // scratch inside the loop; the JIT stores it only before a helper call
+        const long long ctxDiff = firstDiff(&c, &jit, offsetof(FastCtx, helperObj));
+        const long long dataDiff = firstDiff(vuData, dataJit.data(), dataSize);
+        const long long stateDiff = firstDiff(&m_state, &stateJit, sizeof(m_state));
+        if (ctxDiff >= 0 || dataDiff >= 0 || stateDiff >= 0)
+        {
+            ps2x::prof::count(ps2x::prof::CntVu1CheckDiff);
+            static int reported = 0;
+            if (reported < 20)
+            {
+                ++reported;
+                std::fprintf(stderr, "[vu1 check] entry pc=0x%x: ctx byte %lld, data byte %lld, state byte %lld differ"
+                                     " (exit interp %u/%u jit %u/%u; start cycle %llu budget %llu; cycles interp %llu jit %llu;"
+                                     " pairs interp %llu jit %llu)\n",
+                             pcIdx * 8u, ctxDiff, dataDiff, stateDiff, c.exitKind, c.exitNode, jit.exitKind, jit.exitNode,
+                             static_cast<unsigned long long>(start.cycles), static_cast<unsigned long long>(budgetEnd),
+                             static_cast<unsigned long long>(c.cycles), static_cast<unsigned long long>(jit.cycles),
+                             static_cast<unsigned long long>(c.profPairs - start.profPairs),
+                             static_cast<unsigned long long>(jit.profPairs - start.profPairs));
+            }
+        }
+    }
+    else if (jitBody)
+    {
+        ps2x::prof::count(ps2x::prof::CntVu1JitRuns);
+        runFastJit(c, jitBody);
+    }
+    else
+        interpLoop();
+    if (c.exitKind != FastExitEnd)
+        ps2x::prof::count(ps2x::prof::CntVu1BudgetExits);
+
     bool programEnded = false;
     uint8_t terminalTailLatency = 0u;
-    uint64_t profPairs = 0u;
-
-    for (;;)
     {
-        const FastNode &n = nodes[nodeIdx];
-        const FastPair &p = fast[n.pair];
-        const uint64_t nextCycles = cycles + n.cycleStep;
-        if (nextCycles > budgetEnd)
+        const FastNode &xn = nodes[c.exitNode];
+        const FastPair &xp = fast[xn.pair];
+        if (c.exitKind == FastExitBudget)
         {
-            pcIdx = n.pair;
+            pcIdx = xn.pair;
             cycles = budgetEnd;
-            break;
         }
-
-        issueCycle = nextCycles - 1u;
-        ++profPairs;
-        const bool taken = execPair(p, n);
-        cycles = nextCycles;
-
-        if ((p.flags & (kFastFlagIsBranch | kFastFlagEBit)) == 0u)
+        else if (c.exitKind == FastExitBudgetDelay)
         {
-            nodeIdx = n.next;
-            continue;
-        }
-
-        const FastNode &dn = nodes[n.next];
-        const uint32_t delayIdx = dn.pair;
-        const FastPair &delay = fast[delayIdx];
-        if (cycles + dn.cycleStep > budgetEnd)
-        {
-            pcIdx = delayIdx;
-            if ((p.flags & kFastFlagEBit) != 0u)
+            pcIdx = nodes[xn.next].pair;
+            if ((xp.flags & kFastFlagEBit) != 0u)
             {
                 m_state.ebit = true;
                 m_state.haltAfterDelaySlot = true;
             }
-            else if (taken)
+            else if (c.exitTaken != 0u)
             {
                 m_state.branchPending = true;
-                m_state.branchTarget = static_cast<uint32_t>(p.imm) * 8u;
+                m_state.branchTarget = static_cast<uint32_t>(xp.imm) * 8u;
                 m_state.branchDelay = 1u;
             }
             cycles = budgetEnd;
-            break;
         }
-        // Like the slow path, the program's last pair leaves the old VI for a branch right after a resume.
-        const InstructionUsage &delayLower = m_decodedCodeCache[delayIdx].lowerUsage;
-        const uint32_t delayViWrite =
-            (p.flags & kFastFlagEBit) != 0u && delayLower.delaysNextBranchRead ? (delayLower.viWrite & ~1u) : 0u;
-        const int32_t delayOldVi = delayViWrite != 0u ? vi[std::countr_zero(delayViWrite)] : 0;
-        issueCycle = cycles + dn.cycleStep - 1u;
-        ++profPairs;
-        (void)execPair(delay, dn);
-        cycles += dn.cycleStep;
-
-        if ((p.flags & kFastFlagEBit) != 0u)
+        else
         {
+            const FastNode &dn = nodes[xn.next];
+            const uint32_t delayIdx = dn.pair;
+            const InstructionUsage &delayLower = m_decodedCodeCache[delayIdx].lowerUsage;
+            const uint32_t delayViWrite = delayLower.delaysNextBranchRead ? (delayLower.viWrite & ~1u) : 0u;
             if (delayViWrite != 0u)
             {
                 m_viBranchBackupReg = static_cast<uint8_t>(std::countr_zero(delayViWrite));
-                m_viBranchBackupValue = delayOldVi;
+                m_viBranchBackupValue = c.delayOldVi;
                 m_viBranchBackupValid = true;
             }
             pcIdx = (delayIdx + 1u < pairCount) ? (delayIdx + 1u) : 0u;
             terminalTailLatency = dn.tailLatency;
             programEnded = true;
-            break;
         }
-
-        nodeIdx = taken ? dn.nextTaken : dn.next;
     }
 
-    ps2x::prof::g_counters[ps2x::prof::CntVu1FastPairs].fetch_add(profPairs, std::memory_order_relaxed);
+    ps2x::prof::g_counters[ps2x::prof::CntVu1FastPairs].fetch_add(c.profPairs, std::memory_order_relaxed);
     // Write back local register state.
 #if defined(__SSE2__) || defined(_M_X64)
     for (uint32_t r = 1u; r < 32u; ++r)

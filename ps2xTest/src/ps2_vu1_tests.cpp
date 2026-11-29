@@ -4,6 +4,7 @@
 #include "runtime/gs/ps2_gs_psmct32.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_vu1.h"
+#include "ps2_prof.h"
 
 #include <cmath>
 #include <cstdint>
@@ -1902,6 +1903,185 @@ void register_ps2_vu1_tests()
                      "fast path Q register must match reference bit-for-bit");
             t.Equals(fastData == refData, true, "fast path VU1 data memory must match reference byte-for-byte");
             t.Equals(fastPkts == refPkts, true, "fast path XGKICK GIF packet must match reference byte-for-byte");
+        });
+
+        tc.Run("VU1 JIT matches reference on every op it emits inline", [](TestCase &t)
+        {
+            // One pass over each upper and lower op the JIT emits itself (ps2_vu1_jit.cpp PairEmitter::upper/lower),
+            // plus taken and not-taken branches of each kind; the result must match the cycle-accurate interpreter.
+            // The fast path only takes programs that end in an XGKICK, so one empty packet closes it.
+            constexpr int16_t kPoison = 999;
+            auto runProgram = [&](uint32_t maxCycles, VU1Interpreter &vuOut, std::vector<uint8_t> &dataOut,
+                                  std::vector<std::vector<uint8_t>> &packetsOut)
+            {
+                Vu1Fixture fx;
+                t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+                fx.mem.setGifPacketCallback([&](const uint8_t *data, uint32_t sizeBytes) { packetsOut.emplace_back(data, data + sizeBytes); });
+                const uint64_t gifTag = makeGifTag(0u, GIF_FMT_PACKED, 1u, true);
+                std::memcpy(fx.data, &gifTag, sizeof(gifTag));
+                const float q1[4] = {1.5f, -2.25f, 3.0f, 0.5f};
+                const float q2[4] = {-7.75f, 4.0f, -0.125f, 2.0f};
+                const int32_t q3[4] = {7, -12, 4096, 100000};
+                const float q4[4] = {1e10f, -1e10f, 0.4999f, -3.75f};
+                const int32_t q5[4] = {5, -3, 77, 0x7FFF};
+                std::memcpy(fx.data + 16u, q1, 16u);
+                std::memcpy(fx.data + 32u, q2, 16u);
+                std::memcpy(fx.data + 48u, q3, 16u);
+                std::memcpy(fx.data + 64u, q4, 16u);
+                std::memcpy(fx.data + 80u, q5, 16u);
+
+                auto viImm = [](uint8_t op, uint8_t it, uint8_t is, int16_t imm) -> uint32_t
+                {
+                    return (static_cast<uint32_t>(op) << 25) | (static_cast<uint32_t>(it & 0xFu) << 16) |
+                           (static_cast<uint32_t>(is & 0xFu) << 11) | (static_cast<uint32_t>(imm) & 0x7FFu);
+                };
+                auto isw = [](uint8_t dest, uint8_t it, uint8_t is, int16_t imm) -> uint32_t
+                {
+                    return (0x05u << 25) | (static_cast<uint32_t>(dest & 0xFu) << 21) |
+                           (static_cast<uint32_t>(it & 0xFu) << 16) | (static_cast<uint32_t>(is & 0xFu) << 11) |
+                           (static_cast<uint32_t>(imm) & 0x7FFu);
+                };
+                auto flagOp = [](uint8_t op, uint32_t imm24) -> uint32_t { return (static_cast<uint32_t>(op) << 25) | (imm24 & 0xFFFFFFu); };
+                constexpr uint32_t kIBit = 0x80000000u;
+                constexpr uint32_t kEBit = 0x40000000u;
+                uint32_t pc = 0u;
+                auto emit = [&](uint32_t lower, uint32_t upper)
+                {
+                    writeVuInstructionPair(fx.code, pc, lower, upper);
+                    pc += 8u;
+                };
+                auto nops = [&](int n) { for (int i = 0; i < n; ++i) emit(0u, kVuUpperNop); };
+                // Branch (no immediate yet) over one pair: branch, empty delay slot, `skipped`, then the target.
+                auto branchOver = [&](uint32_t branch, uint32_t skipped)
+                {
+                    emit(branch | 2u, kVuUpperNop);
+                    emit(0u, kVuUpperNop);
+                    emit(skipped, kVuUpperNop);
+                };
+
+                // Setup: IADDIU, LQ, LQI, LQD, ILW, ILWR.
+                emit(makeVuIaddiu(1u, 0u, 1), kVuUpperNop);
+                emit(makeVuIaddiu(2u, 0u, 2), kVuUpperNop);
+                emit(makeVuIaddiu(3u, 0u, 3), kVuUpperNop);
+                emit(makeVuIaddiu(4u, 0u, 4), kVuUpperNop);
+                emit(makeVuIaddiu(5u, 0u, 5), kVuUpperNop);
+                emit(makeVuIaddiu(6u, 0u, 8), kVuUpperNop);
+                emit(makeVuIaddiu(7u, 0u, 14), kVuUpperNop);
+                emit(makeVuIaddiu(8u, 0u, 3), kVuUpperNop);
+                emit(makeVuLq(0xFu, 1u, 1u, 0), kVuUpperNop);                     // LQ vf1, 0(vi1)
+                emit(makeVuLowerSpecial(0x34u, 2u, 2u, 0u, 0xFu), kVuUpperNop);   // LQI vf2, (vi2++)
+                emit(makeVuLq(0xFu, 3u, 3u, 0), kVuUpperNop);                     // LQ vf3, 0(vi3)
+                emit(makeVuLowerSpecial(0x36u, 5u, 4u, 0u, 0xFu), kVuUpperNop);   // LQD vf4, (--vi5)
+                emit(makeVuIlw(0x4u, 9u, 4u, 1), kVuUpperNop);                    // ILW.y vi9, 1(vi4)
+                emit(makeVuLowerSpecial(0x3Eu, 4u, 10u, 0u, 0x2u), kVuUpperNop);  // ILWR.z vi10, (vi4)
+                nops(3);
+
+                // Upper: ITOF*, FTOI* (with saturation), ABS, OPMULA/OPMSUB, and the arithmetic in each operand form.
+                emit(0u, makeVuUpperSpecial(0x10u, 0xFu, 5u, 3u));   // ITOF0 vf5, vf3
+                emit(0u, makeVuUpperSpecial(0x11u, 0xFu, 6u, 3u));   // ITOF4
+                emit(0u, makeVuUpperSpecial(0x12u, 0xFu, 7u, 3u));   // ITOF12
+                emit(0u, makeVuUpperSpecial(0x13u, 0xFu, 8u, 3u));   // ITOF15
+                emit(0u, makeVuUpperSpecial(0x14u, 0xFu, 9u, 4u));   // FTOI0 vf9, vf4
+                emit(0u, makeVuUpperSpecial(0x15u, 0xFu, 10u, 1u));  // FTOI4 vf10, vf1
+                emit(0u, makeVuUpperSpecial(0x16u, 0xFu, 11u, 2u));  // FTOI12 vf11, vf2
+                emit(0u, makeVuUpperSpecial(0x17u, 0xBu, 12u, 4u));  // FTOI15.xyw vf12, vf4
+                emit(0u, makeVuUpperSpecial(0x1Du, 0xFu, 13u, 2u));  // ABS vf13, vf2
+                emit(0u, makeVuUpperSpecial(0x2Eu, 0xEu, 2u, 1u));   // OPMULA.xyz ACC, vf1, vf2
+                emit(0u, makeVuUpper(0x2Eu, 0xEu, 1u, 2u, 14u));     // OPMSUB.xyz vf14, vf2, vf1
+                emit(0u, makeVuUpper(0x2Bu, 0xFu, 2u, 1u, 15u));     // MAX vf15, vf1, vf2
+                emit(0u, makeVuUpper(0x2Fu, 0x9u, 2u, 1u, 16u));     // MINI.xw vf16, vf1, vf2
+                emit(0u, makeVuUpper(0x11u, 0xFu, 2u, 1u, 17u));     // MAXy vf17, vf1, vf2y
+                emit(0u, makeVuUpper(0x16u, 0xFu, 2u, 1u, 18u));     // MINIz vf18, vf1, vf2z
+                emit(0x3F400000u, kIBit | kVuUpperNop);               // LOI 0.75
+                emit(0u, makeVuUpper(0x1Eu, 0xFu, 0u, 1u, 19u));     // MULi vf19, vf1, I
+                emit(0u, makeVuUpper(0x1Du, 0xFu, 0u, 2u, 20u));     // MAXi vf20, vf2, I
+                emit(0u, makeVuUpper(0x1Fu, 0xFu, 0u, 2u, 21u));     // MINIi vf21, vf2, I
+                emit(makeVuDiv(1u, 2u, 0u, 1u), makeVuUpper(0x00u, 0xFu, 2u, 1u, 22u)); // DIV Q, vf1x, vf2y | ADDx vf22
+                emit(makeVuLowerSpecial(0x3Bu, 0u), makeVuUpper(0x1Cu, 0xFu, 0u, 1u, 23u)); // WAITQ | MULq vf23, vf1, Q
+                emit(0u, makeVuUpperSpecial(0x1Bu, 0xFu, 2u, 1u));   // MULAw ACC, vf1, vf2w
+                emit(0u, makeVuUpperSpecial(0x29u, 0xFu, 1u, 2u));   // MADDA ACC, vf2, vf1
+                emit(0u, makeVuUpperSpecial(0x27u, 0xFu, 0u, 1u));   // MSUBAi ACC, vf1, I
+                emit(0u, makeVuUpper(0x21u, 0xFu, 0u, 2u, 24u));     // MADDq vf24, vf2, Q
+                emit(0u, makeVuUpper(0x2Du, 0x7u, 2u, 1u, 25u));     // MSUB.yzw vf25, vf1, vf2
+                emit(0u, makeVuUpper(0x24u, 0xFu, 0u, 2u, 26u));     // SUBq vf26, vf2, Q
+
+                // Lower: MOVE, MR32, MTIR, MFIR, VI arithmetic.
+                emit(makeVuLowerSpecial(0x30u, 1u, 27u, 0u, 0xAu), kVuUpperNop);  // MOVE.xz vf27, vf1
+                emit(makeVuLowerSpecial(0x31u, 2u, 28u, 0u, 0xFu), kVuUpperNop);  // MR32 vf28, vf2
+                emit(makeVuLowerSpecial(0x3Cu, 3u, 11u, 0u, 0x1u), kVuUpperNop);  // MTIR vi11, vf3y
+                emit(makeVuLowerSpecial(0x3Du, 9u, 29u, 0u, 0x9u), kVuUpperNop);  // MFIR.xw vf29, vi9
+                emit(makeVuLowerDirect(0x30u, 9u, 10u, 12u), kVuUpperNop);        // IADD vi12, vi9, vi10
+                emit(makeVuLowerDirect(0x31u, 9u, 10u, 13u), kVuUpperNop);        // ISUB vi13, vi9, vi10
+                emit(makeVuLowerDirect(0x34u, 9u, 10u, 14u), kVuUpperNop);        // IAND vi14, vi9, vi10
+                emit(makeVuLowerDirect(0x35u, 9u, 10u, 15u), kVuUpperNop);        // IOR vi15, vi9, vi10
+                emit(makeVuLowerDirect(0x32u, 12u, 12u, 0x1Du), kVuUpperNop);     // IADDI vi12, vi12, -3
+                emit(viImm(0x09u, 13u, 13u, 100), kVuUpperNop);                    // ISUBIU vi13, vi13, 100
+
+                // Clip flags: CLIP, then FCAND/FCEQ/FCOR/FCSET with each result stored by ISW/ISWR.
+                emit(0u, makeVuUpperSpecial(0x1Fu, 0xEu, 2u, 1u));                 // CLIPw vf1, vf2w
+                nops(3);
+                emit(flagOp(0x12u, 0x3Fu), kVuUpperNop);                           // FCAND vi1, 0x3F
+                emit(isw(0x8u, 1u, 6u, 0), kVuUpperNop);                           // ISW.x vi1, 0(vi6)
+                emit(flagOp(0x10u, 0x000002u), kVuUpperNop);                       // FCEQ vi1, 2
+                emit(isw(0x4u, 1u, 6u, 0), kVuUpperNop);                           // ISW.y
+                emit(flagOp(0x13u, 0xFFFFC0u), kVuUpperNop);                       // FCOR vi1, ~0x3F
+                emit(isw(0x2u, 1u, 6u, 0), kVuUpperNop);                           // ISW.z
+                emit(flagOp(0x11u, 0x123456u), kVuUpperNop);                       // FCSET
+                nops(4);                                                           // the fast path refuses a CLIP read in flight
+                emit(flagOp(0x12u, 0x000040u), kVuUpperNop);                       // FCAND vi1, 0x40
+                emit(makeVuLowerSpecial(0x3Fu, 6u, 1u, 0u, 0x1u), kVuUpperNop);    // ISWR.w vi1, (vi6)
+
+                // Stores: SQ, SQI, SQD.
+                emit(makeVuSq(0xFu, 5u, 6u, 1), kVuUpperNop);                      // SQ vf5, 1(vi6)
+                emit(makeVuLowerSpecial(0x35u, 9u, 7u, 0u, 0xFu), kVuUpperNop);    // SQI vf9, (vi7++)
+                emit(makeVuLowerSpecial(0x37u, 12u, 7u, 0u, 0x5u), kVuUpperNop);   // SQD.yw vf12, (--vi7)
+                emit(makeVuSq(0xFu, 14u, 6u, 2), kVuUpperNop);                     // SQ vf14, 2(vi6)
+
+                // Branches: an IBNE loop, then each kind taken over a poisoning IADDIU or not taken.
+                const uint32_t loopPc = pc;
+                emit(viImm(0x09u, 8u, 8u, 1), makeVuUpper(0x00u, 0xFu, 1u, 30u, 30u)); // ISUBIU vi8 | ADDx vf30, vf30, vf1x
+                nops(1);
+                emit(makeVuIbne(8u, 0u, static_cast<int16_t>((static_cast<int32_t>(loopPc) - static_cast<int32_t>(pc + 8u)) / 8)), kVuUpperNop);
+                emit(makeVuIaddiu(3u, 3u, 1), kVuUpperNop);                                        // delay slot
+                const uint32_t poison = makeVuIaddiu(15u, 0u, kPoison);
+                branchOver((0x28u << 25) | (8u << 11), poison);                        // IBEQ vi8, vi0: taken
+                branchOver((0x2Cu << 25) | (9u << 11), poison);                        // IBLTZ vi9 (-3): taken
+                branchOver((0x2Du << 25) | (9u << 11), makeVuIaddiu(2u, 2u, 7));       // IBGTZ vi9: not taken
+                branchOver((0x2Eu << 25) | (0u << 11), poison);                        // IBLEZ vi0: taken
+                branchOver((0x2Fu << 25) | (9u << 11), makeVuIaddiu(4u, 4u, 7));       // IBGEZ vi9: not taken
+                branchOver((0x29u << 25) | (8u << 11), makeVuIaddiu(5u, 5u, 7));       // IBNE vi8, vi0: not taken
+                branchOver(0x20u << 25, poison);                                       // B
+                emit(makeVuLowerSpecial(0x6Cu, 0u), kVuUpperNop);                      // XGKICK vi0
+                emit(0u, kVuUpperNop | kEBit);
+                emit(0u, kVuUpperNop);
+
+                vuOut.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem, 0u, 0u, 0u, maxCycles);
+                dataOut.assign(fx.data, fx.data + PS2_VU1_DATA_SIZE);
+            };
+
+            VU1Interpreter refVu, jitVu;
+            std::vector<uint8_t> refData, jitData;
+            std::vector<std::vector<uint8_t>> refPkts, jitPkts;
+            runProgram(16383u, refVu, refData, refPkts);
+            const uint64_t jitRuns0 = ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load();
+            runProgram(16384u, jitVu, jitData, jitPkts);
+#if defined(_WIN64)
+            t.IsTrue(ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load() > jitRuns0, "the 16384-cycle run must take the JIT");
+#else
+            (void)jitRuns0;
+#endif
+            t.IsTrue(refVu.state().vi[15] != kPoison, "every taken branch must skip its poisoning IADDIU");
+            t.Equals(jitVu.state().cycles, refVu.state().cycles, "JIT cycles must match reference exactly");
+            t.Equals(jitVu.state().pc, refVu.state().pc, "JIT final PC must match reference");
+            t.Equals(jitVu.state().clip, refVu.state().clip, "JIT CLIP flags must match reference");
+            t.Equals(std::memcmp(jitVu.state().vf, refVu.state().vf, sizeof(refVu.state().vf)), 0, "JIT VF must match reference bit-for-bit");
+            t.Equals(std::memcmp(jitVu.state().acc, refVu.state().acc, sizeof(refVu.state().acc)), 0, "JIT ACC must match reference bit-for-bit");
+            t.Equals(std::memcmp(jitVu.state().vi, refVu.state().vi, sizeof(refVu.state().vi)), 0, "JIT VI must match reference");
+            t.Equals(std::memcmp(&jitVu.state().q, &refVu.state().q, sizeof(float)), 0, "JIT Q must match reference bit-for-bit");
+            t.Equals(std::memcmp(&jitVu.state().i, &refVu.state().i, sizeof(float)), 0, "JIT I must match reference bit-for-bit");
+            t.Equals(jitData == refData, true, "JIT VU1 data memory must match reference byte-for-byte");
+            t.Equals(refPkts.size(), size_t(1), "the reference must kick one packet");
+            t.Equals(jitPkts == refPkts, true, "JIT XGKICK packet must match reference byte-for-byte");
         });
 
         tc.Run("VU1 fast path matches reference on culling loop with FCSET, FMAND, MULq|WAITQ and path-dependent stalls",
