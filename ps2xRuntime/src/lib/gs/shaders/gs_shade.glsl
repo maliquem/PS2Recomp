@@ -392,6 +392,10 @@ void gsTexture(inout GsShade s)
 
     ivec4 texColor;
     int tapCount = (s.texMode == 1 || s.texMode == 2) ? 4 : (s.texMode == 3 ? 2 : 1);
+#if defined(GS_HW_SAMPLER) && defined(GS_HW_TEXCACHE)
+    if (s.texMode == 1 || s.texMode == 2)
+        tapCount = 0; // the sampler's one fetch below
+#endif
     uint taps[4];
     for (int tap = 0; tap < tapCount; ++tap)
     {
@@ -413,6 +417,16 @@ void gsTexture(inout GsShade s)
 #endif
     }
 
+#if defined(GS_HW_SAMPLER) && defined(GS_HW_TEXCACHE)
+    // Bench only (ficha gpu-modo-c passo 6): the hardware's bilinear by the sampler, cost only (no wrap, region clamp
+    // nor the PS2's 4-bit weights).
+    if (s.texMode == 1 || s.texMode == 2)
+    {
+        const vec2 f = s.texMode == 1 ? vec2(s.fx4, s.fy4) * 0.0625 : vec2(s.fx, s.fy);
+        texColor = ivec4(textureLod(gsTexSmp, (vec2(gsTexOrigin) + vec2(s.u0, s.v0) + f + 0.5) * (1.0 / 8192.0), 0.0) * 255.0 + 0.5);
+    }
+    else
+#endif
     if (s.texMode == 1)
     {
         uint ifx4 = 16u - s.fx4;

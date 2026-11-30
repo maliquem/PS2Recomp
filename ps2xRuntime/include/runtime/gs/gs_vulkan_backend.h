@@ -471,7 +471,6 @@ private:
     mutable PageMask m_batchPlanePages{}; // pages whose planes the subsample pass reads or writes (frame, Z tested or written)
     mutable uint32_t m_batchFrameKey = 0xFFFFFFFFu;
     mutable bool m_batchReadsClut = false;
-    mutable uint32_t m_batchClutGroups = 0u; // CLUT groups (16 u16 entries) the open batch reads (indexed textures)
     mutable uint32_t m_batchEstimatedIndices = 0;
 
     // Etapa C2: scaled planes. Page p's plane is pool[(slot * S*S + sample) * 2048 + word] (S*S copies of the

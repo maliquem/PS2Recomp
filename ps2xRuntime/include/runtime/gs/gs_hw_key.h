@@ -104,7 +104,8 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
     {
         // No logic op with blending or two passes. Her decision (ficha gpu-modo-c, 2026-11-30): masked bits worth at
         // most kHwMaskIgnored levels in every partial byte are written at 8x; a draw leaves each such channel at most
-        // the byte's value off in the 8x image, the 1x pass keeps the bits.
+        // the byte's value off in the 8x image, but blended draws over it read that and add up (no bound in general;
+        // max 1 in the bench captures). The 1x pass keeps the bits.
         for (int k = 0; k < 4; ++k)
             if (((partialBytes & mask) >> k) & 1u && ((c.frame.fbmsk >> (k * 8)) & 0xFFu) > kHwMaskIgnored)
                 return -kHwFbmsk;

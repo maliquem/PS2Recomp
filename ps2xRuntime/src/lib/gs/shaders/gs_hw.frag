@@ -32,6 +32,9 @@ layout(location = 6) flat in vec2 vZ1;
 #if defined(GS_HW_TEXIMG) || defined(GS_HW_TEXCACHE)
 layout(binding = 7, rgba8) readonly uniform image2D gsTexImg;
 #endif
+#ifdef GS_HW_SAMPLER // bench only (ficha gpu-modo-c passo 6): the atlas through a linear sampler
+layout(binding = 9) uniform sampler2D gsTexSmp;
+#endif
 #ifdef GS_HW_TEXCACHE
 layout(binding = 8, std430) readonly buffer TexSlots { uint texSlot[]; }; // sprites at idx, triangles at 2^20 + idx
 #endif
