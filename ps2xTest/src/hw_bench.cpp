@@ -1366,7 +1366,11 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
 int hwKey(const GSPrimitiveBatch &b)
 {
     static const bool spec = std::getenv("PS2X_HW_SPEC") != nullptr;
-    const int k = gsHwKey(b.state, isTriangle(b) || isSprite(b));
+    int k = gsHwKey(b.state, isTriangle(b) || isSprite(b));
+    if (k >= 0 && (k & kHwKeyMsk)) // the bench's own pipelines have no logic-op passes nor the subtract blend
+        k = -kHwFbmsk;
+    else if (k >= 0 && (k & 3) == 3)
+        k = -kHwBlend;
     return k >= 0 && spec && b.state.prim.tme ? k | 1 << 10 : k;
 }
 

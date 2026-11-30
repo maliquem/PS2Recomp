@@ -61,6 +61,7 @@ public:
     VkDevice dev = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem{};
     uint32_t S = 1, W = 0, H = 0, VW = 1, VH = 1;
+    bool logicOp = false; // VkPhysicalDeviceFeatures::logicOp: the partial FBMSK keys (kKeyMsk)
     // A persistent target image (ficha gs-hibrido-c passo 1), color or depth, and its store set.
     struct Slot
     {
@@ -192,10 +193,11 @@ public:
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
               load ? loadFs : ((key >> 9) & 1) && !(skipBits() & 64u) ? fsExactZ : fs, "main"}; // alpha test: the exact Z (gs_hw.frag)
         const bool single = (key & kKeySingle) != 0 || (!load && (skipBits() & 256u) && (key & 3) == 1);
-        const VkBool32 sc[4] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single),
-                                VkBool32((key & kKeyFail) != 0)}; // kAlphaTest, kTex, kSingle, kAlphaFail
-        const VkSpecializationMapEntry se[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
-        const VkSpecializationInfo si{4, se, sizeof(sc), sc};
+        const bool msk = (key & kKeyMsk) != 0, fail = (key & kKeyFail) != 0; // partial FBMSK: AND pass, then OR (fail)
+        const uint32_t sc[5] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single), VkBool32(fail && !msk),
+                                msk ? (fail ? 2u : 1u) : 0u}; // kAlphaTest, kTex, kSingle, kAlphaFail, kMskPass
+        const VkSpecializationMapEntry se[5] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}};
+        const VkSpecializationInfo si{5, se, sizeof(sc), sc};
         if (!load)
             st[1].pSpecializationInfo = &si;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -222,17 +224,18 @@ public:
             const int ztst = (key >> 6) & 3;
             ds.depthTestEnable = VK_TRUE;
             const int afail = (key & kKeyFail) ? (key >> 12) & 3 : 0; // the failing samples write what AFAIL keeps
-            ds.depthWriteEnable = ((key >> 8) & 1) && (afail == 0 || afail == 2);
+            ds.depthWriteEnable = ((key >> 8) & 1) && (afail == 0 || afail == 2) && (!msk || fail); // Z with the OR pass
             ds.depthCompareOp = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS
                                 : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
             cba.colorWriteMask = VkColorComponentFlags(afail == 2 ? 0 : ((key >> 2) & 0xF) & (afail == 3 ? 0x7 : 0xF));
             const int blend = key & 3;
             if (blend)
             {
+                const bool integer = blend >= 2; // Cd + (Cs * C >> 7) or Cd - that: the ROP adds or subtracts integers
                 cba.blendEnable = VK_TRUE;
-                cba.srcColorBlendFactor = blend == 2 ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC1_COLOR;
-                cba.dstColorBlendFactor = blend == 2 ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC1_COLOR;
+                cba.dstColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+                cba.colorBlendOp = blend == 3 ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
                 // The PS2 writes As as is; one source: A' * 128/255 = As/255.
                 cba.srcAlphaBlendFactor = single && blend == 1 ? VK_BLEND_FACTOR_CONSTANT_ALPHA : VK_BLEND_FACTOR_ONE;
                 cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
@@ -242,6 +245,8 @@ public:
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = 1;
         cb.pAttachments = &cba;
+        cb.logicOpEnable = VkBool32(!load && msk);
+        cb.logicOp = fail ? VK_LOGIC_OP_OR : VK_LOGIC_OP_AND;
         cb.blendConstants[3] = 128.0f / 255.0f;
         const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -425,7 +430,7 @@ public:
         return f;
     }
 
-    bool pipeline(int key) override { return drawPipe(key) != VK_NULL_HANDLE; }
+    bool pipeline(int key) override { return (!(key & kKeyMsk) || logicOp) && drawPipe(key) != VK_NULL_HANDLE; }
 
     VkDescriptorSet setFor(const Buffers &b)
     {
@@ -647,7 +652,7 @@ public:
                 vkCmdSetScissor(cb, 0, 1, &sc);
                 // A two-pass run (no two of its draws overlap: the backend splits the runs) draws the passing samples,
                 // then the failing ones.
-                for (const int k : {q.key, ((q.key >> 12) & 3) && !(skip & 128u) ? q.key | kKeyFail : INT32_MIN})
+                for (const int k : {q.key, (((q.key >> 12) & 3) && !(skip & 128u)) || (q.key & kKeyMsk) ? q.key | kKeyFail : INT32_MIN})
                 {
                     if (k == INT32_MIN)
                         continue;
@@ -729,6 +734,12 @@ std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance
     GSHW_DEV_FNS(GSHW_LOAD)
 #undef GSHW_LOAD
     memProps(phys, &r->mem);
+    if (const auto feats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa(inst, "vkGetPhysicalDeviceFeatures")))
+    {
+        VkPhysicalDeviceFeatures f{};
+        feats(phys, &f);
+        r->logicOp = f.logicOp != VK_FALSE; // the backend enables it when the device has it
+    }
     r->S = scale;
     r->W = imageW1x * scale;
     r->H = imageH1x * scale;

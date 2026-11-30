@@ -11,6 +11,7 @@ namespace gshw
 constexpr int kKeyTex = 1 << 10;    // gs_hw_key.h key + TME: the FS's kTex
 constexpr int kKeySingle = 1 << 11; // the dual blend as one source: the FS's kSingle
 constexpr int kKeyFail = 1 << 14;   // second pass of a two-pass key (bits 12-13 AFAIL): the failing samples, AFAIL's writes
+constexpr int kKeyMsk = 1 << 15;    // gs_hw_key.h kHwKeyMsk: partial FBMSK, pass AND (the key) then OR (| kKeyFail)
 constexpr int32_t kAtlasSize = 4096; // the decoded textures: the backend's cache and one batch's staging textures
 
 // A run of draw entries with one pipeline and scissor; entries index the frame's hw entry list.

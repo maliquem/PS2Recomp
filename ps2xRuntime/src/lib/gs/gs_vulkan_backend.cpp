@@ -1320,6 +1320,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     uint32_t selectedQueueCount = 1u;
     ps2vk::VkPhysicalDeviceProperties selectedProps{};
     bool selectedRaster = false; // dualSrcBlend and graphics in the family: GSScaleMode::Hardware
+    ps2vk::VkBool32 selectedLogicOp = ps2vk::VK_FALSE;
     for (ps2vk::VkPhysicalDevice cand : devices)
     {
         ps2vk::VkPhysicalDeviceProperties props{};
@@ -1349,6 +1350,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
                 selectedQueueCount = fams[i].queueCount;
                 selectedProps = props;
                 selectedRaster = feats.dualSrcBlend && (fams[i].queueFlags & 0x1u) != 0u; // VK_QUEUE_GRAPHICS_BIT
+                selectedLogicOp = selectedRaster && feats.logicOp;
             }
             break;
         }
@@ -1389,6 +1391,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     enabledFeats.shaderFloat64 = ps2vk::VK_TRUE;
     enabledFeats.shaderInt64 = ps2vk::VK_TRUE;
     enabledFeats.dualSrcBlend = selectedRaster ? ps2vk::VK_TRUE : ps2vk::VK_FALSE;
+    enabledFeats.logicOp = selectedLogicOp; // the raster's partial FBMSK (gs_hw_key.h kHwKeyMsk)
     m_hwCapable = selectedRaster;
 
     ps2vk::VkDeviceCreateInfo devInfo{};
@@ -3957,7 +3960,8 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
         key |= gshw::kKeyTex;
     else if (key >= 0 && (key & 3) == 1 && ((c.alpha >> 4u) & 3u) == 0u && !(c.fba & 1u) && !st.pabe && maxAlpha <= 128u)
         key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
-    if (key >= 0 && (!m_hwRaster->pipeline(key) || (((key >> 12) & 3) && !m_hwRaster->pipeline(key | gshw::kKeyFail))))
+    if (key >= 0 && (!m_hwRaster->pipeline(key) ||
+                     ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail))))
         key = -1; // a pipeline that fails keeps the draw in the compute (logged once)
     const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
     const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
@@ -4122,8 +4126,9 @@ void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t s
     const int32_t sx0 = static_cast<int32_t>(c.scissor.x0) * S, sy0 = static_cast<int32_t>(c.scissor.y0) * S;
     const int32_t sx1 = (static_cast<int32_t>(c.scissor.x1) + 1) * S, sy1 = (static_cast<int32_t>(c.scissor.y1) + 1) * S;
     gshw::Run *last = m_hwRuns.size() > m_hwOpen.firstRun ? &m_hwRuns.back() : nullptr;
-    // A two-pass run draws all its passing samples before its failing ones: exact while none of its draws overlap.
-    const bool twoPass = ((key >> 12) & 3) != 0;
+    // A two-pass run draws all its passing samples before its failing ones (or a partial FBMSK all its AND passes
+    // before its OR passes): exact while none of its draws overlap.
+    const bool twoPass = ((key >> 12) & 3) != 0 || (key & gshw::kKeyMsk) != 0;
     bool join = last && last->key == key && last->x0 == sx0 && last->y0 == sy0 && last->x1 == sx1 && last->y1 == sy1 &&
                 last->first + last->count == m_hwEntryCount;
     constexpr size_t kMaxGroup = 64; // shortcut: the overlap test is O(n^2) per run, a grid when longer runs pay

@@ -24,9 +24,12 @@ enum GsHwReason
 inline const char *const kHwReasonName[kHwReasons] = {"",      "prim",  "fpsm",   "z32",  "date", "fbmsk",
                                                       "blend", "pabe",  "dither", "wrap", "tex-fb"};
 
-// Key bits: 0-1 blend (0 off, 1 dual (Cs-Cd)*A'+Cd, 2 add Cs*A'+Cd), 2-5 color write mask RGBA, 6-7 ztst, 8 zwrite,
+// Key bits: 0-1 blend (0 off, 1 dual (Cs-Cd)*A'+Cd, 2 add Cs*A'+Cd, 3 subtract Cd-Cs*A'), 2-5 color write mask RGBA, 6-7 ztst, 8 zwrite,
 // 9 alpha test with AFAIL KEEP (the fragment shader's discard), 12-13 AFAIL of a two-pass draw (1 FB_ONLY, 2 ZB_ONLY,
-// 3 RGB_ONLY: the passing samples first with bit 9, then the failing ones with AFAIL's writes, gs_vulkan_hw.h kKeyFail).
+// 3 RGB_ONLY: the passing samples first with bit 9, then the failing ones with AFAIL's writes, gs_vulkan_hw.h kKeyFail),
+// 15 partial FBMSK byte without blending or a two-pass AFAIL: two logic-op passes, AND the mask, then OR the color
+// outside it (the second pass is kKeyFail too; the device needs the logicOp feature).
+constexpr int kHwKeyMsk = 1 << 15;
 // primOk: a triangle or sprite with its vertices.
 inline int gsHwKey(const GSDrawState &st, bool primOk)
 {
@@ -43,13 +46,14 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
     if ((t >> 14) & 1u)
         return -kHwDate;
     uint32_t mask = c.frame.psm == GS_PSM_CT24 ? 0x7u : 0xFu;
+    uint32_t partialBytes = 0u;
     for (int k = 0; k < 4; ++k)
     {
         const uint32_t byte = (c.frame.fbmsk >> (k * 8)) & 0xFFu;
         if (byte == 0xFFu)
             mask &= ~(1u << k);
         else if (byte != 0u)
-            return -kHwFbmsk;
+            partialBytes |= 1u << k;
     }
     // Alpha test: a failed sample is dropped (AFAIL KEEP, or ZB_ONLY without a Z write), FB_ONLY / RGB_ONLY on CT24
     // without a Z write are the same as passing, and the rest write what AFAIL keeps in a second pass.
@@ -80,10 +84,12 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
     if (st.prim.abe)
     {
         const uint32_t a = c.alpha & 3u, bb = (c.alpha >> 2) & 3u, cc = (c.alpha >> 4) & 3u, d = (c.alpha >> 6) & 3u;
-        if (a != 0u || d != 1u || cc == 1u || (bb != 1u && bb != 2u))
+        // (Cs - Cd) * C + Cd, Cs * C + Cd, or (0 - Cs) * C + Cd (gs_hw.frag: the ROP subtracts the integer Cs * C >> 7)
+        const bool sub = a == 2u && bb == 0u;
+        if ((a != 0u && !sub) || d != 1u || cc == 1u || (!sub && bb != 1u && bb != 2u))
             return -kHwBlend;
-        blend = bb == 1u ? 1 : 2;
-        if (blend == 2 && st.pabe)
+        blend = sub ? 3 : bb == 1u ? 1 : 2;
+        if (blend >= 2 && st.pabe)
             return -kHwPabe;
         if (!(st.colclamp & 1u))
             return -kHwWrap;
@@ -92,5 +98,8 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
         return -kHwDither;
     if (st.prim.tme && c.tex0.tbp0 == c.frame.fbp * 32u)
         return -kHwTexFb;
-    return blend | int(mask) << 2 | int(ztst) << 6 | int(zw) << 8 | int(atest) << 9 | int(twoPass) << 12;
+    const bool partial = (partialBytes & mask) != 0u; // a channel the draw does not write (CT24 A) does not matter
+    if (partial && (blend != 0 || twoPass != 0u))
+        return -kHwFbmsk;
+    return blend | int(mask) << 2 | int(ztst) << 6 | int(zw) << 8 | int(atest) << 9 | int(twoPass) << 12 | (partial ? kHwKeyMsk : 0);
 }
