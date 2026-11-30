@@ -3457,7 +3457,7 @@ void GSVulkanBackend::markCpuVramDirtyUnlocked() const
 
 bool GSVulkanBackend::Pass1xAbove1x()
 {
-    static const bool on = [] { const char *v = std::getenv("PS2X_GS_PASS1X"); return !v || *v != '0'; }();
+    static const bool on = [] { const char *v = std::getenv("PS2X_GS_PASS1X"); return v && *v == '1'; }();
     return on;
 }
 

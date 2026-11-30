@@ -70,8 +70,9 @@ public:
     bool HardwareRasterAvailable() const override;
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
     uint32_t ScaledPagesForTests() const;
-    // Ficha imagem-autoridade: PS2X_GS_PASS1X=0 drops the 1x pass of the C hybrid above 1x; the 1x pages are then
-    // reduced from the planes (the raster's image is the authority) before anything reads them.
+    // Ficha imagem-autoridade: above 1x the C hybrid has no 1x pass (decision hers, 2026-11-30); the 1x pages are
+    // reduced from the planes (the raster's image is the authority) before anything reads them. PS2X_GS_PASS1X=1 keeps
+    // the pass (the exact 1x eDRAM, for gate.ps1).
     static bool Pass1xAbove1x();
     bool ReadScaledForTests(uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h, std::vector<uint32_t> &out);
     uint32_t ScaledPlaneMismatchesForTests();
