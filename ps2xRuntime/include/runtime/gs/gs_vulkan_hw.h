@@ -71,11 +71,15 @@ public:
     // The pipeline of a draw key builds; false: the draw stays in the compute.
     virtual bool pipeline(int key) = 0;
     // Records one batch into cmd, outside any render pass: its textures into the atlas, then one render pass on the
-    // target image with the loads and the runs. Barriers before and after cover every stage. false: nothing recorded.
+    // target image with the loads and the runs. A full barrier before; the one after waits for settle() when the batch
+    // loads nothing (its render pass then reads nothing the batch's 1x pass writes, which overlaps it). false: nothing
+    // recorded.
     virtual bool record(void *cmd, const Buffers &b, const Batch &batch, const Run *runs, const Decode *decodes,
                         const Sync *syncs) = 0;
     // The rects syncs[first, first + count) of their target images back into the planes, between full barriers.
     virtual void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) = 0;
+    // The full barrier a record() left pending, before any command but a batch's 1x pass and the next record().
+    virtual void settle(void *cmd) = 0;
     // gs_hw_store's descriptor set layout of a color image (one storage image, binding 0), and color image slot's set
     // once a recorded batch drew it (null before): the scaled present reads the image through it (ficha gpu-modo-c passo 4).
     virtual void *colorSetLayout() = 0;

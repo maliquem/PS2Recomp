@@ -86,6 +86,7 @@ public:
     // only while that slot records (its previous submission is done).
     std::vector<std::pair<Buffers, VkDescriptorSet>> sets;
     bool atlasReady = false;
+    bool unsettled = false; // a record()'s closing barrier, left for settle()
 
     ~RasterImpl() override
     {
@@ -579,6 +580,7 @@ public:
         makeReady(cb, t, depths[zs]);
         if (!(skip & 512u))
             fullBarrier(cb);
+        unsettled = false;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         if (bt.decodeCount && !(skip & 1u))
         {
@@ -666,9 +668,19 @@ public:
             }
             vkCmdEndRenderPass(cb);
         }
-        if (!(skip & 512u))
+        // A load reads the 1x words of a page without planes, which the batch's 1x pass then writes: it waits.
+        if (!(skip & 512u) && bt.loadCount)
             fullBarrier(cb);
+        else
+            unsettled = !(skip & 512u);
         return true;
+    }
+
+    void settle(void *cmd) override
+    {
+        if (unsettled)
+            fullBarrier(static_cast<VkCommandBuffer>(cmd));
+        unsettled = false;
     }
 
     void *colorSetLayout() override { return dslColor; }
@@ -684,6 +696,7 @@ public:
         if (!set || (skipBits() & 8u))
             return;
         fullBarrier(cb);
+        unsettled = false;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, storePipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         // The shader reads one of the two; the other set is slot 0's (always made, ready once anything was drawn).

@@ -227,6 +227,7 @@ private:
         uint32_t stagingByteOffset = 0;
         uint32_t totalPixels = 0;
         uint32_t firstPage = 0, lastPage = 0;
+        uint64_t hash = 0; // of the staging words: a texture drawn from them is cached by it (hwBeginDrawUnlocked)
     };
 
     using PageMask = std::array<uint64_t, 8>;
@@ -311,6 +312,7 @@ private:
     void submitFillUnlocked(ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize offset, ps2vk::VkDeviceSize size, uint32_t value) const;
     void noteScaledTargetUnlocked(uint32_t firstPage, uint32_t lastPage, uint32_t key) const;
     void invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
+    void invalidateScaledPagesUnlocked(const PageMask &pages) const;
     // Every CPU-side write to m_vram goes through this: the whole-VRAM copy to the GPU that follows also marks
     // every scaled plane stale (invariant 4).
     void markCpuVramDirtyUnlocked() const;
@@ -331,7 +333,7 @@ private:
     // GSScaleMode::Hardware: the open batch's class for this draw (raster or compute), closing it on a flip, a new
     // target or a full atlas. Returns the pipeline key (gs_hw_key.h + gshw bits) and sets slot, or -1 (compute).
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
-                            uint32_t stagingTexRect, uint32_t &slot) const;
+                            uint32_t stagingTexRect, uint64_t stagingHash, uint32_t &slot) const;
     void hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0, int x1,
                            int y1, const HwShape &shape) const;
     void hwDropOpenUnlocked() const;

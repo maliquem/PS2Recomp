@@ -1047,6 +1047,29 @@ void computePsmPageRange(uint32_t psm, uint32_t baseBlock, uint32_t bw,
     lastPage = basePage + (y1 >> pageHShift) * pagesPerRow + (x1 >> pageWShift) + ((baseBlock & 31u) != 0u ? 1u : 0u);
 }
 
+// The pages a rect of a buffer touches, row by row (computePsmPageRange's range also holds the gaps between rows);
+/// false for a rect past 2047, which wraps, and for an odd-width 4/8-bit buffer (the caller keeps the range).
+bool computePsmPageMask(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                        std::array<uint64_t, 8> &out)
+{
+    if (x0 > x1 || y0 > y1 || x1 > 2047u || y1 > 2047u)
+        return false;
+    const bool b16 = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
+    const bool t8 = psm == GS_PSM_T8, t4 = psm == GS_PSM_T4;
+    if ((t8 || t4) && (bw & 1u)) // half a page per row: the row's pages are not the formula's (keep the range)
+        return false;
+    const uint32_t ws = (t8 || t4) ? 7u : 6u, hs = t4 ? 7u : (t8 || b16) ? 6u : 5u;
+    const uint32_t perRow = (t8 || t4) ? std::max<uint32_t>(bw >> 1u, 1u) : std::max<uint32_t>(bw, 1u);
+    const uint32_t base = baseBlock >> 5u, spill = (baseBlock & 31u) != 0u ? 1u : 0u; // an unaligned base reaches the next page
+    for (uint32_t py = y0 >> hs; py <= (y1 >> hs); ++py)
+        for (uint32_t px = x0 >> ws; px <= (x1 >> ws) + spill; ++px)
+        {
+            const uint32_t page = (base + py * perRow + px) & 511u;
+            out[page >> 6u] |= 1ull << (page & 63u);
+        }
+    return true;
+}
+
 void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
 {
     const uint32_t dw = static_cast<uint32_t>((display64 >> 32u) & 0x0FFFu);
@@ -2075,10 +2098,16 @@ void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuf
 
 void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t groupsX, uint32_t firstPage, uint32_t lastPage) const
 {
+    // The pages the upload's rows touch; the range [first, last] also holds the gaps between them (a narrow rect in
+    // a wide buffer), whose fresh image content and planes must survive.
+    PageMask pages{};
+    if (!tr.rrw ||
+        !computePsmPageMask(tr.dpsm, tr.dbp, tr.dbw, tr.dsax, tr.dsay + tr.startPixel / tr.rrw, tr.dsax + tr.rrw - 1u,
+                            tr.dsay + (tr.startPixel + std::max(tr.pixelCount, 1u) - 1u) / tr.rrw, pages))
+        setPageRange(pages, firstPage, lastPage);
+
     // Any upload that touches pages written or read by the open tile batch must close the batch first.
-    if (!m_batchDraws.empty() &&
-        (maskOverlapsRange(m_batchWritePages, firstPage, lastPage) ||
-         maskOverlapsRange(m_batchReadPages, firstPage, lastPage)))
+    if (!m_batchDraws.empty() && (masksOverlap(m_batchWritePages, pages) || masksOverlap(m_batchReadPages, pages)))
     {
         if (g_stats.on && tr.rrw)
             g_hwb.uploadClose(tr.dpsm, tr.dbp, tr.dbw, int(tr.dsax), int(tr.dsay + tr.startPixel / tr.rrw), int(tr.rrw),
@@ -2087,8 +2116,7 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
         closeTileBatchUnlocked();
     }
 
-    const bool needBarrier = maskOverlapsRange(m_gpuWritePages, firstPage, lastPage) ||
-                             maskOverlapsRange(m_gpuReadPages, firstPage, lastPage);
+    const bool needBarrier = masksOverlap(m_gpuWritePages, pages) || masksOverlap(m_gpuReadPages, pages);
     if (needBarrier)
     {
         m_gpuWritePages.fill(0ull);
@@ -2102,32 +2130,22 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
     cmd.groupsX = groupsX;
     cmd.transfer = tr;
     m_cmds.push_back(cmd);
-    if (g_stats.on && m_hwRaster && tr.rrw)
+    if (g_stats.on && m_hwRaster)
     {
-        GsHwB::Blocks b;
-        GsHwB::rect(tr.dpsm, tr.dbp, tr.dbw, int(tr.dsax), int(tr.dsay + tr.startPixel / tr.rrw), int(tr.dsax + tr.rrw - 1u),
-                    int(tr.dsay + (tr.startPixel + std::max(tr.pixelCount, 1u) - 1u) / tr.rrw), &b, nullptr);
-        PageMask range{}, exact{};
+        PageMask range{};
         setPageRange(range, firstPage, lastPage);
-        for (size_t i = 0; i < b.size(); ++i)
-            if (b.test(i))
-                exact[(i >> 5u) >> 6u] |= 1ull << ((i >> 5u) & 63u);
         for (const HwTarget &t : m_hwTargets)
             for (size_t w = 0; w < range.size(); ++w)
             {
                 g_hwb.upFresh[0] += static_cast<uint64_t>(std::popcount(t.fresh[w] & range[w]));
-                g_hwb.upFresh[1] += static_cast<uint64_t>(std::popcount(t.fresh[w] & exact[w]));
+                g_hwb.upFresh[1] += static_cast<uint64_t>(std::popcount(t.fresh[w] & pages[w]));
             }
     }
-    setPageRange(m_gpuWritePages, firstPage, lastPage);
-    setPageRange(m_cmdWritePages, firstPage, lastPage);
-    invalidateScaledRangeUnlocked(firstPage, lastPage);
+    mergeMasks(m_gpuWritePages, pages);
+    mergeMasks(m_cmdWritePages, pages);
+    invalidateScaledPagesUnlocked(pages);
     if (m_hwRaster)
-    {
-        PageMask range{};
-        setPageRange(range, firstPage, lastPage);
-        hwPagesWrittenUnlocked(range, 0u);
-    }
+        hwPagesWrittenUnlocked(pages, 0u);
 }
 
 void GSVulkanBackend::materializeDeferredUploadsUnlocked(uint32_t firstPage, uint32_t lastPage, bool all) const
@@ -2659,6 +2677,10 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
              : cmd.kind == CmdKind::TileBatch   ? (cmd.hwBatch >= 0 && m_hwRaster && m_sampleMode ? kPDecode : kPSamples)
                                                 : kPOther,
              cmd.kind == CmdKind::TileBatch ? cmd.cellIdx : -1);
+        // A raster batch's closing barrier waits to here, past its 1x pass; a raster batch opens with its own.
+        const bool hwBatch = cmd.kind == CmdKind::TileBatch && scaled && m_sampleMode && cmd.hwBatch >= 0;
+        if (m_hwRaster && !hwBatch)
+            m_hwRaster->settle(cb);
         if (cmd.barrierBefore)
             emitComputeBarrier();
 
@@ -2709,6 +2731,8 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             }
             else if (skip != 2)
             {
+                if (m_hwRaster)
+                    m_hwRaster->settle(cb); // record() failed before its opening barrier
                 part(kPSamples, cmd.cellIdx);
                 if (cmd.hwBatch >= 0 && m_hwRaster) // its textures were never decoded
                     hwTexFlushUnlocked(); // shortcut: later batches of this submission may still hit them; the
@@ -2766,6 +2790,8 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             m_vk.vkCmdDispatch(cb, cmd.tileCount, 1u, 1u);
         }
     }
+    if (m_hwRaster) // the present and the next submission read the images
+        m_hwRaster->settle(cb);
 
     if (!m_cmds.empty())
         m_gpuVramDirtyForCpu = true;
@@ -3231,32 +3257,48 @@ bool GSVulkanBackend::pushScaleExpandsUnlocked() const
 // A writer outside the raster changed pages [first, last] in 1x: their planes go stale until re-expanded.
 void GSVulkanBackend::invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const
 {
+    PageMask range{};
+    setPageRange(range, firstPage, std::min(lastPage, kScalePageCount - 1u));
+    invalidateScaledPagesUnlocked(range);
+}
+
+// The same for any set of pages: one fill per run of them (a run bridges pages already stale, never a valid one
+// outside the set).
+void GSVulkanBackend::invalidateScaledPagesUnlocked(const PageMask &pages) const
+{
     if (m_scale.load(std::memory_order_relaxed) <= 1u)
         return;
-    lastPage = std::min(lastPage, kScalePageCount - 1u);
     if (m_hwRaster) // stale planes too: an image may hold a plane-less page's old 1x words
-    {
-        PageMask range{};
-        setPageRange(range, firstPage, lastPage);
-        hwPlanesChangedUnlocked(range, -1, 2);
-    }
+        hwPlanesChangedUnlocked(pages, -1, 2);
+    bool first = true;
+    auto fill = [&](uint32_t lo, uint32_t hi) {
+        PendingCmd cmd{};
+        cmd.kind = CmdKind::ScaleFill;
+        cmd.barrierBefore = first; // ordered after earlier expands of these pages (write-after-write on the table)
+        cmd.firstTile = lo;
+        cmd.tileCount = hi - lo + 1u;
+        m_cmds.push_back(cmd);
+        first = false;
+    };
     uint32_t lo = kScalePageCount, hi = 0u;
-    for (uint32_t page = firstPage; page <= lastPage; ++page)
+    for (uint32_t page = 0; page < kScalePageCount; ++page)
     {
+        const bool in = (pages[page >> 6u] >> (page & 63u)) & 1ull;
         if (!m_scalePages[page].valid)
             continue;
+        if (!in)
+        {
+            if (lo <= hi)
+                fill(lo, hi);
+            lo = kScalePageCount, hi = 0u;
+            continue;
+        }
         m_scalePages[page].valid = false;
         lo = std::min(lo, page);
         hi = page;
     }
-    if (lo > hi)
-        return;
-    PendingCmd cmd{};
-    cmd.kind = CmdKind::ScaleFill;
-    cmd.barrierBefore = true; // ordered after earlier expands of these pages (write-after-write on the table)
-    cmd.firstTile = lo;
-    cmd.tileCount = hi - lo + 1u;
-    m_cmds.push_back(cmd);
+    if (lo <= hi)
+        fill(lo, hi);
     // The page masks stay as they are: the caller's write is still pending for presentImpl's flush check.
 }
 
@@ -3778,15 +3820,16 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         cmd.transfer.ssay = command.trxpos.ssay;
         m_cmds.push_back(cmd);
         setPageRange(m_gpuReadPages, srcFirst, srcLast);
-        setPageRange(m_gpuWritePages, dstFirst, dstLast);
-        setPageRange(m_cmdWritePages, dstFirst, dstLast);
-        invalidateScaledRangeUnlocked(dstFirst, dstLast);
+        PageMask dst{}; // the rows' pages, not the gaps between them (see emitUploadCmdUnlocked)
+        if (!computePsmPageMask(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.trxpos.dsax,
+                                command.trxpos.dsay, command.trxpos.dsax + command.trxreg.rrw - 1u,
+                                command.trxpos.dsay + command.trxreg.rrh - 1u, dst))
+            setPageRange(dst, dstFirst, dstLast);
+        mergeMasks(m_gpuWritePages, dst);
+        mergeMasks(m_cmdWritePages, dst);
+        invalidateScaledPagesUnlocked(dst);
         if (m_hwRaster)
-        {
-            PageMask range{};
-            setPageRange(range, dstFirst, dstLast);
-            hwPagesWrittenUnlocked(range, 2u);
-        }
+            hwPagesWrittenUnlocked(dst, 2u);
 
         m_transferState.copiedPixels = total;
         m_transferState.direction = 3u;
@@ -3898,6 +3941,18 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
             // Large uploads (e.g., FMV frames) go straight to VRAM.
             if (totalPixels <= 4096u)
             {
+                // The words' hash, so a sprite drawn from them hits the texture cache while they repeat.
+                const uint8_t *words = static_cast<const uint8_t *>(m_cur.uploadStaging.mapped) + m_activeTransferStagingOff;
+                uint64_t hash = mix64(m_activeTransferStagingBytes | uint64_t(dpsm) << 32u);
+                for (uint32_t i = 0; i + 8u <= m_activeTransferStagingBytes; i += 8u)
+                {
+                    uint64_t w;
+                    std::memcpy(&w, words + i, 8u);
+                    hash = mix64(hash ^ w);
+                }
+                for (uint32_t i = m_activeTransferStagingBytes & ~7u; i < m_activeTransferStagingBytes; ++i)
+                    hash = mix64(hash ^ words[i]);
+                hash |= 1u; // 0 is 'no hash'
                 bool replaced = false;
                 for (size_t i = 0u; i < m_deferredUploads.size(); )
                 {
@@ -3906,6 +3961,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
                         u.dsax == dsax && u.dsay == dsay && u.rrw == rrw && u.rrh == rrh)
                     {
                         u.stagingByteOffset = m_activeTransferStagingOff;
+                        u.hash = hash;
                         replaced = true;
                         ++i;
                     }
@@ -3938,7 +3994,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
                     if (m_deferredUploads.size() >= 16u)
                         materializeDeferredUploadsUnlocked(0u, 511u, true);
                     m_deferredUploads.push_back({dbp, dbw, dpsm, dsax, dsay, rrw, rrh,
-                                                 m_activeTransferStagingOff, totalPixels, firstPage, lastPage});
+                                                 m_activeTransferStagingOff, totalPixels, firstPage, lastPage, hash});
                 }
             }
             else
@@ -4063,7 +4119,8 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 // eligible and draws one target; the textures it reads are decoded into the atlas at its start, which is where the
 // compute reads them too (an upload or CLUT load over them closes the batch first).
 int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1,
-                                         uint32_t stagingTexOff, uint32_t stagingTexRect, uint32_t &slot) const
+                                         uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash,
+                                         uint32_t &slot) const
 {
     slot = 0u;
     if (!m_hwRaster)
@@ -4129,19 +4186,31 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
         slot = it->second;
         return key;
     }
-    // The texture cache: a staging texture (a deferred upload's words, reused every submission) is never kept.
+    // The texture cache: a VRAM texture by its CLUT and page versions, a staging texture (a deferred upload's words,
+    // CT32, at a new offset every submission) by its words' hash and rect, with no pages to go stale.
     // PS2X_GS_HWTEXCACHE=0: every texture decoded again in each batch (the check that the cache changes no image).
     static const bool kCacheOn = [] { const char *v = std::getenv("PS2X_GS_HWTEXCACHE"); return !v || *v != '0'; }();
-    const bool cacheable = kCacheOn && (stagingTexOff & 0x80000000u) == 0u;
+    const bool staging = (stagingTexOff & 0x80000000u) != 0u;
+    const bool cacheable = kCacheOn && (!staging || stagingHash != 0u);
     HwTexKey ck = f;
     uint32_t first = 0u, last = 0u;
-    if (cacheable)
+    if (cacheable && staging)
+    {
+        const uint64_t sig = mix64(stagingHash ^ (uint64_t(stagingTexRect) << 32u));
+        ck[6] = static_cast<uint32_t>(sig);
+        ck[7] = static_cast<uint32_t>(sig >> 32u);
+        first = 1u; // empty range: only the words matter
+    }
+    else if (cacheable)
     {
         const uint64_t clut = hwClutReadSigUnlocked(c.tex0.psm, c.tex0.cpsm, c.tex0.csa);
         ck[6] = static_cast<uint32_t>(clut);
         ck[7] = static_cast<uint32_t>(clut >> 32u);
         computePsmPageRange(c.tex0.psm, c.tex0.tbp0, c.tex0.tbw, 0u, 0u, static_cast<uint32_t>(w - 1),
                             static_cast<uint32_t>(h - 1), first, last);
+    }
+    if (cacheable)
+    {
         int miss = 1;
         if (auto it = m_hwTexCache.find(ck); it != m_hwTexCache.end())
         {
@@ -4757,6 +4826,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     uint32_t stagingTexOff = 0u;
     uint32_t stagingTexRect = 0u;
+    uint64_t stagingHash = 0u;
     bool usesVramTex = false;
     uint32_t texFirst = 0u, texLast = 0u;
 
@@ -4789,6 +4859,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                             minV >= static_cast<int>(u.dsay) && maxV < static_cast<int>(u.dsay + u.rrh))
                         {
                             stagingTexOff = u.stagingByteOffset | 0x80000000u;
+                            stagingHash = u.hash;
                             stagingTexRect = (u.dsax & 0x7FFu) | ((u.dsay & 0x7FFu) << 11u) | ((u.rrw & 0x3FFu) << 22u);
                             break;
                         }
@@ -4822,7 +4893,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         closeTileBatchUnlocked();
     }
     uint32_t hwSlot = 0u;
-    const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, hwSlot);
+    const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, hwSlot);
 
     GpuSpriteDraw d{};
     d.drawX0 = drawX0;
@@ -5032,7 +5103,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         closeTileBatchUnlocked();
     }
     uint32_t hwSlot = 0u;
-    const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, hwSlot);
+    const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, hwSlot);
 
     auto packVtxColor = [](const GSVertex &v) -> uint32_t
     {
