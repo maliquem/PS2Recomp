@@ -2460,6 +2460,25 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
         worst = std::max(worst, m);
         dif[i] = m > 16 ? 0xFFFFFFu : m > 4 ? 0x0000FFu : m > 0 ? 0x003000u : 0u;
     }
+    // Ficha gpu-modo-c passos 1-2: the classes those steps move to the raster, as a share of the frame coverage.
+    uint64_t covAll = 0, covNever[4] = {}, covFbmsk = 0;
+    for (const GSPrimitiveBatch &bt : fr.batches)
+    {
+        const uint64_t cv = batchCoverage(bt, S), t = bt.state.context.test;
+        const uint32_t m = bt.state.context.frame.fbmsk;
+        covAll += cv;
+        if ((t & 1u) && ((t >> 1) & 7u) == 0u)
+            covNever[(t >> 12) & 3u] += cv;
+        for (int k = 0; k < 4; ++k)
+            if (((m >> (8 * k)) & 255u) != 0u && ((m >> (8 * k)) & 255u) != 255u)
+            {
+                covFbmsk += cv;
+                break;
+            }
+    }
+    const double ca = double(std::max<uint64_t>(covAll, 1));
+    std::printf("frame %d: NEVER keep/fb/zb/rgb %.2f/%.2f/%.2f/%.2f%%, fbmsk parcial %.2f%%\n", fr.index, 100.0 * covNever[0] / ca,
+                100.0 * covNever[1] / ca, 100.0 * covNever[2] / ca, 100.0 * covNever[3] / ca, 100.0 * covFbmsk / ca);
     const double n = double(std::max<size_t>(b.size(), 1));
     std::printf("frame %d: alvo fbp %x fbw %u psm %x %ux%u | B x C: iguais %.2f%%, <=4 %.2f%%, >16 %.3f%%, max %d\n",
                 fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, w1 * S, h1 * S, 100.0 * same / n, 100.0 * near4 / n,

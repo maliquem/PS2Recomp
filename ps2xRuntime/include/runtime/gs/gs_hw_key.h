@@ -55,7 +55,20 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
     // without a Z write are the same as passing, and the rest write what AFAIL keeps in a second pass.
     bool atest = false;
     uint32_t twoPass = 0u;
-    if ((t & 1u) && ((t >> 1) & 7u) != 1u)
+    bool zw = zwrite;
+    if ((t & 1u) && ((t >> 1) & 7u) == 0u)
+    {
+        // ATST NEVER: every sample fails, so it is one pass without the test that writes what AFAIL keeps
+        // (gs_cpu_backend.cpp classifyAlphaTest; RGB_ONLY on CT24 is FB_ONLY, its mask has no A already).
+        const uint32_t afail = uint32_t((t >> 12) & 3u);
+        if (afail == 0u || afail == 2u)
+            mask = 0u;
+        if (afail == 3u)
+            mask &= 0x7u;
+        if (afail != 2u)
+            zw = false;
+    }
+    else if ((t & 1u) && ((t >> 1) & 7u) != 1u)
     {
         const uint32_t afail = uint32_t((t >> 12) & 3u);
         const bool asPass = (afail == 1u || (afail == 3u && c.frame.psm == GS_PSM_CT24)) && !zwrite;
@@ -79,5 +92,5 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
         return -kHwDither;
     if (st.prim.tme && c.tex0.tbp0 == c.frame.fbp * 32u)
         return -kHwTexFb;
-    return blend | int(mask) << 2 | int(ztst) << 6 | int(zwrite) << 8 | int(atest) << 9 | int(twoPass) << 12;
+    return blend | int(mask) << 2 | int(ztst) << 6 | int(zw) << 8 | int(atest) << 9 | int(twoPass) << 12;
 }
