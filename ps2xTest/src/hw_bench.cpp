@@ -2571,7 +2571,8 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
     else
     {
         int top[4] = {};
-        uint64_t perClass[4] = {}, blocks = 0;
+        uint64_t perClass[4] = {}, blocks = 0, corOver = 0;
+        size_t corWorst = 0; // the color-class sample with the largest step (where to point PS2X_HW_CROP)
         const uint32_t W = w1 * S;
         std::vector<uint32_t> over(size_t(w1) * h1);
         for (size_t i = 0; i < b.size(); ++i)
@@ -2583,6 +2584,8 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
             ++perClass[cls[i]];
             if (cls[i] != 2u && m > 4)
                 ++over[(i / W / S) * w1 + (i % W) / S];
+            if (cls[i] <= 1u && m > 4 && ++corOver && m >= top[cls[i]])
+                corWorst = i;
         }
         for (uint32_t v : over)
             blocks += v * 4u > S * S;
@@ -2590,6 +2593,9 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
                     "%.1f/%.1f/%.1f/%.1f%%\n",
                     fr.index, std::max(top[0], top[1]), top[2], top[3], (unsigned long long)blocks, 100.0 * same / n,
                     100.0 * perClass[1] / n, 100.0 * perClass[2] / n, 100.0 * perClass[3] / n, 100.0 * perClass[0] / n);
+        if (corOver)
+            std::printf("frame %d: regua cor > 4 em %llu amostras, a pior no px 1x (%u,%u): B %08x C %08x\n", fr.index,
+                        (unsigned long long)corOver, uint32_t(corWorst % W) / S, uint32_t(corWorst / W) / S, b[corWorst], c[corWorst]);
     }
     // PNGs at full resolution: the 1x crop around PS2X_HW_CROP's center for this frame, else the top left 160x112.
     int cx = 0, cy = 0;
