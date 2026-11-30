@@ -42,9 +42,7 @@ vec2 pairOf(double x)
 }
 #ifdef GS_HW_HWINTERP // estudo C: the vertex values for the GPU's interpolation
 layout(location = 2) noperspective out vec4 vCol;
-#ifndef GS_HW_GAME // the game's hybrid reads no vTex (gs_hw.frag)
 layout(location = 3) noperspective out vec4 vTex;
-#endif
 layout(location = 4) noperspective out float vFog;
 #endif
 
@@ -61,9 +59,7 @@ void main()
     vZ1 = vec2(0.0);
 #ifdef GS_HW_HWINTERP
     vCol = vec4(0.0);
-#ifndef GS_HW_GAME
     vTex = vec4(0.0);
-#endif
     vFog = 0.0;
 #endif
     if ((entry & 0x80000000u) != 0u)
@@ -84,11 +80,9 @@ void main()
 #ifdef GS_HW_HWINTERP
         vCol = vec4(unpackRgba(tris[idx].rgba[v]));
         vFog = float((tris[idx].rgba.w >> (8u * v)) & 255u);
-#ifndef GS_HW_GAME
         vec2 uv = v == 0u ? tris[idx].uv01.xy : (v == 1u ? tris[idx].uv01.zw : tris[idx].uv2_pad.xy);
         vTex = ((tris[idx].depthInfo >> 22u) & 1u) != 0u ? vec4(uv, 0.0, 0.0)
                                                          : vec4(tris[idx].s[v], tris[idx].t[v], tris[idx].q[v], 0.0);
-#endif
 #endif
     }
     else

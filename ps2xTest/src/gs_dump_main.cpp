@@ -243,8 +243,19 @@ int main(int argc, char **argv)
             fails.push_back(std::to_string(r.frames.size()) + " vsyncs, 1x had " + std::to_string(vulkan1x.frames.size()));
         if (badFrames)
             fails.push_back(std::to_string(badFrames) + " frames differ, first " + first);
+        // Ficha imagem-autoridade: without the 1x pass (default; PS2X_GS_PASS1X=1 keeps it) the hw eDRAM is the planes reduced to 1x, not
+        // the 1x math: the difference is only reported; the frames go through tools/gs-scale/regua.py.
+        const bool vramExact = mode != GSScaleMode::Hardware || scale == 1u || GSVulkanBackend::Pass1xAbove1x();
         if (const std::string v = gsdump::compareVram(vulkan1x.vram, r.vram); !v.empty())
-            fails.push_back(v);
+        {
+            if (vramExact)
+                fails.push_back(v);
+            else
+            {
+                log << "eDRAM x 1x (informativo): " << v << "\n";
+                std::cout << "eDRAM x 1x (informativo): " << v << "\n";
+            }
+        }
         char hash[32];
         std::snprintf(hash, sizeof(hash), "%016llx", static_cast<unsigned long long>(gsdump::hashBytes(r.vram)));
         std::string line = "oracle vulkan x" + std::to_string(scale) + " " + modeName + ": ";

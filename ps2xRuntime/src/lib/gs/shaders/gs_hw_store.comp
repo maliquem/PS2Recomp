@@ -3,9 +3,15 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 // Ficha gs-hibrido-c passo 1: a rect of a persistent target image (and / or its depth) back into mode B's planes. Untouched
 // subsamples go back as they came (gs_hw_load); the raster's depth rounds to the nearest integer Z.
+// GS_HW_STORE_1X (ficha imagem-autoridade passo 4): subsample 0 of each pixel straight into its 1x word (the reduction
+// of a page an image holds; the planes stay as they are), one invocation per 1x pixel.
 layout(local_size_x = 16, local_size_y = 16) in;
 
+#ifdef GS_HW_STORE_1X
+layout(binding = 0, std430) buffer LocalMemory { uint vram[]; };
+#else
 layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
+#endif
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 6, std430) readonly buffer ScalePages { uint scalePages[]; };
 layout(binding = 9, std430) buffer ScalePool { uint scalePool[]; };
@@ -22,24 +28,35 @@ layout(push_constant, std430) uniform HwSyncPush
     uint flags; // 1: Z, 2: color (gshw::kSyncZ / kSyncColor)
 } pc;
 
+#ifdef GS_HW_STORE_1X
+#define GS_FB_STORE writeVram
+#else
 #define GS_NO_WRITE
 #define GS_SAMPLE
+#define GS_FB_STORE writeSampleFb
+#endif
 #include "gs_common.glsl"
 
 void main()
 {
+    int S = int(pc.scale);
+#ifdef GS_HW_STORE_1X
+    ivec2 X = (pc.rect.xy / S + ivec2(gl_GlobalInvocationID.xy)) * S; // the rect is on whole pixels (Sync: 1x pixels)
+#else
     ivec2 X = pc.rect.xy + ivec2(gl_GlobalInvocationID.xy);
+#endif
     if (any(greaterThanEqual(X, pc.rect.zw)))
         return;
-    int S = int(pc.scale);
     ivec2 px = X / S;
+#ifndef GS_HW_STORE_1X
     ivec2 sub = X - px * S;
     gsSampleK = uint(sub.y * S + sub.x);
+#endif
     if ((pc.flags & 2u) != 0u)
-        writeSampleFb(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y), packUnorm4x8(imageLoad(colorImg, X)));
+        GS_FB_STORE(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y), packUnorm4x8(imageLoad(colorImg, X)));
     if ((pc.flags & 1u) != 0u)
     {
         double z = min(round(double(texelFetch(depthImg, X, 0).r) * 4294967296.0lf), 4294967295.0lf);
-        writeSampleFb(pc.zpsm, pc.zbp, pc.fbw, uint(px.x), uint(px.y), uint(z));
+        GS_FB_STORE(pc.zpsm, pc.zbp, pc.fbw, uint(px.x), uint(px.y), uint(z));
     }
 }

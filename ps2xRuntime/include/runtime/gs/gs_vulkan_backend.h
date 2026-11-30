@@ -70,6 +70,10 @@ public:
     bool HardwareRasterAvailable() const override;
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
     uint32_t ScaledPagesForTests() const;
+    // Ficha imagem-autoridade: above 1x the C hybrid has no 1x pass (decision hers, 2026-11-30); the 1x pages are
+    // reduced from the planes (the raster's image is the authority) before anything reads them. PS2X_GS_PASS1X=1 keeps
+    // the pass (the exact 1x eDRAM, for gate.ps1).
+    static bool Pass1xAbove1x();
     bool ReadScaledForTests(uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h, std::vector<uint32_t> &out);
     uint32_t ScaledPlaneMismatchesForTests();
     // Ficha gs-hibrido-b bench: the CLUT as a save state carries it, and every draw record built while keeping is on
@@ -190,6 +194,8 @@ private:
         ScaleExpand, // rebuilds page firstTile's scaled plane (slot tileCount) from the 1x page
         HwStore,     // GSScaleMode::Hardware: m_hwSyncs[firstTile, firstTile + tileCount) of the target images into the planes
         HwDecode,    // GSScaleMode::Hardware: m_hwDecodes[firstTile, firstTile + tileCount) into the atlas (ficha gpu-modo-c 3b)
+        Reduce,      // without the 1x pass: m_reduceCopies[firstTile, firstTile + tileCount) (page | slot << 16), each
+                     // plane's subsample 0 into its 1x page (ficha imagem-autoridade passo 2)
     };
 
     // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
@@ -208,6 +214,7 @@ private:
         bool barrierBefore = false;
         bool readsOwnWrites = false; // tile batch whose textures overlap the pages it draws (mode B orders its passes)
         bool only1x = false;         // tile batch split off an open raster batch: its 1x pass only (ficha gpu-modo-c 3b)
+        bool skip1x = false;         // without the 1x pass: every page the batch writes has a plane, the 1x pass is not run
         uint32_t firstTile = 0;
         uint32_t tileCount = 0;
         uint32_t groupsX = 0;
@@ -320,6 +327,11 @@ private:
     void markCpuVramDirtyUnlocked() const;
     void captureEventUnlocked(char tag, const void *data, uint32_t size) const; // PS2X_GS_CAPTURE
     bool pushScaleExpandsUnlocked() const;
+    // Ficha imagem-autoridade passo 4: a slot for sp (false: the pool is full); a plane for each page of pages that has
+    // none, before a store writes it (a raster page gets its plane only when something needs it).
+    bool scaleSlotUnlocked(ScalePage &sp) const;
+    void hwEnsurePlanesUnlocked(const PageMask &pages) const;
+    bool hwHeldUnlocked(uint32_t page) const; // some image holds the page newer than its plane
     bool ensureHostBuffer(GpuBuffer &buf, ps2vk::VkDeviceSize bytes, ps2vk::VkFlags usage, bool hostVisible);
     bool ensurePresentOutUnlocked(size_t bytes);
 
@@ -359,6 +371,12 @@ private:
     int hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t psm) const;
     void hwPrepareBatchUnlocked() const;
     bool hwFlushImagesUnlocked(const PageMask &pages, bool full) const;
+    // Ficha imagem-autoridade passo 2: without the 1x pass, m_dirty1x holds the pages whose planes (or a target image)
+    // are ahead of the 1x page; reduce writes the planes' subsample 0 of pages & m_dirty1x into the 1x pages (the
+    // images' newer pages stored first). The caller closes an open batch that writes them. why: PS2X_GS_STATS cause.
+    bool noPass1xUnlocked() const; // the C hybrid above 1x without the 1x pass
+    void reduceUnlocked(const PageMask &pages, int why) const;
+    void reduceAllUnlocked(int why) const;
     void hwResetTargetsUnlocked() const;
     void hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why) const; // the texture cache's page versions
     void hwTexFlushUnlocked() const;                          // the texture cache forgets every entry
@@ -517,6 +535,8 @@ private:
     std::vector<GpuBuffer> m_presentGarbagePrev;
     mutable std::array<ScalePage, 512> m_scalePages{};
     mutable PageMask m_batchScaleExpand{};
+    mutable PageMask m_dirty1x{};                // ficha imagem-autoridade: see reduceUnlocked
+    mutable std::vector<uint32_t> m_reduceCopies; // Reduce commands' (page | slot << 16), cleared on submission
     mutable uint32_t m_scaleSlotsUsed = 0u;
     mutable uint32_t m_scalePoolSlots = 0u;
     mutable uint32_t m_scaleMaxSlots = 0u;

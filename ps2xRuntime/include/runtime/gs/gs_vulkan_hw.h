@@ -39,7 +39,8 @@ struct Sync
     int32_t x0, y0, x1, y1;     // 1x pixels, end exclusive
     uint32_t fbp, fbw, fpsm, zbp, zpsm; // as Batch
 };
-constexpr uint32_t kSyncZ = 1u, kSyncColor = 2u;
+// kSync1x (ficha imagem-autoridade passo 4): a store of subsample 0 straight into the 1x words, not into the planes.
+constexpr uint32_t kSyncZ = 1u, kSyncColor = 2u, kSync1x = 4u;
 // One tile batch on one target image: its runs, its textures and the rects loaded from the planes first.
 struct Batch
 {

@@ -70,6 +70,8 @@ constexpr uint32_t kHwSlotWords = 0x100000u + kMaxTriangles;
 // primitives per tile, the sprite/triangle mix and the GPU time of the raster submissions (a timestamp at the start
 // and end of each). Off by default; the image is untouched.
 enum StatClose { kCloseUpload, kCloseClut, kCloseCopy, kCloseTex, kCloseFrame, kCloseFlush, kCloseSync, kCloseFull, kCloseHw, kCloseAtlas, kCloseSubmit, kCloseCount };
+// Why a page is reduced to 1x without the 1x pass (ficha imagem-autoridade passo 2; PS2X_GS_STATS [gs:reduce]).
+enum ReduceWhy { kRTex, kRClut, kRCopy, kRUpload, kRExpand, kRPass, kRReadback, kRPresent, kRScale, kRCount };
 
 
 // PS2X_GS_STATS, ficha gs-hibrido-a (passos 1 e 2): what a hardware raster path would see. "hw" = framebuffer
@@ -673,6 +675,7 @@ struct GsStats
     uint64_t hwBatches = 0, hwSplits = 0, hwDraws = 0, hwDecodes = 0, hwTexHits = 0, hwRect = 0; // GSScaleMode::Hardware: batches and draws on the raster
     uint64_t hwTexMiss[5] = {}, hwTexFlush = 0, hwTexDrop = 0; // misses: staging, new key, stale by upload/batch/copy
     uint64_t hwLoad = 0, hwStore = 0, hwSync = 0, hwStoreWhy[5] = {}, hwDropWhy[4] = {}; // subsamples loaded into / stored from the target images (hwSync: scratch)
+    uint64_t reduceCmds = 0, reducePages[kRCount] = {}, reduceLost = 0, reduceLostInv = 0; // without the 1x pass: pages reduced per ReduceWhy
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
     uint64_t tri = 0, triPx = 0, triBlend = 0, triZtest = 0, triZwrite = 0, triDate = 0;
     // State mix (estudo 12/13): which GS pixel states the drawn pixels use, keyed by the bits a hardware path cares about.
@@ -756,6 +759,12 @@ struct GsStats
                          (unsigned long long)hwStoreWhy[0], (unsigned long long)hwStoreWhy[1], (unsigned long long)hwStoreWhy[2],
                          (unsigned long long)hwStoreWhy[3], (unsigned long long)hwStoreWhy[4], (unsigned long long)hwDropWhy[0],
                          (unsigned long long)hwDropWhy[1], (unsigned long long)hwDropWhy[2], (unsigned long long)hwDropWhy[3]);
+        if (reduceCmds || reduceLost || reduceLostInv)
+            std::fprintf(stderr, "[gs:reduce] cmds %llu | pages tex %llu clut %llu copy %llu upload %llu expand %llu pass %llu readback %llu present %llu scale %llu | lost %llu (invalidated %llu)\n",
+                         (unsigned long long)reduceCmds, (unsigned long long)reducePages[kRTex], (unsigned long long)reducePages[kRClut],
+                         (unsigned long long)reducePages[kRCopy], (unsigned long long)reducePages[kRUpload], (unsigned long long)reducePages[kRExpand],
+                         (unsigned long long)reducePages[kRPass], (unsigned long long)reducePages[kRReadback], (unsigned long long)reducePages[kRPresent],
+                         (unsigned long long)reducePages[kRScale], (unsigned long long)reduceLost, (unsigned long long)reduceLostInv);
         g_hw.print();
         g_hwb.print();
         const bool keep = on;
@@ -2153,6 +2162,8 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
         if (masksOverlap(m_batchWritePages, pages) || masksOverlap(m_batchZReadPages, pages) || !hwSplitUnlocked())
             closeTileBatchUnlocked();
     }
+    if (noPass1xUnlocked()) // an upload may cover part of a page: the rest of it is the planes' (its plane goes stale)
+        reduceUnlocked(pages, kRUpload);
 
     const bool needBarrier = masksOverlap(m_gpuWritePages, pages) || masksOverlap(m_gpuReadPages, pages);
     if (needBarrier)
@@ -2337,6 +2348,31 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         hwStoreUnlocked(m_batchPlanePages, -1, -1, 0);
         hwPlanesChangedUnlocked(m_batchWritePages, -1, 0); // the pages it only reads (a tested Z) stay fresh
     }
+    // Ficha imagem-autoridade: without the 1x pass, a batch that writes a page with no plane (a full pool) still runs
+    // its 1x pass, which reads the 1x pages: the ones behind their planes catch up first.
+    const bool noPass1x = noPass1xUnlocked();
+    const bool raster = m_batchHw == 1;
+    PageMask withPlane{};
+    bool everyPlane = true;
+    for (uint32_t w = 0; noPass1x && w < m_batchWritePages.size(); ++w)
+        for (uint64_t bits = m_batchWritePages[w]; bits; bits &= bits - 1ull)
+        {
+            const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+            // A raster batch draws into the target images, which carry the 1x pages (passo 4): a page there needs no plane.
+            // shortcut: if record() fails, its compute fallback writes nowhere on a page without a plane; plain draws
+            // there would need the 1x pass back (none seen in the bank or the game).
+            if (raster || m_scalePages[page].valid)
+                withPlane[w] |= 1ull << (page & 63u);
+            else
+                everyPlane = false;
+        }
+    if (noPass1x && !everyPlane)
+    {
+        PageMask touched = m_batchWritePages;
+        mergeMasks(touched, m_batchReadPages);
+        mergeMasks(touched, m_batchZReadPages);
+        reduceUnlocked(touched, kRPass);
+    }
     const bool needBarrier =
         expanded ||
         (m_batchReadsClut && m_gpuClutDirty) ||
@@ -2376,6 +2412,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
                          (m_sampleMode && (m_scaleSlotsUsed >= m_scaleMaxSlots || m_scaleSlotsUsed > m_scalePoolSlots));
     cmd.firstTile = firstTile;
     cmd.tileCount = activeTileCount;
+    cmd.skip1x = noPass1x && everyPlane;
     if (m_batchHw == 1 && m_hwSplitting)
     {
         // The draws so far keep their runs in the open batch; their textures go into the atlas now, before the upload
@@ -2434,6 +2471,16 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
 
     mergeMasks(m_gpuWritePages, m_batchWritePages);
     mergeMasks(m_cmdWritePages, m_batchWritePages);
+    // A raster page without a plane is ahead of 1x only where an image now holds it newer: a masked write, or a split
+    // segment (its draws reach the image with the batch's last segment, which marks them), leaves it current in 1x.
+    for (uint32_t w = 0; raster && w < withPlane.size(); ++w)
+        for (uint64_t bits = withPlane[w]; bits; bits &= bits - 1ull)
+        {
+            const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+            if (!m_scalePages[page].valid && !hwHeldUnlocked(page))
+                withPlane[w] &= ~(1ull << (page & 63u));
+        }
+    mergeMasks(m_dirty1x, withPlane); // their planes (or image) are ahead of the 1x pages now
     if (m_hwRaster)
         hwPagesWrittenUnlocked(m_batchWritePages, 1u);
     mergeMasks(m_gpuReadPages, m_batchReadPages);
@@ -2633,6 +2680,8 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     flushPartialContiguousTransferUnlocked();
     materializeDeferredUploadsUnlocked(0u, 511u, true);
     closeTileBatchUnlocked();
+    if (copyVramToReadback && noPass1xUnlocked()) // the CPU reads every page
+        reduceAllUnlocked(kRReadback);
     // C hybrid: the color images' newer pages ride this submission, so the next present (it reads the planes) rarely
     // needs a submission of its own; Z stays in its image until a compute batch or a load reads it. The pages the last
     // two presents read from an image (a double buffer's two halves) stay there: the next present reads them the same way.
@@ -2725,7 +2774,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     ps2vk::VkPipeline boundPipeline = nullptr;
     for (const PendingCmd &cmd : m_cmds)
     {
-        part(cmd.kind == CmdKind::HwStore       ? kPStore
+        part(cmd.kind == CmdKind::HwStore || cmd.kind == CmdKind::Reduce ? kPStore
              : cmd.kind == CmdKind::ScaleExpand ? kPExpand
              : cmd.kind == CmdKind::HwDecode    ? kPDecode
              : cmd.kind == CmdKind::TileBatch && !scaled ? kP1x
@@ -2756,6 +2805,33 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             if (scaled && m_hwRaster)
                 m_hwRaster->decode(cb, hwBufs, m_hwDecodes.data(), cmd.firstTile, cmd.tileCount);
             boundPipeline = nullptr;
+        }
+        else if (cmd.kind == CmdKind::Reduce)
+        {
+            // Ficha imagem-autoridade passo 2: each plane's subsample 0 into its 1x page (a slot past a pool that failed
+            // to grow keeps its page as it is).
+            std::vector<ps2vk::VkBufferCopy> regions;
+            regions.reserve(cmd.tileCount);
+            for (uint32_t i = cmd.firstTile; scaled && i < cmd.firstTile + cmd.tileCount; ++i)
+            {
+                const uint32_t page = m_reduceCopies[i] & 0xFFFFu, slot = m_reduceCopies[i] >> 16u;
+                if (slot < m_scalePoolSlots)
+                    regions.push_back({static_cast<ps2vk::VkDeviceSize>(slot) * scale * scale * kPageBytes,
+                                       static_cast<ps2vk::VkDeviceSize>(page) * kPageBytes, kPageBytes});
+            }
+            // The barrier is there even with no copy: reduceUnlocked forgot the pages written so far on its word.
+            ps2vk::VkMemoryBarrier mb{};
+            mb.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = ps2vk::VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = ps2vk::VK_ACCESS_MEMORY_READ_BIT | ps2vk::VK_ACCESS_MEMORY_WRITE_BIT;
+            m_vk.vkCmdPipelineBarrier(cb, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                      0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+            if (!regions.empty())
+            {
+                m_vk.vkCmdCopyBuffer(cb, m_scalePool.buffer, m_vramGpu.buffer, static_cast<uint32_t>(regions.size()), regions.data());
+                m_vk.vkCmdPipelineBarrier(cb, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                          0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+            }
         }
         else if (cmd.kind == CmdKind::ScaleExpand)
         {
@@ -2810,7 +2886,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 m_vk.vkCmdDispatch(cb, cmd.tileCount, scale * scale, 1u);
                 boundPipeline = m_tileSamplePipeline;
             }
-            if (skip == 1 || cmd.tileCount == 0u)
+            if (skip == 1 || cmd.tileCount == 0u || cmd.skip1x)
                 continue;
             part(kP1x, cmd.cellIdx);
             if (cmd.readsOwnWrites)
@@ -2910,6 +2986,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     const ps2vk::VkResult submitRes = m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence);
     ++m_submitSerial;
     m_cmds.clear();
+    m_reduceCopies.clear();
     m_cmdWritePages.fill(0ull);
     m_gpuWritePages.fill(0ull);
     m_gpuReadPages.fill(0ull);
@@ -2946,7 +3023,8 @@ void GSVulkanBackend::syncGpuToCpuUnlocked() const
     if (!m_vram)
         return;
     if (!m_gpuVramDirtyForCpu && m_cmds.empty() && m_batchDraws.empty() && m_deferredUploads.empty() &&
-        !m_activeTransferContiguous && !m_gpuInFlight)
+        !m_activeTransferContiguous && !m_gpuInFlight &&
+        std::all_of(m_dirty1x.begin(), m_dirty1x.end(), [](uint64_t w) { return w == 0ull; }))
         return;
     submitPendingUnlocked(true, true);
     ++m_cpuSyncs;
@@ -3206,6 +3284,7 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     m_presentScaledReadback = {};
     m_scalePages.fill(ScalePage{});
     m_batchScaleExpand.fill(0ull);
+    m_dirty1x.fill(0ull); // the caller reduced them (SetRenderScale)
     m_scaleSlotsUsed = 0u;
     m_scalePoolSlots = 0u;
     m_scaleMaxSlots = 0u;
@@ -3265,6 +3344,10 @@ void GSVulkanBackend::noteScaledTargetUnlocked(uint32_t firstPage, uint32_t last
         if (sp.valid && sp.key == key)
             continue;
         sp.pendingKey = key; // reinterpretation (invariant 5): a new psm/fbw/color-Z use rebuilds the plane
+        // Ficha imagem-autoridade passo 4: a raster batch's page without a plane needs none to draw: its image loads
+        // the 1x words (the page table has no slot there) and a store makes the plane (hwEnsurePlanesUnlocked).
+        if (!sp.valid && m_batchHw == 1 && noPass1xUnlocked())
+            continue;
         m_batchScaleExpand[page >> 6u] |= 1ull << (page & 63u);
     }
 }
@@ -3272,8 +3355,10 @@ void GSVulkanBackend::noteScaledTargetUnlocked(uint32_t firstPage, uint32_t last
 // Pushes one Expand per noted page (all behind one barrier); true when any was pushed.
 bool GSVulkanBackend::pushScaleExpandsUnlocked() const
 {
+    if (noPass1xUnlocked()) // a reinterpreted page is rebuilt from its 1x words: they catch up with its plane first
+        reduceUnlocked(m_batchScaleExpand, kRExpand);
     bool pushed = false;
-    PageMask expandedPages{};
+    PageMask expandedPages{}, held{};
     for (uint32_t w = 0u; w < m_batchScaleExpand.size(); ++w)
     {
         uint64_t bits = m_batchScaleExpand[w];
@@ -3282,19 +3367,13 @@ bool GSVulkanBackend::pushScaleExpandsUnlocked() const
             const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
             bits &= bits - 1ull;
             ScalePage &sp = m_scalePages[page];
-            if (sp.slot == kNoScaleSlot)
+            if (!sp.valid && hwHeldUnlocked(page))
             {
-                if (m_scaleSlotsUsed >= m_scaleMaxSlots)
-                    continue; // no room: this page keeps presenting from 1x
-                sp.slot = m_scaleSlotsUsed++;
-                if (m_scaleSlotsUsed >= m_scaleLoggedSlots + 32u || m_scaleSlotsUsed == m_scaleMaxSlots)
-                {
-                    m_scaleLoggedSlots = m_scaleSlotsUsed;
-                    const uint32_t scale = m_scale.load(std::memory_order_relaxed);
-                    std::cout << "[gs:scale] " << scale << "x planes: " << m_scaleSlotsUsed << " pages, "
-                              << (m_scaleSlotsUsed * kPageBytes * scale * scale) / (1024u * 1024u) << " MB" << std::endl;
-                }
+                held[page >> 6u] |= 1ull << (page & 63u); // an image's raster page: stored below, not rebuilt from 1x
+                continue;
             }
+            if (!scaleSlotUnlocked(sp))
+                continue; // no room: this page keeps presenting from 1x
             expandedPages[page >> 6u] |= 1ull << (page & 63u);
             PendingCmd cmd{};
             cmd.kind = CmdKind::ScaleExpand;
@@ -3311,6 +3390,8 @@ bool GSVulkanBackend::pushScaleExpandsUnlocked() const
     mergeMasks(m_cmdWritePages, expandedPages);
     if (m_hwRaster)
         hwPlanesChangedUnlocked(expandedPages, -1, 1); // rebuilt from 1x: mode B drops their subsamples the same way
+    if (m_hwRaster && hwStoreUnlocked(held, -1, -1, 0)) // their plane made from the image (hwEnsurePlanesUnlocked)
+        pushed = true;
     if (pushed)
     {
         m_gpuWritePages.fill(0ull);
@@ -3318,6 +3399,58 @@ bool GSVulkanBackend::pushScaleExpandsUnlocked() const
         m_gpuClutDirty = false;
     }
     return pushed;
+}
+
+bool GSVulkanBackend::scaleSlotUnlocked(ScalePage &sp) const
+{
+    if (sp.slot != kNoScaleSlot)
+        return true;
+    if (m_scaleSlotsUsed >= m_scaleMaxSlots)
+        return false;
+    sp.slot = m_scaleSlotsUsed++;
+    if (m_scaleSlotsUsed >= m_scaleLoggedSlots + 32u || m_scaleSlotsUsed == m_scaleMaxSlots)
+    {
+        m_scaleLoggedSlots = m_scaleSlotsUsed;
+        const uint32_t scale = m_scale.load(std::memory_order_relaxed);
+        std::cout << "[gs:scale] " << scale << "x planes: " << m_scaleSlotsUsed << " pages, "
+                  << (m_scaleSlotsUsed * kPageBytes * scale * scale) / (1024u * 1024u) << " MB" << std::endl;
+    }
+    return true;
+}
+
+// Ficha imagem-autoridade passo 4: the expand publishes the page's slot (and fills its subsamples from 1x), the store
+// that follows overwrites them (an image holds whole pages). The images keep the page: no hwPlanesChangedUnlocked.
+void GSVulkanBackend::hwEnsurePlanesUnlocked(const PageMask &pages) const
+{
+    bool first = true;
+    PageMask made{};
+    for (uint32_t w = 0u; w < pages.size(); ++w)
+        for (uint64_t bits = pages[w]; bits; bits &= bits - 1ull)
+        {
+            const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+            ScalePage &sp = m_scalePages[page];
+            if (sp.valid || !scaleSlotUnlocked(sp))
+                continue; // shortcut: a full pool loses the page's subsamples (the store writes nowhere), as mode B
+            PendingCmd cmd{};
+            cmd.kind = CmdKind::ScaleExpand;
+            cmd.barrierBefore = first;
+            cmd.firstTile = page;
+            cmd.tileCount = sp.slot;
+            m_cmds.push_back(cmd);
+            sp.key = sp.pendingKey;
+            sp.valid = true;
+            first = false;
+            made[w] |= 1ull << (page & 63u);
+        }
+    mergeMasks(m_cmdWritePages, made);
+}
+
+bool GSVulkanBackend::hwHeldUnlocked(uint32_t page) const
+{
+    for (const HwTarget &t : m_hwTargets)
+        if (t.used && ((t.newer[page >> 6u] >> (page & 63u)) & 1ull))
+            return true;
+    return false;
 }
 
 // A writer outside the raster changed pages [first, last] in 1x: their planes go stale until re-expanded.
@@ -3334,6 +3467,11 @@ void GSVulkanBackend::invalidateScaledPagesUnlocked(const PageMask &pages) const
 {
     if (m_scale.load(std::memory_order_relaxed) <= 1u)
         return;
+    for (size_t w = 0; w < pages.size(); ++w) // the writer reduced them first (reduceUnlocked); a page here is lost
+    {
+        g_stats.reduceLostInv += g_stats.on ? static_cast<uint64_t>(std::popcount(pages[w] & m_dirty1x[w])) : 0u;
+        m_dirty1x[w] &= ~pages[w];
+    }
     if (m_hwRaster) // stale planes too: an image may hold a plane-less page's old 1x words
         hwPlanesChangedUnlocked(pages, -1, 2);
     bool first = true;
@@ -3371,6 +3509,7 @@ void GSVulkanBackend::invalidateScaledPagesUnlocked(const PageMask &pages) const
 void GSVulkanBackend::markCpuVramDirtyUnlocked() const
 {
     m_cpuVramDirtyForGpu = true;
+    m_dirty1x.fill(0ull); // the CPU's VRAM is the whole truth now (it synced first, or it loads a state)
     for (HwTarget &t : m_hwTargets) // the images keep their slots; every page is reloaded
         t.fresh = t.newer = PageMask{};
     hwTexFlushUnlocked(); // any page may change
@@ -3380,6 +3519,102 @@ void GSVulkanBackend::markCpuVramDirtyUnlocked() const
             sp.valid = false;
         m_scaleFillAllPending = true;
     }
+}
+
+bool GSVulkanBackend::Pass1xAbove1x()
+{
+    static const bool on = [] { const char *v = std::getenv("PS2X_GS_PASS1X"); return v && *v == '1'; }();
+    return on;
+}
+
+bool GSVulkanBackend::noPass1xUnlocked() const
+{
+    return m_hwRaster && m_sampleMode && m_scale.load(std::memory_order_relaxed) > 1u && !Pass1xAbove1x();
+}
+
+// Ficha imagem-autoridade passo 2, the reduction: the pages ahead of their 1x page get their subsample 0 (a compute
+// page's is the 1x math already), so whatever reads the 1x pages next (a texture, a CLUT load, a copy, a readback, the
+// 1x present) sees what was drawn. Passo 4: the planes' subsample 0 first, then the pages an image holds newer straight
+// from the image (kSync1x); the image stays newer, so its 64 subsamples are not stored to the planes for a 1x read.
+void GSVulkanBackend::reduceUnlocked(const PageMask &pages, int why) const
+{
+    PageMask p{};
+    bool any = false;
+    for (size_t w = 0; w < p.size(); ++w)
+    {
+        p[w] = pages[w] & m_dirty1x[w];
+        m_dirty1x[w] &= ~pages[w];
+        any = any || p[w] != 0ull;
+    }
+    if (!any)
+        return;
+    PageMask held{}; // pages some image holds newer than the planes (images hold whole pages: hwRectsUnlocked)
+    for (int i = 0; m_hwRaster && i < static_cast<int>(m_hwTargets.size()); ++i)
+        if (m_hwTargets[i].used)
+            for (size_t w = 0; w < held.size(); ++w)
+                held[w] |= m_hwTargets[i].newer[w] & p[w];
+    const uint32_t first = static_cast<uint32_t>(m_reduceCopies.size());
+    for (uint32_t w = 0; w < p.size(); ++w)
+        for (uint64_t bits = p[w]; bits; bits &= bits - 1ull)
+        {
+            const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+            const ScalePage &sp = m_scalePages[page];
+            if ((held[w] >> (page & 63u)) & 1ull)
+                continue; // the image's store below covers the whole page
+            if (sp.valid && sp.slot != kNoScaleSlot)
+                m_reduceCopies.push_back(page | (sp.slot << 16u));
+            else
+                g_stats.reduceLost += g_stats.on; // dirty implies a valid plane or a newer image: a missed reduction
+        }
+    PendingCmd cmd{};
+    cmd.kind = CmdKind::Reduce;
+    cmd.firstTile = first;
+    cmd.tileCount = static_cast<uint32_t>(m_reduceCopies.size()) - first;
+    m_cmds.push_back(cmd);
+    const uint32_t firstSync = static_cast<uint32_t>(m_hwSyncs.size());
+    const uint64_t syncBefore = g_stats.hwSync;
+    for (int i = 0; m_hwRaster && i < static_cast<int>(m_hwTargets.size()); ++i)
+    {
+        PageMask m{};
+        bool hit = false;
+        for (size_t w = 0; w < m.size(); ++w)
+        {
+            m[w] = m_hwTargets[i].used ? m_hwTargets[i].newer[w] & p[w] : 0ull;
+            hit = hit || m[w] != 0ull;
+        }
+        if (hit)
+            hwRectsUnlocked(i, m);
+    }
+    const uint64_t ss = uint64_t(m_scale.load(std::memory_order_relaxed)) * m_scale.load(std::memory_order_relaxed);
+    g_stats.hwSync = syncBefore + (g_stats.hwSync - syncBefore) / ss; // kSync1x writes one sample per 1x pixel
+    if (const uint32_t n = static_cast<uint32_t>(m_hwSyncs.size()) - firstSync)
+    {
+        for (uint32_t i = firstSync; i < firstSync + n; ++i)
+            m_hwSyncs[i].flags |= gshw::kSync1x;
+        PendingCmd st{};
+        st.kind = CmdKind::HwStore;
+        st.firstTile = firstSync;
+        st.tileCount = n;
+        m_cmds.push_back(st);
+    }
+    mergeMasks(m_cmdWritePages, p);
+    // The copy has full barriers on both sides.
+    m_gpuWritePages.fill(0ull);
+    m_gpuReadPages.fill(0ull);
+    m_gpuClutDirty = false;
+    if (g_stats.on)
+    {
+        ++g_stats.reduceCmds;
+        for (uint64_t w : p)
+            g_stats.reducePages[why] += static_cast<uint64_t>(std::popcount(w));
+    }
+}
+
+void GSVulkanBackend::reduceAllUnlocked(int why) const
+{
+    PageMask all;
+    all.fill(~0ull);
+    reduceUnlocked(all, why);
 }
 
 bool GSVulkanBackend::HardwareRasterAvailable() const
@@ -3413,7 +3648,15 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     if (scale == m_scale.load(std::memory_order_relaxed) && sample == m_sampleMode && hw == (m_hwRaster != nullptr))
         return;
 
-    // Drain: everything recorded lands with the current planes, then they are dropped.
+    // Drain: everything recorded lands with the current planes, then they are dropped (without the 1x pass, the 1x
+    // pages catch up with them first).
+    if (noPass1xUnlocked())
+    {
+        flushPartialContiguousTransferUnlocked();
+        materializeDeferredUploadsUnlocked(0u, 511u, true);
+        closeTileBatchUnlocked();
+        reduceAllUnlocked(kRScale);
+    }
     submitPendingUnlocked(false, true);
     waitForInFlightUnlocked();
     releaseScaleResourcesUnlocked();
@@ -3548,6 +3791,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_vramSize = vramSize;
     m_cpuFallback.Initialize(vram, vramSize);
     m_cmds.clear();
+    m_reduceCopies.clear();
     m_cmdWritePages.fill(0ull);
     m_batchDraws.clear();
     m_deferredUploads.clear();
@@ -3706,6 +3950,12 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         if (maskOverlapsRange(m_batchWritePages, clutFirst, clutLast) || !hwSplitUnlocked())
             closeTileBatchUnlocked();
     }
+    if (noPass1xUnlocked() && maskOverlapsRange(m_dirty1x, clutFirst, clutLast)) // the load reads the 1x pages
+    {
+        PageMask clut{};
+        setPageRange(clut, clutFirst, clutLast);
+        reduceUnlocked(clut, kRClut);
+    }
 
     const bool needBarrier = !m_cmds.empty();
     if (needBarrier)
@@ -3851,6 +4101,13 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         {
             statClose(kCloseCopy);
             closeTileBatchUnlocked();
+        }
+        if (noPass1xUnlocked()) // the copy reads the source's 1x pages and keeps the rest of the destination's
+        {
+            PageMask both{};
+            setPageRange(both, srcFirst, srcLast);
+            setPageRange(both, dstFirst, dstLast);
+            reduceUnlocked(both, kRCopy);
         }
 
         const bool needBarrier = maskOverlapsRange(m_gpuWritePages, srcFirst, srcLast) ||
@@ -4541,6 +4798,7 @@ bool GSVulkanBackend::hwStoreUnlocked(const PageMask &pages, int only, int excep
 {
     const uint32_t first = static_cast<uint32_t>(m_hwSyncs.size());
     const uint64_t before = g_stats.hwSync;
+    PageMask stored{};
     for (int i = 0; i < (colorOnly ? gshw::kTargets : static_cast<int>(m_hwTargets.size())); ++i)
     {
         HwTarget &t = m_hwTargets[i];
@@ -4557,8 +4815,10 @@ bool GSVulkanBackend::hwStoreUnlocked(const PageMask &pages, int only, int excep
         if (any)
             hwRectsUnlocked(i, m);
         if (any)
-            mergeMasks(m_cmdWritePages, m);
+            mergeMasks(stored, m);
     }
+    hwEnsurePlanesUnlocked(stored); // a raster page without a plane (passo 4) gets one before the store
+    mergeMasks(m_cmdWritePages, stored);
     const uint32_t count = static_cast<uint32_t>(m_hwSyncs.size()) - first;
     if (g_stats.on)
     {
@@ -4981,9 +5241,14 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     }
 
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
+    // Without the 1x pass the split draws' pages are not in 1x either (ficha imagem-autoridade): the texture waits for
+    // the whole batch, then for the reduction of its pages.
+    const bool noPass1x = noPass1xUnlocked();
+    const bool texHazard =
+        usesVramTex && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
     const bool batchHazard =
         (!m_batchDraws.empty() || m_hwSplit) &&
-        ((usesVramTex && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ||
+        (texHazard ||
          (m_batchFrameKey != frameKey &&
           (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
            maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
@@ -4991,8 +5256,14 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
            (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
     if (batchHazard)
     {
-        statClose((usesVramTex && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
+        statClose(texHazard ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
+    }
+    if (noPass1x && usesVramTex && maskOverlapsRange(m_dirty1x, texFirst, texLast))
+    {
+        PageMask tex{};
+        setPageRange(tex, texFirst, texLast);
+        reduceUnlocked(tex, kRTex);
     }
     uint32_t hwSlot = 0u;
     const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, hwSlot);
@@ -5202,18 +5473,27 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     }
 
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
+    // As recordSpriteUnlocked (ficha imagem-autoridade): without the 1x pass, the whole batch's pages, split or not.
+    const bool noPass1x = noPass1xUnlocked();
+    const bool texHazard =
+        state.prim.tme && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
     const bool batchHazard =
-        !m_batchDraws.empty() &&
-        ((state.prim.tme && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ||
-         (m_batchFrameKey != frameKey &&
-          (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
-           maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
-           maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
-           (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
+        ((!m_batchDraws.empty() || (noPass1x && m_hwSplit)) && texHazard) ||
+        (!m_batchDraws.empty() && m_batchFrameKey != frameKey &&
+         (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
+          maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
+          maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
+          (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast))));
     if (batchHazard)
     {
-        statClose((state.prim.tme && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
+        statClose(texHazard ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
+    }
+    if (noPass1x && state.prim.tme && maskOverlapsRange(m_dirty1x, texFirst, texLast))
+    {
+        PageMask tex{};
+        setPageRange(tex, texFirst, texLast);
+        reduceUnlocked(tex, kRTex);
     }
     uint32_t hwSlot = 0u;
     const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, hwSlot);
@@ -5827,6 +6107,14 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             g_hwb.presPages[1] += static_cast<uint64_t>(std::popcount(storePages[w]));
         }
     const bool hwStored = scale > 1u && hwFlushImagesUnlocked(storePages, false);
+    // Ficha imagem-autoridade: without the 1x pass the 1x present (the black-output check, the scale check) reads the
+    // display's 1x pages, reduced from the planes once the draws on them are queued.
+    if ((mayFallback || scaleCheck) && noPass1xUnlocked())
+    {
+        if ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, displayPages))
+            closeTileBatchUnlocked();
+        reduceUnlocked(displayPages, kRPresent);
+    }
 
     bool displayDirtyInPending = hwStored || m_cpuVramDirtyForGpu ||
                                  m_activeTransferContiguous ||
