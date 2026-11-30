@@ -203,6 +203,10 @@ void main()
     ivec2 sub = X - px * S;
     uint idx = vEntry & 0x7FFFFFFFu;
     GsShade s = gsShadeZero();
+#ifdef GS_HW_TEXCLASS
+    GsShade exact = gsShadeZero(); // the exact weights' texel choice, when it differs from the GPU's interpolation
+    bool swapped = false;
+#endif
     if ((vEntry & 0x80000000u) != 0u)
     {
         TriangleDraw d = tris[idx];
@@ -234,6 +238,15 @@ void main()
             gsShadeTriangleHw(d, s);
 #elif defined(GS_HW_HWINTERP)
         gsShadeTriangleHw(d, s);
+#ifdef GS_HW_TEXCLASS // bench only (estudo 18, medida 2): with GS_HW_COUNT, which texel the GPU's interpolation swaps
+        if (kTex && ((s.frameInfo >> 26u) & 1u) != 0u)
+        {
+            GsShade e = gsShadeZero();
+            gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, e);
+            exact = e;
+            swapped = e.u0 != s.u0 || e.v0 != s.v0 || e.fx != s.fx || e.fy != s.fy || e.fx4 != s.fx4 || e.fy4 != s.fy4;
+        }
+#endif
 #else
         gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
 #endif
@@ -248,6 +261,28 @@ void main()
 #ifdef GS_HW_TEXCACHE
     uint slot = texSlot[(vEntry & 0x80000000u) != 0u ? 0x100000u + idx : idx];
     gsTexOrigin = ivec2(slot & 0xFFFFu, slot >> 16u);
+#endif
+#if defined(GS_HW_TEXCLASS) && defined(GS_HW_COUNT) && defined(GS_HW_TEXCACHE)
+    // Samples whose textured color moves more than 8 levels (the same gouraud color under both): [1] every tap of the
+    // GPU's choice inside the texture (a neighbor texel), [2] a tap past the texture's rect (the wrap picks it; without
+    // the wrap it would be the atlas neighbor's); [3] the largest channel step.
+    if (kTex && swapped)
+    {
+        GsShade hw = s, ex = s;
+        ex.u0 = exact.u0; ex.v0 = exact.v0; ex.vField = exact.vField; ex.fx = exact.fx; ex.fy = exact.fy;
+        ex.fx4 = exact.fx4; ex.fy4 = exact.fy4; ex.texMode = exact.texMode;
+        gsTexture(hw);
+        gsTexture(ex);
+        ivec4 dd = abs(hw.color - ex.color);
+        int m = max(max(dd.r, dd.g), max(dd.b, dd.a));
+        if (m > 8)
+        {
+            int tw = int(s.texDim & 0xFFFFu), th = int(s.texDim >> 16u), k = s.texMode == 0 ? 0 : 1;
+            bool past = s.u0 < 0 || s.v0 < 0 || s.u0 + k >= tw || s.v0 + k >= th;
+            atomicAdd(hwCount[past ? 2 : 1], 1u);
+            atomicMax(hwCount[3], uint(m));
+        }
+    }
 #endif
     if (kTex)
         gsTexture(s);
@@ -270,7 +305,7 @@ void main()
     }
     if (kAlphaTest && passesAlphaTest(s.testLo, color.a) == kAlphaFail) // AFAIL KEEP drops; a two-pass key splits
     {
-#ifdef GS_HW_COUNT
+#if defined(GS_HW_COUNT) && !defined(GS_HW_TEXCLASS)
         atomicAdd(hwCount[3], 1u);
 #endif
         discard;
@@ -304,7 +339,7 @@ void main()
             alphaFactor = csel == 0u;
             if (factor > 0.0 && factor != 1.0) // C = 128 is exact in the ROP; the bias would cost a level there
                 rgb -= GS_HW_BIAS / factor;
-#ifdef GS_HW_COUNT
+#if defined(GS_HW_COUNT) && !defined(GS_HW_TEXCLASS)
             if (any(lessThan(rgb, vec3(0.0))))
                 atomicAdd(hwCount[1], 1u);
             if (factor > 1.0)

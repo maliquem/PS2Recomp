@@ -320,6 +320,44 @@ struct GsHwB
         }
     };
 
+    // Estudo 18 (medida 1): the blocks a draw wrote (color or Z) that no upload or copy has touched since, and each
+    // texture, CLUT load, copy or readback that reads them, by the buffer read: one [gs:fbread] line per present.
+    struct FbRead
+    {
+        uint64_t n = 0, px = 0;
+        size_t blocks = 0, cur = 0; // most drawn blocks one read reached; of them, drawn in this present
+        uint16_t lay = 0;           // psm | bw << 6 of the target that drew the first block read
+        int box[4] = {INT32_MAX, INT32_MAX, -1, -1};
+    };
+    Blocks drawnB, drawnNow;
+    uint16_t drawnLay[16384] = {};
+    std::map<std::array<uint32_t, 5>, FbRead> fbReads; // kind, base block, psm, bw, reader's target page (tex, copy)
+    uint64_t fbEv[4] = {}, presentNo = 0;
+
+    // kind: 0 texture, 1 CLUT, 2 copy source, 3 readback; [x0, x1] x [y0, y1] the rect read.
+    void fbRead(int kind, const Blocks &r, uint32_t base, uint32_t psm, uint32_t bw, uint32_t dst, uint64_t px, int x0, int y0,
+                int x1, int y1)
+    {
+        const Blocks hit = r & drawnB;
+        if (hit.none())
+            return;
+        ++fbEv[kind];
+        FbRead &e = fbReads[{uint32_t(kind), base, psm, bw, dst}];
+        ++e.n;
+        e.px += px;
+        e.blocks = std::max(e.blocks, hit.count());
+        e.cur = std::max(e.cur, (hit & drawnNow).count());
+        for (size_t i = 0; i < hit.size(); ++i)
+            if (hit.test(i))
+            {
+                e.lay = drawnLay[i];
+                break;
+            }
+        e.box[0] = std::min(e.box[0], x0);
+        e.box[1] = std::min(e.box[1], y0);
+        e.box[2] = std::max(e.box[2], x1);
+        e.box[3] = std::max(e.box[3], y1);
+    }
     Sim sim[3];
     uint64_t presents = 0, cov = 0, covOk = 0, covWhy[kHwReasons] = {};
     uint64_t presPages[2] = {}; // a scaled present's display pages: read from a target image [0], stored to the planes [1]
@@ -433,6 +471,14 @@ struct GsHwB
         const bool opaque = !st.prim.abe && fbmask == (c.frame.psm == GS_PSM_CT24 ? 0xFF000000u : 0u) && !atest && !((t >> 14) & 1u);
         const bool zAlways = zw && ztst == 1u;
         const std::vector<uint16_t> listC = list(cw), listZ = list(zwb);
+        if (tex)
+            fbRead(0, tr, c.tex0.tbp0, c.tex0.psm, c.tex0.tbw, c.frame.fbp, px, u0, v0, u1, v1);
+        drawnB |= cw | zwb;
+        drawnNow |= cw | zwb;
+        for (uint16_t b : listC)
+            drawnLay[b] = uint16_t((c.frame.psm & 0x3Fu) | (fbw & 0x3Fu) << 6);
+        for (uint16_t b : listZ)
+            drawnLay[b] = uint16_t((c.zbuf.psm & 0x3Fu) | (fbw & 0x3Fu) << 6);
 
         for (Sim &s : sim)
         {
@@ -472,6 +518,7 @@ struct GsHwB
     {
         Blocks b;
         rect(psm, bp, bw, x0, y0, x1, y1, &b, nullptr);
+        fbRead(1, b, bp, psm, bw, 0u, uint64_t(x1 - x0 + 1) * uint64_t(y1 - y0 + 1), x0, y0, x1, y1);
         for (Sim &s : sim)
             if ((b & s.w).any())
                 s.run(kClut);
@@ -487,6 +534,11 @@ struct GsHwB
             rect(spsm, sbp, sbw, sx, sy, sx + w - 1, sy + h - 1, &src, nullptr);
         if (dir != 1)
             rect(dpsm, dbp, dbw, dx, dy, dx + w - 1, dy + h - 1, &dst, &dstFull);
+        if (dir != 0)
+            fbRead(dir == 1 ? 3 : 2, src, sbp, spsm, std::max<uint32_t>(sbw, 1u), dir == 2 ? dbp >> 5u : 0u, uint64_t(w) * uint64_t(h),
+                   sx, sy, sx + w - 1, sy + h - 1);
+        drawnB &= ~dst; // a block an upload or copy touched counts as replaced (a draw and a texture rarely share one)
+        drawnNow &= ~dst;
         for (Sim &s : sim)
         {
             if ((src & s.w).any())
@@ -511,6 +563,25 @@ struct GsHwB
         tgtTopSum += top;
         tgtCov.clear();
         prevTarget = ~0ull;
+        if (!fbReads.empty())
+        {
+            static constexpr const char *kName[4] = {"tex", "clut", "copy", "host"};
+            std::fprintf(stderr, "[gs:fbread] present %llu tex %llu clut %llu copy %llu host %llu", (unsigned long long)presentNo,
+                         (unsigned long long)fbEv[0], (unsigned long long)fbEv[1], (unsigned long long)fbEv[2], (unsigned long long)fbEv[3]);
+            size_t shown = 0;
+            for (const auto &[k, e] : fbReads)
+                if (shown++ < 24u)
+                    std::fprintf(stderr, " | %s %x/%x/%u dst %x n %llu px %llu blocks %zu cur %zu tgt %x/%u box %d,%d-%d,%d", kName[k[0]],
+                                 k[1], k[2], k[3], k[4], (unsigned long long)e.n, (unsigned long long)e.px, e.blocks, e.cur,
+                                 e.lay & 0x3Fu, (e.lay >> 6u) & 0x3Fu, e.box[0], e.box[1], e.box[2], e.box[3]);
+            if (shown > 24u)
+                std::fprintf(stderr, " | +%zu", shown - 24u);
+            std::fputc('\n', stderr);
+            fbReads.clear();
+            std::fill(std::begin(fbEv), std::end(fbEv), 0ull);
+        }
+        drawnNow.reset();
+        ++presentNo;
     }
     void print()
     {
