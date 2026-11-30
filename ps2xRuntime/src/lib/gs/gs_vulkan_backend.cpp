@@ -5648,7 +5648,17 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     // A present that may fall back (presentHeldFallbackUnlocked) still reads the image: the rare fallback stores the
     // pages whose planes are behind it first (m_fallbackSyncs, the hold below).
     const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
-    if (kPresentImage && scale > 1u && m_hwRaster && presentImagePipelineUnlocked())
+    // PS2X_GS_FALLBACK_CHECK=old|new (tests): every possible fallback is taken, by the old path (m_mutex kept through
+    // the fence) or the held one; the two runs must hash alike.
+    static const int fallbackCheck = []
+    {
+        const char *v = std::getenv("PS2X_GS_FALLBACK_CHECK");
+        return !v ? 0 : std::strcmp(v, "old") == 0 ? 1 : std::strcmp(v, "new") == 0 ? 2 : 0;
+    }();
+    const bool holdable = mayFallback && fallbackCheck != 1 &&
+                          ensureHostBuffer(m_fallbackVram, kVramBytes, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    // The old fallback (no hold) reads the planes as they are: such a present stores its pages as before.
+    if (kPresentImage && !(mayFallback && !holdable) && scale > 1u && m_hwRaster && presentImagePipelineUnlocked())
     {
         if (m_batchHw == 1 && masksOverlap(m_batchWritePages, displayPages))
             closeTileBatchUnlocked(); // the open raster batch's pages turn fresh in its image
@@ -5763,15 +5773,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
-    // PS2X_GS_FALLBACK_CHECK=old|new (tests): every possible fallback is taken, by the old path (m_mutex kept through
-    // the fence) or the held one; the two runs must hash alike.
-    static const int fallbackCheck = []
-    {
-        const char *v = std::getenv("PS2X_GS_FALLBACK_CHECK");
-        return !v ? 0 : std::strcmp(v, "old") == 0 ? 1 : std::strcmp(v, "new") == 0 ? 2 : 0;
-    }();
-    const bool hold = mayFallback && submitted && fallbackCheck != 1 &&
-                      ensureHostBuffer(m_fallbackVram, kVramBytes, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    const bool hold = holdable && submitted;
     if (hold)
     {
         // What the fallback would read: everything recorded before the present goes to the queue now.
