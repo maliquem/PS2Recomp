@@ -13,7 +13,7 @@ enum GsHwReason
     kHwFpsm,      // framebuffer not CT32/CT24
     kHwZ32,       // Z32 tested or written (D32_SFLOAT holds z * 2^-32 exactly only below 2^24)
     kHwDate,      // destination alpha test
-    kHwFbmsk,     // partial FBMSK byte
+    kHwFbmsk,     // partial FBMSK byte worth more than kHwMaskIgnored levels, with blending or a two-pass AFAIL
     kHwBlend,     // blend other than (Cs - Cd) * C + Cd or Cs * C + Cd, or C = Ad
     kHwPabe,      // PABE with the additive blend
     kHwDither,    // DTHE
@@ -30,6 +30,7 @@ inline const char *const kHwReasonName[kHwReasons] = {"",      "prim",  "fpsm", 
 // 15 partial FBMSK byte without blending or a two-pass AFAIL: two logic-op passes, AND the mask, then OR the color
 // outside it (the second pass is kKeyFail too; the device needs the logicOp feature).
 constexpr int kHwKeyMsk = 1 << 15;
+constexpr uint32_t kHwMaskIgnored = 4u; // her rule for the 8x image: at most 4 levels off
 // primOk: a triangle or sprite with its vertices.
 inline int gsHwKey(const GSDrawState &st, bool primOk)
 {
@@ -98,8 +99,16 @@ inline int gsHwKey(const GSDrawState &st, bool primOk)
         return -kHwDither;
     if (st.prim.tme && c.tex0.tbp0 == c.frame.fbp * 32u)
         return -kHwTexFb;
-    const bool partial = (partialBytes & mask) != 0u; // a channel the draw does not write (CT24 A) does not matter
+    bool partial = (partialBytes & mask) != 0u; // a channel the draw does not write (CT24 A) does not matter
     if (partial && (blend != 0 || twoPass != 0u))
-        return -kHwFbmsk;
+    {
+        // No logic op with blending or two passes. Her decision (ficha gpu-modo-c, 2026-11-30): masked bits worth at
+        // most kHwMaskIgnored levels in every partial byte are written at 8x; a draw leaves each such channel at most
+        // the byte's value off in the 8x image, the 1x pass keeps the bits.
+        for (int k = 0; k < 4; ++k)
+            if (((partialBytes & mask) >> k) & 1u && ((c.frame.fbmsk >> (k * 8)) & 0xFFu) > kHwMaskIgnored)
+                return -kHwFbmsk;
+        partial = false;
+    }
     return blend | int(mask) << 2 | int(ztst) << 6 | int(zw) << 8 | int(atest) << 9 | int(twoPass) << 12 | (partial ? kHwKeyMsk : 0);
 }
