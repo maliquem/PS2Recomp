@@ -325,6 +325,25 @@ struct GsHwB
     // Ficha gpu-modo-c passo 2: coverage of the fbmsk / blend draws by the value that keeps them out (FBMSK, or
     // ALPHA A B C D | FIX << 8 | PABE << 16 | COLCLAMP << 17 | sprite << 18 | TME << 19 | ATE << 20 | AFAIL << 21).
     std::map<uint64_t, uint64_t> whyVal[2];
+    // Ficha gpu-modo-c passo 3: the open batch's blocks (target written or tested, texel boxes read) and, per close by
+    // an upload [0] or a CLUT load [1], what it touches: 0 the target, 1 a texture of the batch (CLUT: an indexed one), 2 neither.
+    Blocks batchTgt, batchTex;
+    uint64_t closeWhy[2][3] = {};
+    void batchClosed()
+    {
+        batchTgt.reset();
+        batchTex.reset();
+    }
+    void closeBy(int kind, const Blocks &b, bool tex)
+    {
+        ++closeWhy[kind][(b & batchTgt).any() ? 0 : tex || (b & batchTex).any() ? 1 : 2];
+    }
+    void uploadClose(uint32_t dpsm, uint32_t dbp, uint32_t dbw, int x, int y0, int w, int y1)
+    {
+        Blocks b;
+        rect(dpsm, dbp, dbw, x, y0, x + w - 1, y1, &b, nullptr);
+        closeBy(0, b, false);
+    }
     uint64_t tgtSum = 0, tgtMax = 0, tgtSwitch = 0, tgtTopSum = 0, prevTarget = ~0ull;
     std::unordered_map<uint64_t, uint64_t> tgtCov; // this present: samples by target
 
@@ -441,6 +460,9 @@ struct GsHwB
         const bool opaque = !st.prim.abe && fbmask == (c.frame.psm == GS_PSM_CT24 ? 0xFF000000u : 0u) && !atest && !((t >> 14) & 1u);
         const bool zAlways = zw && ztst == 1u;
         const std::vector<uint16_t> listC = list(cw), listZ = list(zwb);
+        batchTgt |= cw | zwb | zr;
+        if (tex)
+            batchTex |= tr;
 
         for (Sim &s : sim)
         {
@@ -476,9 +498,11 @@ struct GsHwB
         }
     }
     // A CLUT load reads (psm, bp, bw) [x0, x1] x [y0, y1].
+    Blocks lastClut; // the last CLUT load's source blocks (closeBy)
     void clut(uint32_t psm, uint32_t bp, uint32_t bw, int x0, int y0, int x1, int y1)
     {
-        Blocks b;
+        Blocks &b = lastClut;
+        b.reset();
         rect(psm, bp, bw, x0, y0, x1, y1, &b, nullptr);
         for (Sim &s : sim)
             if ((b & s.w).any())
@@ -532,6 +556,10 @@ struct GsHwB
                 std::fprintf(stderr, " %s %.1f%%", kHwReasonName[k], 100.0 * covWhy[k] / cov);
         std::fprintf(stderr, " | alvos/present %.2f max %llu, trocas %.1f, maior alvo %.1f%%\n", tgtSum / n,
                      (unsigned long long)tgtMax, tgtSwitch / n, cov ? 100.0 * tgtTopSum / cov : 0.0);
+        std::fprintf(stderr, "[gs:hwb] fecha upload alvo/tex/nenhum %.1f/%.1f/%.1f clut %.1f/%.1f/%.1f por present\n",
+                     closeWhy[0][0] / n, closeWhy[0][1] / n, closeWhy[0][2] / n, closeWhy[1][0] / n, closeWhy[1][1] / n,
+                     closeWhy[1][2] / n);
+        std::memset(closeWhy, 0, sizeof(closeWhy));
         for (int r = 0; r < 2; ++r)
         {
             if (whyVal[r].empty())
@@ -2041,6 +2069,9 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
         (maskOverlapsRange(m_batchWritePages, firstPage, lastPage) ||
          maskOverlapsRange(m_batchReadPages, firstPage, lastPage)))
     {
+        if (g_stats.on && tr.rrw)
+            g_hwb.uploadClose(tr.dpsm, tr.dbp, tr.dbw, int(tr.dsax), int(tr.dsay + tr.startPixel / tr.rrw), int(tr.rrw),
+                              int(tr.dsay + (tr.startPixel + std::max(tr.pixelCount, 1u) - 1u) / tr.rrw));
         statClose(kCloseUpload);
         closeTileBatchUnlocked();
     }
@@ -2176,6 +2207,9 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         m_batchPlanePages.fill(0ull);
         m_batchFrameKey = 0xFFFFFFFFu;
         m_batchReadsClut = false;
+        m_batchClutGroups = 0u;
+        if (g_stats.on)
+            g_hwb.batchClosed();
         m_batchEstimatedIndices = 0u;
         m_batchCells.fill(0.0f);
         return;
@@ -2307,6 +2341,9 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     m_batchPlanePages.fill(0ull);
     m_batchFrameKey = 0xFFFFFFFFu;
     m_batchReadsClut = false;
+    m_batchClutGroups = 0u;
+    if (g_stats.on)
+        g_hwb.batchClosed();
     m_batchEstimatedIndices = 0u;
 }
 
@@ -3352,6 +3389,9 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_batchPlanePages.fill(0ull);
     m_batchFrameKey = 0xFFFFFFFFu;
     m_batchReadsClut = false;
+    m_batchClutGroups = 0u;
+    if (g_stats.on)
+        g_hwb.batchClosed();
     m_batchEstimatedIndices = 0u;
 
     if (m_vram)
@@ -3466,9 +3506,18 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         else // CSM1: 8x2 (4-bit) or 16x16 entries at CBP
             g_hwb.clut(tex0.cpsm, tex0.cbp, 1u, 0, 0, fourBit ? 7 : 15, fourBit ? 1 : 15);
     }
+    // The CLUT groups (16 u16 entries) the load writes, as gs_upload.comp's dstIdx.
+    uint32_t clutWritten = 0u;
+    for (uint32_t k = 0, g0 = destinationBase >> 4u; k < (entryCount >> 4u); ++k)
+        if (sixteenBit)
+            clutWritten |= 1u << ((g0 + k) & 31u);
+        else if (const uint32_t g = loadCsm1Suffix ? g0 + k : (g0 + k) & 15u; g < 16u)
+            clutWritten |= (1u << g) | (1u << (g + 16u));
     if (!m_batchDraws.empty() &&
         (m_batchReadsClut || maskOverlapsRange(m_batchWritePages, clutFirst, clutLast)))
     {
+        if (g_stats.on)
+            g_hwb.closeBy(1, g_hwb.lastClut, (clutWritten & m_batchClutGroups) != 0u);
         statClose(kCloseClut);
         closeTileBatchUnlocked();
     }
@@ -3491,21 +3540,11 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
                                     uint64_t(destinationBase) << 21u | uint64_t(fourBit) << 30u |
                                     uint64_t(texclut.cbw & 0x3Fu) << 31u | uint64_t(texclut.cou & 0x3Fu) << 37u |
                                     uint64_t(texclut.cov & 0x3FFu) << 43u) ^ mix64(gen);
-        auto put = [&](uint32_t g) { m_hwClutSig[g] = mix64(load ^ (uint64_t(g) << 56u)); };
-        const uint32_t g0 = destinationBase >> 4u, n = entryCount >> 4u;
-        if (sixteenBit)
-            for (uint32_t k = 0; k < n; ++k)
-                put((g0 + k) & 31u);
-        else
-            for (uint32_t k = 0; k < n; ++k)
-            {
-                const uint32_t g = loadCsm1Suffix ? g0 + k : (g0 + k) & 15u;
-                if (g < 16u)
-                {
-                    put(g);
-                    put(g + 16u);
-                }
-            }
+        for (uint32_t m = clutWritten; m; m &= m - 1u)
+        {
+            const uint32_t g = static_cast<uint32_t>(std::countr_zero(m));
+            m_hwClutSig[g] = mix64(load ^ (uint64_t(g) << 56u));
+        }
     }
 
     PendingCmd cmd{};
@@ -4421,6 +4460,22 @@ void GSVulkanBackend::hwTexFlushUnlocked() const
 }
 
 // The CLUT groups (16 u16 entries) a texture reads, as gs_common.glsl lookupClut: a superset for CT32 8-bit.
+uint32_t clutGroupsRead(uint32_t tpsm, uint32_t cpsm, uint32_t csa)
+{
+    const bool four = isFourBitIndexedPsm(static_cast<uint8_t>(tpsm));
+    if (!four && !isEightBitIndexedPsm(static_cast<uint8_t>(tpsm)))
+        return 0u;
+    if (cpsm == GS_PSM_CT16 || cpsm == GS_PSM_CT16S)
+    {
+        uint32_t m = 0u;
+        for (uint32_t k = 0; k < (four ? 1u : 16u); ++k)
+            m |= 1u << (((csa & 0x1Fu) + k) & 31u);
+        return m;
+    }
+    return four ? (1u << (csa & 0x0Fu)) | (1u << ((csa & 0x0Fu) + 16u)) : 0xFFFFFFFFu;
+}
+
+// The same groups hashed with their load signatures (the texture cache's CLUT identity).
 uint64_t GSVulkanBackend::hwClutReadSigUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csa) const
 {
     const bool four = isFourBitIndexedPsm(static_cast<uint8_t>(tpsm));
@@ -4788,7 +4843,10 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     {
         setPageRange(m_batchReadPages, texFirst, texLast);
         if (isIndexedPsm(ctx.tex0.psm))
+        {
             m_batchReadsClut = true;
+            m_batchClutGroups |= clutGroupsRead(ctx.tex0.psm, ctx.tex0.cpsm, ctx.tex0.csa);
+        }
     }
 }
 
@@ -5022,7 +5080,10 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     {
         setPageRange(m_batchReadPages, texFirst, texLast);
         if (isIndexedPsm(ctx.tex0.psm))
+        {
             m_batchReadsClut = true;
+            m_batchClutGroups |= clutGroupsRead(ctx.tex0.psm, ctx.tex0.cpsm, ctx.tex0.csa);
+        }
     }
 }
 
