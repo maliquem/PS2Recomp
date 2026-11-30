@@ -104,7 +104,11 @@ uint sampleUnifiedTexel(uint tbp0, uint tbw, uint tpsm, int texW, int texH,
         return staging[baseWord + (uint(sv) - dsay) * rrw + (uint(su) - dsax)];
     }
 
+#if defined(GS_SAMPLE) && defined(GS_STUDY_FBTEX) // estudo 18, medida 3 (a study build only, mode B): a page with a plane
+    uint raw = readSampleFb(tpsm, tbp0, max(tbw, 1u), uint(su), uint(sv)); // gives this subsample's copy, not the 1x word
+#else
     uint raw = readVram(tpsm, tbp0, max(tbw, 1u), uint(su), uint(sv));
+#endif
     if (tpsm == PSM_CT32 || tpsm == PSM_Z32 || tpsm == PSM_CT24 || tpsm == PSM_Z24)
         return applyTexa(texaPacked, tpsm, raw);
     if (tpsm == PSM_CT16 || tpsm == PSM_CT16S || tpsm == PSM_Z16 || tpsm == PSM_Z16S)

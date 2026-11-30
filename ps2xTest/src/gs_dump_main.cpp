@@ -1,5 +1,5 @@
 // ps2x_gsdump: replays a PCSX2 GS dump through our GS and writes the frame presented at each VSync.
-//   ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale S] [--mode replicate|sample|hw]
+//   ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale S] [--mode replicate|sample|hw] [--keep N,N,...]
 // Writes <out_dir>/<stem>.<backend>.<NNN>.ppm (RGB, one per VSync with a frame on display) and
 // <out_dir>/<stem>.<backend>.json (frames, warnings). tools/gs-dump/compare.py reads both.
 // --scale S (1..8, etapa C2 oracle, Vulkan only): after the 1x replay, the dump is replayed again at render scale S
@@ -9,7 +9,7 @@
 // Prints one "oracle ..." line (on success it ends with "frames <hash>", a hash of every scaled frame, to tell two
 // builds apart beyond subpixel 0); <out_dir>/<stem>.vulkan.oracle.txt holds every failing VSync. The other files written
 // are those of the 1x replay, plus the last scaled frame, <stem>.vulkan.x<S>.<mode>.ppm. S=1 replays twice at 1x
-// (determinism of the Vulkan replay).
+// (determinism of the Vulkan replay). --keep also writes those scaled VSyncs, <stem>.vulkan.x<S>.<mode>.<NNN>.ppm.
 // Exit: 0 done, 1 bad arguments or unreadable dump, 2 Vulkan asked for and not available, 3 oracle failed.
 
 #include "gs_dump_replay.h"
@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -105,6 +106,7 @@ int main(int argc, char **argv)
     uint32_t scale = 0;
     GSScaleMode mode = GSScaleMode::Replicate;
     bool badArgs = false;
+    std::set<size_t> keep; // scaled VSyncs written besides the last one
     for (int i = 1; i < argc; ++i)
     {
         const std::string a = argv[i];
@@ -119,12 +121,22 @@ int main(int argc, char **argv)
             mode = gsScaleModeByName(m.c_str());
             badArgs = badArgs || (m != "sample" && m != "replicate" && m != "hw");
         }
+        else if (a == "--keep" && i + 1 < argc)
+        {
+            for (const char *p = argv[++i]; *p && !badArgs;)
+            {
+                char *end = nullptr;
+                keep.insert(static_cast<size_t>(std::strtoul(p, &end, 10)));
+                badArgs = end == p || (*end != ',' && *end != '\0');
+                p = *end == ',' ? end + 1 : end;
+            }
+        }
         else
             pos.push_back(a);
     }
     if (badArgs || pos.size() < 2 || pos.size() > 3)
     {
-        std::cerr << "usage: ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale 1..8] [--mode replicate|sample|hw]\n";
+        std::cerr << "usage: ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale 1..8] [--mode replicate|sample|hw] [--keep N,N,...]\n";
         return 1;
     }
     const fs::path dumpPath = fs::u8path(pos[0]);
@@ -186,6 +198,12 @@ int main(int argc, char **argv)
             const size_t i = vsync++;
             if (!f.rgba.empty())
                 last = f;
+            if (keep.count(i) && !f.rgba.empty())
+            {
+                char name[48];
+                std::snprintf(name, sizeof(name), ".vulkan.x%u.%s.%03zu.ppm", scale, modeName, i);
+                writePpm(outDir / (stem + name), f);
+            }
             framesHash = framesHash * 1099511628211ull ^ gsdump::hashBytes(f.rgba);
             // hw (mode C) is not exact at 8x: only its eDRAM is checked, and the frames hash tells two builds apart.
             if (mode == GSScaleMode::Hardware)
