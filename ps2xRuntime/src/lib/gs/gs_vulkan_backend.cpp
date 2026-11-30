@@ -650,7 +650,7 @@ struct GsStats
     int closeReason = kCloseSubmit;
     uint64_t presents = 0, submits = 0, batches[kCloseCount] = {}, barriers = 0, barExp = 0, barClut = 0, barRaw = 0, barWaw = 0,
              barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
-    uint64_t hwBatches = 0, hwDraws = 0, hwDecodes = 0, hwTexHits = 0, hwRect = 0; // GSScaleMode::Hardware: batches and draws on the raster
+    uint64_t hwBatches = 0, hwSplits = 0, hwDraws = 0, hwDecodes = 0, hwTexHits = 0, hwRect = 0; // GSScaleMode::Hardware: batches and draws on the raster
     uint64_t hwTexMiss[5] = {}, hwTexFlush = 0, hwTexDrop = 0; // misses: staging, new key, stale by upload/batch/copy
     uint64_t hwLoad = 0, hwStore = 0, hwSync = 0, hwStoreWhy[5] = {}, hwDropWhy[4] = {}; // subsamples loaded into / stored from the target images (hwSync: scratch)
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
@@ -703,7 +703,7 @@ struct GsStats
                      " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu"
                      " | gpu %.2f ms in %llu submits, max %.2f ms"
                      " | wait inflight %.2f ms/%llu present %.2f ms/%llu sync %.2f ms/%llu"
-                     " | raster batches %llu draws %llu textures %llu (cache %llu, miss %llu/%llu/%llu/%llu/%llu, flush %llu drop %llu) rect1x %llu load %llu store %llu\n",
+                     " | raster batches %llu split %llu draws %llu textures %llu (cache %llu, miss %llu/%llu/%llu/%llu/%llu, flush %llu drop %llu) rect1x %llu load %llu store %llu\n",
                      (unsigned long long)presents, (unsigned long long)submits, (unsigned long long)nb, (unsigned long long)batches[0],
                      (unsigned long long)batches[1], (unsigned long long)batches[2], (unsigned long long)batches[3], (unsigned long long)batches[4],
                      (unsigned long long)batches[5], (unsigned long long)batches[6], (unsigned long long)batches[7], (unsigned long long)batches[8],
@@ -719,7 +719,7 @@ struct GsStats
                      (unsigned long long)triZwrite, (unsigned long long)triDate,
                      gpuMs, (unsigned long long)gpuTimed, gpuMaxMs, waitMs[0], (unsigned long long)waits[0], waitMs[1],
                      (unsigned long long)waits[1], waitMs[2], (unsigned long long)waits[2], (unsigned long long)hwBatches,
-                     (unsigned long long)hwDraws, (unsigned long long)hwDecodes, (unsigned long long)hwTexHits, (unsigned long long)hwTexMiss[0],
+                     (unsigned long long)hwSplits, (unsigned long long)hwDraws, (unsigned long long)hwDecodes, (unsigned long long)hwTexHits, (unsigned long long)hwTexMiss[0],
                      (unsigned long long)hwTexMiss[1], (unsigned long long)hwTexMiss[2], (unsigned long long)hwTexMiss[3],
                      (unsigned long long)hwTexMiss[4], (unsigned long long)hwTexFlush, (unsigned long long)hwTexDrop,
                      (unsigned long long)hwRect,
@@ -1045,6 +1045,27 @@ void computePsmPageRange(uint32_t psm, uint32_t baseBlock, uint32_t bw,
     }
     firstPage = basePage + (y0 >> pageHShift) * pagesPerRow + (x0 >> pageWShift);
     lastPage = basePage + (y1 >> pageHShift) * pagesPerRow + (x1 >> pageWShift) + ((baseBlock & 31u) != 0u ? 1u : 0u);
+}
+
+// The pages a draw's rect touches in its frame or Z buffer, one per page cell: computePsmPageRange's range also holds
+// the pages between the rect's rows, where a texture upload would close the batch (ficha gpu-modo-c 3b). false for an
+// unaligned base or a rect past the buffer's width (the caller keeps the range).
+bool computeTargetPageMask(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                           std::array<uint64_t, 8> &out)
+{
+    const bool b16 = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
+    const bool b8 = psm == GS_PSM_T8 || psm == GS_PSM_T4;
+    const uint32_t ws = b8 ? 7u : 6u, hs = psm == GS_PSM_T4 ? 7u : (b16 || psm == GS_PSM_T8) ? 6u : 5u; // as computePsmPageRange
+    const uint32_t perRow = std::max<uint32_t>(b8 ? bw >> 1u : bw, 1u);
+    if ((baseBlock & 31u) || x0 > x1 || y0 > y1 || (x1 >> ws) >= perRow)
+        return false;
+    for (uint32_t py = y0 >> hs; py <= (y1 >> hs); ++py)
+        for (uint32_t px = x0 >> ws; px <= (x1 >> ws); ++px)
+        {
+            const uint32_t p = ((baseBlock >> 5u) + py * perRow + px) & 511u;
+            out[p >> 6u] |= 1ull << (p & 63u);
+        }
+    return true;
 }
 
 // The pages a rect of a buffer touches, by the blocks it reaches (computePsmPageRange's range also holds the gaps
@@ -2105,13 +2126,15 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
         setPageRange(pages, firstPage, lastPage);
 
     // Any upload that touches pages written or read by the open tile batch must close the batch first.
-    if (!m_batchDraws.empty() && (masksOverlap(m_batchWritePages, pages) || masksOverlap(m_batchReadPages, pages)))
+    // An open raster batch whose draws only textured from them splits instead (ficha gpu-modo-c 3b).
+    if ((!m_batchDraws.empty() || m_hwSplit) && (masksOverlap(m_batchWritePages, pages) || masksOverlap(m_batchReadPages, pages)))
     {
         if (g_stats.on && tr.rrw)
             g_hwb.uploadClose(tr.dpsm, tr.dbp, tr.dbw, int(tr.dsax), int(tr.dsay + tr.startPixel / tr.rrw), int(tr.rrw),
                               int(tr.dsay + (tr.startPixel + std::max(tr.pixelCount, 1u) - 1u) / tr.rrw));
         statClose(kCloseUpload);
-        closeTileBatchUnlocked();
+        if (masksOverlap(m_batchWritePages, pages) || masksOverlap(m_batchZReadPages, pages) || !hwSplitUnlocked())
+            closeTileBatchUnlocked();
     }
 
     const bool needBarrier = masksOverlap(m_gpuWritePages, pages) || masksOverlap(m_gpuReadPages, pages);
@@ -2216,7 +2239,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
 {
     const int closeReason = g_stats.closeReason;
     g_stats.closeReason = kCloseSubmit;
-    if (m_batchDraws.empty())
+    if (m_batchDraws.empty() && !m_hwSplit)
     {
         hwDropOpenUnlocked();
         return;
@@ -2242,13 +2265,16 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         }
     }
 
-    if (activeTileCount == 0u)
+    // A split raster batch still closes with its runs (and no 1x tiles left).
+    if (activeTileCount == 0u && !m_hwSplit && !m_hwSplitting)
     {
         hwDropOpenUnlocked();
         m_batchDraws.clear();
         m_batchScaleExpand.fill(0ull);
         m_batchWritePages.fill(0ull);
         m_batchReadPages.fill(0ull);
+        m_batchZReadPages.fill(0ull);
+        m_batchOwnWritePages.fill(0ull);
         m_batchPlanePages.fill(0ull);
         m_batchFrameKey = 0xFFFFFFFFu;
         m_batchReadsClut = false;
@@ -2343,12 +2369,39 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     cmd.kind = CmdKind::TileBatch;
     cmd.barrierBefore = needBarrier;
     // A full pool leaves pages without a plane: mode B's subsamples then read their 1x words, which the 1x pass writes.
-    cmd.readsOwnWrites = masksOverlap(m_batchReadPages, m_batchWritePages) ||
+    cmd.readsOwnWrites = masksOverlap(m_batchReadPages, m_batchOwnWritePages) ||
                          (m_sampleMode && (m_scaleSlotsUsed >= m_scaleMaxSlots || m_scaleSlotsUsed > m_scalePoolSlots));
     cmd.firstTile = firstTile;
     cmd.tileCount = activeTileCount;
-    if (m_batchHw == 1)
+    if (m_batchHw == 1 && m_hwSplitting)
     {
+        // The draws so far keep their runs in the open batch; their textures go into the atlas now, before the upload
+        // or the CLUT load that ends this segment changes the words they decode from. The batch's barrier goes before.
+        const uint32_t n = static_cast<uint32_t>(m_hwDecodes.size()) - m_hwOpen.firstDecode;
+        if (n)
+        {
+            PendingCmd dec{};
+            dec.kind = CmdKind::HwDecode;
+            dec.barrierBefore = cmd.barrierBefore;
+            dec.firstTile = m_hwOpen.firstDecode;
+            dec.tileCount = n;
+            m_cmds.push_back(dec);
+            cmd.barrierBefore = false;
+        }
+        m_hwOpen.firstDecode += n;
+        cmd.only1x = true;
+        m_hwSplit = true;
+        m_hwDrawsTotal += m_batchDraws.size();
+        if (g_stats.on)
+        {
+            ++g_stats.hwSplits;
+            g_stats.hwDraws += m_batchDraws.size();
+            g_stats.hwDecodes += n;
+        }
+    }
+    else if (m_batchHw == 1)
+    {
+        m_hwSplit = false;
         m_hwOpen.runCount = static_cast<uint32_t>(m_hwRuns.size()) - m_hwOpen.firstRun;
         m_hwOpen.decodeCount = static_cast<uint32_t>(m_hwDecodes.size()) - m_hwOpen.firstDecode;
         hwPrepareBatchUnlocked(); // may queue stores, which go before the batch
@@ -2364,8 +2417,9 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
             g_stats.hwRect += uint64_t(std::max(m_hwOpen.x1 - m_hwOpen.x0, 0)) * uint64_t(std::max(m_hwOpen.y1 - m_hwOpen.y0, 0));
         }
     }
-    m_batchHw = -1;
-    m_hwTexSeen.clear();
+    if (!m_hwSplitting)
+        m_batchHw = -1;
+    m_hwTexSeen.clear(); // a split's next draws see the new words or CLUT
     m_hwTexNew.clear();
     if (m_partPool)
     {
@@ -2384,6 +2438,8 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     m_batchDraws.clear();
     m_batchWritePages.fill(0ull);
     m_batchReadPages.fill(0ull);
+    m_batchZReadPages.fill(0ull);
+    m_batchOwnWritePages.fill(0ull);
     m_batchPlanePages.fill(0ull);
     m_batchFrameKey = 0xFFFFFFFFu;
     m_batchReadsClut = false;
@@ -2671,6 +2727,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     {
         part(cmd.kind == CmdKind::HwStore       ? kPStore
              : cmd.kind == CmdKind::ScaleExpand ? kPExpand
+             : cmd.kind == CmdKind::HwDecode    ? kPDecode
              : cmd.kind == CmdKind::TileBatch && !scaled ? kP1x
              : cmd.kind == CmdKind::TileBatch   ? (cmd.hwBatch >= 0 && m_hwRaster && m_sampleMode ? kPDecode : kPSamples)
                                                 : kPOther,
@@ -2692,6 +2749,12 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         {
             if (scaled && m_hwRaster)
                 m_hwRaster->store(cb, hwBufs, m_hwSyncs.data(), cmd.firstTile, cmd.tileCount);
+            boundPipeline = nullptr;
+        }
+        else if (cmd.kind == CmdKind::HwDecode)
+        {
+            if (scaled && m_hwRaster)
+                m_hwRaster->decode(cb, hwBufs, m_hwDecodes.data(), cmd.firstTile, cmd.tileCount);
             boundPipeline = nullptr;
         }
         else if (cmd.kind == CmdKind::ScaleExpand)
@@ -2721,13 +2784,18 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             }();
             // C hybrid: the batch's subsamples on the GPU raster (planes in and out of the target image); it binds its
             // own pipelines and sets, with barriers on both sides. false (a pipeline failed): the compute draws it.
-            if (skip != 2 && cmd.hwBatch >= 0 && m_hwRaster &&
+            // shortcut: a failed record() of a split batch draws only its last segment's subsamples here (its earlier
+            // draws stay 1x only); record() fails only without memory for a target, already logged; upgrade if it shows.
+            if (cmd.only1x || skip == 2)
+            {
+            }
+            else if (cmd.hwBatch >= 0 && m_hwRaster &&
                 m_hwRaster->record(cb, hwBufs, m_hwBatches[cmd.hwBatch], m_hwRuns.data(), m_hwDecodes.data(),
                                    m_hwSyncs.data()))
             {
                 boundPipeline = nullptr;
             }
-            else if (skip != 2)
+            else
             {
                 if (m_hwRaster)
                     m_hwRaster->settle(cb); // record() failed before its opening barrier
@@ -2742,7 +2810,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 m_vk.vkCmdDispatch(cb, cmd.tileCount, scale * scale, 1u);
                 boundPipeline = m_tileSamplePipeline;
             }
-            if (skip == 1)
+            if (skip == 1 || cmd.tileCount == 0u)
                 continue;
             part(kP1x, cmd.cellIdx);
             if (cmd.readsOwnWrites)
@@ -3505,6 +3573,8 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_gpuClutDirty = false;
     m_batchWritePages.fill(0ull);
     m_batchReadPages.fill(0ull);
+    m_batchZReadPages.fill(0ull);
+    m_batchOwnWritePages.fill(0ull);
     m_batchPlanePages.fill(0ull);
     m_batchFrameKey = 0xFFFFFFFFu;
     m_batchReadsClut = false;
@@ -3632,13 +3702,14 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
             clutWritten |= 1u << ((g0 + k) & 31u);
         else if (const uint32_t g = loadCsm1Suffix ? g0 + k : (g0 + k) & 15u; g < 16u)
             clutWritten |= (1u << g) | (1u << (g + 16u));
-    if (!m_batchDraws.empty() &&
+    if ((!m_batchDraws.empty() || m_hwSplit) &&
         (m_batchReadsClut || maskOverlapsRange(m_batchWritePages, clutFirst, clutLast)))
     {
         if (g_stats.on)
             g_hwb.closeBy(1, g_hwb.lastClut, (clutWritten & m_batchClutGroups) != 0u);
         statClose(kCloseClut);
-        closeTileBatchUnlocked();
+        if (maskOverlapsRange(m_batchWritePages, clutFirst, clutLast) || !hwSplitUnlocked())
+            closeTileBatchUnlocked();
     }
 
     const bool needBarrier = !m_cmds.empty();
@@ -3778,7 +3849,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 
         materializeDeferredUploadsUnlocked(srcFirst, srcLast, false);
         materializeDeferredUploadsUnlocked(dstFirst, dstLast, false);
-        if (!m_batchDraws.empty() &&
+        if ((!m_batchDraws.empty() || m_hwSplit) &&
             (maskOverlapsRange(m_batchWritePages, srcFirst, srcLast) ||
              maskOverlapsRange(m_batchWritePages, dstFirst, dstLast) ||
              maskOverlapsRange(m_batchReadPages, dstFirst, dstLast)))
@@ -4141,7 +4212,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
     const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
     const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
                             m_hwOpen.zbp == zbp && m_hwOpen.zpsm == zpsm;
-    if (m_batchDraws.empty())
+    if (m_batchDraws.empty() && !m_hwSplit)
         hwDropOpenUnlocked();
     else if (key >= 0 ? !sameTarget : m_batchHw == 1)
     {
@@ -4338,6 +4409,46 @@ void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t s
     m_hwOpen.z = m_hwOpen.z || ((key >> 6) & 3) >= 2 || ((key >> 8) & 1) != 0;
 }
 
+// Ficha gpu-modo-c 3b: an upload or a CLUT load that changes only what the open raster batch's draws textured from
+// splits the batch instead of closing it: the draws' decodes and 1x pass go now, their runs stay in the batch, whose
+// render pass goes on until its target changes. Only while every page of the batch's rect is fresh in its images: the
+// loads at the batch's start would otherwise read 1x words the split's 1x pass has already drawn.
+// PS2X_GS_HWSPLIT=0: every such point closes the batch (the check that the split changes no image).
+bool GSVulkanBackend::hwSplitUnlocked() const
+{
+    static const bool kOn = [] { const char *v = std::getenv("PS2X_GS_HWSPLIT"); return !v || *v != '0'; }();
+    if (!kOn || m_batchHw != 1 || m_batchDraws.empty())
+        return false;
+    const gshw::Batch &bt = m_hwOpen;
+    for (int k = 0; k < (bt.z ? 2 : 1); ++k)
+    {
+        const bool z = k == 1;
+        const uint32_t bp = z ? bt.zbp : bt.fbp, psm = z ? bt.zpsm : bt.fpsm;
+        const int lo = z ? gshw::kTargets : 0, hi = z ? gshw::kTargets + gshw::kZTargets : gshw::kTargets;
+        int idx = -1;
+        for (int i = lo; i < hi && idx < 0; ++i) // as hwImageUnlocked, without taking an image
+            if (m_hwTargets[i].used && m_hwTargets[i].bp == bp && m_hwTargets[i].fbw == bt.fbw && m_hwTargets[i].psm == psm)
+                idx = i;
+        if (idx < 0)
+            return false;
+        PageMask pages{};
+        hwPagesUnlocked(m_hwTargets[idx], bt.x0, bt.y0, bt.x1, bt.y1, pages);
+        for (size_t w = 0; w < pages.size(); ++w)
+            if (pages[w] & ~m_hwTargets[idx].fresh[w])
+                return false;
+    }
+    const PageMask writes = m_batchWritePages, zReads = m_batchZReadPages;
+    const uint32_t frameKey = m_batchFrameKey;
+    m_hwSplitting = true;
+    closeTileBatchUnlocked();
+    m_hwSplitting = false;
+    // The batch still draws its target: uploads, copies and draws check against it as before.
+    m_batchWritePages = writes;
+    m_batchReadPages = m_batchZReadPages = zReads;
+    m_batchFrameKey = frameKey;
+    return true;
+}
+
 // The open batch closes empty: its runs and textures go.
 void GSVulkanBackend::hwDropOpenUnlocked() const
 {
@@ -4351,12 +4462,14 @@ void GSVulkanBackend::hwDropOpenUnlocked() const
     g_stats.hwTexDrop += g_stats.on ? m_hwTexNew.size() : 0u;
     m_hwTexNew.clear();
     m_batchHw = -1;
+    m_hwSplit = false;
     m_hwTexSeen.clear();
 }
 
 void GSVulkanBackend::hwClearSubmissionUnlocked() const
 {
     m_batchHw = -1;
+    m_hwSplit = false;
     m_hwTexSeen.clear();
     m_hwBatches.clear();
     m_hwRuns.clear();
@@ -4816,6 +4929,13 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                         static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), fbFirst, fbLast);
     computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), zFirst, zLast);
+    PageMask fbPages{}, zPages{};
+    if (!computeTargetPageMask(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), fbPages))
+        setPageRange(fbPages, fbFirst, fbLast);
+    if (!computeTargetPageMask(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), zPages))
+        setPageRange(zPages, zFirst, zLast);
 
     // If a framebuffer/Z write touches any deferred upload page, materialize it first.
     materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
@@ -4878,8 +4998,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
     const bool batchHazard =
-        !m_batchDraws.empty() &&
-        ((usesVramTex && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ||
+        (!m_batchDraws.empty() || m_hwSplit) &&
+        ((usesVramTex && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ||
          (m_batchFrameKey != frameKey &&
           (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
            maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
@@ -4887,7 +5007,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
            (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
     if (batchHazard)
     {
-        statClose((usesVramTex && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
+        statClose((usesVramTex && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
     uint32_t hwSlot = 0u;
@@ -4976,14 +5096,21 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
-    setPageRange(m_batchWritePages, fbFirst, fbLast);
+    mergeMasks(m_batchWritePages, fbPages);
+    mergeMasks(m_batchOwnWritePages, fbPages);
     setPageRange(m_batchPlanePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask || ((ctx.test >> 17u) & 3u) >= 2u)
         setPageRange(m_batchPlanePages, zFirst, zLast);
     if (!ctx.zbuf.zmask)
-        setPageRange(m_batchWritePages, zFirst, zLast);
+    {
+        mergeMasks(m_batchWritePages, zPages);
+        mergeMasks(m_batchOwnWritePages, zPages);
+    }
     else if (((ctx.test >> 17u) & 3u) >= 2u)
-        setPageRange(m_batchReadPages, zFirst, zLast);
+    {
+        mergeMasks(m_batchReadPages, zPages);
+        mergeMasks(m_batchZReadPages, zPages);
+    }
     if (m_scale.load(std::memory_order_relaxed) > 1u)
     {
         noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));
@@ -5073,6 +5200,13 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                         static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), fbFirst, fbLast);
     computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), zFirst, zLast);
+    PageMask fbPages{}, zPages{};
+    if (!computeTargetPageMask(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), fbPages))
+        setPageRange(fbPages, fbFirst, fbLast);
+    if (!computeTargetPageMask(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), zPages))
+        setPageRange(zPages, zFirst, zLast);
     materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
     if (!ctx.zbuf.zmask)
         materializeDeferredUploadsUnlocked(zFirst, zLast, false);
@@ -5089,7 +5223,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
     const bool batchHazard =
         !m_batchDraws.empty() &&
-        ((state.prim.tme && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ||
+        ((state.prim.tme && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ||
          (m_batchFrameKey != frameKey &&
           (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
            maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
@@ -5097,7 +5231,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
            (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
     if (batchHazard)
     {
-        statClose((state.prim.tme && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
+        statClose((state.prim.tme && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
     uint32_t hwSlot = 0u;
@@ -5213,14 +5347,21 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
-    setPageRange(m_batchWritePages, fbFirst, fbLast);
+    mergeMasks(m_batchWritePages, fbPages);
+    mergeMasks(m_batchOwnWritePages, fbPages);
     setPageRange(m_batchPlanePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask || ((ctx.test >> 17u) & 3u) >= 2u)
         setPageRange(m_batchPlanePages, zFirst, zLast);
     if (!ctx.zbuf.zmask)
-        setPageRange(m_batchWritePages, zFirst, zLast);
+    {
+        mergeMasks(m_batchWritePages, zPages);
+        mergeMasks(m_batchOwnWritePages, zPages);
+    }
     else if (((ctx.test >> 17u) & 3u) >= 2u)
-        setPageRange(m_batchReadPages, zFirst, zLast);
+    {
+        mergeMasks(m_batchReadPages, zPages);
+        mergeMasks(m_batchZReadPages, zPages);
+    }
     if (m_scale.load(std::memory_order_relaxed) > 1u)
     {
         noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));

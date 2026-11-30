@@ -499,7 +499,7 @@ public:
     }
 
     // The atlas and a target's images go from UNDEFINED to GENERAL on their first use (the content is not kept).
-    void makeReady(VkCommandBuffer cb, Slot &t, Slot &d)
+    void makeReady(VkCommandBuffer cb, Slot *t, Slot *d)
     {
         VkImageMemoryBarrier ib[3]{};
         uint32_t n = 0;
@@ -515,14 +515,40 @@ public:
         };
         if (!atlasReady)
             add(atlas.image, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!t.ready)
-            add(t.img.image, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!d.ready)
-            add(d.img.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (t && !t->ready)
+            add(t->img.image, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (d && !d->ready)
+            add(d->img.image, VK_IMAGE_ASPECT_DEPTH_BIT);
         if (n)
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
                                  0, nullptr, n, ib);
-        atlasReady = t.ready = d.ready = true;
+        atlasReady = true;
+        if (t)
+            t->ready = true;
+        if (d)
+            d->ready = true;
+    }
+
+    // One dispatch per run of textures with the same 8x8 group grid (z = the texture), so a big texture does not size
+    // the grid of the small ones.
+    void dispatchDecodes(VkCommandBuffer cb, const Decode *decodes, uint32_t first, uint32_t count)
+    {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, decodePipe);
+        auto groups = [&](uint32_t i) {
+            const Decode &d = decodes[first + i];
+            return std::pair<uint32_t, uint32_t>(uint32_t(d.w + 7) / 8u, uint32_t(d.h + 7) / 8u);
+        };
+        for (uint32_t i = 0; i < count;)
+        {
+            const auto g = groups(i);
+            uint32_t n = 1;
+            while (i + n < count && n < 65535u && groups(i + n) == g)
+                ++n;
+            const uint32_t push = first + i;
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, 4, &push);
+            vkCmdDispatch(cb, g.first, g.second, n);
+            i += n;
+        }
     }
 
     // A 1x rect in subsamples, clamped to the image; false when empty.
@@ -577,31 +603,14 @@ public:
         const unsigned skip = skipBits();
         if (g_partHook)
             g_partHook(cb, kPartDecode);
-        makeReady(cb, t, depths[zs]);
+        makeReady(cb, &t, &depths[zs]);
         if (!(skip & 512u))
             fullBarrier(cb);
         unsettled = false;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         if (bt.decodeCount && !(skip & 1u))
         {
-            // One dispatch per run of textures with the same 8x8 group grid (z = the texture), so a big texture does
-            // not size the grid of the small ones.
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, decodePipe);
-            auto groups = [&](uint32_t i) {
-                const Decode &d = decodes[bt.firstDecode + i];
-                return std::pair<uint32_t, uint32_t>(uint32_t(d.w + 7) / 8u, uint32_t(d.h + 7) / 8u);
-            };
-            for (uint32_t first = 0; first < bt.decodeCount;)
-            {
-                const auto g = groups(first);
-                uint32_t n = 1;
-                while (first + n < bt.decodeCount && n < 65535u && groups(first + n) == g)
-                    ++n;
-                const uint32_t push = bt.firstDecode + first;
-                vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, 4, &push);
-                vkCmdDispatch(cb, g.first, g.second, n);
-                first += n;
-            }
+            dispatchDecodes(cb, decodes, bt.firstDecode, bt.decodeCount);
             if (!(skip & (16u | 512u))) // the atlas the decodes wrote, before the fragments read it
             {
                 VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
@@ -684,6 +693,17 @@ public:
         else
             unsettled = !(skip & 512u);
         return true;
+    }
+
+    void decode(void *cmd, const Buffers &b, const Decode *decodes, uint32_t first, uint32_t count) override
+    {
+        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
+        const VkDescriptorSet set = setFor(b);
+        if (!set || !count || (skipBits() & 1u))
+            return;
+        makeReady(cb, nullptr, nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+        dispatchDecodes(cb, decodes, first, count);
     }
 
     void settle(void *cmd) override

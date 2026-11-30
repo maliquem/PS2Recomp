@@ -189,6 +189,7 @@ private:
         ScaleFill,   // marks scaled pages [firstTile, firstTile + tileCount) stale in the page table
         ScaleExpand, // rebuilds page firstTile's scaled plane (slot tileCount) from the 1x page
         HwStore,     // GSScaleMode::Hardware: m_hwSyncs[firstTile, firstTile + tileCount) of the target images into the planes
+        HwDecode,    // GSScaleMode::Hardware: m_hwDecodes[firstTile, firstTile + tileCount) into the atlas (ficha gpu-modo-c 3b)
     };
 
     // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
@@ -206,6 +207,7 @@ private:
         CmdKind kind = CmdKind::Upload;
         bool barrierBefore = false;
         bool readsOwnWrites = false; // tile batch whose textures overlap the pages it draws (mode B orders its passes)
+        bool only1x = false;         // tile batch split off an open raster batch: its 1x pass only (ficha gpu-modo-c 3b)
         uint32_t firstTile = 0;
         uint32_t tileCount = 0;
         uint32_t groupsX = 0;
@@ -337,6 +339,7 @@ private:
     void hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0, int x1,
                            int y1, const HwShape &shape) const;
     void hwDropOpenUnlocked() const;
+    bool hwSplitUnlocked() const;
     void hwClearSubmissionUnlocked() const;
     // Ficha gs-hibrido-c passo 1, the persistent target images: which pages each holds newer than the planes, or as
     // the planes have them, kept in the order of m_cmds (see gs_vulkan_backend.cpp, "Target images").
@@ -461,6 +464,10 @@ private:
 
     mutable PageMask m_batchWritePages{};
     mutable PageMask m_batchReadPages{};
+    mutable PageMask m_batchZReadPages{}; // the read pages of a Z the batch tests and does not write
+    // The write pages of the open batch's draws since its last split (ficha gpu-modo-c 3b): a texture there waits for
+    // their 1x pass; m_batchWritePages keeps the split draws' pages too, the target the batch still draws.
+    mutable PageMask m_batchOwnWritePages{};
     mutable PageMask m_batchPlanePages{}; // pages whose planes the subsample pass reads or writes (frame, Z tested or written)
     mutable uint32_t m_batchFrameKey = 0xFFFFFFFFu;
     mutable bool m_batchReadsClut = false;
@@ -525,6 +532,10 @@ private:
     std::unique_ptr<gshw::Raster> m_hwRaster; // set while GSScaleMode::Hardware is on
     mutable int m_batchHw = -1;               // open batch: -1 no draws, 0 compute, 1 raster
     mutable gshw::Batch m_hwOpen{};
+    // Ficha gpu-modo-c 3b: m_hwSplit, the open raster batch has draws split off (their 1x pass and decodes queued, their
+    // runs still in m_hwOpen); m_hwSplitting, closeTileBatchUnlocked is splitting the batch, not closing it.
+    mutable bool m_hwSplit = false;
+    mutable bool m_hwSplitting = false;
     struct HwShelf
     {
         int32_t x = 0, y = 0, h = 0; // y from the half's top

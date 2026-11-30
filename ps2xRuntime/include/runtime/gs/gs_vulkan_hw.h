@@ -78,6 +78,10 @@ public:
                         const Sync *syncs) = 0;
     // The rects syncs[first, first + count) of their target images back into the planes, between full barriers.
     virtual void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) = 0;
+    // The decodes [first, first + count) into the atlas, outside any render pass and with no barrier of its own: an
+    // open batch's textures before an upload or a CLUT load changes their words (ficha gpu-modo-c 3b). The batch's
+    // record() reads them after its opening barrier.
+    virtual void decode(void *cmd, const Buffers &b, const Decode *decodes, uint32_t first, uint32_t count) = 0;
     // The full barrier a record() left pending, before any command but a batch's 1x pass and the next record().
     virtual void settle(void *cmd) = 0;
     // gs_hw_store's descriptor set layout of a color image (one storage image, binding 0), and color image slot's set
