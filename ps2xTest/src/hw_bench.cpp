@@ -2497,7 +2497,7 @@ static bool classMap(const Frame &fr, uint32_t S, const Target &tgt, uint32_t w1
 // --modos: the frame's most drawn target in mode B and C, compared per subsample (rule (c): identical, within 4
 // levels per channel); both images and their difference go to <out>/modos-<frame>-{b,c,dif}.png (and 8x crops).
 // The "regua" line is the 8x ruler per class (classMap): the max step of color (class 0 and 1), texture and
-// framebuffer texture, and the SxS blocks (one 1x pixel) with more than 25% of the color/fbtex samples over 4.
+// framebuffer texture, and the SxS blocks (one 1x pixel) where more than 25% of the S*S samples are color/fbtex ones over 4.
 void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
 {
     std::map<Target, uint64_t> byTarget;

@@ -2819,14 +2819,15 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                     regions.push_back({static_cast<ps2vk::VkDeviceSize>(slot) * scale * scale * kPageBytes,
                                        static_cast<ps2vk::VkDeviceSize>(page) * kPageBytes, kPageBytes});
             }
+            // The barrier is there even with no copy: reduceUnlocked forgot the pages written so far on its word.
+            ps2vk::VkMemoryBarrier mb{};
+            mb.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            mb.srcAccessMask = ps2vk::VK_ACCESS_MEMORY_WRITE_BIT;
+            mb.dstAccessMask = ps2vk::VK_ACCESS_MEMORY_READ_BIT | ps2vk::VK_ACCESS_MEMORY_WRITE_BIT;
+            m_vk.vkCmdPipelineBarrier(cb, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                      0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
             if (!regions.empty())
             {
-                ps2vk::VkMemoryBarrier mb{};
-                mb.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-                mb.srcAccessMask = ps2vk::VK_ACCESS_MEMORY_WRITE_BIT;
-                mb.dstAccessMask = ps2vk::VK_ACCESS_MEMORY_READ_BIT | ps2vk::VK_ACCESS_MEMORY_WRITE_BIT;
-                m_vk.vkCmdPipelineBarrier(cb, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                          0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
                 m_vk.vkCmdCopyBuffer(cb, m_scalePool.buffer, m_vramGpu.buffer, static_cast<uint32_t>(regions.size()), regions.data());
                 m_vk.vkCmdPipelineBarrier(cb, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, ps2vk::VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                           0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
@@ -3571,6 +3572,7 @@ void GSVulkanBackend::reduceUnlocked(const PageMask &pages, int why) const
     cmd.tileCount = static_cast<uint32_t>(m_reduceCopies.size()) - first;
     m_cmds.push_back(cmd);
     const uint32_t firstSync = static_cast<uint32_t>(m_hwSyncs.size());
+    const uint64_t syncBefore = g_stats.hwSync;
     for (int i = 0; m_hwRaster && i < static_cast<int>(m_hwTargets.size()); ++i)
     {
         PageMask m{};
@@ -3583,6 +3585,8 @@ void GSVulkanBackend::reduceUnlocked(const PageMask &pages, int why) const
         if (hit)
             hwRectsUnlocked(i, m);
     }
+    const uint64_t ss = uint64_t(m_scale.load(std::memory_order_relaxed)) * m_scale.load(std::memory_order_relaxed);
+    g_stats.hwSync = syncBefore + (g_stats.hwSync - syncBefore) / ss; // kSync1x writes one sample per 1x pixel
     if (const uint32_t n = static_cast<uint32_t>(m_hwSyncs.size()) - firstSync)
     {
         for (uint32_t i = firstSync; i < firstSync + n; ++i)
