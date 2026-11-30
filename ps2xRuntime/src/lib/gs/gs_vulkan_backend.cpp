@@ -1047,24 +1047,22 @@ void computePsmPageRange(uint32_t psm, uint32_t baseBlock, uint32_t bw,
     lastPage = basePage + (y1 >> pageHShift) * pagesPerRow + (x1 >> pageWShift) + ((baseBlock & 31u) != 0u ? 1u : 0u);
 }
 
-// The pages a rect of a buffer touches, row by row (computePsmPageRange's range also holds the gaps between rows);
-/// false for a rect past 2047, which wraps, and for an odd-width 4/8-bit buffer (the caller keeps the range).
+// The pages a rect of a buffer touches, by the blocks it reaches (computePsmPageRange's range also holds the gaps
+// between rows, and a whole page more past an unaligned base); false for a rect past 2047, which wraps (the caller
+// keeps the range).
 bool computePsmPageMask(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
                         std::array<uint64_t, 8> &out)
 {
     if (x0 > x1 || y0 > y1 || x1 > 2047u || y1 > 2047u)
         return false;
     const bool b16 = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
-    const bool t8 = psm == GS_PSM_T8, t4 = psm == GS_PSM_T4;
-    if ((t8 || t4) && (bw & 1u)) // half a page per row: the row's pages are not the formula's (keep the range)
-        return false;
-    const uint32_t ws = (t8 || t4) ? 7u : 6u, hs = t4 ? 7u : (t8 || b16) ? 6u : 5u;
-    const uint32_t perRow = (t8 || t4) ? std::max<uint32_t>(bw >> 1u, 1u) : std::max<uint32_t>(bw, 1u);
-    const uint32_t base = baseBlock >> 5u, spill = (baseBlock & 31u) != 0u ? 1u : 0u; // an unaligned base reaches the next page
-    for (uint32_t py = y0 >> hs; py <= (y1 >> hs); ++py)
-        for (uint32_t px = x0 >> ws; px <= (x1 >> ws) + spill; ++px)
+    const uint32_t bwid = psm == GS_PSM_T4 ? 32u : (psm == GS_PSM_T8 || b16) ? 16u : 8u;
+    const uint32_t bhgt = (psm == GS_PSM_T4 || psm == GS_PSM_T8) ? 16u : 8u;
+    bw = std::max<uint32_t>(bw, 1u);
+    for (uint32_t by = y0 - y0 % bhgt; by <= y1; by += bhgt)
+        for (uint32_t bx = x0 - x0 % bwid; bx <= x1; bx += bwid)
         {
-            const uint32_t page = (base + py * perRow + px) & 511u;
+            const uint32_t page = (GSMem::BlockOf(psm, baseBlock, bw, bx, by) >> 5u) & 511u;
             out[page >> 6u] |= 1ull << (page & 63u);
         }
     return true;
