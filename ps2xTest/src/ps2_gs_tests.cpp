@@ -22,6 +22,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <cstring>
 #include <map>
@@ -6221,6 +6224,175 @@ void register_ps2_gs_tests()
                      "the black display must take the CPU fallback");
             t.Equals(vramMatchesCpu(), true, "VRAM after flushes racing fallback Presents must match CPU");
             t.Equals(presentMatchesCpu(301u), true, "Present after the fallback race must match the CPU present");
+        });
+
+        tc.Run("GSVulkanBackend scaled GPU fallback (CRT1/CRT2), mode C fallbackToCpu, and disk pipeline cache", [](TestCase &t)
+        {
+            auto probe = GSVulkanBackend::CreateIfAvailable();
+            if (!probe)
+                return;
+            const bool hasHw = probe->HardwareRasterAvailable();
+            probe.reset();
+
+            auto setEnvVar = [](const char *k, const char *v)
+            {
+#if defined(_WIN32)
+                _putenv_s(k, v ? v : "");
+#else
+                if (v)
+                    setenv(k, v, 1);
+                else
+                    unsetenv(k);
+#endif
+            };
+
+            const std::filesystem::path cacheFile = std::filesystem::temp_directory_path() / "ps2x_gs_test_pipecache.bin";
+            std::error_code ec;
+            std::filesystem::remove(cacheFile, ec);
+            const std::string cacheStr = cacheFile.string();
+            const char *oldEnv = std::getenv("PS2X_PIPELINE_CACHE");
+            const std::string savedEnv = oldEnv ? oldEnv : "";
+            setEnvVar("PS2X_PIPELINE_CACHE", cacheStr.c_str());
+
+            auto makeSprite = [](uint32_t fbp, float x0, float y0, float x1, float y1, uint8_t r, uint8_t g, uint8_t b)
+            {
+                GSPrimitiveBatch p{};
+                p.vertexCount = 2u;
+                p.state.prim.type = GS_PRIM_SPRITE;
+                p.state.context.frame = {fbp, 10u, GS_PSM_CT32, 0u};
+                p.state.context.zbuf = {120u, GS_PSM_Z16S, true};
+                p.state.context.scissor = {0u, 639u, 0u, 223u};
+                p.state.context.test = (1ull << 17u);
+                p.vertices[0] = {x0, y0, 0.0, r, g, b, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                p.vertices[1] = {x1, y1, 0.0, r, g, b, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                return p;
+            };
+            auto sample0Matches = [](const PresentationFrame &big, uint32_t scale, const PresentationFrame &one)
+            {
+                if (big.width != one.width * scale || big.height != one.height * scale)
+                    return false;
+                for (uint32_t y = 0u; y < one.height; ++y)
+                    for (uint32_t x = 0u; x < one.width; ++x)
+                    {
+                        const size_t o = (static_cast<size_t>(y) * one.width + x) * 4u;
+                        const size_t b = (static_cast<size_t>(y * scale) * big.width + x * scale) * 4u;
+                        if (std::memcmp(big.pixels.data() + b, one.pixels.data() + o, 3u) != 0)
+                            return false;
+                    }
+                return true;
+            };
+
+            const uint32_t scale = 2u;
+            const GSScaleMode mode = hasHw ? GSScaleMode::Hardware : GSScaleMode::Sample;
+            std::vector<uint8_t> cpuVram(PS2_GS_VRAM_SIZE, 0u), vkVram(PS2_GS_VRAM_SIZE, 0u);
+            GSCpuBackend cpu;
+            cpu.Initialize(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()));
+            {
+                auto vk = GSVulkanBackend::CreateIfAvailable();
+                t.IsTrue(vk != nullptr, "Vulkan backend must initialize");
+                vk->Initialize(vkVram.data(), static_cast<uint32_t>(vkVram.size()));
+                vk->SetRenderScale(scale, mode);
+
+                // Draw non-black content at fbp 80 (well past fbp 0's 64x64 display) while fbp 0 stays black.
+                const GSPrimitiveBatch spr = makeSprite(80u, 8.0f, 8.0f, 40.0f, 24.0f, 210u, 90u, 45u);
+                cpu.Submit(spr);
+                vk->Submit(spr);
+
+                const uint64_t disp64x64 = (static_cast<uint64_t>(63u) << 32u) | (static_cast<uint64_t>(63u) << 44u);
+                const uint64_t dispfbZero = (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+
+                // (a) CRT1-only and CRT2-only GPU candidate fallback via Present and PresentGpu.
+                for (int crt = 1; crt <= 2; ++crt)
+                {
+                    GSPresentationRequest r{};
+                    r.pmode = crt == 1 ? 0x1ull : 0x2ull;
+                    r.smode2 = 0ull;
+                    if (crt == 1)
+                    {
+                        r.dispfb1 = dispfbZero;
+                        r.display1 = disp64x64;
+                    }
+                    else
+                    {
+                        r.dispfb2 = dispfbZero;
+                        r.display2 = disp64x64;
+                    }
+                    r.contextFrames[0] = {80u, 10u, GS_PSM_CT32, 0u};
+                    r.contextFrames[1] = {0u, 10u, GS_PSM_CT32, 0u};
+                    const PresentationFrame ref = cpu.Present(r);
+                    t.Equals(ref.sourceFbp, 80u, "CPU fallback baseline must switch to candidate fbp 80 (CRT" + std::to_string(crt) + ")");
+                    const PresentationFrame got = vk->Present(r);
+                    t.Equals(got.sourceFbp, 80u, "scaled GPU fallback Present must report candidate sourceFbp (CRT" + std::to_string(crt) + ")");
+                    t.IsTrue(sample0Matches(got, scale, ref), "scaled GPU fallback Present must match CPU candidate pixels (CRT" + std::to_string(crt) + ")");
+                    GSGpuFrame gpu{};
+                    t.IsTrue(vk->PresentGpu(r, gpu) && gpu.sourceFbp == 80u && gpu.width == ref.width * scale && gpu.height == ref.height * scale,
+                             "scaled GPU fallback PresentGpu must update gpuOut.sourceFbp (CRT" + std::to_string(crt) + ")");
+                }
+
+                // Genuinely black frame (all candidates blank) stays black with sourceFbp 0.
+                {
+                    GSPresentationRequest blk{};
+                    blk.pmode = 0x1ull;
+                    blk.dispfb1 = dispfbZero;
+                    blk.display1 = disp64x64;
+                    blk.contextFrames[0] = {200u, 10u, GS_PSM_CT32, 0u};
+                    blk.contextFrames[1] = {0u, 10u, GS_PSM_CT32, 0u};
+                    const PresentationFrame ref = cpu.Present(blk);
+                    const PresentationFrame got = vk->Present(blk);
+                    t.Equals(got.sourceFbp, 0u, "genuinely black screen must keep sourceFbp 0");
+                    t.IsTrue(sample0Matches(got, scale, ref), "genuinely black screen must stay black");
+                }
+
+                // (b) Mode C dual-CRT fbp 0 (fallbackToCpu) must flush target images before CPU fallback reads m_scalePool.
+                {
+                    const GSPrimitiveBatch spr0 = makeSprite(0u, 4.0f, 4.0f, 32.0f, 20.0f, 50u, 180u, 220u);
+                    cpu.Submit(spr0);
+                    vk->Submit(spr0);
+                    GSPresentationRequest dual{};
+                    dual.pmode = 0x3ull | (0x80ull << 8u);
+                    dual.dispfb1 = dispfbZero;
+                    dual.dispfb2 = dispfbZero;
+                    dual.display1 = disp64x64;
+                    dual.display2 = disp64x64;
+                    const PresentationFrame ref = cpu.Present(dual);
+                    const PresentationFrame got = vk->Present(dual);
+                    t.IsTrue(sample0Matches(got, scale, ref), "mode C dual-CRT fbp 0 fallbackToCpu must reflect target image draws");
+                }
+            }
+
+            // (c) Disk VkPipelineCache save, reload, and corrupt-file recovery.
+            if (hasHw)
+            {
+                t.IsTrue(std::filesystem::exists(cacheFile) && std::filesystem::file_size(cacheFile) > 32u,
+                         "RasterImpl destructor must save disk pipeline cache");
+                {
+                    std::vector<uint8_t> v2(PS2_GS_VRAM_SIZE, 0u);
+                    auto vk2 = GSVulkanBackend::CreateIfAvailable();
+                    vk2->Initialize(v2.data(), static_cast<uint32_t>(v2.size()));
+                    vk2->SetRenderScale(scale, GSScaleMode::Hardware);
+                    vk2->Submit(makeSprite(10u, 4.0f, 4.0f, 20.0f, 16.0f, 100u, 200u, 50u));
+                    vk2->Flush();
+                }
+                {
+                    std::ofstream bad(cacheFile, std::ios::binary | std::ios::trunc);
+                    const char junk[64] = "not-a-valid-pipeline-cache";
+                    bad.write(junk, sizeof(junk));
+                }
+                {
+                    std::vector<uint8_t> v3(PS2_GS_VRAM_SIZE, 0u);
+                    auto vk3 = GSVulkanBackend::CreateIfAvailable();
+                    vk3->Initialize(v3.data(), static_cast<uint32_t>(v3.size()));
+                    vk3->SetRenderScale(scale, GSScaleMode::Hardware);
+                    vk3->Submit(makeSprite(10u, 4.0f, 4.0f, 20.0f, 16.0f, 120u, 80u, 200u));
+                    vk3->Flush();
+                }
+                uint32_t magic = 0u;
+                std::ifstream check(cacheFile, std::ios::binary);
+                check.read(reinterpret_cast<char *>(&magic), sizeof(magic));
+                t.Equals(magic, 0x43505347u, "corrupt disk pipeline cache must be recovered and overwritten");
+            }
+            std::filesystem::remove(cacheFile, ec);
+            setEnvVar("PS2X_PIPELINE_CACHE", oldEnv ? savedEnv.c_str() : nullptr);
         });
     });
 }

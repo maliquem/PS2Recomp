@@ -10,10 +10,11 @@ layout(local_size_x = 16, local_size_y = 8) in;
 
 layout(binding = 0, std430) buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
-layout(binding = 2, std430) writeonly buffer Frame { uint rgba[]; };
+layout(binding = 2, std430) buffer Frame { uint rgba[]; };
 #ifdef GS_PRESENT_SCALED
 layout(binding = 3, std430) readonly buffer ScalePages { uint scalePages[]; };
 layout(binding = 4, std430) readonly buffer ScalePool { uint scalePool[]; };
+shared uint sNonBlack;
 #endif
 #ifdef GS_PRESENT_IMAGE
 layout(binding = 5, std430) readonly buffer ImagePages { uint imagePages[32]; }; // per circuit: 512 page bits
@@ -98,34 +99,52 @@ void main()
     uint width = max(gs.crt1.width, gs.crt2.width);
     uint height = max(gs.crt1.height, gs.crt2.height);
     uint outWidth = width * scale;
-    if (outPos.x >= outWidth || outPos.y >= height * scale)
-        return;
-    uint outputIndex = outPos.y * outWidth + outPos.x;
-    // Output is packed (pitch = width * scale). Each output pixel is subsample k of 1x pixel outPos / scale; field
-    // bob stays in 1x rows so a scaled frame reduces to the 1x one.
-    uvec2 position = outPos / scale;
-    uint k = (outPos.y % scale) * scale + (outPos.x % scale);
-
-    if (gs.field != 0u && height >= 2u)
-        position.y = min(height - 1u, (position.y & ~1u) + gs.parity);
-
-    if (gs.crt1.width == 0u || gs.crt2.width == 0u)
+#ifdef GS_PRESENT_SCALED
+    if (gl_LocalInvocationIndex == 0u)
+        sNonBlack = 0u;
+    barrier();
+#endif
+    if (outPos.x < outWidth && outPos.y < height * scale)
     {
-        Circuit source = gs.crt1.width != 0u ? gs.crt1 : gs.crt2;
-        rgba[outputIndex] = readCircuitColor(source, position, k, false, gs.crt1.width != 0u ? 0u : 1u) | 0xFF000000u;
-        return;
-    }
+        uint outputIndex = outPos.y * outWidth + outPos.x;
+        // Output is packed (pitch = width * scale). Each output pixel is subsample k of 1x pixel outPos / scale; field
+        // bob stays in 1x rows so a scaled frame reduces to the 1x one.
+        uvec2 position = outPos / scale;
+        uint k = (outPos.y % scale) * scale + (outPos.x % scale);
 
-    uint color = gs.background;
-    if ((gs.pmode & 128u) == 0u && position.x < gs.crt2.width && position.y < gs.crt2.height)
-        color = readCircuitColor(gs.crt2, position, k, true, 1u);
-    if (position.x < gs.crt1.width && position.y < gs.crt1.height)
-    {
-        uint src = readCircuitColor(gs.crt1, position, k, true, 0u);
-        uint factor = (gs.pmode & 32u) != 0u ? ((gs.pmode >> 8u) & 255u) : min(255u, (src >> 24u) * 2u);
-        ivec3 dst = unpackRgb(color);
-        uvec3 rgb = uvec3(clamp(dst + ((unpackRgb(src) - dst) * int(factor)) / 255, 0, 255));
-        color = rgb.r | (rgb.g << 8u) | (rgb.b << 16u);
+        if (gs.field != 0u && height >= 2u)
+            position.y = min(height - 1u, (position.y & ~1u) + gs.parity);
+
+        uint outColor;
+        if (gs.crt1.width == 0u || gs.crt2.width == 0u)
+        {
+            Circuit source = gs.crt1.width != 0u ? gs.crt1 : gs.crt2;
+            outColor = readCircuitColor(source, position, k, false, gs.crt1.width != 0u ? 0u : 1u) | 0xFF000000u;
+        }
+        else
+        {
+            uint color = gs.background;
+            if ((gs.pmode & 128u) == 0u && position.x < gs.crt2.width && position.y < gs.crt2.height)
+                color = readCircuitColor(gs.crt2, position, k, true, 1u);
+            if (position.x < gs.crt1.width && position.y < gs.crt1.height)
+            {
+                uint src = readCircuitColor(gs.crt1, position, k, true, 0u);
+                uint factor = (gs.pmode & 32u) != 0u ? ((gs.pmode >> 8u) & 255u) : min(255u, (src >> 24u) * 2u);
+                ivec3 dst = unpackRgb(color);
+                uvec3 rgb = uvec3(clamp(dst + ((unpackRgb(src) - dst) * int(factor)) / 255, 0, 255));
+                color = rgb.r | (rgb.g << 8u) | (rgb.b << 16u);
+            }
+            outColor = color | 0xFF000000u;
+        }
+        rgba[outputIndex] = outColor;
+#ifdef GS_PRESENT_SCALED
+        if ((outColor & 0x00FFFFFFu) != 0u)
+            atomicOr(sNonBlack, 1u);
+#endif
     }
-    rgba[outputIndex] = color | 0xFF000000u;
+#ifdef GS_PRESENT_SCALED
+    barrier();
+    if (gl_LocalInvocationIndex == 0u && sNonBlack != 0u)
+        atomicOr(rgba[outWidth * (height * scale) + (gl_WorkGroupID.y & 31u)], 1u);
+#endif
 }

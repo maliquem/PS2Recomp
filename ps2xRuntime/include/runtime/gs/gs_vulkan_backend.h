@@ -291,7 +291,7 @@ private:
     void submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst, ps2vk::VkDeviceSize size) const;
     void submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const;
     bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height, uint32_t scale,
-                               bool also1x, bool readbackScaled) const;
+                               bool also1x, bool readbackScaled, bool countFrame = true) const;
     void syncGpuToCpuUnlocked() const;
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
@@ -308,7 +308,8 @@ private:
     uint32_t presentScaleUnlocked(const GSPresentationRequest &request, uint32_t width, uint32_t height) const;
     PresentationFrame presentCpuFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut,
                                                  const FallbackView *view = nullptr);
-    bool presentHeldFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut, uint32_t scale,
+    bool presentHeldFallbackUnlocked(std::unique_lock<std::mutex> &lock, const GSPresentationRequest &request,
+                                     GSGpuFrame *gpuOut, uint32_t scale, bool forceFallback,
                                      PresentationFrame &out);
     void waitPresentHoldUnlocked() const;
 
@@ -403,6 +404,7 @@ private:
     mutable std::condition_variable_any m_presentHoldCv;
     GpuBuffer m_fallbackVram{};
     std::array<ScalePage, 512> m_fallbackPages{};
+    PageMask m_fallbackDirty1x{};
     uint32_t m_fallbackSlots = 0u;
     // The color images' rects whose planes were behind at the hold (presents read them from the images, passo 4):
     // the fallback stores them before it copies the pool.
@@ -517,7 +519,6 @@ private:
     int m_presentImageSlot[2] = {-1, -1}; // this present: the circuits' color images (-1: the planes only)
     ps2vk::VkBuffer m_presentImagePagesSet = nullptr; // the pages buffer m_presentScaledDescSet holds
     bool m_presentImageTried = false;                 // the pipeline was attempted for this raster
-    mutable PageMask m_presentShown[2]{};              // pages the last two presents read from a target image
     bool presentImagePipelineUnlocked();
     ps2vk::VkPipelineLayout m_expandLayout = nullptr;
     ps2vk::VkPipeline m_expandPipeline = nullptr;

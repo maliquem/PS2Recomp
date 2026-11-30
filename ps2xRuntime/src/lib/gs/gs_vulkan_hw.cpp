@@ -12,9 +12,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace gshw
 {
@@ -26,10 +39,78 @@ namespace
     X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)                         \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)    \
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines)      \
-    X(vkDestroyPipeline) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets)              \
+    X(vkDestroyPipeline) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData)                  \
+    X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets)                                   \
     X(vkUpdateDescriptorSets) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline)                      \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)              \
     X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkDeviceWaitIdle)
+
+struct PipeCacheHeader
+{
+    uint32_t magic;
+    uint32_t version;
+    uint64_t shaderHash;
+    uint32_t keyCount;
+    uint32_t blobBytes;
+};
+constexpr uint32_t kPipeCacheMagic = 0x43505347u; // "GSPC"
+constexpr uint32_t kPipeCacheVersion = 1u;
+
+uint64_t shaderCacheHash()
+{
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](const uint32_t *words, size_t n)
+    {
+        for (size_t i = 0; i < n; ++i)
+        {
+            h ^= words[i];
+            h *= 1099511628211ull;
+        }
+    };
+    using namespace ps2vk_shaders;
+    mix(kGsHwVertSpv, std::size(kGsHwVertSpv));
+    mix(kGsHwFragSpv, std::size(kGsHwFragSpv));
+    mix(kGsHwFragExactZSpv, std::size(kGsHwFragExactZSpv));
+    mix(kGsHwLoadVertSpv, std::size(kGsHwLoadVertSpv));
+    mix(kGsHwLoadFragSpv, std::size(kGsHwLoadFragSpv));
+    mix(kGsHwStoreSpv, std::size(kGsHwStoreSpv));
+    mix(kGsHwStore1xSpv, std::size(kGsHwStore1xSpv));
+    mix(kGsHwTexDecodeSpv, std::size(kGsHwTexDecodeSpv));
+    return h;
+}
+
+std::filesystem::path resolvePipeCachePath()
+{
+    if (std::getenv("PS2X_GS_HWSKIP"))
+        return {};
+    if (const char *env = std::getenv("PS2X_PIPELINE_CACHE"))
+    {
+        if (*env == '\0' || std::strcmp(env, "0") == 0)
+            return {};
+        return std::filesystem::path(env);
+    }
+#if defined(_WIN32)
+    wchar_t buf[MAX_PATH]{};
+    const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+        return std::filesystem::path(buf).parent_path() / L"ps2x_gs_pipeline_cache.bin";
+#elif defined(__linux__)
+    char buf[4096]{};
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0)
+        return std::filesystem::path(std::string(buf, static_cast<size_t>(n))).parent_path() / "ps2x_gs_pipeline_cache.bin";
+#endif
+    return std::filesystem::path("ps2x_gs_pipeline_cache.bin");
+}
+
+uint32_t currentPid()
+{
+#if defined(_WIN32)
+    return static_cast<uint32_t>(GetCurrentProcessId());
+#else
+    return static_cast<uint32_t>(getpid());
+#endif
+}
 
 struct DrawPush
 {
@@ -60,6 +141,8 @@ public:
 #undef GSHW_DECL
     VkDevice dev = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem{};
+    VkPhysicalDeviceProperties devProps{};
+    bool hasDevProps = false;
     uint32_t S = 1, W = 0, H = 0, VW = 1, VH = 1;
     bool logicOp = false; // VkPhysicalDeviceFeatures::logicOp: the partial FBMSK keys (kKeyMsk)
     // A persistent target image (ficha gs-hibrido-c passo 1), color or depth, and its store set.
@@ -81,6 +164,9 @@ public:
                    storeCs = VK_NULL_HANDLE, store1xCs = VK_NULL_HANDLE, decodeCs = VK_NULL_HANDLE;
     VkPipeline loadColorPipe = VK_NULL_HANDLE, loadZPipe = VK_NULL_HANDLE, storePipe = VK_NULL_HANDLE,
                store1xPipe = VK_NULL_HANDLE, decodePipe = VK_NULL_HANDLE;
+    VkPipelineCache pipeCache = VK_NULL_HANDLE;
+    std::filesystem::path pipeCachePath;
+    bool pipeCacheDirty = false;
     std::map<int, VkPipeline> pipes;
     // One set per frame slot (keyed by its sprite buffer); rewritten when a buffer behind it changed, which happens
     // only while that slot records (its previous submission is done).
@@ -88,16 +174,65 @@ public:
     bool atlasReady = false;
     bool unsettled = false; // a record()'s closing barrier, left for settle()
 
+    void savePipeCache()
+    {
+        if (!pipeCache || !pipeCacheDirty || pipeCachePath.empty())
+            return;
+        size_t blobSize = 0;
+        if (vkGetPipelineCacheData(dev, pipeCache, &blobSize, nullptr) != VK_SUCCESS || blobSize == 0 ||
+            blobSize > 64u * 1024u * 1024u)
+            return;
+        std::vector<uint8_t> blob(blobSize);
+        if (vkGetPipelineCacheData(dev, pipeCache, &blobSize, blob.data()) != VK_SUCCESS || blobSize == 0)
+            return;
+        std::vector<int32_t> keys;
+        keys.reserve(pipes.size());
+        for (const auto &kv : pipes)
+            if (kv.second != VK_NULL_HANDLE && kv.first >= 0)
+                keys.push_back(static_cast<int32_t>(kv.first));
+        PipeCacheHeader hdr{kPipeCacheMagic, kPipeCacheVersion, shaderCacheHash(),
+                            static_cast<uint32_t>(keys.size()), static_cast<uint32_t>(blobSize)};
+        std::filesystem::path tmp = pipeCachePath;
+        tmp += "." + std::to_string(currentPid()) + ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out)
+            return;
+        out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
+        if (!keys.empty())
+            out.write(reinterpret_cast<const char *>(keys.data()), static_cast<std::streamsize>(keys.size() * sizeof(int32_t)));
+        out.write(reinterpret_cast<const char *>(blob.data()), static_cast<std::streamsize>(blobSize));
+        out.close();
+        if (!out)
+        {
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            return;
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, pipeCachePath, ec);
+        if (ec)
+        {
+            std::filesystem::remove(pipeCachePath, ec);
+            ec.clear();
+            std::filesystem::rename(tmp, pipeCachePath, ec);
+            if (ec)
+                std::filesystem::remove(tmp, ec);
+        }
+    }
+
     ~RasterImpl() override
     {
         if (!dev)
             return;
         vkDeviceWaitIdle(dev);
+        savePipeCache();
         for (auto &p : pipes)
             vkDestroyPipeline(dev, p.second, nullptr);
         for (VkPipeline p : {loadColorPipe, loadZPipe, storePipe, store1xPipe, decodePipe})
             if (p)
                 vkDestroyPipeline(dev, p, nullptr);
+        if (pipeCache)
+            vkDestroyPipelineCache(dev, pipeCache, nullptr);
         for (VkShaderModule m : {vs, fs, fsExactZ, loadVs, loadFs, storeCs, store1xCs, decodeCs})
             if (m)
                 vkDestroyShaderModule(dev, m, nullptr);
@@ -182,7 +317,7 @@ public:
         ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main"};
         ci.layout = layout;
         VkPipeline p = VK_NULL_HANDLE;
-        vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p);
+        vkCreateComputePipelines(dev, pipeCache, 1, &ci, nullptr, &p);
         return p;
     }
 
@@ -268,7 +403,7 @@ public:
         pi.layout = layout;
         pi.renderPass = pass;
         VkPipeline p = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &pi, nullptr, &p) != VK_SUCCESS)
+        if (vkCreateGraphicsPipelines(dev, pipeCache, 1, &pi, nullptr, &p) != VK_SUCCESS)
         {
             std::fprintf(stderr, "[gs:hw] pipeline for key 0x%x failed: its batches stay in the compute\n", unsigned(key));
             p = VK_NULL_HANDLE;
@@ -281,7 +416,10 @@ public:
         auto it = pipes.find(key);
         if (it != pipes.end())
             return it->second;
-        return pipes[key] = graphics(key);
+        VkPipeline p = graphics(key);
+        if (p)
+            pipeCacheDirty = true;
+        return pipes[key] = p;
     }
 
     bool init()
@@ -384,12 +522,79 @@ public:
         decodeCs = module(kGsHwTexDecodeSpv, std::size(kGsHwTexDecodeSpv));
         if (!vs || !fs || !fsExactZ || !loadVs || !loadFs || !storeCs || !store1xCs || !decodeCs)
             return false;
+
+        pipeCachePath = resolvePipeCachePath();
+        std::vector<int32_t> cachedKeys;
+        std::vector<uint8_t> cachedBlob;
+        if (!pipeCachePath.empty())
+        {
+            std::ifstream in(pipeCachePath, std::ios::binary);
+            PipeCacheHeader hdr{};
+            if (in && in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr)) &&
+                hdr.magic == kPipeCacheMagic && hdr.version == kPipeCacheVersion &&
+                hdr.shaderHash == shaderCacheHash() && hdr.keyCount <= 4096u &&
+                hdr.blobBytes > 0u && hdr.blobBytes <= 64u * 1024u * 1024u)
+            {
+                cachedKeys.resize(hdr.keyCount);
+                cachedBlob.resize(hdr.blobBytes);
+                if ((!hdr.keyCount || in.read(reinterpret_cast<char *>(cachedKeys.data()),
+                                              static_cast<std::streamsize>(cachedKeys.size() * sizeof(int32_t)))) &&
+                    in.read(reinterpret_cast<char *>(cachedBlob.data()), static_cast<std::streamsize>(hdr.blobBytes)))
+                {
+                    // Validate Vulkan cache header UUID/vendor/device so driver updates rebuild and re-save the cache.
+                    if (hasDevProps)
+                    {
+                        bool match = false;
+                        if (cachedBlob.size() >= sizeof(VkPipelineCacheHeaderVersionOne))
+                        {
+                            VkPipelineCacheHeaderVersionOne vh{};
+                            std::memcpy(&vh, cachedBlob.data(), sizeof(vh));
+                            match = vh.headerSize >= sizeof(vh) &&
+                                    vh.headerVersion == VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
+                                    vh.vendorID == devProps.vendorID && vh.deviceID == devProps.deviceID &&
+                                    std::memcmp(vh.pipelineCacheUUID, devProps.pipelineCacheUUID, VK_UUID_SIZE) == 0;
+                        }
+                        if (!match)
+                            cachedBlob.clear(); // keep cachedKeys so init() pre-warms and saves fresh driver binaries
+                    }
+                }
+                else
+                {
+                    cachedKeys.clear();
+                    cachedBlob.clear();
+                }
+            }
+        }
+        VkPipelineCacheCreateInfo pcci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        pcci.initialDataSize = cachedBlob.size();
+        pcci.pInitialData = cachedBlob.empty() ? nullptr : cachedBlob.data();
+        if (vkCreatePipelineCache(dev, &pcci, nullptr, &pipeCache) != VK_SUCCESS && !cachedBlob.empty())
+        {
+            pcci.initialDataSize = 0;
+            pcci.pInitialData = nullptr;
+            vkCreatePipelineCache(dev, &pcci, nullptr, &pipeCache);
+            cachedBlob.clear();
+            cachedKeys.clear();
+        }
+        if (cachedBlob.empty())
+            pipeCacheDirty = true;
+
         loadColorPipe = graphics(-1);
         loadZPipe = graphics(-2);
         storePipe = compute(storeCs);
         store1xPipe = compute(store1xCs);
         decodePipe = compute(decodeCs);
-        return loadColorPipe && loadZPipe && storePipe && store1xPipe && decodePipe && target(0, false) && target(0, true);
+        if (!loadColorPipe || !loadZPipe || !storePipe || !store1xPipe || !decodePipe || !target(0, false) || !target(0, true))
+            return false;
+        // Pre-warm previously seen raster pipelines from the disk cache so gameplay hits zero driver compiles.
+        for (int32_t k : cachedKeys)
+        {
+            if (k < 0 || (!logicOp && (k & kKeyMsk)))
+                continue;
+            if (pipes.find(k) == pipes.end())
+                pipes[k] = graphics(k);
+        }
+        return true;
     }
 
     bool target(int i, bool z) override
@@ -801,6 +1006,11 @@ std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance
     GSHW_DEV_FNS(GSHW_LOAD)
 #undef GSHW_LOAD
     memProps(phys, &r->mem);
+    if (const auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(inst, "vkGetPhysicalDeviceProperties")))
+    {
+        props(phys, &r->devProps);
+        r->hasDevProps = true;
+    }
     if (const auto feats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa(inst, "vkGetPhysicalDeviceFeatures")))
     {
         VkPhysicalDeviceFeatures f{};

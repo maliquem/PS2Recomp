@@ -2576,23 +2576,35 @@ void GSVulkanBackend::partReadUnlocked(GpuParts &p) const
 // caller waits on m_presentFence after releasing m_mutex. Caller holds m_presentMutex and m_mutex.
 // scale > 1 writes the (width*scale)x(height*scale) frame into m_presentScaled (read back into
 // m_presentScaledReadback when readbackScaled); the 1x frame goes to m_presentOut when scale == 1 or also1x.
+bool usePresentImage()
+{
+    static const bool on = [] { const char *v = std::getenv("PS2X_GS_PRESENT_IMAGE"); return !v || *v != '0'; }();
+    return on;
+}
+
 bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height,
-                                            uint32_t scale, bool also1x, bool readbackScaled) const
+                                            uint32_t scale, bool also1x, bool readbackScaled, bool countFrame) const
 {
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
-    ++g_stats.presents;
-    if (g_times.on)
-        timesTick();
-    if (g_gpu.on)
-        g_gpu.frame();
-    partBeginUnlocked(m_presentCmdBuf, m_presentParts);
-    if (g_stats.on)
+    if (countFrame)
     {
-        g_hw.frameEnd();
-        g_hwb.present();
+        ++g_stats.presents;
+        if (g_times.on)
+            timesTick();
+        if (g_gpu.on)
+            g_gpu.frame();
     }
-    g_cap.present();
+    partBeginUnlocked(m_presentCmdBuf, m_presentParts);
+    if (countFrame)
+    {
+        if (g_stats.on)
+        {
+            g_hw.frameEnd();
+            g_hwb.present();
+        }
+        g_cap.present();
+    }
 
     auto hostBarrier = [&](ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize size, ps2vk::VkFlags srcStage, ps2vk::VkFlags srcAccess)
     {
@@ -2628,6 +2640,17 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentS);
         const uint32_t outW = width * scale, outH = height * scale;
         const ps2vk::VkDeviceSize outBytes = static_cast<ps2vk::VkDeviceSize>(outW) * outH * 4u;
+        constexpr ps2vk::VkDeviceSize kNonBlackBytes = 32u * sizeof(uint32_t);
+        // Zero the 128-byte device-local nonBlack tail right after the frame pixels so shader atomics stay in GPU L2.
+        m_vk.vkCmdFillBuffer(m_presentCmdBuf, m_presentScaled.buffer, outBytes, kNonBlackBytes, 0u);
+        {
+            ps2vk::VkMemoryBarrier toShader{};
+            toShader.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+            toShader.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+            toShader.dstAccessMask = ps2vk::VK_ACCESS_SHADER_READ_BIT | ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+            m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                      0u, 1u, &toShader, 0u, nullptr, 0u, nullptr);
+        }
         // A circuit read from a color image (presentImpl): sets 1-2 are the circuits' images, an unused one the other's.
         // The raster's batches end in a full barrier, so their image writes are visible here.
         const bool fromImage = m_presentImageSlot[0] >= 0 || m_presentImageSlot[1] >= 0;
@@ -2645,15 +2668,25 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         }
         m_vk.vkCmdPushConstants(m_presentCmdBuf, layoutS, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &pushS);
         m_vk.vkCmdDispatch(m_presentCmdBuf, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
-        if (readbackScaled)
+        if (m_presentImagePages.buffer || readbackScaled)
         {
-            partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentCopy);
             ps2vk::VkMemoryBarrier toCopy{};
             toCopy.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             toCopy.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
             toCopy.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT;
             m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
                                       0u, 1u, &toCopy, 0u, nullptr, 0u, nullptr);
+        }
+        if (m_presentImagePages.buffer)
+        {
+            const ps2vk::VkBufferCopy nbCopy{outBytes, 32u * sizeof(uint32_t), kNonBlackBytes};
+            m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_presentScaled.buffer, m_presentImagePages.buffer, 1u, &nbCopy);
+            hostBarrier(m_presentImagePages.buffer, m_presentImagePages.size,
+                        ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT);
+        }
+        if (readbackScaled)
+        {
+            partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentCopy);
             const ps2vk::VkBufferCopy copy{0u, 0u, outBytes};
             m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_presentScaled.buffer, m_presentScaledReadback.buffer, 1u, &copy);
             hostBarrier(m_presentScaledReadback.buffer, outBytes, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT);
@@ -2682,14 +2715,12 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     closeTileBatchUnlocked();
     if (copyVramToReadback && noPass1xUnlocked()) // the CPU reads every page
         reduceAllUnlocked(kRReadback);
-    // C hybrid: the color images' newer pages ride this submission, so the next present (it reads the planes) rarely
-    // needs a submission of its own; Z stays in its image until a compute batch or a load reads it. The pages the last
-    // two presents read from an image (a double buffer's two halves) stay there: the next present reads them the same way.
-    if (m_hwRaster && m_scale.load(std::memory_order_relaxed) > 1u)
+    // C hybrid: when present reads from target images (default), color images stay on GPU until evicted,
+    // overwritten by compute, reduced to 1x (kSync1x), or flushed by presentImpl for non-image display pages.
+    if (!usePresentImage() && m_hwRaster && m_scale.load(std::memory_order_relaxed) > 1u)
     {
         PageMask all;
-        for (size_t w = 0; w < all.size(); ++w)
-            all[w] = ~(m_presentShown[0][w] | m_presentShown[1][w]);
+        all.fill(~0ull);
         hwStoreUnlocked(all, -1, -1, 4, true);
     }
 
@@ -3113,7 +3144,8 @@ bool GSVulkanBackend::presentImagePipelineUnlocked()
         }
     }
     return m_presentImagePipeline &&
-           ensureHostBuffer(m_presentImagePages, 32u * sizeof(uint32_t), ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true) &&
+           ensureHostBuffer(m_presentImagePages, 64u * sizeof(uint32_t),
+                            ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) &&
            m_presentImagePages.mapped;
 }
 
@@ -3566,11 +3598,15 @@ void GSVulkanBackend::reduceUnlocked(const PageMask &pages, int why) const
             else
                 g_stats.reduceLost += g_stats.on; // dirty implies a valid plane or a newer image: a missed reduction
         }
-    PendingCmd cmd{};
-    cmd.kind = CmdKind::Reduce;
-    cmd.firstTile = first;
-    cmd.tileCount = static_cast<uint32_t>(m_reduceCopies.size()) - first;
-    m_cmds.push_back(cmd);
+    const uint32_t reduceCount = static_cast<uint32_t>(m_reduceCopies.size()) - first;
+    if (reduceCount != 0u)
+    {
+        PendingCmd cmd{};
+        cmd.kind = CmdKind::Reduce;
+        cmd.firstTile = first;
+        cmd.tileCount = reduceCount;
+        m_cmds.push_back(cmd);
+    }
     const uint32_t firstSync = static_cast<uint32_t>(m_hwSyncs.size());
     const uint64_t syncBefore = g_stats.hwSync;
     for (int i = 0; m_hwRaster && i < static_cast<int>(m_hwTargets.size()); ++i)
@@ -3587,7 +3623,8 @@ void GSVulkanBackend::reduceUnlocked(const PageMask &pages, int why) const
     }
     const uint64_t ss = uint64_t(m_scale.load(std::memory_order_relaxed)) * m_scale.load(std::memory_order_relaxed);
     g_stats.hwSync = syncBefore + (g_stats.hwSync - syncBefore) / ss; // kSync1x writes one sample per 1x pixel
-    if (const uint32_t n = static_cast<uint32_t>(m_hwSyncs.size()) - firstSync)
+    const uint32_t n = static_cast<uint32_t>(m_hwSyncs.size()) - firstSync;
+    if (n != 0u)
     {
         for (uint32_t i = firstSync; i < firstSync + n; ++i)
             m_hwSyncs[i].flags |= gshw::kSync1x;
@@ -3598,10 +3635,13 @@ void GSVulkanBackend::reduceUnlocked(const PageMask &pages, int why) const
         m_cmds.push_back(st);
     }
     mergeMasks(m_cmdWritePages, p);
-    // The copy has full barriers on both sides.
-    m_gpuWritePages.fill(0ull);
-    m_gpuReadPages.fill(0ull);
-    m_gpuClutDirty = false;
+    // Reduce and HwStore both emit full barriers on both sides; only clear tracking when one was queued.
+    if (reduceCount != 0u || n != 0u)
+    {
+        m_gpuWritePages.fill(0ull);
+        m_gpuReadPages.fill(0ull);
+        m_gpuClutDirty = false;
+    }
     if (g_stats.on)
     {
         ++g_stats.reduceCmds;
@@ -5720,7 +5760,7 @@ uint32_t GSVulkanBackend::presentScaleUnlocked(const GSPresentationRequest &requ
     const uint32_t scale = m_scale.load(std::memory_order_relaxed);
     if (scale > 1u && (request.movie || !m_presentScaledPipeline ||
                        width * scale > m_maxImageDim2D || height * scale > m_maxImageDim2D ||
-                       uint64_t(width * scale) * (height * scale) * 4u > m_maxStorageBufferRange))
+                       uint64_t(width * scale) * (height * scale) * 4u + 32u * sizeof(uint32_t) > m_maxStorageBufferRange))
         return 1u;
     return scale;
 }
@@ -5737,6 +5777,12 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
     }
     else
     {
+        if (m_hwRaster && m_sampleMode)
+        {
+            PageMask all;
+            all.fill(~0ull);
+            hwFlushImagesUnlocked(all, true); // ensure m_scalePool reflects target images before CPU fallback reads it
+        }
         syncGpuToCpuUnlocked();
         frame = m_cpuFallback.Present(request);
     }
@@ -5806,7 +5852,7 @@ bool GSVulkanBackend::presentSamplesUnlocked(const GSPresentationRequest &reques
     const uint64_t slotBytes = static_cast<uint64_t>(kPageBytes) * n;
     // held: the pool is already in m_scaleCpuCopy (presentHeldFallbackUnlocked).
     const uint32_t slots = held ? held->slots : std::min(m_scaleSlotsUsed, m_scalePoolSlots);
-    if (slots == 0u || !m_scalePool.buffer || (held && !held->pages))
+    if (slots == 0u || (!held && !m_scalePool.buffer) || (held && !held->pages))
         return false;
     if (!held)
     {
@@ -5846,52 +5892,154 @@ bool GSVulkanBackend::presentSamplesUnlocked(const GSPresentationRequest &reques
     return true;
 }
 
-// The black-output fallback of a present that held the EE's submissions (m_presentHold): the VRAM and the mode B
-// pool are copied on the present's command buffer, after the work queued before the present, and the CPU present
-// reads that copy while the EE keeps recording. m_vram and its dirty flags stay as the EE left them. False: the copy
-// failed (device lost), and the present keeps its GPU output.
-bool GSVulkanBackend::presentHeldFallbackUnlocked(const GSPresentationRequest &request, GSGpuFrame *gpuOut, uint32_t scale,
+// The black-output fallback of a present that held the EE's submissions (m_presentHold): first reads back only the
+// 4 MiB 1x VRAM to check if any alternate context frame is non-black; skips the full pool copy and S*S CPU presents
+// on genuinely black frames, and releases m_presentHold + m_mutex before running the CPU present.
+bool GSVulkanBackend::presentHeldFallbackUnlocked(std::unique_lock<std::mutex> &lock, const GSPresentationRequest &request,
+                                                  GSGpuFrame *gpuOut, uint32_t scale, bool forceFallback,
                                                   PresentationFrame &out)
 {
+    auto releaseHold = [&]()
+    {
+        if (m_presentHold)
+        {
+            m_presentHold = false;
+            lock.unlock();
+            m_presentHoldCv.notify_all();
+        }
+    };
+    auto submitAndWait = [&]() -> bool
+    {
+        ps2vk::VkMemoryBarrier toHost{};
+        toHost.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        toHost.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+        toHost.dstAccessMask = ps2vk::VK_ACCESS_HOST_READ_BIT;
+        m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_PIPELINE_STAGE_HOST_BIT,
+                                  0u, 1u, &toHost, 0u, nullptr, 0u, nullptr);
+        ps2vk::VkSubmitInfo submitInfo{};
+        submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        submitInfo.commandBufferCount = 1u;
+        submitInfo.pCommandBuffers = &m_presentCmdBuf;
+        if (m_vk.vkEndCommandBuffer(m_presentCmdBuf) != ps2vk::VK_SUCCESS ||
+            m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_presentFence) != ps2vk::VK_SUCCESS ||
+            m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) != ps2vk::VK_SUCCESS)
+            return false;
+        m_vk.vkResetFences(m_device, 1u, &m_presentFence);
+        return true;
+    };
+
     const uint64_t slotBytes = static_cast<uint64_t>(kPageBytes) * scale * scale;
     const uint32_t slots = scale > 1u && m_sampleMode ? std::min(m_fallbackSlots, m_scalePoolSlots) : 0u;
-    const bool pool = slots != 0u && m_scalePool.buffer &&
-                      ensureHostBuffer(m_scaleCpuCopy, slotBytes * slots, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
-    // m_fallbackVram exists: the hold is only taken once it is allocated (presentImpl).
+
+    // Step 1: copy only 1x VRAM (4 MiB) and test whether any alternate context frame is non-black.
     if (!beginCmdUnlocked(m_presentCmdBuf))
-        return false;
-    if (pool && m_hwRaster && !m_fallbackSyncs.empty()) // the planes the presents left behind the images (between full barriers)
     {
-        const gshw::Buffers bufs{
-            reinterpret_cast<uint64_t>(m_vramGpu.buffer), reinterpret_cast<uint64_t>(m_clutGpu.buffer),
-            reinterpret_cast<uint64_t>(m_cur.uploadStaging.buffer), reinterpret_cast<uint64_t>(m_cur.spriteBuf.buffer),
-            reinterpret_cast<uint64_t>(m_cur.triangleBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwEntryBuf.buffer),
-            reinterpret_cast<uint64_t>(m_cur.hwSlotBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwDecodeBuf.buffer),
-            reinterpret_cast<uint64_t>(m_scaleTable.buffer), reinterpret_cast<uint64_t>(m_scalePool.buffer)};
-        m_hwRaster->store(m_presentCmdBuf, bufs, m_fallbackSyncs.data(), 0u, static_cast<uint32_t>(m_fallbackSyncs.size()));
+        releaseHold();
+        return false;
+    }
+    if (noPass1xUnlocked())
+    {
+        // Under noPass1x, reduce any plane-only dirty 1x pages first (subsample 0 -> m_vramGpu), then raster targets.
+        if (slots != 0u && m_scalePool.buffer)
+        {
+            std::vector<ps2vk::VkBufferCopy> planeCopies;
+            for (uint32_t w = 0u; w < m_fallbackDirty1x.size(); ++w)
+                for (uint64_t bits = m_fallbackDirty1x[w]; bits; bits &= bits - 1ull)
+                {
+                    const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+                    const ScalePage &sp = m_fallbackPages[page];
+                    if (sp.valid && sp.slot < slots)
+                        planeCopies.push_back({static_cast<ps2vk::VkDeviceSize>(sp.slot) * slotBytes,
+                                               static_cast<ps2vk::VkDeviceSize>(page) * kPageBytes, kPageBytes});
+                }
+            if (!planeCopies.empty())
+            {
+                m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_scalePool.buffer, m_vramGpu.buffer,
+                                     static_cast<uint32_t>(planeCopies.size()), planeCopies.data());
+                ps2vk::VkMemoryBarrier mb{};
+                mb.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                mb.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+                mb.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT | ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+                m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                          ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT | ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                          0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+            }
+        }
+        if (m_hwRaster && !m_fallbackSyncs.empty())
+        {
+            std::vector<gshw::Sync> sync1x = m_fallbackSyncs;
+            for (gshw::Sync &s : sync1x)
+                s.flags |= gshw::kSync1x;
+            const gshw::Buffers bufs{
+                reinterpret_cast<uint64_t>(m_vramGpu.buffer), reinterpret_cast<uint64_t>(m_clutGpu.buffer),
+                reinterpret_cast<uint64_t>(m_cur.uploadStaging.buffer), reinterpret_cast<uint64_t>(m_cur.spriteBuf.buffer),
+                reinterpret_cast<uint64_t>(m_cur.triangleBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwEntryBuf.buffer),
+                reinterpret_cast<uint64_t>(m_cur.hwSlotBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwDecodeBuf.buffer),
+                reinterpret_cast<uint64_t>(m_scaleTable.buffer), reinterpret_cast<uint64_t>(m_scalePool.buffer)};
+            m_hwRaster->store(m_presentCmdBuf, bufs, sync1x.data(), 0u, static_cast<uint32_t>(sync1x.size()));
+        }
     }
     const ps2vk::VkBufferCopy vramCopy{0u, 0u, kVramBytes};
     m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_fallbackVram.buffer, 1u, &vramCopy);
+    if (!submitAndWait())
+    {
+        releaseHold();
+        return false;
+    }
+    if (!forceFallback)
+    {
+        thread_local GSCpuBackend checkBackend;
+        checkBackend.Initialize(static_cast<uint8_t *>(m_fallbackVram.mapped), kVramBytes);
+        const PresentationFrame check1x = checkBackend.PresentFromLocalMemory(request);
+        bool checkNonBlack = false;
+        if (check1x && check1x.pixels.size() >= 4u)
+        {
+            const uint32_t *px = reinterpret_cast<const uint32_t *>(check1x.pixels.data());
+            const size_t count = check1x.pixels.size() / 4u;
+            for (size_t i = 0u; i < count; ++i)
+                if ((px[i] & 0x00FFFFFFu) != 0u)
+                {
+                    checkNonBlack = true;
+                    break;
+                }
+        }
+        if (!checkNonBlack)
+        {
+            releaseHold();
+            return false; // genuinely black screen: keep GPU's black output without copying m_scalePool
+        }
+    }
+
+    // Step 2: an alternate frame was found (or forced by test); copy the scaled pool if needed, then release the hold.
+    const bool pool = slots != 0u && m_scalePool.buffer &&
+                      ensureHostBuffer(m_scaleCpuCopy, slotBytes * slots, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
     if (pool)
     {
+        if (!beginCmdUnlocked(m_presentCmdBuf))
+        {
+            releaseHold();
+            return false;
+        }
+        if (m_hwRaster && !m_fallbackSyncs.empty())
+        {
+            const gshw::Buffers bufs{
+                reinterpret_cast<uint64_t>(m_vramGpu.buffer), reinterpret_cast<uint64_t>(m_clutGpu.buffer),
+                reinterpret_cast<uint64_t>(m_cur.uploadStaging.buffer), reinterpret_cast<uint64_t>(m_cur.spriteBuf.buffer),
+                reinterpret_cast<uint64_t>(m_cur.triangleBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwEntryBuf.buffer),
+                reinterpret_cast<uint64_t>(m_cur.hwSlotBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwDecodeBuf.buffer),
+                reinterpret_cast<uint64_t>(m_scaleTable.buffer), reinterpret_cast<uint64_t>(m_scalePool.buffer)};
+            m_hwRaster->store(m_presentCmdBuf, bufs, m_fallbackSyncs.data(), 0u, static_cast<uint32_t>(m_fallbackSyncs.size()));
+        }
         const ps2vk::VkBufferCopy poolCopy{0u, 0u, slotBytes * slots};
         m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_scalePool.buffer, m_scaleCpuCopy.buffer, 1u, &poolCopy);
+        if (!submitAndWait())
+        {
+            releaseHold();
+            return false;
+        }
     }
-    ps2vk::VkMemoryBarrier toHost{};
-    toHost.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    toHost.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
-    toHost.dstAccessMask = ps2vk::VK_ACCESS_HOST_READ_BIT;
-    m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_PIPELINE_STAGE_HOST_BIT,
-                              0u, 1u, &toHost, 0u, nullptr, 0u, nullptr);
-    ps2vk::VkSubmitInfo submitInfo{};
-    submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1u;
-    submitInfo.pCommandBuffers = &m_presentCmdBuf;
-    if (m_vk.vkEndCommandBuffer(m_presentCmdBuf) != ps2vk::VK_SUCCESS ||
-        m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_presentFence) != ps2vk::VK_SUCCESS ||
-        m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) != ps2vk::VK_SUCCESS)
-        return false;
-    m_vk.vkResetFences(m_device, 1u, &m_presentFence);
+    // Release m_presentHold and m_mutex before the CPU present reads the private copy buffers (guarded by m_presentMutex).
+    releaseHold();
     const FallbackView view{static_cast<uint8_t *>(m_fallbackVram.mapped), pool ? m_fallbackPages.data() : nullptr, slots};
     out = presentCpuFallbackUnlocked(request, gpuOut, &view);
     return true;
@@ -6040,11 +6188,24 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     // the pages a circuit reads straight from its buffer's color image (ficha gpu-modo-c passo 4).
     PageMask storePages = displayPages;
     m_presentImageSlot[0] = m_presentImageSlot[1] = -1;
-    // PS2X_GS_PRESENT_IMAGE=0 (tests): the old path, every display page stored to the planes first.
-    static const bool kPresentImage = [] { const char *v = std::getenv("PS2X_GS_PRESENT_IMAGE"); return !v || *v != '0'; }();
-    // A present that may fall back (presentHeldFallbackUnlocked) still reads the image: the rare fallback stores the
-    // pages whose planes are behind it first (m_fallbackSyncs, the hold below).
-    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
+    const bool kPresentImage = usePresentImage();
+    // Fallback only checks request.contextFrames entries that differ from the active single-CRT display frame
+    // (matches GSCpuBackend::PresentFromLocalMemory).
+    const GSFrameReg &activeDf = valid1 ? displayFrame1 : displayFrame2;
+    bool hasAltCandidate = false;
+    bool allCandPresentable = true;
+    if (!usedPreferred && displayFbp == 0u && !(valid1 && valid2))
+    {
+        for (const GSFrameReg &c : request.contextFrames)
+        {
+            if (c.fbp == activeDf.fbp && c.fbw == activeDf.fbw && c.psm == activeDf.psm)
+                continue;
+            hasAltCandidate = true;
+            if (!isPresentablePsm(c.psm))
+                allCandPresentable = false;
+        }
+    }
+    const bool mayFallback = hasAltCandidate;
     // PS2X_GS_FALLBACK_CHECK=old|new (tests): every possible fallback is taken, by the old path (m_mutex kept through
     // the fence) or the held one; the two runs must hash alike.
     static const int fallbackCheck = []
@@ -6054,8 +6215,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }();
     const bool holdable = mayFallback && fallbackCheck != 1 &&
                           ensureHostBuffer(m_fallbackVram, kVramBytes, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    const bool useGpuBlackCheck = scale > 1u && !scaleCheck && fallbackCheck == 0;
+    const bool also1x = scaleCheck || (mayFallback && !useGpuBlackCheck);
+    const bool useImagePresent = kPresentImage && !(mayFallback && !holdable) && scale > 1u && m_hwRaster && presentImagePipelineUnlocked();
     // The old fallback (no hold) reads the planes as they are: such a present stores its pages as before.
-    if (kPresentImage && !(mayFallback && !holdable) && scale > 1u && m_hwRaster && presentImagePipelineUnlocked())
+    if (useImagePresent)
     {
         if ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, displayPages))
             closeTileBatchUnlocked(); // raster: its pages turn fresh in the image; compute: they stop being fresh
@@ -6094,12 +6258,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         }
         for (size_t w = 0; w < storePages.size(); ++w)
             storePages[w] = (circuitPages[0][w] & ~fromImage[0][w]) | (circuitPages[1][w] & ~fromImage[1][w]);
-        m_presentShown[1] = m_presentShown[0];
-        for (size_t w = 0; w < storePages.size(); ++w)
-            m_presentShown[0][w] = fromImage[0][w] | fromImage[1][w];
     }
-    else
-        m_presentShown[0] = m_presentShown[1] = PageMask{};
     if (g_stats.on && scale > 1u && m_hwRaster)
         for (size_t w = 0; w < storePages.size(); ++w)
         {
@@ -6107,9 +6266,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             g_hwb.presPages[1] += static_cast<uint64_t>(std::popcount(storePages[w]));
         }
     const bool hwStored = scale > 1u && hwFlushImagesUnlocked(storePages, false);
-    // Ficha imagem-autoridade: without the 1x pass the 1x present (the black-output check, the scale check) reads the
-    // display's 1x pages, reduced from the planes once the draws on them are queued.
-    if ((mayFallback || scaleCheck) && noPass1xUnlocked())
+    // Ficha imagem-autoridade: only reduce display pages to 1x when a 1x present actually runs (scaleCheck or CPU fallback check).
+    if (also1x && noPass1xUnlocked())
     {
         if ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, displayPages))
             closeTileBatchUnlocked();
@@ -6136,7 +6294,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     // Pending work that touches the display goes first; queue order puts the present after it.
     if (displayDirtyInPending)
         submitPendingUnlocked(false, false);
-    // The black-output CPU fallback below must read this field's VRAM: m_presentHold keeps the EE's submissions out
+    // The black-output fallback below must read this field's VRAM: m_presentHold keeps the EE's submissions out
     // until it is decided.
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
     const size_t bytesScaled = bytes1x * scale * scale;
@@ -6147,27 +6305,35 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     m_presentGarbagePrev.swap(m_presentGarbage);
     m_presentGarbage.clear();
     const ps2vk::VkBuffer oldScaledOut = m_presentScaled.buffer;
-    const bool also1x = mayFallback || scaleCheck;
     const bool readbackScaled = !gpuOut || scaleCheck;
     bool outputsReady = (scale > 1u && !also1x) || ensurePresentOutUnlocked(bytes1x);
     if (scale > 1u)
     {
+        constexpr size_t kNonBlackBytes = 32u * sizeof(uint32_t);
         outputsReady = outputsReady &&
-                       ensureHostBuffer(m_presentScaled, bytesScaled,
-                                        ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) &&
+                       ensureHostBuffer(m_presentImagePages, 64u * sizeof(uint32_t),
+                                        ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true) &&
+                       m_presentImagePages.mapped != nullptr &&
+                       ensureHostBuffer(m_presentScaled, bytesScaled + kNonBlackBytes,
+                                        ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                            ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                        false) &&
                        (!readbackScaled || ensureHostBuffer(m_presentScaledReadback, bytesScaled, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true));
+        if (outputsReady)
+        {
+            uint32_t *bits = static_cast<uint32_t *>(m_presentImagePages.mapped);
+            std::memset(bits + 32, 0, 32u * sizeof(uint32_t)); // reset GPU nonBlack flags
+        }
         if (outputsReady && (m_presentScaledSetGen != m_scaleGen || m_presentScaled.buffer != oldScaledOut ||
                              m_presentImagePages.buffer != m_presentImagePagesSet))
         {
-            // Binding 5 (GS_PRESENT_IMAGE only): the pages buffer once the raster made it, else any buffer.
-            const GpuBuffer &pages = m_presentImagePages.buffer ? m_presentImagePages : m_scaleTable;
             const ps2vk::VkDescriptorBufferInfo infos[6] = {
                 {m_vramGpu.buffer, 0u, m_vramGpu.size},
                 {m_clutGpu.buffer, 0u, m_clutGpu.size},
                 {m_presentScaled.buffer, 0u, m_presentScaled.size},
                 {m_scaleTable.buffer, 0u, m_scaleTable.size},
                 {m_scalePool.buffer, 0u, m_scalePool.size},
-                {pages.buffer, 0u, pages.size},
+                {m_presentImagePages.buffer, 0u, m_presentImagePages.size},
             };
             writeDescriptorSet(m_vk, m_device, m_presentScaledDescSet, infos, 6u);
             m_presentScaledSetGen = m_scaleGen;
@@ -6179,21 +6345,76 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
     const bool hold = holdable && submitted;
+    bool gpuCandFallback = hold && useGpuBlackCheck && allCandPresentable && (!m_hwRaster || useImagePresent);
+    struct TargetSnap
+    {
+        bool used = false;
+        uint32_t bp = 0u, fbw = 0u, psm = 0u;
+        PageMask fresh{};
+    };
+    TargetSnap targetSnap[gshw::kTargets]{};
     if (hold)
     {
         // What the fallback would read: everything recorded before the present goes to the queue now.
         submitPendingUnlocked(false, false);
+        if (gpuCandFallback && m_hwRaster)
+        {
+            // Verify upfront (under m_mutex) that no candidate needs cross-format image-to-plane stores.
+            for (const GSFrameReg &candidate : request.contextFrames)
+            {
+                if (candidate.fbp == activeDf.fbp && candidate.fbw == activeDf.fbw && candidate.psm == activeDf.psm)
+                    continue;
+                const uint32_t baseBlock = GSInternal::framePageBaseToBlock(candidate.fbp);
+                const uint32_t bw = candidate.fbw != 0u ? candidate.fbw : 10u;
+                uint32_t p0 = 0u, p1 = 0u;
+                computePsmPageRange(candidate.psm, baseBlock, bw, 0u, 0u,
+                                    presentWidth - 1u, presentHeight - 1u, p0, p1);
+                PageMask candPages{}, candFromImage{}, candStorePages{};
+                setPageRange(candPages, p0, p1);
+                if (candidate.psm == GS_PSM_CT32 || candidate.psm == GS_PSM_CT24)
+                {
+                    for (int i = 0; i < gshw::kTargets; ++i)
+                    {
+                        const HwTarget &t = m_hwTargets[i];
+                        if (!t.used || t.bp != baseBlock || t.fbw != bw || !(t.psm == candidate.psm || t.psm == GS_PSM_CT32) ||
+                            !m_hwRaster->colorSet(i))
+                            continue;
+                        for (size_t w = 0; w < candFromImage.size(); ++w)
+                            candFromImage[w] = t.fresh[w] & candPages[w];
+                        break;
+                    }
+                }
+                for (size_t w = 0; w < candStorePages.size(); ++w)
+                    candStorePages[w] = candPages[w] & ~candFromImage[w];
+                for (int i = 0; i < gshw::kTargets; ++i)
+                    if (m_hwTargets[i].used && masksOverlap(candStorePages, m_hwTargets[i].newer))
+                        gpuCandFallback = false;
+            }
+        }
         if (scale > 1u && m_sampleMode)
         {
             m_fallbackPages = m_scalePages;
+            m_fallbackDirty1x = m_dirty1x;
             m_fallbackSlots = m_scaleSlotsUsed;
-            // Nothing is pending now: the images hold what their newer pages show at this present.
-            const size_t first = m_hwSyncs.size();
-            for (int i = 0; m_hwRaster && i < gshw::kTargets; ++i)
-                if (m_hwTargets[i].used)
-                    hwRectsUnlocked(i, m_hwTargets[i].newer);
-            m_fallbackSyncs.assign(m_hwSyncs.begin() + static_cast<ptrdiff_t>(first), m_hwSyncs.end());
-            m_hwSyncs.resize(first);
+            if (gpuCandFallback)
+            {
+                for (int i = 0; m_hwRaster && i < gshw::kTargets; ++i)
+                {
+                    const HwTarget &t = m_hwTargets[i];
+                    if (t.used && m_hwRaster->colorSet(i))
+                        targetSnap[i] = {true, t.bp, t.fbw, t.psm, t.fresh};
+                }
+            }
+            else
+            {
+                // Nothing is pending now: the images hold what their newer pages show at this present.
+                const size_t first = m_hwSyncs.size();
+                for (int i = 0; m_hwRaster && i < gshw::kTargets; ++i)
+                    if (m_hwTargets[i].used)
+                        hwRectsUnlocked(i, m_hwTargets[i].newer);
+                m_fallbackSyncs.assign(m_hwSyncs.begin() + static_cast<ptrdiff_t>(first), m_hwSyncs.end());
+                m_hwSyncs.resize(first);
+            }
         }
         m_presentHold = true;
         m_presentHoldOwner = std::this_thread::get_id();
@@ -6252,18 +6473,30 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
 
     if (mayFallback && submitted)
     {
-        // The 1x output is always there when the fallback is possible (also1x above).
-        const uint32_t *px = static_cast<const uint32_t *>(m_presentOut.mapped);
         bool anyNonBlack = false;
-        for (uint32_t y = 0u; y < presentHeight && !anyNonBlack; ++y)
+        if (useGpuBlackCheck && m_presentImagePages.mapped)
         {
-            const uint32_t *row = px + static_cast<size_t>(y) * presentWidth;
-            for (uint32_t x = 0u; x < presentWidth; ++x)
-            {
-                if ((row[x] & 0x00FFFFFFu) != 0u)
+            const uint32_t *nb = static_cast<const uint32_t *>(m_presentImagePages.mapped) + 32;
+            for (int i = 0; i < 32; ++i)
+                if (nb[i] != 0u)
                 {
                     anyNonBlack = true;
                     break;
+                }
+        }
+        else
+        {
+            const uint32_t *px = static_cast<const uint32_t *>(m_presentOut.mapped);
+            for (uint32_t y = 0u; y < presentHeight && !anyNonBlack; ++y)
+            {
+                const uint32_t *row = px + static_cast<size_t>(y) * presentWidth;
+                for (uint32_t x = 0u; x < presentWidth; ++x)
+                {
+                    if ((row[x] & 0x00FFFFFFu) != 0u)
+                    {
+                        anyNonBlack = true;
+                        break;
+                    }
                 }
             }
         }
@@ -6276,15 +6509,107 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             if (!anyNonBlack)
                 return presentCpuFallbackUnlocked(request, gpuOut);
         }
+        else if (anyNonBlack)
+        {
+            lock.lock();
+            m_presentHold = false;
+            lock.unlock();
+            m_presentHoldCv.notify_all();
+        }
+        else if (gpuCandFallback)
+        {
+            // Try alternate context frames directly on the GPU (~0.1 ms) instead of copying m_scalePool and running S*S CPU presents.
+            lock.lock();
+            // Re-sync descriptor set if the hold's submitPendingUnlocked grew m_scalePool after the primary present.
+            if (m_presentScaledSetGen != m_scaleGen || m_presentImagePages.buffer != m_presentImagePagesSet)
+            {
+                const ps2vk::VkDescriptorBufferInfo infos[6] = {
+                    {m_vramGpu.buffer, 0u, m_vramGpu.size},
+                    {m_clutGpu.buffer, 0u, m_clutGpu.size},
+                    {m_presentScaled.buffer, 0u, m_presentScaled.size},
+                    {m_scaleTable.buffer, 0u, m_scaleTable.size},
+                    {m_scalePool.buffer, 0u, m_scalePool.size},
+                    {m_presentImagePages.buffer, 0u, m_presentImagePages.size},
+                };
+                writeDescriptorSet(m_vk, m_device, m_presentScaledDescSet, infos, 6u);
+                m_presentScaledSetGen = m_scaleGen;
+                m_presentImagePagesSet = m_presentImagePages.buffer;
+            }
+            // Single-CRT presents always place the active circuit in push.crt1 (push.crt2.width == 0).
+            uint32_t *bits = static_cast<uint32_t *>(m_presentImagePages.mapped);
+            for (const GSFrameReg &candidate : request.contextFrames)
+            {
+                if (candidate.fbp == activeDf.fbp && candidate.fbw == activeDf.fbw && candidate.psm == activeDf.psm)
+                    continue;
+                PresentPush candPush = push;
+                candPush.crt1.baseBlock = GSInternal::framePageBaseToBlock(candidate.fbp);
+                candPush.crt1.pitch = candidate.fbw;
+                candPush.crt1.originX = 0u;
+                candPush.crt1.originY = 0u;
+                candPush.crt1.psm = candidate.psm;
+                uint32_t p0 = 0u, p1 = 0u;
+                const uint32_t bw = candPush.crt1.pitch != 0u ? candPush.crt1.pitch : 10u;
+                computePsmPageRange(candPush.crt1.psm, candPush.crt1.baseBlock, bw, 0u, 0u,
+                                    presentWidth - 1u, presentHeight - 1u, p0, p1);
+                PageMask candPages{}, candFromImage{};
+                setPageRange(candPages, p0, p1);
+                m_presentImageSlot[0] = m_presentImageSlot[1] = -1;
+                if (useImagePresent && (candPush.crt1.psm == GS_PSM_CT32 || candPush.crt1.psm == GS_PSM_CT24))
+                {
+                    for (int i = 0; i < gshw::kTargets; ++i)
+                    {
+                        const TargetSnap &t = targetSnap[i];
+                        if (!t.used || t.bp != candPush.crt1.baseBlock || t.fbw != bw ||
+                            !(t.psm == candPush.crt1.psm || t.psm == GS_PSM_CT32))
+                            continue;
+                        for (size_t w = 0; w < candFromImage.size(); ++w)
+                            candFromImage[w] = t.fresh[w] & candPages[w];
+                        m_presentImageSlot[0] = i;
+                        break;
+                    }
+                }
+                std::memset(bits, 0, 64u * sizeof(uint32_t));
+                for (size_t w = 0; w < candFromImage.size(); ++w)
+                {
+                    bits[2 * w] = static_cast<uint32_t>(candFromImage[w]);
+                    bits[2 * w + 1] = static_cast<uint32_t>(candFromImage[w] >> 32u);
+                }
+                const bool candOk = submitPresentUnlocked(candPush, presentWidth, presentHeight, scale, false, readbackScaled, false);
+                lock.unlock();
+                if (StatWait w{1}; candOk &&
+                    m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
+                    m_vk.vkResetFences(m_device, 1u, &m_presentFence);
+                lock.lock();
+                if (!candOk)
+                    continue;
+                bool candNonBlack = false;
+                for (int i = 0; i < 32; ++i)
+                    if (bits[32 + i] != 0u)
+                    {
+                        candNonBlack = true;
+                        break;
+                    }
+                if (candNonBlack)
+                {
+                    sourceFbp = candidate.fbp;
+                    result.sourceFbp = sourceFbp;
+                    if (!gpuOut)
+                    {
+                        result.pixels.resize(bytesScaled);
+                        std::memcpy(result.pixels.data(), m_presentScaledReadback.mapped, bytesScaled);
+                    }
+                    break;
+                }
+            }
+            m_presentHold = false;
+            lock.unlock();
+            m_presentHoldCv.notify_all();
+        }
         else
         {
             lock.lock();
             PresentationFrame fallback;
-            const bool fellBack = !anyNonBlack && presentHeldFallbackUnlocked(request, gpuOut, scale, fallback);
-            m_presentHold = false;
-            lock.unlock();
-            m_presentHoldCv.notify_all();
-            if (fellBack)
+            if (presentHeldFallbackUnlocked(lock, request, gpuOut, scale, fallbackCheck != 0, fallback))
                 return fallback;
         }
     }
