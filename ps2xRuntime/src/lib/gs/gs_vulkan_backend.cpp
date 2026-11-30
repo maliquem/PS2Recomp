@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <type_traits>
 #include <atomic>
@@ -321,6 +322,9 @@ struct GsHwB
 
     Sim sim[3];
     uint64_t presents = 0, cov = 0, covOk = 0, covWhy[kHwReasons] = {};
+    // Ficha gpu-modo-c passo 2: coverage of the fbmsk / blend draws by the value that keeps them out (FBMSK, or
+    // ALPHA A B C D | FIX << 8 | PABE << 16 | COLCLAMP << 17 | sprite << 18 | TME << 19 | ATE << 20 | AFAIL << 21).
+    std::map<uint64_t, uint64_t> whyVal[2];
     uint64_t tgtSum = 0, tgtMax = 0, tgtSwitch = 0, tgtTopSum = 0, prevTarget = ~0ull;
     std::unordered_map<uint64_t, uint64_t> tgtCov; // this present: samples by target
 
@@ -406,6 +410,12 @@ struct GsHwB
             covOk += covered;
         else
             covWhy[-key] += covered;
+        if (key == -kHwFbmsk)
+            whyVal[0][c.frame.fbmsk | uint64_t(sprite) << 32 | uint64_t(st.prim.tme) << 33 | uint64_t(st.prim.abe) << 34 |
+                      uint64_t(c.frame.psm) << 40] += covered;
+        else if (key == -kHwBlend)
+            whyVal[1][(c.alpha & 0xFFu) | ((c.alpha >> 32) & 0xFFu) << 8 | uint64_t(st.pabe) << 16 | uint64_t(st.colclamp & 1u) << 17 |
+                      uint64_t(sprite) << 18 | uint64_t(st.prim.tme) << 19 | (c.test & 1u) << 20 | ((c.test >> 12) & 3u) << 21] += covered;
         const uint64_t t = c.test;
         const uint32_t fbw = std::max<uint32_t>(c.frame.fbw, 1u), ztst = uint32_t((t >> 17) & 3u);
         const bool zread = ((t >> 16) & 1u) && ztst >= 2u, zw = !c.zbuf.zmask && ((t >> 16) & 1u) && ztst != 0u;
@@ -522,6 +532,16 @@ struct GsHwB
                 std::fprintf(stderr, " %s %.1f%%", kHwReasonName[k], 100.0 * covWhy[k] / cov);
         std::fprintf(stderr, " | alvos/present %.2f max %llu, trocas %.1f, maior alvo %.1f%%\n", tgtSum / n,
                      (unsigned long long)tgtMax, tgtSwitch / n, cov ? 100.0 * tgtTopSum / cov : 0.0);
+        for (int r = 0; r < 2; ++r)
+        {
+            if (whyVal[r].empty())
+                continue;
+            std::fprintf(stderr, "[gs:hwb] %s:", r ? "blend" : "fbmsk");
+            for (const auto &e : whyVal[r])
+                std::fprintf(stderr, " %llx %.2f%%", (unsigned long long)e.first, cov ? 100.0 * e.second / cov : 0.0);
+            std::fputc(0x0A, stderr);
+            whyVal[r].clear();
+        }
         for (int i = 0; i < 3; ++i)
         {
             Sim &s = sim[i];
