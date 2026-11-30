@@ -381,6 +381,9 @@ private:
     GpuBuffer m_fallbackVram{};
     std::array<ScalePage, 512> m_fallbackPages{};
     uint32_t m_fallbackSlots = 0u;
+    // The color images' rects whose planes were behind at the hold (presents read them from the images, passo 4):
+    // the fallback stores them before it copies the pool.
+    std::vector<gshw::Sync> m_fallbackSyncs;
     ps2vk::Dispatch m_vk{};
     ps2vk::VkInstance m_instance = nullptr;
     ps2vk::VkPhysicalDevice m_physicalDevice = nullptr;

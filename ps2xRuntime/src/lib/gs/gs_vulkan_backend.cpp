@@ -3779,6 +3779,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         m_cmds.push_back(cmd);
         setPageRange(m_gpuReadPages, srcFirst, srcLast);
         setPageRange(m_gpuWritePages, dstFirst, dstLast);
+        setPageRange(m_cmdWritePages, dstFirst, dstLast);
         invalidateScaledRangeUnlocked(dstFirst, dstLast);
         if (m_hwRaster)
         {
@@ -5391,6 +5392,16 @@ bool GSVulkanBackend::presentHeldFallbackUnlocked(const GSPresentationRequest &r
     // m_fallbackVram exists: the hold is only taken once it is allocated (presentImpl).
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
+    if (pool && m_hwRaster && !m_fallbackSyncs.empty()) // the planes the presents left behind the images (between full barriers)
+    {
+        const gshw::Buffers bufs{
+            reinterpret_cast<uint64_t>(m_vramGpu.buffer), reinterpret_cast<uint64_t>(m_clutGpu.buffer),
+            reinterpret_cast<uint64_t>(m_cur.uploadStaging.buffer), reinterpret_cast<uint64_t>(m_cur.spriteBuf.buffer),
+            reinterpret_cast<uint64_t>(m_cur.triangleBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwEntryBuf.buffer),
+            reinterpret_cast<uint64_t>(m_cur.hwSlotBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwDecodeBuf.buffer),
+            reinterpret_cast<uint64_t>(m_scaleTable.buffer), reinterpret_cast<uint64_t>(m_scalePool.buffer)};
+        m_hwRaster->store(m_presentCmdBuf, bufs, m_fallbackSyncs.data(), 0u, static_cast<uint32_t>(m_fallbackSyncs.size()));
+    }
     const ps2vk::VkBufferCopy vramCopy{0u, 0u, kVramBytes};
     m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_fallbackVram.buffer, 1u, &vramCopy);
     if (pool)
@@ -5563,9 +5574,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     m_presentImageSlot[0] = m_presentImageSlot[1] = -1;
     // PS2X_GS_PRESENT_IMAGE=0 (tests): the old path, every display page stored to the planes first.
     static const bool kPresentImage = [] { const char *v = std::getenv("PS2X_GS_PRESENT_IMAGE"); return !v || *v != '0'; }();
-    // A present that may fall back (presentHeldFallbackUnlocked) reads the planes: its pages are stored as before.
+    // A present that may fall back (presentHeldFallbackUnlocked) still reads the image: the rare fallback stores the
+    // pages whose planes are behind it first (m_fallbackSyncs, the hold below).
     const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
-    if (kPresentImage && !mayFallback && scale > 1u && m_hwRaster && presentImagePipelineUnlocked())
+    if (kPresentImage && scale > 1u && m_hwRaster && presentImagePipelineUnlocked())
     {
         if (m_batchHw == 1 && masksOverlap(m_batchWritePages, displayPages))
             closeTileBatchUnlocked(); // the open raster batch's pages turn fresh in its image
@@ -5697,6 +5709,13 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         {
             m_fallbackPages = m_scalePages;
             m_fallbackSlots = m_scaleSlotsUsed;
+            // Nothing is pending now: the images hold what their newer pages show at this present.
+            const size_t first = m_hwSyncs.size();
+            for (int i = 0; m_hwRaster && i < gshw::kTargets; ++i)
+                if (m_hwTargets[i].used)
+                    hwRectsUnlocked(i, m_hwTargets[i].newer);
+            m_fallbackSyncs.assign(m_hwSyncs.begin() + static_cast<ptrdiff_t>(first), m_hwSyncs.end());
+            m_hwSyncs.resize(first);
         }
         m_presentHold = true;
         m_presentHoldOwner = std::this_thread::get_id();
