@@ -23,6 +23,11 @@ layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 #define GS_NO_WRITE
 #ifndef GS_HW_FP64 // bench only: the compute's fp64 weights
 #define GS_SHADE_FP32_WEIGHTS // decision (c): the weights in fp32 pairs, not fp64 (ficha gs-hibrido-b step 1)
+#ifdef GS_HW_EXACT_Z // and the exact Z from fp32 pairs too (ficha gpu-modo-c passo 5; gs_hw.vert makes them)
+#define GS_SHADE_Z_PAIRS
+layout(location = 5) flat in vec4 vZ;
+layout(location = 6) flat in vec2 vZ1;
+#endif
 #endif
 #if defined(GS_HW_TEXIMG) || defined(GS_HW_TEXCACHE)
 layout(binding = 7, rgba8) readonly uniform image2D gsTexImg;
@@ -59,6 +64,9 @@ layout(constant_id = 3) const bool kAlphaFail = false;
 // Partial FBMSK (gs_hw_key.h kHwKeyMsk), blending off: 1 the logic-op AND pass writes the mask, 2 the OR pass the color
 // outside it, so the target keeps (Cd & FBMSK) | (Cs & ~FBMSK) as writeGsPixel does.
 layout(constant_id = 4) const uint kMskPass = 0u;
+#ifdef GS_HW_EARLY // bench only (ficha gpu-modo-c passo 6): the raster's Z tested before the shader, every pass
+layout(early_fragment_tests) in;
+#endif
 #ifndef GS_HW_BIAS
 #define GS_HW_BIAS 0.49609375
 #endif

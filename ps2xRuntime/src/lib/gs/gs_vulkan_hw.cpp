@@ -192,7 +192,7 @@ public:
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, load ? loadVs : vs, "main"};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-              load ? loadFs : ((key >> 9) & 1) && !(skipBits() & 64u) ? fsExactZ : fs, "main"}; // alpha test: the exact Z (gs_hw.frag)
+              load ? loadFs : ((key >> 12) & 3) && !(skipBits() & 64u) ? fsExactZ : fs, "main"}; // a two-pass AFAIL: the exact Z (gs_hw.frag; ficha gpu-modo-c passo 5: KEEP takes the raster's)
         const bool single = (key & kKeySingle) != 0 || (!load && (skipBits() & 256u) && (key & 3) == 1);
         const bool msk = (key & kKeyMsk) != 0, fail = (key & kKeyFail) != 0; // partial FBMSK: AND pass, then OR (fail)
         const uint32_t sc[5] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single), VkBool32(fail && !msk),
