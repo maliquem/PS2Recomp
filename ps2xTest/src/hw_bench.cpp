@@ -2432,8 +2432,72 @@ bool hwbenchMode(const std::vector<uint8_t> &vram1x, const std::vector<uint8_t> 
                  GSScaleMode mode, uint32_t psm, uint32_t base, uint32_t bw, uint32_t w, uint32_t h,
                  std::vector<uint32_t> &out);
 
+// Pages [first, last] a buffer of bw*64 px per row and h rows covers from page `first` (page sizes per PSM).
+static std::pair<uint32_t, uint32_t> pageRange(uint32_t first, uint32_t bw, uint32_t psm, uint32_t h)
+{
+    const bool p16 = psm == 0x02u || psm == 0x0Au || psm == 0x32u || psm == 0x3Au;
+    const uint32_t pw = psm == 0x13u || psm == 0x14u ? 128u : 64u, ph = psm == 0x14u ? 128u : (p16 || psm == 0x13u) ? 64u : 32u;
+    const uint32_t across = std::max<uint32_t>(1u, (std::max<uint32_t>(bw, 1u) * 64u + pw - 1u) / pw);
+    return {first, first + std::max<uint32_t>(1u, (h + ph - 1u) / ph) * across - 1u};
+}
+
+// Régua 8x (estudo 18, seção 11): the class of the last draw on each subsample, from a mode B replay of the frame
+// with every draw flat in its class color (r = g = b = class * 64 + 32): 1 color only, 2 texture, 3 texture whose
+// pages an earlier draw of the frame wrote (framebuffer texture). Texture, fog, blend, alpha test, DATE and masks
+// are off (a cutout's hole counts as the cutout's class); the target starts at 0 (class 0: not drawn, or uploaded).
+static bool classMap(const Frame &fr, uint32_t S, const Target &tgt, uint32_t w1, uint32_t h1, std::vector<uint8_t> &cls)
+{
+    std::vector<GSPrimitiveBatch> bs = fr.batches;
+    std::vector<std::pair<uint32_t, uint32_t>> drawn; // pages written by the draws so far
+    for (GSPrimitiveBatch &bt : bs)
+    {
+        GSContext &cx = bt.state.context;
+        int k = 1;
+        if (bt.state.prim.tme)
+        {
+            const auto t = pageRange(cx.tex0.tbp0 >> 5, cx.tex0.tbw, cx.tex0.psm, 1u << std::min<uint32_t>(cx.tex0.th, 10u));
+            k = 2;
+            for (const auto &r : drawn)
+                if (t.first <= r.second && r.first <= t.second)
+                {
+                    k = 3;
+                    break;
+                }
+        }
+        drawn.push_back(pageRange(cx.frame.fbp, cx.frame.fbw, cx.frame.psm, uint32_t(cx.scissor.y1) + 1u));
+        for (GSVertex &v : bt.vertices)
+        {
+            v.r = v.g = v.b = uint8_t(k * 64 + 32);
+            v.a = 0x80;
+        }
+        bt.state.prim.tme = bt.state.prim.fge = bt.state.prim.abe = false;
+        cx.test &= ~(1ull | (1ull << 14)); // ATE, DATE
+        cx.frame.fbmsk = 0;
+        cx.fba = 0;
+        bt.state.pabe = false;
+        bt.state.dthe = 0;
+        bt.state.colclamp |= 1u;
+    }
+    std::vector<uint8_t> vram = fr.vram;
+    const auto t = pageRange(tgt.fbp, tgt.fbw, tgt.fpsm, h1);
+    if (t.first < 512u)
+        std::memset(vram.data() + size_t(t.first) * 8192u, 0, (std::min<size_t>(t.second + 1u, 512u) - t.first) * 8192u);
+    std::vector<uint32_t> m;
+    if (!hwbenchMode(vram, fr.clutState, fr.events, bs, S, GSScaleMode::Sample, tgt.fpsm, tgt.fbp << 5, tgt.fbw, w1, h1, m))
+        return false;
+    cls.resize(m.size());
+    for (size_t i = 0; i < m.size(); ++i)
+    {
+        const uint32_t r = m[i] & 255u, g = (m[i] >> 8) & 255u, b = (m[i] >> 16) & 255u;
+        cls[i] = r == g && g == b && (r & 63u) >= 32u && (r & 63u) < 40u ? uint8_t(r >> 6) : 0u; // 16-bit keeps r>>3
+    }
+    return true;
+}
+
 // --modos: the frame's most drawn target in mode B and C, compared per subsample (rule (c): identical, within 4
 // levels per channel); both images and their difference go to <out>/modos-<frame>-{b,c,dif}.png (and 8x crops).
+// The "regua" line is the 8x ruler per class (classMap): the max step of color (class 0 and 1), texture and
+// framebuffer texture, and the SxS blocks (one 1x pixel) with more than 25% of the color/fbtex samples over 4.
 void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
 {
     std::map<Target, uint64_t> byTarget;
@@ -2501,6 +2565,32 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
     std::printf("frame %d: alvo fbp %x fbw %u psm %x %ux%u | B x C: iguais %.2f%%, <=4 %.2f%%, >16 %.3f%%, max %d\n",
                 fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, w1 * S, h1 * S, 100.0 * same / n, 100.0 * near4 / n,
                 100.0 * far16 / n, worst);
+    std::vector<uint8_t> cls;
+    if (!classMap(fr, S, tgt, w1, h1, cls) || cls.size() != b.size())
+        std::printf("frame %d: regua falhou (mapa de classes)\n", fr.index);
+    else
+    {
+        int top[4] = {};
+        uint64_t perClass[4] = {}, blocks = 0;
+        const uint32_t W = w1 * S;
+        std::vector<uint32_t> over(size_t(w1) * h1);
+        for (size_t i = 0; i < b.size(); ++i)
+        {
+            int m = 0;
+            for (int k = 0; k < channels; ++k)
+                m = std::max(m, std::abs(int((b[i] >> (8 * k)) & 255u) - int((c[i] >> (8 * k)) & 255u)));
+            top[cls[i]] = std::max(top[cls[i]], m);
+            ++perClass[cls[i]];
+            if (cls[i] != 2u && m > 4)
+                ++over[(i / W / S) * w1 + (i % W) / S];
+        }
+        for (uint32_t v : over)
+            blocks += v * 4u > S * S;
+        std::printf("frame %d: regua cor %d tex %d fbtex %d | blocos %llu | iguais %.2f%% | amostras cor/tex/fbtex/nada "
+                    "%.1f/%.1f/%.1f/%.1f%%\n",
+                    fr.index, std::max(top[0], top[1]), top[2], top[3], (unsigned long long)blocks, 100.0 * same / n,
+                    100.0 * perClass[1] / n, 100.0 * perClass[2] / n, 100.0 * perClass[3] / n, 100.0 * perClass[0] / n);
+    }
     // PNGs at full resolution: the 1x crop around PS2X_HW_CROP's center for this frame, else the top left 160x112.
     int cx = 0, cy = 0;
     cropCenter(fr.index, cx, cy);
