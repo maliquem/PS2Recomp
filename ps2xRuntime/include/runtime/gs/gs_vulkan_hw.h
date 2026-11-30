@@ -76,5 +76,9 @@ public:
                         const Sync *syncs) = 0;
     // The rects syncs[first, first + count) of their target images back into the planes, between full barriers.
     virtual void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) = 0;
+    // gs_hw_store's descriptor set layout of a color image (one storage image, binding 0), and color image slot's set
+    // once a recorded batch drew it (null before): the scaled present reads the image through it (ficha gpu-modo-c passo 4).
+    virtual void *colorSetLayout() = 0;
+    virtual void *colorSet(int slot) = 0;
 };
 } // namespace gshw

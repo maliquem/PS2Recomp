@@ -273,7 +273,8 @@ private:
     void destroyBuffer(GpuBuffer &buf);
     bool createComputePipeline(const uint32_t *spv, size_t wordCount, uint32_t pushBytes,
                                ps2vk::VkDescriptorSetLayout descLayout,
-                               ps2vk::VkPipelineLayout &outLayout, ps2vk::VkPipeline &outPipeline);
+                               ps2vk::VkPipelineLayout &outLayout, ps2vk::VkPipeline &outPipeline,
+                               ps2vk::VkDescriptorSetLayout extraLayout = nullptr, uint32_t extraCount = 0u);
 
     void waitForInFlightUnlocked() const;
     bool beginCmdUnlocked(ps2vk::VkCommandBuffer cmd) const;
@@ -449,6 +450,7 @@ private:
 
     // Exact GPU-level and batch-level page hazard tracking (RAW + WAR + WAW).
     mutable PageMask m_gpuWritePages{};
+    mutable PageMask m_cmdWritePages{}; // pages the batches in m_cmds write (cleared on submission, not on a barrier)
     mutable PageMask m_gpuReadPages{};
     mutable bool m_gpuClutDirty = false;
 
@@ -466,7 +468,7 @@ private:
     uint64_t m_maxStorageBufferRange = 1ull << 27u;
     std::atomic<uint32_t> m_scale{1u};
     ps2vk::VkDescriptorSetLayout m_descLayout9 = nullptr;
-    ps2vk::VkDescriptorSetLayout m_descLayout5 = nullptr;
+    ps2vk::VkDescriptorSetLayout m_descLayout6 = nullptr;
     ps2vk::VkDescriptorPool m_scaleDescPool = nullptr;
     ps2vk::VkDescriptorSet m_presentScaledDescSet = nullptr;
     ps2vk::VkPipelineLayout m_tileScaledLayout = nullptr;
@@ -478,6 +480,16 @@ private:
     std::vector<uint8_t> m_keptRecords;
     ps2vk::VkPipelineLayout m_presentScaledLayout = nullptr;
     ps2vk::VkPipeline m_presentScaledPipeline = nullptr;
+    // Ficha gpu-modo-c passo 4: the scaled present that reads the C hybrid's color images (sets 1-2: the raster's
+    // gs_hw_store sets), for the pages a circuit's image holds; built with the raster, dropped with it.
+    ps2vk::VkPipelineLayout m_presentImageLayout = nullptr;
+    ps2vk::VkPipeline m_presentImagePipeline = nullptr;
+    GpuBuffer m_presentImagePages{};      // gs_present.comp imagePages: 2 x 512 page bits (host-visible)
+    int m_presentImageSlot[2] = {-1, -1}; // this present: the circuits' color images (-1: the planes only)
+    ps2vk::VkBuffer m_presentImagePagesSet = nullptr; // the pages buffer m_presentScaledDescSet holds
+    bool m_presentImageTried = false;                 // the pipeline was attempted for this raster
+    mutable PageMask m_presentShown[2]{};              // pages the last two presents read from a target image
+    bool presentImagePipelineUnlocked();
     ps2vk::VkPipelineLayout m_expandLayout = nullptr;
     ps2vk::VkPipeline m_expandPipeline = nullptr;
     GpuBuffer m_scaleTable{};

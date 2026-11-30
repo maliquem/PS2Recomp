@@ -16,6 +16,7 @@ SHADERS = (
     # Etapa C2 (render scale): variants compiled with a #define after #version, so the 1x arrays above stay as they were.
     ('kGsTileRasterScaledSpv', 'gs_tile_raster.comp', 'GS_SCALED'),
     ('kGsPresentScaledSpv', 'gs_present.comp', 'GS_PRESENT_SCALED'),
+    ('kGsPresentImageSpv', 'gs_present.comp', 'GS_PRESENT_IMAGE'),
     ('kGsScaleExpandSpv', 'gs_scale.comp'),
     ('kGsTileRasterSampleSpv', 'gs_tile_raster.comp', 'GS_SAMPLE'),
     # Ficha gs-hibrido-b: mode B on the GPU's raster (draw records shared with the compute).

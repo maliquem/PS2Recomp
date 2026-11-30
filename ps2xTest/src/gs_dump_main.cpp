@@ -1,5 +1,5 @@
 // ps2x_gsdump: replays a PCSX2 GS dump through our GS and writes the frame presented at each VSync.
-//   ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale S] [--mode replicate|sample]
+//   ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale S] [--mode replicate|sample|hw]
 // Writes <out_dir>/<stem>.<backend>.<NNN>.ppm (RGB, one per VSync with a frame on display) and
 // <out_dir>/<stem>.<backend>.json (frames, warnings). tools/gs-dump/compare.py reads both.
 // --scale S (1..8, etapa C2 oracle, Vulkan only): after the 1x replay, the dump is replayed again at render scale S
@@ -116,15 +116,15 @@ int main(int argc, char **argv)
         else if (a == "--mode" && i + 1 < argc)
         {
             const std::string m = argv[++i];
-            mode = (m == "sample") ? GSScaleMode::Sample : GSScaleMode::Replicate;
-            badArgs = badArgs || (m != "sample" && m != "replicate");
+            mode = gsScaleModeByName(m.c_str());
+            badArgs = badArgs || (m != "sample" && m != "replicate" && m != "hw");
         }
         else
             pos.push_back(a);
     }
     if (badArgs || pos.size() < 2 || pos.size() > 3)
     {
-        std::cerr << "usage: ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale 1..8] [--mode replicate|sample]\n";
+        std::cerr << "usage: ps2x_gsdump <dump.gs> <out_dir> [cpu|vulkan|both] [--scale 1..8] [--mode replicate|sample|hw]\n";
         return 1;
     }
     const fs::path dumpPath = fs::u8path(pos[0]);
@@ -172,7 +172,7 @@ int main(int argc, char **argv)
     // Etapa C2 oracle: the scaled replay against the 1x one, frame by frame as they come (no scaled frame is kept).
     const auto oracle = [&](std::unique_ptr<GSRasterBackend> backend)
     {
-        const char *modeName = (mode == GSScaleMode::Sample) ? "sample" : "replicate";
+        const char *modeName = mode == GSScaleMode::Sample ? "sample" : mode == GSScaleMode::Hardware ? "hw" : "replicate";
         std::ofstream log(outDir / (stem + ".vulkan.oracle.txt"));
         size_t vsync = 0, badFrames = 0, detailFrames = 0;
         std::string first;
@@ -187,7 +187,10 @@ int main(int argc, char **argv)
             if (!f.rgba.empty())
                 last = f;
             framesHash = framesHash * 1099511628211ull ^ gsdump::hashBytes(f.rgba);
-            if (i >= vulkan1x.frames.size())
+            // hw (mode C) is not exact at 8x: only its eDRAM is checked, and the frames hash tells two builds apart.
+            if (mode == GSScaleMode::Hardware)
+                log << "vsync " << i << " hash " << std::hex << gsdump::hashBytes(f.rgba) << std::dec << "\n";
+            if (i >= vulkan1x.frames.size() || mode == GSScaleMode::Hardware)
                 return;
             const gsdump::Frame &one = vulkan1x.frames[i];
             std::string why;

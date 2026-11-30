@@ -671,6 +671,12 @@ public:
         return true;
     }
 
+    void *colorSetLayout() override { return dslColor; }
+    void *colorSet(int slot) override
+    {
+        return slot >= 0 && slot < kTargets && colors[slot].ready ? static_cast<void *>(colors[slot].set) : nullptr;
+    }
+
     void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) override
     {
         const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
