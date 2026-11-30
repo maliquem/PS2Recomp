@@ -72,7 +72,7 @@ public:
     Slot colors[kTargets], depths[kZTargets];
     VkFramebuffer fbs[kTargets][kZTargets]{}; // made on the first batch of the pair
     Img atlas;
-    VkSampler sampler = VK_NULL_HANDLE;
+    VkSampler sampler = VK_NULL_HANDLE, linear = VK_NULL_HANDLE; // linear: the atlas's (gs_hw.frag GS_HW_SAMPLER)
     VkRenderPass pass = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE, dslColor = VK_NULL_HANDLE, dslDepth = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -114,8 +114,9 @@ public:
                     vkDestroyFramebuffer(dev, f, nullptr);
         if (pass)
             vkDestroyRenderPass(dev, pass, nullptr);
-        if (sampler)
-            vkDestroySampler(dev, sampler, nullptr);
+        for (VkSampler s : {sampler, linear})
+            if (s)
+                vkDestroySampler(dev, s, nullptr);
         std::vector<Img *> imgs{&atlas};
         for (Slot &t : colors)
             imgs.push_back(&t.img);
@@ -291,12 +292,16 @@ public:
             VW <<= 1;
         while (VH < H)
             VH <<= 1;
-        if (!image(atlas, kAtlasSize, kAtlasSize, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+        if (!image(atlas, kAtlasSize, kAtlasSize, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                   VK_IMAGE_ASPECT_COLOR_BIT))
             return false;
         VkSamplerCreateInfo smp{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         smp.magFilter = smp.minFilter = VK_FILTER_NEAREST;
         smp.addressModeU = smp.addressModeV = smp.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         if (vkCreateSampler(dev, &smp, nullptr, &sampler) != VK_SUCCESS)
+            return false;
+        smp.magFilter = smp.minFilter = VK_FILTER_LINEAR;
+        if (vkCreateSampler(dev, &smp, nullptr, &linear) != VK_SUCCESS)
             return false;
 
         // Both attachments stay in GENERAL (the store reads them as a storage image and a sampled depth); the image
@@ -329,14 +334,15 @@ public:
         if (vkCreateRenderPass(dev, &rp, nullptr, &pass) != VK_SUCCESS)
             return false;
 
-        // Set 0: gs_hw.vert/.frag 0-5, 7, 8; gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
+        // Set 0: gs_hw.vert/.frag 0-5, 7, 8, 11 (the atlas sampled); gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
         // Set 1 (one per color image), set 2 (one per depth image): gs_hw_store's image and depth.
-        VkDescriptorSetLayoutBinding bs[11];
-        for (uint32_t i = 0; i < 11; ++i)
+        VkDescriptorSetLayoutBinding bs[12];
+        for (uint32_t i = 0; i < 12; ++i)
             bs[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
         bs[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        bs[11].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dl.bindingCount = 11;
+        dl.bindingCount = 12;
         dl.pBindings = bs;
         if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dsl) != VK_SUCCESS)
             return false;
@@ -359,7 +365,7 @@ public:
             return false;
         const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * 4},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 + kTargets},
-                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kZTargets}};
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + kZTargets}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 4 + kTargets + kZTargets;
         pi.poolSizeCount = 3;
@@ -458,18 +464,21 @@ public:
         const uint64_t bufs[11] = {b.vram, b.clut, b.staging, b.sprites, b.tris, b.entries, b.scaleTable, 0, b.slots,
                                    b.scalePool, b.decodes};
         VkDescriptorBufferInfo bi[11]{};
-        VkWriteDescriptorSet wr[11]{};
+        VkWriteDescriptorSet wr[12]{};
         for (uint32_t i = 0; i < 11; ++i)
         {
             wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->second, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
             bi[i] = {reinterpret_cast<VkBuffer>(bufs[i]), 0, VK_WHOLE_SIZE};
             wr[i].pBufferInfo = &bi[i];
         }
-        const VkDescriptorImageInfo atlasInfo{VK_NULL_HANDLE, atlas.view, VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorImageInfo atlasInfo{VK_NULL_HANDLE, atlas.view, VK_IMAGE_LAYOUT_GENERAL},
+            atlasSmp{linear, atlas.view, VK_IMAGE_LAYOUT_GENERAL};
         wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         wr[7].pBufferInfo = nullptr;
         wr[7].pImageInfo = &atlasInfo;
-        vkUpdateDescriptorSets(dev, 11, wr, 0, nullptr);
+        wr[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->second, 11, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+        wr[11].pImageInfo = &atlasSmp;
+        vkUpdateDescriptorSets(dev, 12, wr, 0, nullptr);
         return it->second;
     }
 

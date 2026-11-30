@@ -377,6 +377,21 @@ uint gsCachedTexel(GsShade s, int texW, int texH, int u, int v)
     ivec2 t = ivec2(wrapTexCoord(u, texW, wrapU, minU, maxU), wrapTexCoord(v, texH, wrapV, minV, maxV));
     return packUnorm4x8(imageLoad(gsTexImg, gsTexOrigin + t));
 }
+#ifdef GS_HW_SAMPLER
+// The sampler's bilinear reads texels u0..u0+1 x v0..v0+1 of the atlas as they are: only where the wrap maps them to
+// themselves inside the texture's rect (past it the atlas holds another texture).
+bool gsTapsInside(GsShade s, int texW, int texH)
+{
+    uint wrapU = s.clampLo & 3u, wrapV = (s.clampLo >> 2u) & 3u;
+    if (wrapU == 3u || wrapV == 3u)
+        return false;
+    int loU = wrapU == 2u ? int((s.clampLo >> 4u) & 0x3FFu) : 0;
+    int hiU = wrapU == 2u ? min(int((s.clampLo >> 14u) & 0x3FFu), texW - 1) : texW - 1;
+    int loV = wrapV == 2u ? int(((s.clampLo >> 24u) & 0xFFu) | ((s.clampHi & 3u) << 8u)) : 0;
+    int hiV = wrapV == 2u ? min(int((s.clampHi >> 2u) & 0x3FFu), texH - 1) : texH - 1;
+    return s.u0 >= loU && s.u0 + 1 <= hiU && s.v0 >= loV && s.v0 + 1 <= hiV;
+}
+#endif
 #endif
 
 // Texture fetch, filter and TFX combine of a shaded sample (when its draw has TME).
@@ -397,7 +412,8 @@ void gsTexture(inout GsShade s)
     ivec4 texColor;
     int tapCount = (s.texMode == 1 || s.texMode == 2) ? 4 : (s.texMode == 3 ? 2 : 1);
 #if defined(GS_HW_SAMPLER) && defined(GS_HW_TEXCACHE)
-    if (s.texMode == 1 || s.texMode == 2)
+    const bool smp = (s.texMode == 1 || s.texMode == 2) && gsTapsInside(s, texW, texH);
+    if (smp)
         tapCount = 0; // the sampler's one fetch below
 #endif
     uint taps[4];
@@ -422,12 +438,12 @@ void gsTexture(inout GsShade s)
     }
 
 #if defined(GS_HW_SAMPLER) && defined(GS_HW_TEXCACHE)
-    // Bench only (ficha gpu-modo-c passo 6): the hardware's bilinear by the sampler, cost only (no wrap, region clamp
-    // nor the PS2's 4-bit weights).
-    if (s.texMode == 1 || s.texMode == 2)
+    // Ficha imagem-autoridade passo 5: the hardware's bilinear (its weight precision, not the PS2's 4 bits); the taps
+    // past the rect take the PS2's taps and weights below.
+    if (smp)
     {
         const vec2 f = s.texMode == 1 ? vec2(s.fx4, s.fy4) * 0.0625 : vec2(s.fx, s.fy);
-        texColor = ivec4(textureLod(gsTexSmp, (vec2(gsTexOrigin) + vec2(s.u0, s.v0) + f + 0.5) * (1.0 / 8192.0), 0.0) * 255.0 + 0.5);
+        texColor = ivec4(textureLod(gsTexSmp, (vec2(gsTexOrigin) + vec2(s.u0, s.v0) + f + 0.5) / vec2(textureSize(gsTexSmp, 0)), 0.0) * 255.0 + 0.5);
     }
     else
 #endif

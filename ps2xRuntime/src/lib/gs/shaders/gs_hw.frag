@@ -14,11 +14,13 @@ layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 #ifdef GS_HW_GAME_EXACT_Z // the backend's alpha-test pipelines: the PS2's integer Z and exact weights (they discard,
 #define GS_HW_GAME              // so the early depth test is off anyway); a GEQUAL over a coplanar Z then matches
 #define GS_HW_EXACT_Z
+#define GS_HW_HYBRID // the exact weights, which the Z needs, choose the texel too
 #endif
-#ifdef GS_HW_GAME // the backend's variant (estudo B x C, decision C hybrid): GPU-interpolated color and fog,
-#define GS_HW_HWINTERP // exact weights where a texel is chosen, textures from the backend's atlas
-#define GS_HW_HYBRID
+#ifdef GS_HW_GAME // the backend's variant: GPU-interpolated color, fog and texture coordinates (ficha imagem-autoridade
+#define GS_HW_HWINTERP // passo 5, decision hers 2026-11-30), textures from the backend's atlas, bilinear by its sampler
 #define GS_HW_TEXCACHE
+#define GS_HW_SAMPLER
+#define GS_HW_SMP_BINDING 11 // set 0's binding 9 is the scale pool there
 #endif
 #define GS_NO_WRITE
 #ifndef GS_HW_FP64 // bench only: the compute's fp64 weights
@@ -32,8 +34,11 @@ layout(location = 6) flat in vec2 vZ1;
 #if defined(GS_HW_TEXIMG) || defined(GS_HW_TEXCACHE)
 layout(binding = 7, rgba8) readonly uniform image2D gsTexImg;
 #endif
-#ifdef GS_HW_SAMPLER // bench only (ficha gpu-modo-c passo 6): the atlas through a linear sampler
-layout(binding = 9) uniform sampler2D gsTexSmp;
+#ifdef GS_HW_SAMPLER // the atlas through a linear sampler (gsTexture: bilinear taps inside the texture's rect)
+#ifndef GS_HW_SMP_BINDING
+#define GS_HW_SMP_BINDING 9 // the bench's
+#endif
+layout(binding = GS_HW_SMP_BINDING) uniform sampler2D gsTexSmp;
 #endif
 #ifdef GS_HW_TEXCACHE
 layout(binding = 8, std430) readonly buffer TexSlots { uint texSlot[]; }; // sprites at idx, triangles at 2^20 + idx
