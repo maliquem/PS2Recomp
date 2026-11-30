@@ -204,6 +204,9 @@ void main()
     uint idx = vEntry & 0x7FFFFFFFu;
     GsShade s = gsShadeZero();
 #ifdef GS_HW_TEXCLASS
+#if defined(GS_HW_COUNT) && !(defined(GS_HW_HWINTERP) && !defined(GS_HW_HYBRID) && defined(GS_HW_TEXCACHE))
+#error GS_HW_TEXCLASS counts only with GS_HW_HWINTERP and GS_HW_TEXCACHE, without GS_HW_HYBRID (inert without GS_HW_COUNT)
+#endif
     GsShade exact = gsShadeZero(); // the exact weights' texel choice, when it differs from the GPU's interpolation
     bool swapped = false;
 #endif
@@ -263,9 +266,10 @@ void main()
     gsTexOrigin = ivec2(slot & 0xFFFFu, slot >> 16u);
 #endif
 #if defined(GS_HW_TEXCLASS) && defined(GS_HW_COUNT) && defined(GS_HW_TEXCACHE)
-    // Samples whose textured color moves more than 8 levels (the same gouraud color under both): [1] every tap of the
-    // GPU's choice inside the texture (a neighbor texel), [2] a tap past the texture's rect (the wrap picks it; without
-    // the wrap it would be the atlas neighbor's); [3] the largest channel step.
+    // Samples whose textured color moves more than 8 levels (the same gouraud color under both): [1] the GPU's texel
+    // is the exact one's neighbor (u0, v0 within 1) and every tap is inside the texture, [2] a tap past the texture's
+    // rect (the wrap picks it; without the wrap it would be the atlas neighbor's) or a texel farther than a neighbor;
+    // [3] the largest channel step.
     if (kTex && swapped)
     {
         GsShade hw = s, ex = s;
@@ -279,7 +283,8 @@ void main()
         {
             int tw = int(s.texDim & 0xFFFFu), th = int(s.texDim >> 16u), k = s.texMode == 0 ? 0 : 1;
             bool past = s.u0 < 0 || s.v0 < 0 || s.u0 + k >= tw || s.v0 + k >= th;
-            atomicAdd(hwCount[past ? 2 : 1], 1u);
+            bool far = abs(s.u0 - exact.u0) > 1 || abs(s.v0 - exact.v0) > 1;
+            atomicAdd(hwCount[past || far ? 2 : 1], 1u);
             atomicMax(hwCount[3], uint(m));
         }
     }

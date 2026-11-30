@@ -537,8 +537,8 @@ struct GsHwB
         if (dir != 0)
             fbRead(dir == 1 ? 3 : 2, src, sbp, spsm, std::max<uint32_t>(sbw, 1u), dir == 2 ? dbp >> 5u : 0u, uint64_t(w) * uint64_t(h),
                    sx, sy, sx + w - 1, sy + h - 1);
-        drawnB &= ~dst; // a block an upload or copy touched counts as replaced (a draw and a texture rarely share one)
-        drawnNow &= ~dst;
+        drawnB &= ~dstFull; // only a block the upload or copy covers whole counts as replaced: a partial one may keep drawn
+        drawnNow &= ~dstFull; // bytes (a CLUT in the last Z16S page row), so the census errs toward counting a read
         for (Sim &s : sim)
         {
             if ((src & s.w).any())
