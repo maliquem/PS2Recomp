@@ -78,9 +78,9 @@ public:
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
     VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, fsExactZ = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE, loadFs = VK_NULL_HANDLE,
-                   storeCs = VK_NULL_HANDLE, decodeCs = VK_NULL_HANDLE;
+                   storeCs = VK_NULL_HANDLE, store1xCs = VK_NULL_HANDLE, decodeCs = VK_NULL_HANDLE;
     VkPipeline loadColorPipe = VK_NULL_HANDLE, loadZPipe = VK_NULL_HANDLE, storePipe = VK_NULL_HANDLE,
-               decodePipe = VK_NULL_HANDLE;
+               store1xPipe = VK_NULL_HANDLE, decodePipe = VK_NULL_HANDLE;
     std::map<int, VkPipeline> pipes;
     // One set per frame slot (keyed by its sprite buffer); rewritten when a buffer behind it changed, which happens
     // only while that slot records (its previous submission is done).
@@ -95,10 +95,10 @@ public:
         vkDeviceWaitIdle(dev);
         for (auto &p : pipes)
             vkDestroyPipeline(dev, p.second, nullptr);
-        for (VkPipeline p : {loadColorPipe, loadZPipe, storePipe, decodePipe})
+        for (VkPipeline p : {loadColorPipe, loadZPipe, storePipe, store1xPipe, decodePipe})
             if (p)
                 vkDestroyPipeline(dev, p, nullptr);
-        for (VkShaderModule m : {vs, fs, fsExactZ, loadVs, loadFs, storeCs, decodeCs})
+        for (VkShaderModule m : {vs, fs, fsExactZ, loadVs, loadFs, storeCs, store1xCs, decodeCs})
             if (m)
                 vkDestroyShaderModule(dev, m, nullptr);
         if (pool)
@@ -374,14 +374,16 @@ public:
         loadVs = module(kGsHwLoadVertSpv, std::size(kGsHwLoadVertSpv));
         loadFs = module(kGsHwLoadFragSpv, std::size(kGsHwLoadFragSpv));
         storeCs = module(kGsHwStoreSpv, std::size(kGsHwStoreSpv));
+        store1xCs = module(kGsHwStore1xSpv, std::size(kGsHwStore1xSpv));
         decodeCs = module(kGsHwTexDecodeSpv, std::size(kGsHwTexDecodeSpv));
-        if (!vs || !fs || !fsExactZ || !loadVs || !loadFs || !storeCs || !decodeCs)
+        if (!vs || !fs || !fsExactZ || !loadVs || !loadFs || !storeCs || !store1xCs || !decodeCs)
             return false;
         loadColorPipe = graphics(-1);
         loadZPipe = graphics(-2);
         storePipe = compute(storeCs);
+        store1xPipe = compute(store1xCs);
         decodePipe = compute(decodeCs);
-        return loadColorPipe && loadZPipe && storePipe && decodePipe && target(0, false) && target(0, true);
+        return loadColorPipe && loadZPipe && storePipe && store1xPipe && decodePipe && target(0, false) && target(0, true);
     }
 
     bool target(int i, bool z) override
@@ -727,7 +729,7 @@ public:
             return;
         fullBarrier(cb);
         unsettled = false;
-        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, storePipe);
+        VkPipeline pipe = VK_NULL_HANDLE;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         // The shader reads one of the two; the other set is slot 0's (always made, ready once anything was drawn).
         int bound[2] = {-1, -1};
@@ -748,9 +750,16 @@ public:
                                             k ? &depths[want[k]].set : &colors[want[k]].set, 0, nullptr);
                     bound[k] = want[k];
                 }
+            const bool one = (s.flags & kSync1x) != 0;
+            if (pipe != (one ? store1xPipe : storePipe))
+            {
+                pipe = one ? store1xPipe : storePipe;
+                vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+            }
             const SyncPush sp = syncPush(s, r);
             vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(sp), &sp);
-            vkCmdDispatch(cb, uint32_t(r[2] - r[0] + 15) / 16, uint32_t(r[3] - r[1] + 15) / 16, 1);
+            const uint32_t d = one ? S : 1u; // kSync1x: one invocation per 1x pixel
+            vkCmdDispatch(cb, (uint32_t(r[2] - r[0]) / d + 15) / 16, (uint32_t(r[3] - r[1]) / d + 15) / 16, 1);
         }
         fullBarrier(cb);
     }

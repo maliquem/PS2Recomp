@@ -26,6 +26,7 @@ SHADERS = (
     ('kGsHwLoadVertSpv', 'gs_hw_load.vert'),
     ('kGsHwLoadFragSpv', 'gs_hw_load.frag'),
     ('kGsHwStoreSpv', 'gs_hw_store.comp'),
+    ('kGsHwStore1xSpv', 'gs_hw_store.comp', 'GS_HW_STORE_1X'),
     ('kGsHwTexDecodeSpv', 'gs_hw_texdecode.comp'),
 )
 

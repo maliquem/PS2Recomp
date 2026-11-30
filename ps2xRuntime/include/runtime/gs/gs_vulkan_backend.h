@@ -327,6 +327,11 @@ private:
     void markCpuVramDirtyUnlocked() const;
     void captureEventUnlocked(char tag, const void *data, uint32_t size) const; // PS2X_GS_CAPTURE
     bool pushScaleExpandsUnlocked() const;
+    // Ficha imagem-autoridade passo 4: a slot for sp (false: the pool is full); a plane for each page of pages that has
+    // none, before a store writes it (a raster page gets its plane only when something needs it).
+    bool scaleSlotUnlocked(ScalePage &sp) const;
+    void hwEnsurePlanesUnlocked(const PageMask &pages) const;
+    bool hwHeldUnlocked(uint32_t page) const; // some image holds the page newer than its plane
     bool ensureHostBuffer(GpuBuffer &buf, ps2vk::VkDeviceSize bytes, ps2vk::VkFlags usage, bool hostVisible);
     bool ensurePresentOutUnlocked(size_t bytes);
 
