@@ -329,6 +329,7 @@ struct GsHwB
     // an upload [0] or a CLUT load [1], what it touches: 0 the target, 1 a texture of the batch (CLUT: an indexed one), 2 neither.
     Blocks batchTgt, batchTex;
     uint64_t closeWhy[2][3] = {};
+    uint64_t upFresh[2] = {}; // fresh image pages an upload drops: by its page range [0], by the pages its rect touches [1]
     void batchClosed()
     {
         batchTgt.reset();
@@ -559,7 +560,10 @@ struct GsHwB
         std::fprintf(stderr, "[gs:hwb] fecha upload alvo/tex/nenhum %.1f/%.1f/%.1f clut %.1f/%.1f/%.1f por present\n",
                      closeWhy[0][0] / n, closeWhy[0][1] / n, closeWhy[0][2] / n, closeWhy[1][0] / n, closeWhy[1][1] / n,
                      closeWhy[1][2] / n);
+        std::fprintf(stderr, "[gs:hwb] upload derruba paginas frescas faixa %.1f rect %.1f por present\n", upFresh[0] / n,
+                     upFresh[1] / n);
         std::memset(closeWhy, 0, sizeof(closeWhy));
+        std::memset(upFresh, 0, sizeof(upFresh));
         for (int r = 0; r < 2; ++r)
         {
             if (whyVal[r].empty())
@@ -2091,6 +2095,23 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
     cmd.groupsX = groupsX;
     cmd.transfer = tr;
     m_cmds.push_back(cmd);
+    if (g_stats.on && m_hwRaster && tr.rrw)
+    {
+        GsHwB::Blocks b;
+        GsHwB::rect(tr.dpsm, tr.dbp, tr.dbw, int(tr.dsax), int(tr.dsay + tr.startPixel / tr.rrw), int(tr.dsax + tr.rrw - 1u),
+                    int(tr.dsay + (tr.startPixel + std::max(tr.pixelCount, 1u) - 1u) / tr.rrw), &b, nullptr);
+        PageMask range{}, exact{};
+        setPageRange(range, firstPage, lastPage);
+        for (size_t i = 0; i < b.size(); ++i)
+            if (b.test(i))
+                exact[(i >> 5u) >> 6u] |= 1ull << ((i >> 5u) & 63u);
+        for (const HwTarget &t : m_hwTargets)
+            for (size_t w = 0; w < range.size(); ++w)
+            {
+                g_hwb.upFresh[0] += static_cast<uint64_t>(std::popcount(t.fresh[w] & range[w]));
+                g_hwb.upFresh[1] += static_cast<uint64_t>(std::popcount(t.fresh[w] & exact[w]));
+            }
+    }
     setPageRange(m_gpuWritePages, firstPage, lastPage);
     invalidateScaledRangeUnlocked(firstPage, lastPage);
     if (m_hwRaster)
