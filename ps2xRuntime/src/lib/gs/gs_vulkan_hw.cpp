@@ -602,8 +602,18 @@ public:
                 vkCmdDispatch(cb, g.first, g.second, n);
                 first += n;
             }
-            if (!(skip & (16u | 512u)))
-                fullBarrier(cb);
+            if (!(skip & (16u | 512u))) // the atlas the decodes wrote, before the fragments read it
+            {
+                VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                ib.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                ib.image = atlas.image;
+                ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 1, &ib);
+            }
         }
         if (empty)
             return true;
