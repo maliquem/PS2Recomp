@@ -23,9 +23,17 @@ layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 #define GS_NO_WRITE
 #ifndef GS_HW_FP64 // bench only: the compute's fp64 weights
 #define GS_SHADE_FP32_WEIGHTS // decision (c): the weights in fp32 pairs, not fp64 (ficha gs-hibrido-b step 1)
+#ifdef GS_HW_EXACT_Z // and the exact Z from fp32 pairs too (ficha gpu-modo-c passo 5; gs_hw.vert makes them)
+#define GS_SHADE_Z_PAIRS
+layout(location = 5) flat in vec4 vZ;
+layout(location = 6) flat in vec2 vZ1;
+#endif
 #endif
 #if defined(GS_HW_TEXIMG) || defined(GS_HW_TEXCACHE)
 layout(binding = 7, rgba8) readonly uniform image2D gsTexImg;
+#endif
+#ifdef GS_HW_SAMPLER // bench only (ficha gpu-modo-c passo 6): the atlas through a linear sampler
+layout(binding = 9) uniform sampler2D gsTexSmp;
 #endif
 #ifdef GS_HW_TEXCACHE
 layout(binding = 8, std430) readonly buffer TexSlots { uint texSlot[]; }; // sprites at idx, triangles at 2^20 + idx
@@ -56,6 +64,12 @@ layout(constant_id = 1) const bool kTex = true; // false: the draw has no TME, t
 layout(constant_id = 2) const bool kSingle = false;
 // Second pass of an AFAIL draw (FB_ONLY, ZB_ONLY, RGB_ONLY): the failing samples, with the pipeline's AFAIL writes.
 layout(constant_id = 3) const bool kAlphaFail = false;
+// Partial FBMSK (gs_hw_key.h kHwKeyMsk), blending off: 1 the logic-op AND pass writes the mask, 2 the OR pass the color
+// outside it, so the target keeps (Cd & FBMSK) | (Cs & ~FBMSK) as writeGsPixel does.
+layout(constant_id = 4) const uint kMskPass = 0u;
+#ifdef GS_HW_EARLY // bench only (ficha gpu-modo-c passo 6): the raster's Z tested before the shader, every pass
+layout(early_fragment_tests) in;
+#endif
 #ifndef GS_HW_BIAS
 #define GS_HW_BIAS 0.49609375
 #endif
@@ -273,7 +287,13 @@ void main()
     {
         uint csel = (s.alphaLo >> 4u) & 3u;
         int cAlpha = csel == 0u ? color.a : int(s.alphaFix); // C = Ad is not eligible
-        if (((s.alphaLo >> 2u) & 3u) == 2u)
+        if ((s.alphaLo & 3u) == 2u)
+        {
+            // A = 0, B = Cs: Cd + ((0 - Cs) * C >> 7) = Cd - ceil(Cs * C / 128); the ROP subtracts it (REVERSE_SUBTRACT,
+            // ONE, ONE) and the UNORM target clamps at 0 like COLCLAMP.
+            rgb = vec3((color.rgb * cAlpha + 127) >> 7);
+        }
+        else if (((s.alphaLo >> 2u) & 3u) == 2u)
         {
             // B = 0: Cs * C >> 7 + Cd, the ROP adds two integers (ONE, ONE); a sum over 255 clamps like COLCLAMP.
             rgb = vec3((color.rgb * cAlpha) >> 7);
@@ -300,4 +320,9 @@ void main()
 #endif
     o0 = vec4(rgb / 255.0, single && alphaFactor ? factor : float(outA) / 255.0);
     o1 = vec4(factor);
+    if (kMskPass != 0u)
+    {
+        uvec4 m = uvec4(s.fbmsk, s.fbmsk >> 8u, s.fbmsk >> 16u, s.fbmsk >> 24u) & 255u;
+        o0 = vec4(kMskPass == 1u ? m : uvec4(ivec4(color.rgb, outA)) & ~m) / 255.0;
+    }
 }

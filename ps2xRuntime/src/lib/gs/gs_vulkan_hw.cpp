@@ -61,6 +61,7 @@ public:
     VkDevice dev = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties mem{};
     uint32_t S = 1, W = 0, H = 0, VW = 1, VH = 1;
+    bool logicOp = false; // VkPhysicalDeviceFeatures::logicOp: the partial FBMSK keys (kKeyMsk)
     // A persistent target image (ficha gs-hibrido-c passo 1), color or depth, and its store set.
     struct Slot
     {
@@ -85,6 +86,7 @@ public:
     // only while that slot records (its previous submission is done).
     std::vector<std::pair<Buffers, VkDescriptorSet>> sets;
     bool atlasReady = false;
+    bool unsettled = false; // a record()'s closing barrier, left for settle()
 
     ~RasterImpl() override
     {
@@ -190,11 +192,13 @@ public:
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, load ? loadVs : vs, "main"};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-              load ? loadFs : ((key >> 9) & 1) ? fsExactZ : fs, "main"}; // alpha test: the exact Z (gs_hw.frag)
-        const VkBool32 sc[4] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32((key >> 11) & 1),
-                                VkBool32((key & kKeyFail) != 0)}; // kAlphaTest, kTex, kSingle, kAlphaFail
-        const VkSpecializationMapEntry se[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
-        const VkSpecializationInfo si{4, se, sizeof(sc), sc};
+              load ? loadFs : ((key >> 12) & 3) && !(skipBits() & 64u) ? fsExactZ : fs, "main"}; // a two-pass AFAIL: the exact Z (gs_hw.frag; ficha gpu-modo-c passo 5: KEEP takes the raster's)
+        const bool single = (key & kKeySingle) != 0 || (!load && (skipBits() & 256u) && (key & 3) == 1);
+        const bool msk = (key & kKeyMsk) != 0, fail = (key & kKeyFail) != 0; // partial FBMSK: AND pass, then OR (fail)
+        const uint32_t sc[5] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single), VkBool32(fail && !msk),
+                                msk ? (fail ? 2u : 1u) : 0u}; // kAlphaTest, kTex, kSingle, kAlphaFail, kMskPass
+        const VkSpecializationMapEntry se[5] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}};
+        const VkSpecializationInfo si{5, se, sizeof(sc), sc};
         if (!load)
             st[1].pSpecializationInfo = &si;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -221,18 +225,18 @@ public:
             const int ztst = (key >> 6) & 3;
             ds.depthTestEnable = VK_TRUE;
             const int afail = (key & kKeyFail) ? (key >> 12) & 3 : 0; // the failing samples write what AFAIL keeps
-            ds.depthWriteEnable = ((key >> 8) & 1) && (afail == 0 || afail == 2);
+            ds.depthWriteEnable = ((key >> 8) & 1) && (afail == 0 || afail == 2) && (!msk || fail); // Z with the OR pass
             ds.depthCompareOp = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS
                                 : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
             cba.colorWriteMask = VkColorComponentFlags(afail == 2 ? 0 : ((key >> 2) & 0xF) & (afail == 3 ? 0x7 : 0xF));
             const int blend = key & 3;
             if (blend)
             {
-                const bool single = (key & kKeySingle) != 0;
+                const bool integer = blend >= 2; // Cd + (Cs * C >> 7) or Cd - that: the ROP adds or subtracts integers
                 cba.blendEnable = VK_TRUE;
-                cba.srcColorBlendFactor = blend == 2 ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC1_COLOR;
-                cba.dstColorBlendFactor = blend == 2 ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-                cba.colorBlendOp = VK_BLEND_OP_ADD;
+                cba.srcColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC1_COLOR;
+                cba.dstColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+                cba.colorBlendOp = blend == 3 ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
                 // The PS2 writes As as is; one source: A' * 128/255 = As/255.
                 cba.srcAlphaBlendFactor = single && blend == 1 ? VK_BLEND_FACTOR_CONSTANT_ALPHA : VK_BLEND_FACTOR_ONE;
                 cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
@@ -242,6 +246,8 @@ public:
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = 1;
         cb.pAttachments = &cba;
+        cb.logicOpEnable = VkBool32(!load && msk);
+        cb.logicOp = fail ? VK_LOGIC_OP_OR : VK_LOGIC_OP_AND;
         cb.blendConstants[3] = 128.0f / 255.0f;
         const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
         VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -307,7 +313,9 @@ public:
             a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        const VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_GENERAL}, dref{1, VK_IMAGE_LAYOUT_GENERAL};
+        const bool opt = (skipBits() & 1024u) != 0; // the subpass in the attachment layouts (the pass moves them and back)
+        const VkAttachmentReference cref{0, opt ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
+            dref{1, opt ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
         VkSubpassDescription sub{};
         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sub.colorAttachmentCount = 1;
@@ -423,7 +431,7 @@ public:
         return f;
     }
 
-    bool pipeline(int key) override { return drawPipe(key) != VK_NULL_HANDLE; }
+    bool pipeline(int key) override { return (!(key & kKeyMsk) || logicOp) && drawPipe(key) != VK_NULL_HANDLE; }
 
     VkDescriptorSet setFor(const Buffers &b)
     {
@@ -478,7 +486,9 @@ public:
     }
 
     // PS2X_GS_HWSKIP (estudo 14, timing only: the image is wrong): bits 1 decode, 2 load, 4 runs, 8 store,
-    // 16 the barrier between the decode and the render pass, 32 the whole render pass.
+    // 16 the barrier between the decode and the render pass, 32 the whole render pass. Estudo 17: 64 alpha-test
+    // pipelines without the exact Z, 128 no second (failing) pass, 256 every dual blend as one source, 512 no full
+    // barrier around a batch, 1024 the subpass in the attachment layouts (this one keeps the image right).
     static unsigned skipBits()
     {
         static const unsigned skip = [] {
@@ -489,7 +499,7 @@ public:
     }
 
     // The atlas and a target's images go from UNDEFINED to GENERAL on their first use (the content is not kept).
-    void makeReady(VkCommandBuffer cb, Slot &t, Slot &d)
+    void makeReady(VkCommandBuffer cb, Slot *t, Slot *d)
     {
         VkImageMemoryBarrier ib[3]{};
         uint32_t n = 0;
@@ -505,14 +515,40 @@ public:
         };
         if (!atlasReady)
             add(atlas.image, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!t.ready)
-            add(t.img.image, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (!d.ready)
-            add(d.img.image, VK_IMAGE_ASPECT_DEPTH_BIT);
+        if (t && !t->ready)
+            add(t->img.image, VK_IMAGE_ASPECT_COLOR_BIT);
+        if (d && !d->ready)
+            add(d->img.image, VK_IMAGE_ASPECT_DEPTH_BIT);
         if (n)
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
                                  0, nullptr, n, ib);
-        atlasReady = t.ready = d.ready = true;
+        atlasReady = true;
+        if (t)
+            t->ready = true;
+        if (d)
+            d->ready = true;
+    }
+
+    // One dispatch per run of textures with the same 8x8 group grid (z = the texture), so a big texture does not size
+    // the grid of the small ones.
+    void dispatchDecodes(VkCommandBuffer cb, const Decode *decodes, uint32_t first, uint32_t count)
+    {
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, decodePipe);
+        auto groups = [&](uint32_t i) {
+            const Decode &d = decodes[first + i];
+            return std::pair<uint32_t, uint32_t>(uint32_t(d.w + 7) / 8u, uint32_t(d.h + 7) / 8u);
+        };
+        for (uint32_t i = 0; i < count;)
+        {
+            const auto g = groups(i);
+            uint32_t n = 1;
+            while (i + n < count && n < 65535u && groups(i + n) == g)
+                ++n;
+            const uint32_t push = first + i;
+            vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, 4, &push);
+            vkCmdDispatch(cb, g.first, g.second, n);
+            i += n;
+        }
     }
 
     // A 1x rect in subsamples, clamped to the image; false when empty.
@@ -567,31 +603,26 @@ public:
         const unsigned skip = skipBits();
         if (g_partHook)
             g_partHook(cb, kPartDecode);
-        makeReady(cb, t, depths[zs]);
-        fullBarrier(cb);
+        makeReady(cb, &t, &depths[zs]);
+        if (!(skip & 512u))
+            fullBarrier(cb);
+        unsettled = false;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         if (bt.decodeCount && !(skip & 1u))
         {
-            // One dispatch per run of textures with the same 8x8 group grid (z = the texture), so a big texture does
-            // not size the grid of the small ones.
-            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, decodePipe);
-            auto groups = [&](uint32_t i) {
-                const Decode &d = decodes[bt.firstDecode + i];
-                return std::pair<uint32_t, uint32_t>(uint32_t(d.w + 7) / 8u, uint32_t(d.h + 7) / 8u);
-            };
-            for (uint32_t first = 0; first < bt.decodeCount;)
+            dispatchDecodes(cb, decodes, bt.firstDecode, bt.decodeCount);
+            if (!(skip & (16u | 512u))) // the atlas the decodes wrote, before the fragments read it
             {
-                const auto g = groups(first);
-                uint32_t n = 1;
-                while (first + n < bt.decodeCount && n < 65535u && groups(first + n) == g)
-                    ++n;
-                const uint32_t push = bt.firstDecode + first;
-                vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, 4, &push);
-                vkCmdDispatch(cb, g.first, g.second, n);
-                first += n;
+                VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                ib.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+                ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                ib.image = atlas.image;
+                ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                     nullptr, 0, nullptr, 1, &ib);
             }
-            if (!(skip & 16u))
-                fullBarrier(cb);
         }
         if (empty)
             return true;
@@ -642,7 +673,7 @@ public:
                 vkCmdSetScissor(cb, 0, 1, &sc);
                 // A two-pass run (no two of its draws overlap: the backend splits the runs) draws the passing samples,
                 // then the failing ones.
-                for (const int k : {q.key, (q.key >> 12) & 3 ? q.key | kKeyFail : INT32_MIN})
+                for (const int k : {q.key, (((q.key >> 12) & 3) && !(skip & 128u)) || (q.key & kKeyMsk) ? q.key | kKeyFail : INT32_MIN})
                 {
                     if (k == INT32_MIN)
                         continue;
@@ -656,8 +687,36 @@ public:
             }
             vkCmdEndRenderPass(cb);
         }
-        fullBarrier(cb);
+        // A load reads the 1x words of a page without planes, which the batch's 1x pass then writes: it waits.
+        if (!(skip & 512u) && bt.loadCount)
+            fullBarrier(cb);
+        else
+            unsettled = !(skip & 512u);
         return true;
+    }
+
+    void decode(void *cmd, const Buffers &b, const Decode *decodes, uint32_t first, uint32_t count) override
+    {
+        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
+        const VkDescriptorSet set = setFor(b);
+        if (!set || !count || (skipBits() & 1u))
+            return;
+        makeReady(cb, nullptr, nullptr);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+        dispatchDecodes(cb, decodes, first, count);
+    }
+
+    void settle(void *cmd) override
+    {
+        if (unsettled)
+            fullBarrier(static_cast<VkCommandBuffer>(cmd));
+        unsettled = false;
+    }
+
+    void *colorSetLayout() override { return dslColor; }
+    void *colorSet(int slot) override
+    {
+        return slot >= 0 && slot < kTargets && colors[slot].ready ? static_cast<void *>(colors[slot].set) : nullptr;
     }
 
     void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) override
@@ -667,6 +726,7 @@ public:
         if (!set || (skipBits() & 8u))
             return;
         fullBarrier(cb);
+        unsettled = false;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, storePipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         // The shader reads one of the two; the other set is slot 0's (always made, ready once anything was drawn).
@@ -723,6 +783,12 @@ std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance
     GSHW_DEV_FNS(GSHW_LOAD)
 #undef GSHW_LOAD
     memProps(phys, &r->mem);
+    if (const auto feats = reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures>(gipa(inst, "vkGetPhysicalDeviceFeatures")))
+    {
+        VkPhysicalDeviceFeatures f{};
+        feats(phys, &f);
+        r->logicOp = f.logicOp != VK_FALSE; // the backend enables it when the device has it
+    }
     r->S = scale;
     r->W = imageW1x * scale;
     r->H = imageH1x * scale;

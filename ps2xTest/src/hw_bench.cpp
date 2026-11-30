@@ -62,7 +62,7 @@ namespace
     X(vkCreateBuffer) X(vkGetBufferMemoryRequirements) X(vkAllocateMemory) X(vkBindBufferMemory) X(vkMapMemory)        \
     X(vkCreateImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateImageView)                         \
     X(vkCreateShaderModule) X(vkCreatePipelineLayout) X(vkCreateGraphicsPipelines) X(vkCreateDescriptorSetLayout)      \
-    X(vkCreateDescriptorPool) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateCommandPool)             \
+    X(vkCreateDescriptorPool) X(vkCreateSampler) X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCreateCommandPool)             \
     X(vkAllocateCommandBuffers) X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkQueueWaitIdle)      \
     X(vkCmdPipelineBarrier) X(vkCmdCopyBufferToImage) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBuffer)                     \
     X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets)                        \
@@ -1366,7 +1366,11 @@ void writeImages(const std::string &dir, int frame, uint32_t w1, uint32_t h1, ui
 int hwKey(const GSPrimitiveBatch &b)
 {
     static const bool spec = std::getenv("PS2X_HW_SPEC") != nullptr;
-    const int k = gsHwKey(b.state, isTriangle(b) || isSprite(b));
+    int k = gsHwKey(b.state, isTriangle(b) || isSprite(b));
+    if (k >= 0 && (k & kHwKeyMsk)) // the bench's own pipelines have no logic-op passes nor the subtract blend
+        k = -kHwFbmsk;
+    else if (k >= 0 && (k & 3) == 3)
+        k = -kHwBlend;
     return k >= 0 && spec && b.state.prim.tme ? k | 1 << 10 : k;
 }
 
@@ -1429,7 +1433,7 @@ HwPipes makeHwPipes(Gpu &g)
     P.fs[2] = g.module(compileRuntimeShader("gs_hw.frag", 1, {"GS_HW_COUNT"}));
     P.decVs = g.module(compileRuntimeShader("gs_hw_texdecode.vert", 0, {}));
     P.decFs = g.module(compileRuntimeShader("gs_hw_texdecode.frag", 1, {}));
-    VkDescriptorSetLayoutBinding bs[9];
+    VkDescriptorSetLayoutBinding bs[10];
     for (uint32_t i = 0; i < 7; ++i)
         bs[i] = {i, i < 2 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
                  VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
@@ -1437,8 +1441,10 @@ HwPipes makeHwPipes(Gpu &g)
     bs[7] = {7, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     // 8: the atlas rect of each record's cached texture (PS2X_HW_TEXCACHE)
     bs[8] = {8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+    // 9: the atlas through a linear sampler (GS_HW_SAMPLER, ficha gpu-modo-c passo 6)
+    bs[9] = {9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    dl.bindingCount = 9;
+    dl.bindingCount = 10;
     dl.pBindings = bs;
     VKCHECK(vkCreateDescriptorSetLayout(g.dev, &dl, nullptr, &P.dsl));
     VkPushConstantRange pr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32}; // 32: the decode's
@@ -1879,7 +1885,8 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
 
     // 8192x8192: the texture cache atlas (PS2X_HW_TEXCACHE), or the raw VRAM words in its corner (GS_HW_TEXIMG)
     static Img texImg = g.image(8192, 8192, VK_FORMAT_R8G8B8A8_UNORM,
-                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                    VK_IMAGE_USAGE_SAMPLED_BIT,
                                 VK_IMAGE_ASPECT_COLOR_BIT);
     if (!texCache)
     {
@@ -1903,11 +1910,11 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     static VkDescriptorSet set = VK_NULL_HANDLE;
     if (!dpool)
     {
-        VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
-                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}};
+        VkDescriptorPoolSize ps[4] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6},
+                                      {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 1;
-        pi.poolSizeCount = 3;
+        pi.poolSizeCount = 4;
         pi.pPoolSizes = ps;
         VKCHECK(vkCreateDescriptorPool(g.dev, &pi, nullptr, &dpool));
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -1919,7 +1926,7 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     const VkDescriptorBufferInfo dbi[7] = {{vramB.b, 0, vramBytes}, {clutB.b, 0, clutBytes}, {stagB.b, 0, VK_WHOLE_SIZE},
                                            {sprB.b, 0, VK_WHOLE_SIZE}, {triB.b, 0, VK_WHOLE_SIZE},
                                            {entB.b, 0, VK_WHOLE_SIZE}, {cntB.b, 0, VK_WHOLE_SIZE}};
-    VkWriteDescriptorSet wr[9]{};
+    VkWriteDescriptorSet wr[10]{};
     for (uint32_t i = 0; i < 7; ++i)
     {
         wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1933,7 +1940,18 @@ HwResult runHw(Gpu &g, HwPipes &P, const Frame &fr, const HwReplay &rp, uint32_t
     wr[7] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 7, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dii, nullptr, nullptr};
     const VkDescriptorBufferInfo sbi{slotB.b, 0, VK_WHOLE_SIZE};
     wr[8] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 8, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &sbi, nullptr};
-    vkUpdateDescriptorSets(g.dev, 9, wr, 0, nullptr);
+    static VkSampler smp = [&]
+    {
+        VkSamplerCreateInfo si{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+        si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VkSampler s = VK_NULL_HANDLE;
+        VKCHECK(vkCreateSampler(g.dev, &si, nullptr, &s));
+        return s;
+    }();
+    const VkDescriptorImageInfo smi{smp, texImg.v, VK_IMAGE_LAYOUT_GENERAL};
+    wr[9] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &smi, nullptr, nullptr};
+    vkUpdateDescriptorSets(g.dev, 10, wr, 0, nullptr);
 
     // Power-of-two viewport: 2 / size is exact in float, so vertices stay on the half-pixel grid where the
     // top-left tie rule decides coverage (2 / 5120 would move them by a rounding step).
@@ -2460,6 +2478,25 @@ void modesFrame(const Frame &fr, uint32_t S, const std::string &outDir)
         worst = std::max(worst, m);
         dif[i] = m > 16 ? 0xFFFFFFu : m > 4 ? 0x0000FFu : m > 0 ? 0x003000u : 0u;
     }
+    // Ficha gpu-modo-c passos 1-2: the classes those steps move to the raster, as a share of the frame coverage.
+    uint64_t covAll = 0, covNever[4] = {}, covFbmsk = 0;
+    for (const GSPrimitiveBatch &bt : fr.batches)
+    {
+        const uint64_t cv = batchCoverage(bt, S), t = bt.state.context.test;
+        const uint32_t m = bt.state.context.frame.fbmsk;
+        covAll += cv;
+        if ((t & 1u) && ((t >> 1) & 7u) == 0u)
+            covNever[(t >> 12) & 3u] += cv;
+        for (int k = 0; k < 4; ++k)
+            if (((m >> (8 * k)) & 255u) != 0u && ((m >> (8 * k)) & 255u) != 255u)
+            {
+                covFbmsk += cv;
+                break;
+            }
+    }
+    const double ca = double(std::max<uint64_t>(covAll, 1));
+    std::printf("frame %d: NEVER keep/fb/zb/rgb %.2f/%.2f/%.2f/%.2f%%, fbmsk parcial %.2f%%\n", fr.index, 100.0 * covNever[0] / ca,
+                100.0 * covNever[1] / ca, 100.0 * covNever[2] / ca, 100.0 * covNever[3] / ca, 100.0 * covFbmsk / ca);
     const double n = double(std::max<size_t>(b.size(), 1));
     std::printf("frame %d: alvo fbp %x fbw %u psm %x %ux%u | B x C: iguais %.2f%%, <=4 %.2f%%, >16 %.3f%%, max %d\n",
                 fr.index, tgt.fbp, tgt.fbw, tgt.fpsm, w1 * S, h1 * S, 100.0 * same / n, 100.0 * near4 / n,

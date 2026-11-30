@@ -189,6 +189,7 @@ private:
         ScaleFill,   // marks scaled pages [firstTile, firstTile + tileCount) stale in the page table
         ScaleExpand, // rebuilds page firstTile's scaled plane (slot tileCount) from the 1x page
         HwStore,     // GSScaleMode::Hardware: m_hwSyncs[firstTile, firstTile + tileCount) of the target images into the planes
+        HwDecode,    // GSScaleMode::Hardware: m_hwDecodes[firstTile, firstTile + tileCount) into the atlas (ficha gpu-modo-c 3b)
     };
 
     // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
@@ -206,6 +207,7 @@ private:
         CmdKind kind = CmdKind::Upload;
         bool barrierBefore = false;
         bool readsOwnWrites = false; // tile batch whose textures overlap the pages it draws (mode B orders its passes)
+        bool only1x = false;         // tile batch split off an open raster batch: its 1x pass only (ficha gpu-modo-c 3b)
         uint32_t firstTile = 0;
         uint32_t tileCount = 0;
         uint32_t groupsX = 0;
@@ -227,6 +229,7 @@ private:
         uint32_t stagingByteOffset = 0;
         uint32_t totalPixels = 0;
         uint32_t firstPage = 0, lastPage = 0;
+        uint64_t hash = 0; // of the staging words: a texture drawn from them is cached by it (hwBeginDrawUnlocked)
     };
 
     using PageMask = std::array<uint64_t, 8>;
@@ -273,7 +276,8 @@ private:
     void destroyBuffer(GpuBuffer &buf);
     bool createComputePipeline(const uint32_t *spv, size_t wordCount, uint32_t pushBytes,
                                ps2vk::VkDescriptorSetLayout descLayout,
-                               ps2vk::VkPipelineLayout &outLayout, ps2vk::VkPipeline &outPipeline);
+                               ps2vk::VkPipelineLayout &outLayout, ps2vk::VkPipeline &outPipeline,
+                               ps2vk::VkDescriptorSetLayout extraLayout = nullptr, uint32_t extraCount = 0u);
 
     void waitForInFlightUnlocked() const;
     bool beginCmdUnlocked(ps2vk::VkCommandBuffer cmd) const;
@@ -310,6 +314,7 @@ private:
     void submitFillUnlocked(ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize offset, ps2vk::VkDeviceSize size, uint32_t value) const;
     void noteScaledTargetUnlocked(uint32_t firstPage, uint32_t lastPage, uint32_t key) const;
     void invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
+    void invalidateScaledPagesUnlocked(const PageMask &pages) const;
     // Every CPU-side write to m_vram goes through this: the whole-VRAM copy to the GPU that follows also marks
     // every scaled plane stale (invariant 4).
     void markCpuVramDirtyUnlocked() const;
@@ -330,10 +335,11 @@ private:
     // GSScaleMode::Hardware: the open batch's class for this draw (raster or compute), closing it on a flip, a new
     // target or a full atlas. Returns the pipeline key (gs_hw_key.h + gshw bits) and sets slot, or -1 (compute).
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
-                            uint32_t stagingTexRect, uint32_t &slot) const;
+                            uint32_t stagingTexRect, uint64_t stagingHash, uint32_t &slot) const;
     void hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0, int x1,
                            int y1, const HwShape &shape) const;
     void hwDropOpenUnlocked() const;
+    bool hwSplitUnlocked() const;
     void hwClearSubmissionUnlocked() const;
     // Ficha gs-hibrido-c passo 1, the persistent target images: which pages each holds newer than the planes, or as
     // the planes have them, kept in the order of m_cmds (see gs_vulkan_backend.cpp, "Target images").
@@ -380,6 +386,9 @@ private:
     GpuBuffer m_fallbackVram{};
     std::array<ScalePage, 512> m_fallbackPages{};
     uint32_t m_fallbackSlots = 0u;
+    // The color images' rects whose planes were behind at the hold (presents read them from the images, passo 4):
+    // the fallback stores them before it copies the pool.
+    std::vector<gshw::Sync> m_fallbackSyncs;
     ps2vk::Dispatch m_vk{};
     ps2vk::VkInstance m_instance = nullptr;
     ps2vk::VkPhysicalDevice m_physicalDevice = nullptr;
@@ -449,11 +458,16 @@ private:
 
     // Exact GPU-level and batch-level page hazard tracking (RAW + WAR + WAW).
     mutable PageMask m_gpuWritePages{};
+    mutable PageMask m_cmdWritePages{}; // pages the batches in m_cmds write (cleared on submission, not on a barrier)
     mutable PageMask m_gpuReadPages{};
     mutable bool m_gpuClutDirty = false;
 
     mutable PageMask m_batchWritePages{};
     mutable PageMask m_batchReadPages{};
+    mutable PageMask m_batchZReadPages{}; // the read pages of a Z the batch tests and does not write
+    // The write pages of the open batch's draws since its last split (ficha gpu-modo-c 3b): a texture there waits for
+    // their 1x pass; m_batchWritePages keeps the split draws' pages too, the target the batch still draws.
+    mutable PageMask m_batchOwnWritePages{};
     mutable PageMask m_batchPlanePages{}; // pages whose planes the subsample pass reads or writes (frame, Z tested or written)
     mutable uint32_t m_batchFrameKey = 0xFFFFFFFFu;
     mutable bool m_batchReadsClut = false;
@@ -465,7 +479,7 @@ private:
     uint64_t m_maxStorageBufferRange = 1ull << 27u;
     std::atomic<uint32_t> m_scale{1u};
     ps2vk::VkDescriptorSetLayout m_descLayout9 = nullptr;
-    ps2vk::VkDescriptorSetLayout m_descLayout5 = nullptr;
+    ps2vk::VkDescriptorSetLayout m_descLayout6 = nullptr;
     ps2vk::VkDescriptorPool m_scaleDescPool = nullptr;
     ps2vk::VkDescriptorSet m_presentScaledDescSet = nullptr;
     ps2vk::VkPipelineLayout m_tileScaledLayout = nullptr;
@@ -477,6 +491,16 @@ private:
     std::vector<uint8_t> m_keptRecords;
     ps2vk::VkPipelineLayout m_presentScaledLayout = nullptr;
     ps2vk::VkPipeline m_presentScaledPipeline = nullptr;
+    // Ficha gpu-modo-c passo 4: the scaled present that reads the C hybrid's color images (sets 1-2: the raster's
+    // gs_hw_store sets), for the pages a circuit's image holds; built with the raster, dropped with it.
+    ps2vk::VkPipelineLayout m_presentImageLayout = nullptr;
+    ps2vk::VkPipeline m_presentImagePipeline = nullptr;
+    GpuBuffer m_presentImagePages{};      // gs_present.comp imagePages: 2 x 512 page bits (host-visible)
+    int m_presentImageSlot[2] = {-1, -1}; // this present: the circuits' color images (-1: the planes only)
+    ps2vk::VkBuffer m_presentImagePagesSet = nullptr; // the pages buffer m_presentScaledDescSet holds
+    bool m_presentImageTried = false;                 // the pipeline was attempted for this raster
+    mutable PageMask m_presentShown[2]{};              // pages the last two presents read from a target image
+    bool presentImagePipelineUnlocked();
     ps2vk::VkPipelineLayout m_expandLayout = nullptr;
     ps2vk::VkPipeline m_expandPipeline = nullptr;
     GpuBuffer m_scaleTable{};
@@ -507,6 +531,10 @@ private:
     std::unique_ptr<gshw::Raster> m_hwRaster; // set while GSScaleMode::Hardware is on
     mutable int m_batchHw = -1;               // open batch: -1 no draws, 0 compute, 1 raster
     mutable gshw::Batch m_hwOpen{};
+    // Ficha gpu-modo-c 3b: m_hwSplit, the open raster batch has draws split off (their 1x pass and decodes queued, their
+    // runs still in m_hwOpen); m_hwSplitting, closeTileBatchUnlocked is splitting the batch, not closing it.
+    mutable bool m_hwSplit = false;
+    mutable bool m_hwSplitting = false;
     struct HwShelf
     {
         int32_t x = 0, y = 0, h = 0; // y from the half's top

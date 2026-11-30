@@ -6,6 +6,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/gs_hw_key.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_memory.h"
@@ -462,6 +463,73 @@ void register_ps2_gs_tests()
 {
     MiniTest::Case("PS2GS", [](TestCase &tc)
     {
+        tc.Run("gsHwKey: raster eligibility and pipeline key", [](TestCase &t)
+        {
+            // One draw state per case: CT32 target, Z24 buffer, no test, no blend unless set (key bits: gs_hw_key.h).
+            struct Case
+            {
+                const char *name;
+                uint8_t fpsm;
+                uint32_t fbmsk;
+                uint64_t test, alpha;
+                bool abe, pabe, tme, primOk;
+                uint64_t colclamp, dthe;
+                uint8_t zpsm;
+                int key;
+            };
+            const uint64_t zGeq = 1ull << 16 | 2ull << 17, zGeqW = zGeq; // ZTE, ZTST GEQUAL (Z written: no ZMSK)
+            const uint64_t atNever = 1u, atGeq = 1u | 6u << 1;
+            const Case cases[] = {
+                {"not a triangle or sprite", GS_PSM_CT32, 0, 0, 0, false, false, false, false, 1, 0, GS_PSM_Z24, -kHwPrim},
+                {"plain CT32", GS_PSM_CT32, 0, 0, 0, false, false, false, true, 1, 0, GS_PSM_Z24, 0xF << 2},
+                {"CT24 leaves A", GS_PSM_CT24, 0, 0, 0, false, false, false, true, 1, 0, GS_PSM_Z24, 0x7 << 2},
+                {"CT16 target", GS_PSM_CT16, 0, 0, 0, false, false, false, true, 1, 0, GS_PSM_Z24, -kHwFpsm},
+                {"Z32 tested", GS_PSM_CT32, 0, zGeq, 0, false, false, false, true, 1, 0, GS_PSM_Z32, -kHwZ32},
+                {"Z24 GEQUAL written", GS_PSM_CT32, 0, zGeqW, 0, false, false, false, true, 1, 0, GS_PSM_Z24,
+                 0xF << 2 | 2 << 6 | 1 << 8},
+                {"DATE", GS_PSM_CT32, 0, 1ull << 14, 0, false, false, false, true, 1, 0, GS_PSM_Z24, -kHwDate},
+                {"NEVER + KEEP writes nothing", GS_PSM_CT32, 0, atNever, 0, false, false, false, true, 1, 0, GS_PSM_Z24, 0},
+                {"NEVER + RGB_ONLY", GS_PSM_CT32, 0, atNever | 3u << 12 | zGeqW, 0, false, false, false, true, 1, 0, GS_PSM_Z24,
+                 0x7 << 2 | 2 << 6},
+                {"NEVER + ZB_ONLY", GS_PSM_CT32, 0, atNever | 2u << 12 | zGeqW, 0, false, false, false, true, 1, 0, GS_PSM_Z24,
+                 2 << 6 | 1 << 8},
+                {"GEQUAL + KEEP", GS_PSM_CT32, 0, atGeq, 0, false, false, false, true, 1, 0, GS_PSM_Z24, 0xF << 2 | 1 << 9},
+                {"GEQUAL + RGB_ONLY with Z written: two passes", GS_PSM_CT32, 0, atGeq | 3u << 12 | zGeqW, 0, false, false, false,
+                 true, 1, 0, GS_PSM_Z24, 0xF << 2 | 2 << 6 | 1 << 8 | 1 << 9 | 3 << 12},
+                {"GEQUAL + FB_ONLY without Z: as passing", GS_PSM_CT32, 0, atGeq | 1u << 12, 0, false, false, false, true, 1, 0,
+                 GS_PSM_Z24, 0xF << 2},
+                {"(Cs - Cd) * As + Cd", GS_PSM_CT32, 0, 0, 0x44, true, false, false, true, 1, 0, GS_PSM_Z24, 1 | 0xF << 2},
+                {"Cs * As + Cd with PABE", GS_PSM_CT32, 0, 0, 0x48, true, true, false, true, 1, 0, GS_PSM_Z24, -kHwPabe},
+                {"Cd - Cs * As", GS_PSM_CT32, 0, 0, 0x42, true, false, false, true, 1, 0, GS_PSM_Z24, 3 | 0xF << 2},
+                {"C = Ad", GS_PSM_CT32, 0, 0, 0x54, true, false, false, true, 1, 0, GS_PSM_Z24, -kHwBlend},
+                {"blend without COLCLAMP", GS_PSM_CT32, 0, 0, 0x44, true, false, false, true, 0, 0, GS_PSM_Z24, -kHwWrap},
+                {"DTHE", GS_PSM_CT32, 0, 0, 0, false, false, false, true, 1, 1, GS_PSM_Z24, -kHwDither},
+                {"texture is the frame", GS_PSM_CT32, 0, 0, 0, false, false, true, true, 1, 0, GS_PSM_Z24, -kHwTexFb},
+                {"partial FBMSK, no blend: logic op", GS_PSM_CT32, 0xF0, 0, 0, false, false, false, true, 1, 0, GS_PSM_Z24,
+                 0xF << 2 | kHwKeyMsk},
+                {"partial FBMSK 4 with blend: ignored at 8x", GS_PSM_CT32, 0x04, 0, 0x44, true, false, false, true, 1, 0, GS_PSM_Z24,
+                 1 | 0xF << 2},
+                {"partial FBMSK 8 with blend", GS_PSM_CT32, 0x08, 0, 0x44, true, false, false, true, 1, 0, GS_PSM_Z24, -kHwFbmsk},
+                {"CT24: a partial A byte does not matter", GS_PSM_CT24, 0x10000000u, 0, 0x44, true, false, false, true, 1, 0,
+                 GS_PSM_Z24, 1 | 0x7 << 2},
+            };
+            for (const Case &k : cases)
+            {
+                GSDrawState st{};
+                st.context.frame.psm = k.fpsm;
+                st.context.frame.fbmsk = k.fbmsk;
+                st.context.zbuf.psm = k.zpsm;
+                st.context.test = k.test;
+                st.context.alpha = k.alpha;
+                st.prim.abe = k.abe;
+                st.prim.tme = k.tme;
+                st.pabe = k.pabe;
+                st.colclamp = k.colclamp;
+                st.dthe = k.dthe;
+                t.Equals(gsHwKey(st, k.primOk), k.key, k.name);
+            }
+        });
+
         tc.Run("GSMem::BlockOf matches the per-format byte addresses", [](TestCase &t)
         {
             GSMem::InitLookupTables();

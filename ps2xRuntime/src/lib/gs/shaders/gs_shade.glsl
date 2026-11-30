@@ -194,6 +194,49 @@ float gsWeightPair(ivec2 a, ivec2 b, float ih, float il)
     precise float w = eh * ih, err = fma(eh, ih, -w);
     return w + (err + (eh * il + el * ih));
 }
+
+#ifdef GS_SHADE_Z_PAIRS
+// gsWeightPair before its last rounding: the weight as an fp32 pair (hi, lo), about 48 bits.
+vec2 gsWeightPair2(ivec2 a, ivec2 b, float ih, float il)
+{
+    precise float p1 = float(a.x) * float(b.y), q1 = fma(float(a.x), float(b.y), -p1);
+    precise float p2 = -float(a.y) * float(b.x), q2 = fma(-float(a.y), float(b.x), -p2);
+    precise float s = p1 + p2, t = s - p1, se = (p1 - (s - t)) + (p2 - t);
+    precise float lo = se + (q1 + q2);
+    precise float eh = s + lo, el = lo - (eh - s);
+    precise float w = eh * ih, err = fma(eh, ih, -w);
+    return vec2(w, err + (eh * il + el * ih));
+}
+
+vec2 gsPairMul(vec2 a, vec2 b)
+{
+    precise float p = a.x * b.x;
+    precise float e = fma(a.x, b.x, -p) + (a.x * b.y + a.y * b.x);
+    precise float s = p + e;
+    return vec2(s, e - (s - p));
+}
+
+vec2 gsPairAdd(vec2 a, vec2 b)
+{
+    precise float s = a.x + b.x, t = s - a.x;
+    precise float e = ((a.x - (s - t)) + (b.x - t)) + (a.y + b.y);
+    precise float h = s + e;
+    return vec2(h, e - (h - s));
+}
+
+// The fp64 path's uint(clamp(z2 + (z0 - z2) * w0 + (z1 - z2) * w1)) from fp32 pairs (vZ, vZ1: gs_hw.vert), about
+// 2^-13 off at 2^32: sure = false within 1/256 of an integer, where the floor may differ from fp64's (the caller
+// then takes fp64). A flat Z (z0 = z1 = z2) is z2 itself, as in fp64.
+uint gsZPairs(vec2 w0, vec2 w1, out bool sure)
+{
+    vec2 z = gsPairAdd(gsPairAdd(vZ.xy, gsPairMul(vZ.zw, w0)), gsPairMul(vZ1, w1));
+    float r = round(z.x);
+    precise float off = (z.x - r) + z.y; // z - r; z.x - r is exact this close
+    sure = abs(off) >= 1.0 / 256.0 || (vZ.zw == vec2(0.0) && vZ1 == vec2(0.0));
+    const int64_t f = int64_t(r) + (off < 0.0 ? -1 : 0);
+    return uint(clamp(f, int64_t(0), int64_t(4294967295u)));
+}
+#endif
 #endif
 
 // Triangle sample at p (1/16 px of the sample grid) with vertices a, b, c on the same grid and invArea matching it.
@@ -233,8 +276,15 @@ bool gsShadeTriangle(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, double 
     precise float w1 = float(weight1);
     precise float w2 = float(e2 * invArea);
 #endif
-    precise double z = d.z2 + (d.z0 - d.z2) * weight0 + (d.z1 - d.z2) * weight1;
-    s.zVal = uint(clamp(z, 0.0lf, 4294967295.0lf));
+#ifdef GS_SHADE_Z_PAIRS
+    bool zSure;
+    s.zVal = gsZPairs(gsWeightPair2(d0, p - b, ih, il), gsWeightPair2(d1, p - c, ih, il), zSure);
+    if (!zSure)
+#endif
+    {
+        precise double z = d.z2 + (d.z0 - d.z2) * weight0 + (d.z1 - d.z2) * weight1;
+        s.zVal = uint(clamp(z, 0.0lf, 4294967295.0lf));
+    }
 
     s.frameInfo = d.frameInfo;
     s.fbmsk = d.fbmsk;
@@ -342,6 +392,10 @@ void gsTexture(inout GsShade s)
 
     ivec4 texColor;
     int tapCount = (s.texMode == 1 || s.texMode == 2) ? 4 : (s.texMode == 3 ? 2 : 1);
+#if defined(GS_HW_SAMPLER) && defined(GS_HW_TEXCACHE)
+    if (s.texMode == 1 || s.texMode == 2)
+        tapCount = 0; // the sampler's one fetch below
+#endif
     uint taps[4];
     for (int tap = 0; tap < tapCount; ++tap)
     {
@@ -363,6 +417,16 @@ void gsTexture(inout GsShade s)
 #endif
     }
 
+#if defined(GS_HW_SAMPLER) && defined(GS_HW_TEXCACHE)
+    // Bench only (ficha gpu-modo-c passo 6): the hardware's bilinear by the sampler, cost only (no wrap, region clamp
+    // nor the PS2's 4-bit weights).
+    if (s.texMode == 1 || s.texMode == 2)
+    {
+        const vec2 f = s.texMode == 1 ? vec2(s.fx4, s.fy4) * 0.0625 : vec2(s.fx, s.fy);
+        texColor = ivec4(textureLod(gsTexSmp, (vec2(gsTexOrigin) + vec2(s.u0, s.v0) + f + 0.5) * (1.0 / 8192.0), 0.0) * 255.0 + 0.5);
+    }
+    else
+#endif
     if (s.texMode == 1)
     {
         uint ifx4 = 16u - s.fx4;

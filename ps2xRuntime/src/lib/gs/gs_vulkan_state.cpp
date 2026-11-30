@@ -80,6 +80,8 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_activeTransferStagingBytes = 0u;
         m_batchWritePages.fill(0ull);
         m_batchReadPages.fill(0ull);
+        m_batchZReadPages.fill(0ull);
+        m_batchOwnWritePages.fill(0ull);
         m_batchFrameKey = 0xFFFFFFFFu;
         m_batchReadsClut = false;
         m_batchEstimatedIndices = 0u;

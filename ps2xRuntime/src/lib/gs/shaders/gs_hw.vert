@@ -31,6 +31,15 @@ layout(push_constant, std430) uniform HwPush
 
 layout(location = 0) flat out uint vEntry;
 layout(location = 1) flat out vec4 vInv; // gs_hw.frag: the fp64 inverse areas as fp32 pairs, once per vertex
+// gs_hw.frag's exact Z without fp64 (ficha gpu-modo-c passo 5): z2 and z0 - z2, then z1 - z2, as fp32 pairs.
+layout(location = 5) flat out vec4 vZ;
+layout(location = 6) flat out vec2 vZ1;
+
+vec2 pairOf(double x)
+{
+    float h = float(x);
+    return vec2(h, float(x - double(h)));
+}
 #ifdef GS_HW_HWINTERP // estudo C: the vertex values for the GPU's interpolation
 layout(location = 2) noperspective out vec4 vCol;
 #ifndef GS_HW_GAME // the game's hybrid reads no vTex (gs_hw.frag)
@@ -48,6 +57,8 @@ void main()
     vec2 pos;
     float z;
     vInv = vec4(0.0);
+    vZ = vec4(0.0);
+    vZ1 = vec2(0.0);
 #ifdef GS_HW_HWINTERP
     vCol = vec4(0.0);
 #ifndef GS_HW_GAME
@@ -68,6 +79,8 @@ void main()
         double ia = tris[idx].invArea, is = tris[idx].invAreaSample;
         float iah = float(ia), ish = float(is);
         vInv = vec4(iah, float(ia - double(iah)), ish, float(is - double(ish)));
+        vZ = vec4(pairOf(tris[idx].z2), pairOf(tris[idx].z0 - tris[idx].z2));
+        vZ1 = pairOf(tris[idx].z1 - tris[idx].z2);
 #ifdef GS_HW_HWINTERP
         vCol = vec4(unpackRgba(tris[idx].rgba[v]));
         vFog = float((tris[idx].rgba.w >> (8u * v)) & 255u);

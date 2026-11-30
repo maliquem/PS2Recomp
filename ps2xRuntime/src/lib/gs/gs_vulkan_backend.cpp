@@ -16,6 +16,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <type_traits>
 #include <atomic>
@@ -321,6 +322,7 @@ struct GsHwB
 
     Sim sim[3];
     uint64_t presents = 0, cov = 0, covOk = 0, covWhy[kHwReasons] = {};
+    uint64_t presPages[2] = {}; // a scaled present's display pages: read from a target image [0], stored to the planes [1]
     uint64_t tgtSum = 0, tgtMax = 0, tgtSwitch = 0, tgtTopSum = 0, prevTarget = ~0ull;
     std::unordered_map<uint64_t, uint64_t> tgtCov; // this present: samples by target
 
@@ -522,6 +524,9 @@ struct GsHwB
                 std::fprintf(stderr, " %s %.1f%%", kHwReasonName[k], 100.0 * covWhy[k] / cov);
         std::fprintf(stderr, " | alvos/present %.2f max %llu, trocas %.1f, maior alvo %.1f%%\n", tgtSum / n,
                      (unsigned long long)tgtMax, tgtSwitch / n, cov ? 100.0 * tgtTopSum / cov : 0.0);
+        std::fprintf(stderr, "[gs:hwb] present paginas da imagem %.1f gravadas %.1f por present\n", presPages[0] / n,
+                     presPages[1] / n);
+        std::memset(presPages, 0, sizeof(presPages));
         for (int i = 0; i < 3; ++i)
         {
             Sim &s = sim[i];
@@ -594,7 +599,7 @@ struct GsStats
     int closeReason = kCloseSubmit;
     uint64_t presents = 0, submits = 0, batches[kCloseCount] = {}, barriers = 0, barExp = 0, barClut = 0, barRaw = 0, barWaw = 0,
              barWar = 0, emitted = 0, draws = 0, tiles = 0, pairs = 0, maxPairs = 0, worstTile = 0, hist[7] = {};
-    uint64_t hwBatches = 0, hwDraws = 0, hwDecodes = 0, hwTexHits = 0, hwRect = 0; // GSScaleMode::Hardware: batches and draws on the raster
+    uint64_t hwBatches = 0, hwSplits = 0, hwDraws = 0, hwDecodes = 0, hwTexHits = 0, hwRect = 0; // GSScaleMode::Hardware: batches and draws on the raster
     uint64_t hwTexMiss[5] = {}, hwTexFlush = 0, hwTexDrop = 0; // misses: staging, new key, stale by upload/batch/copy
     uint64_t hwLoad = 0, hwStore = 0, hwSync = 0, hwStoreWhy[5] = {}, hwDropWhy[4] = {}; // subsamples loaded into / stored from the target images (hwSync: scratch)
     uint64_t spr = 0, sprPx = 0, sprAligned = 0, sprBlend = 0, sprZtest = 0, sprZwrite = 0, sprDate = 0;
@@ -612,7 +617,7 @@ struct GsStats
                            (t & 0xFu) << 38 | ((t >> 12) & 3u) << 42 | ((t >> 14) & 3u) << 44 | uint64_t(c.frame.fbmsk != 0) << 46 |
                            uint64_t(c.zbuf.zmask) << 47 | uint64_t(c.fba & 1u) << 48 | uint64_t(st.pabe) << 49 |
                            uint64_t(st.colclamp & 1u) << 50 | uint64_t(st.dthe & 1u) << 51 | uint64_t(st.prim.fge) << 52 |
-                           uint64_t(texIsFb) << 53 | uint64_t(st.prim.iip) << 54;
+                           uint64_t(texIsFb) << 53 | uint64_t(st.prim.iip) << 54 | ((t >> 4) & 0xFFu) << 55; // 55-62: AREF (estudo 17)
         auto &e = mix[k];
         ++e.first;
         e.second += px;
@@ -647,7 +652,7 @@ struct GsStats
                      " | tri %llu px %llu blend %llu ztest %llu zwrite %llu date %llu"
                      " | gpu %.2f ms in %llu submits, max %.2f ms"
                      " | wait inflight %.2f ms/%llu present %.2f ms/%llu sync %.2f ms/%llu"
-                     " | raster batches %llu draws %llu textures %llu (cache %llu, miss %llu/%llu/%llu/%llu/%llu, flush %llu drop %llu) rect1x %llu load %llu store %llu\n",
+                     " | raster batches %llu split %llu draws %llu textures %llu (cache %llu, miss %llu/%llu/%llu/%llu/%llu, flush %llu drop %llu) rect1x %llu load %llu store %llu\n",
                      (unsigned long long)presents, (unsigned long long)submits, (unsigned long long)nb, (unsigned long long)batches[0],
                      (unsigned long long)batches[1], (unsigned long long)batches[2], (unsigned long long)batches[3], (unsigned long long)batches[4],
                      (unsigned long long)batches[5], (unsigned long long)batches[6], (unsigned long long)batches[7], (unsigned long long)batches[8],
@@ -663,7 +668,7 @@ struct GsStats
                      (unsigned long long)triZwrite, (unsigned long long)triDate,
                      gpuMs, (unsigned long long)gpuTimed, gpuMaxMs, waitMs[0], (unsigned long long)waits[0], waitMs[1],
                      (unsigned long long)waits[1], waitMs[2], (unsigned long long)waits[2], (unsigned long long)hwBatches,
-                     (unsigned long long)hwDraws, (unsigned long long)hwDecodes, (unsigned long long)hwTexHits, (unsigned long long)hwTexMiss[0],
+                     (unsigned long long)hwSplits, (unsigned long long)hwDraws, (unsigned long long)hwDecodes, (unsigned long long)hwTexHits, (unsigned long long)hwTexMiss[0],
                      (unsigned long long)hwTexMiss[1], (unsigned long long)hwTexMiss[2], (unsigned long long)hwTexMiss[3],
                      (unsigned long long)hwTexMiss[4], (unsigned long long)hwTexFlush, (unsigned long long)hwTexDrop,
                      (unsigned long long)hwRect,
@@ -991,6 +996,48 @@ void computePsmPageRange(uint32_t psm, uint32_t baseBlock, uint32_t bw,
     lastPage = basePage + (y1 >> pageHShift) * pagesPerRow + (x1 >> pageWShift) + ((baseBlock & 31u) != 0u ? 1u : 0u);
 }
 
+// The pages a draw's rect touches in its frame or Z buffer, one per page cell: computePsmPageRange's range also holds
+// the pages between the rect's rows, where a texture upload would close the batch (ficha gpu-modo-c 3b). false for an
+// unaligned base or a rect past the buffer's width (the caller keeps the range).
+bool computeTargetPageMask(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                           std::array<uint64_t, 8> &out)
+{
+    const bool b16 = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
+    const bool b8 = psm == GS_PSM_T8 || psm == GS_PSM_T4;
+    const uint32_t ws = b8 ? 7u : 6u, hs = psm == GS_PSM_T4 ? 7u : (b16 || psm == GS_PSM_T8) ? 6u : 5u; // as computePsmPageRange
+    const uint32_t perRow = std::max<uint32_t>(b8 ? bw >> 1u : bw, 1u);
+    if ((baseBlock & 31u) || x0 > x1 || y0 > y1 || (x1 >> ws) >= perRow)
+        return false;
+    for (uint32_t py = y0 >> hs; py <= (y1 >> hs); ++py)
+        for (uint32_t px = x0 >> ws; px <= (x1 >> ws); ++px)
+        {
+            const uint32_t p = ((baseBlock >> 5u) + py * perRow + px) & 511u;
+            out[p >> 6u] |= 1ull << (p & 63u);
+        }
+    return true;
+}
+
+// The pages a rect of a buffer touches, by the blocks it reaches (computePsmPageRange's range also holds the gaps
+// between rows, and a whole page more past an unaligned base); false for a rect past 2047, which wraps (the caller
+// keeps the range).
+bool computePsmPageMask(uint32_t psm, uint32_t baseBlock, uint32_t bw, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                        std::array<uint64_t, 8> &out)
+{
+    if (x0 > x1 || y0 > y1 || x1 > 2047u || y1 > 2047u)
+        return false;
+    const bool b16 = psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S;
+    const uint32_t bwid = psm == GS_PSM_T4 ? 32u : (psm == GS_PSM_T8 || b16) ? 16u : 8u;
+    const uint32_t bhgt = (psm == GS_PSM_T4 || psm == GS_PSM_T8) ? 16u : 8u;
+    bw = std::max<uint32_t>(bw, 1u);
+    for (uint32_t by = y0 - y0 % bhgt; by <= y1; by += bhgt)
+        for (uint32_t bx = x0 - x0 % bwid; bx <= x1; bx += bwid)
+        {
+            const uint32_t page = (GSMem::BlockOf(psm, baseBlock, bw, bx, by) >> 5u) & 511u;
+            out[page >> 6u] |= 1ull << (page & 63u);
+        }
+    return true;
+}
+
 void decodeDisplaySize(uint64_t display64, uint32_t &outWidth, uint32_t &outHeight)
 {
     const uint32_t dw = static_cast<uint32_t>((display64 >> 32u) & 0x0FFFu);
@@ -1300,6 +1347,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     uint32_t selectedQueueCount = 1u;
     ps2vk::VkPhysicalDeviceProperties selectedProps{};
     bool selectedRaster = false; // dualSrcBlend and graphics in the family: GSScaleMode::Hardware
+    ps2vk::VkBool32 selectedLogicOp = ps2vk::VK_FALSE;
     for (ps2vk::VkPhysicalDevice cand : devices)
     {
         ps2vk::VkPhysicalDeviceProperties props{};
@@ -1329,6 +1377,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
                 selectedQueueCount = fams[i].queueCount;
                 selectedProps = props;
                 selectedRaster = feats.dualSrcBlend && (fams[i].queueFlags & 0x1u) != 0u; // VK_QUEUE_GRAPHICS_BIT
+                selectedLogicOp = selectedRaster && feats.logicOp;
             }
             break;
         }
@@ -1369,6 +1418,7 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     enabledFeats.shaderFloat64 = ps2vk::VK_TRUE;
     enabledFeats.shaderInt64 = ps2vk::VK_TRUE;
     enabledFeats.dualSrcBlend = selectedRaster ? ps2vk::VK_TRUE : ps2vk::VK_FALSE;
+    enabledFeats.logicOp = selectedLogicOp; // the raster's partial FBMSK (gs_hw_key.h kHwKeyMsk)
     m_hwCapable = selectedRaster;
 
     ps2vk::VkDeviceCreateInfo devInfo{};
@@ -1485,26 +1535,28 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
         destroyVulkan();
         return false;
     }
+    // PS2X_GS_BUFMEM=1 (estudo 17, A/B): the per-frame draw buffers in device-local host-visible memory.
+    const ps2vk::VkFlags kFrameMem = std::getenv("PS2X_GS_BUFMEM") ? (kHostVisCoh | ps2vk::VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) : kHostCached;
     FrameSlot *const slots[2] = {&m_cur, &m_spare};
     for (FrameSlot *slot : slots)
     {
         if (!createBuffer(slot->uploadStaging, kStagingBytes,
                           ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                          kHostVisCoh, kHostCached) ||
+                          kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->spriteBuf, static_cast<ps2vk::VkDeviceSize>(kMaxSprites) * sizeof(GpuSpriteDraw),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->triangleBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTriangles) * sizeof(GpuTriangleDraw),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->tileHeaderBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTileHeaders) * sizeof(GpuTileHeader),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->tileIndexBuf, static_cast<ps2vk::VkDeviceSize>(kMaxTileIndices) * sizeof(uint32_t),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->hwEntryBuf, static_cast<ps2vk::VkDeviceSize>(kMaxSprites + kMaxTriangles) * 4u,
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->hwSlotBuf, static_cast<ps2vk::VkDeviceSize>(kHwSlotWords) * 4u,
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached) ||
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem) ||
             !createBuffer(slot->hwDecodeBuf, static_cast<ps2vk::VkDeviceSize>(kMaxHwDecodes) * sizeof(gshw::Decode),
-                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kHostCached))
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, kHostVisCoh, kFrameMem))
         {
             if (outReason) *outReason = "Vulkan buffer allocation failed";
             destroyVulkan();
@@ -1724,7 +1776,7 @@ void GSVulkanBackend::destroyVulkan()
         if (m_expandPipeline) m_vk.vkDestroyPipeline(m_device, m_expandPipeline, nullptr);
         if (m_expandLayout) m_vk.vkDestroyPipelineLayout(m_device, m_expandLayout, nullptr);
         if (m_descLayout9) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout9, nullptr);
-        if (m_descLayout5) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout5, nullptr);
+        if (m_descLayout6) m_vk.vkDestroyDescriptorSetLayout(m_device, m_descLayout6, nullptr);
         for (std::vector<GpuBuffer> *list : {&m_presentGarbage, &m_presentGarbagePrev})
         {
             for (GpuBuffer &b : *list)
@@ -1787,7 +1839,7 @@ void GSVulkanBackend::destroyVulkan()
     m_expandPipeline = nullptr;
     m_expandLayout = nullptr;
     m_descLayout9 = nullptr;
-    m_descLayout5 = nullptr;
+    m_descLayout6 = nullptr;
     m_scale.store(1u, std::memory_order_relaxed);
     m_device = nullptr;
     m_instance = nullptr;
@@ -1883,13 +1935,16 @@ void GSVulkanBackend::destroyBuffer(GpuBuffer &buf)
 
 bool GSVulkanBackend::createComputePipeline(const uint32_t *spv, size_t wordCount, uint32_t pushBytes,
                                             ps2vk::VkDescriptorSetLayout descLayout,
-                                            ps2vk::VkPipelineLayout &outLayout, ps2vk::VkPipeline &outPipeline)
+                                            ps2vk::VkPipelineLayout &outLayout, ps2vk::VkPipeline &outPipeline,
+                                            ps2vk::VkDescriptorSetLayout extraLayout, uint32_t extraCount)
 {
     const ps2vk::VkPushConstantRange range{ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, pushBytes};
+    // Sets 1..extraCount: extraLayout each.
+    const ps2vk::VkDescriptorSetLayout setLayouts[3] = {descLayout, extraLayout, extraLayout};
     ps2vk::VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = ps2vk::VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    layoutInfo.setLayoutCount = 1u;
-    layoutInfo.pSetLayouts = &descLayout;
+    layoutInfo.setLayoutCount = 1u + std::min(extraCount, 2u);
+    layoutInfo.pSetLayouts = setLayouts;
     layoutInfo.pushConstantRangeCount = 1u;
     layoutInfo.pPushConstantRanges = &range;
     if (m_vk.vkCreatePipelineLayout(m_device, &layoutInfo, nullptr, &outLayout) != ps2vk::VK_SUCCESS)
@@ -2011,17 +2066,24 @@ void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuf
 
 void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t groupsX, uint32_t firstPage, uint32_t lastPage) const
 {
+    // The pages the upload's rows touch; the range [first, last] also holds the gaps between them (a narrow rect in
+    // a wide buffer), whose fresh image content and planes must survive.
+    PageMask pages{};
+    if (!tr.rrw ||
+        !computePsmPageMask(tr.dpsm, tr.dbp, tr.dbw, tr.dsax, tr.dsay + tr.startPixel / tr.rrw, tr.dsax + tr.rrw - 1u,
+                            tr.dsay + (tr.startPixel + std::max(tr.pixelCount, 1u) - 1u) / tr.rrw, pages))
+        setPageRange(pages, firstPage, lastPage);
+
     // Any upload that touches pages written or read by the open tile batch must close the batch first.
-    if (!m_batchDraws.empty() &&
-        (maskOverlapsRange(m_batchWritePages, firstPage, lastPage) ||
-         maskOverlapsRange(m_batchReadPages, firstPage, lastPage)))
+    // An open raster batch whose draws only textured from them splits instead (ficha gpu-modo-c 3b).
+    if ((!m_batchDraws.empty() || m_hwSplit) && (masksOverlap(m_batchWritePages, pages) || masksOverlap(m_batchReadPages, pages)))
     {
         statClose(kCloseUpload);
-        closeTileBatchUnlocked();
+        if (masksOverlap(m_batchWritePages, pages) || masksOverlap(m_batchZReadPages, pages) || !hwSplitUnlocked())
+            closeTileBatchUnlocked();
     }
 
-    const bool needBarrier = maskOverlapsRange(m_gpuWritePages, firstPage, lastPage) ||
-                             maskOverlapsRange(m_gpuReadPages, firstPage, lastPage);
+    const bool needBarrier = masksOverlap(m_gpuWritePages, pages) || masksOverlap(m_gpuReadPages, pages);
     if (needBarrier)
     {
         m_gpuWritePages.fill(0ull);
@@ -2035,14 +2097,11 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
     cmd.groupsX = groupsX;
     cmd.transfer = tr;
     m_cmds.push_back(cmd);
-    setPageRange(m_gpuWritePages, firstPage, lastPage);
-    invalidateScaledRangeUnlocked(firstPage, lastPage);
+    mergeMasks(m_gpuWritePages, pages);
+    mergeMasks(m_cmdWritePages, pages);
+    invalidateScaledPagesUnlocked(pages);
     if (m_hwRaster)
-    {
-        PageMask range{};
-        setPageRange(range, firstPage, lastPage);
-        hwPagesWrittenUnlocked(range, 0u);
-    }
+        hwPagesWrittenUnlocked(pages, 0u);
 }
 
 void GSVulkanBackend::materializeDeferredUploadsUnlocked(uint32_t firstPage, uint32_t lastPage, bool all) const
@@ -2115,7 +2174,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
 {
     const int closeReason = g_stats.closeReason;
     g_stats.closeReason = kCloseSubmit;
-    if (m_batchDraws.empty())
+    if (m_batchDraws.empty() && !m_hwSplit)
     {
         hwDropOpenUnlocked();
         return;
@@ -2141,13 +2200,16 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
         }
     }
 
-    if (activeTileCount == 0u)
+    // A split raster batch still closes with its runs (and no 1x tiles left).
+    if (activeTileCount == 0u && !m_hwSplit && !m_hwSplitting)
     {
         hwDropOpenUnlocked();
         m_batchDraws.clear();
         m_batchScaleExpand.fill(0ull);
         m_batchWritePages.fill(0ull);
         m_batchReadPages.fill(0ull);
+        m_batchZReadPages.fill(0ull);
+        m_batchOwnWritePages.fill(0ull);
         m_batchPlanePages.fill(0ull);
         m_batchFrameKey = 0xFFFFFFFFu;
         m_batchReadsClut = false;
@@ -2239,12 +2301,39 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     cmd.kind = CmdKind::TileBatch;
     cmd.barrierBefore = needBarrier;
     // A full pool leaves pages without a plane: mode B's subsamples then read their 1x words, which the 1x pass writes.
-    cmd.readsOwnWrites = masksOverlap(m_batchReadPages, m_batchWritePages) ||
+    cmd.readsOwnWrites = masksOverlap(m_batchReadPages, m_batchOwnWritePages) ||
                          (m_sampleMode && (m_scaleSlotsUsed >= m_scaleMaxSlots || m_scaleSlotsUsed > m_scalePoolSlots));
     cmd.firstTile = firstTile;
     cmd.tileCount = activeTileCount;
-    if (m_batchHw == 1)
+    if (m_batchHw == 1 && m_hwSplitting)
     {
+        // The draws so far keep their runs in the open batch; their textures go into the atlas now, before the upload
+        // or the CLUT load that ends this segment changes the words they decode from. The batch's barrier goes before.
+        const uint32_t n = static_cast<uint32_t>(m_hwDecodes.size()) - m_hwOpen.firstDecode;
+        if (n)
+        {
+            PendingCmd dec{};
+            dec.kind = CmdKind::HwDecode;
+            dec.barrierBefore = cmd.barrierBefore;
+            dec.firstTile = m_hwOpen.firstDecode;
+            dec.tileCount = n;
+            m_cmds.push_back(dec);
+            cmd.barrierBefore = false;
+        }
+        m_hwOpen.firstDecode += n;
+        cmd.only1x = true;
+        m_hwSplit = true;
+        m_hwDrawsTotal += m_batchDraws.size();
+        if (g_stats.on)
+        {
+            ++g_stats.hwSplits;
+            g_stats.hwDraws += m_batchDraws.size();
+            g_stats.hwDecodes += n;
+        }
+    }
+    else if (m_batchHw == 1)
+    {
+        m_hwSplit = false;
         m_hwOpen.runCount = static_cast<uint32_t>(m_hwRuns.size()) - m_hwOpen.firstRun;
         m_hwOpen.decodeCount = static_cast<uint32_t>(m_hwDecodes.size()) - m_hwOpen.firstDecode;
         hwPrepareBatchUnlocked(); // may queue stores, which go before the batch
@@ -2260,8 +2349,9 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
             g_stats.hwRect += uint64_t(std::max(m_hwOpen.x1 - m_hwOpen.x0, 0)) * uint64_t(std::max(m_hwOpen.y1 - m_hwOpen.y0, 0));
         }
     }
-    m_batchHw = -1;
-    m_hwTexSeen.clear();
+    if (!m_hwSplitting)
+        m_batchHw = -1;
+    m_hwTexSeen.clear(); // a split's next draws see the new words or CLUT
     m_hwTexNew.clear();
     if (m_partPool)
     {
@@ -2272,6 +2362,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     m_cmds.push_back(cmd);
 
     mergeMasks(m_gpuWritePages, m_batchWritePages);
+    mergeMasks(m_cmdWritePages, m_batchWritePages);
     if (m_hwRaster)
         hwPagesWrittenUnlocked(m_batchWritePages, 1u);
     mergeMasks(m_gpuReadPages, m_batchReadPages);
@@ -2279,6 +2370,8 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     m_batchDraws.clear();
     m_batchWritePages.fill(0ull);
     m_batchReadPages.fill(0ull);
+    m_batchZReadPages.fill(0ull);
+    m_batchOwnWritePages.fill(0ull);
     m_batchPlanePages.fill(0ull);
     m_batchFrameKey = 0xFFFFFFFFu;
     m_batchReadsClut = false;
@@ -2417,9 +2510,22 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentS);
         const uint32_t outW = width * scale, outH = height * scale;
         const ps2vk::VkDeviceSize outBytes = static_cast<ps2vk::VkDeviceSize>(outW) * outH * 4u;
-        m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentScaledPipeline);
-        m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, m_presentScaledLayout, 0u, 1u, &m_presentScaledDescSet, 0u, nullptr);
-        m_vk.vkCmdPushConstants(m_presentCmdBuf, m_presentScaledLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &pushS);
+        // A circuit read from a color image (presentImpl): sets 1-2 are the circuits' images, an unused one the other's.
+        // The raster's batches end in a full barrier, so their image writes are visible here.
+        const bool fromImage = m_presentImageSlot[0] >= 0 || m_presentImageSlot[1] >= 0;
+        const ps2vk::VkPipelineLayout layoutS = fromImage ? m_presentImageLayout : m_presentScaledLayout;
+        m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE,
+                               fromImage ? m_presentImagePipeline : m_presentScaledPipeline);
+        m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layoutS, 0u, 1u, &m_presentScaledDescSet, 0u, nullptr);
+        if (fromImage)
+        {
+            const int s0 = m_presentImageSlot[0] >= 0 ? m_presentImageSlot[0] : m_presentImageSlot[1];
+            const int s1 = m_presentImageSlot[1] >= 0 ? m_presentImageSlot[1] : s0;
+            const ps2vk::VkDescriptorSet imageSets[2] = {reinterpret_cast<ps2vk::VkDescriptorSet>(m_hwRaster->colorSet(s0)),
+                                                         reinterpret_cast<ps2vk::VkDescriptorSet>(m_hwRaster->colorSet(s1))};
+            m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layoutS, 1u, 2u, imageSets, 0u, nullptr);
+        }
+        m_vk.vkCmdPushConstants(m_presentCmdBuf, layoutS, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &pushS);
         m_vk.vkCmdDispatch(m_presentCmdBuf, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
         if (readbackScaled)
         {
@@ -2457,11 +2563,13 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     materializeDeferredUploadsUnlocked(0u, 511u, true);
     closeTileBatchUnlocked();
     // C hybrid: the color images' newer pages ride this submission, so the next present (it reads the planes) rarely
-    // needs a submission of its own; Z stays in its image until a compute batch or a load reads it.
+    // needs a submission of its own; Z stays in its image until a compute batch or a load reads it. The pages the last
+    // two presents read from an image (a double buffer's two halves) stay there: the next present reads them the same way.
     if (m_hwRaster && m_scale.load(std::memory_order_relaxed) > 1u)
     {
         PageMask all;
-        all.fill(~0ull);
+        for (size_t w = 0; w < all.size(); ++w)
+            all[w] = ~(m_presentShown[0][w] | m_presentShown[1][w]);
         hwStoreUnlocked(all, -1, -1, 4, true);
     }
 
@@ -2548,10 +2656,15 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     {
         part(cmd.kind == CmdKind::HwStore       ? kPStore
              : cmd.kind == CmdKind::ScaleExpand ? kPExpand
+             : cmd.kind == CmdKind::HwDecode    ? kPDecode
              : cmd.kind == CmdKind::TileBatch && !scaled ? kP1x
              : cmd.kind == CmdKind::TileBatch   ? (cmd.hwBatch >= 0 && m_hwRaster && m_sampleMode ? kPDecode : kPSamples)
                                                 : kPOther,
              cmd.kind == CmdKind::TileBatch ? cmd.cellIdx : -1);
+        // A raster batch's closing barrier waits to here, past its 1x pass; a raster batch opens with its own.
+        const bool hwBatch = cmd.kind == CmdKind::TileBatch && scaled && m_sampleMode && cmd.hwBatch >= 0;
+        if (m_hwRaster && !hwBatch)
+            m_hwRaster->settle(cb);
         if (cmd.barrierBefore)
             emitComputeBarrier();
 
@@ -2565,6 +2678,12 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         {
             if (scaled && m_hwRaster)
                 m_hwRaster->store(cb, hwBufs, m_hwSyncs.data(), cmd.firstTile, cmd.tileCount);
+            boundPipeline = nullptr;
+        }
+        else if (cmd.kind == CmdKind::HwDecode)
+        {
+            if (scaled && m_hwRaster)
+                m_hwRaster->decode(cb, hwBufs, m_hwDecodes.data(), cmd.firstTile, cmd.tileCount);
             boundPipeline = nullptr;
         }
         else if (cmd.kind == CmdKind::ScaleExpand)
@@ -2594,14 +2713,21 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             }();
             // C hybrid: the batch's subsamples on the GPU raster (planes in and out of the target image); it binds its
             // own pipelines and sets, with barriers on both sides. false (a pipeline failed): the compute draws it.
-            if (skip != 2 && cmd.hwBatch >= 0 && m_hwRaster &&
+            // shortcut: a failed record() of a split batch draws only its last segment's subsamples here (its earlier
+            // draws stay 1x only); record() fails only without memory for a target, already logged; upgrade if it shows.
+            if (cmd.only1x || skip == 2)
+            {
+            }
+            else if (cmd.hwBatch >= 0 && m_hwRaster &&
                 m_hwRaster->record(cb, hwBufs, m_hwBatches[cmd.hwBatch], m_hwRuns.data(), m_hwDecodes.data(),
                                    m_hwSyncs.data()))
             {
                 boundPipeline = nullptr;
             }
-            else if (skip != 2)
+            else
             {
+                if (m_hwRaster)
+                    m_hwRaster->settle(cb); // record() failed before its opening barrier
                 part(kPSamples, cmd.cellIdx);
                 if (cmd.hwBatch >= 0 && m_hwRaster) // its textures were never decoded
                     hwTexFlushUnlocked(); // shortcut: later batches of this submission may still hit them; the
@@ -2613,7 +2739,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 m_vk.vkCmdDispatch(cb, cmd.tileCount, scale * scale, 1u);
                 boundPipeline = m_tileSamplePipeline;
             }
-            if (skip == 1)
+            if (skip == 1 || cmd.tileCount == 0u)
                 continue;
             part(kP1x, cmd.cellIdx);
             if (cmd.readsOwnWrites)
@@ -2659,6 +2785,8 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             m_vk.vkCmdDispatch(cb, cmd.tileCount, 1u, 1u);
         }
     }
+    if (m_hwRaster) // the present and the next submission read the images
+        m_hwRaster->settle(cb);
 
     if (!m_cmds.empty())
         m_gpuVramDirtyForCpu = true;
@@ -2711,6 +2839,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     const ps2vk::VkResult submitRes = m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence);
     ++m_submitSerial;
     m_cmds.clear();
+    m_cmdWritePages.fill(0ull);
     m_gpuWritePages.fill(0ull);
     m_gpuReadPages.fill(0ull);
     m_gpuClutDirty = false;
@@ -2816,6 +2945,29 @@ bool GSVulkanBackend::ensurePresentOutUnlocked(size_t bytes)
     return true;
 }
 
+// The scaled present that reads the raster's color images and its pages buffer, built once per raster (false: the
+// present stores the images into the planes as before).
+bool GSVulkanBackend::presentImagePipelineUnlocked()
+{
+    if (!m_presentImageTried)
+    {
+        m_presentImageTried = true;
+        if (!createComputePipeline(ps2vk_shaders::kGsPresentImageSpv, std::size(ps2vk_shaders::kGsPresentImageSpv),
+                                   sizeof(PresentPush), m_descLayout6, m_presentImageLayout, m_presentImagePipeline,
+                                   reinterpret_cast<ps2vk::VkDescriptorSetLayout>(m_hwRaster->colorSetLayout()), 2u))
+        {
+            if (m_presentImageLayout)
+                m_vk.vkDestroyPipelineLayout(m_device, m_presentImageLayout, nullptr);
+            m_presentImageLayout = nullptr;
+            m_presentImagePipeline = nullptr;
+            std::cerr << "[gs:scale] present from the target images failed; it reads the planes" << std::endl;
+        }
+    }
+    return m_presentImagePipeline &&
+           ensureHostBuffer(m_presentImagePages, 32u * sizeof(uint32_t), ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true) &&
+           m_presentImagePages.mapped;
+}
+
 // Scaled pipelines, layouts and sets, built the first time S > 1 so a 1x run creates none of it.
 bool GSVulkanBackend::ensureScalePipelinesUnlocked()
 {
@@ -2826,7 +2978,7 @@ bool GSVulkanBackend::ensureScalePipelinesUnlocked()
         std::cerr << "[gs:scale] " << what << " failed" << std::endl;
         return false;
     };
-    ps2vk::VkDescriptorSetLayoutBinding bindings[9]{};
+    ps2vk::VkDescriptorSetLayoutBinding bindings[9]{}; // the present's set: the first 6 (gs_present.comp binding 5: GS_PRESENT_IMAGE)
     for (uint32_t i = 0u; i < 9u; ++i)
         bindings[i] = {i, ps2vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     ps2vk::VkDescriptorSetLayoutCreateInfo dsl{};
@@ -2835,8 +2987,8 @@ bool GSVulkanBackend::ensureScalePipelinesUnlocked()
     dsl.bindingCount = 9u;
     if (!m_descLayout9 && m_vk.vkCreateDescriptorSetLayout(m_device, &dsl, nullptr, &m_descLayout9) != ps2vk::VK_SUCCESS)
         return fail("scaled descriptor layout");
-    dsl.bindingCount = 5u;
-    if (!m_descLayout5 && m_vk.vkCreateDescriptorSetLayout(m_device, &dsl, nullptr, &m_descLayout5) != ps2vk::VK_SUCCESS)
+    dsl.bindingCount = 6u;
+    if (!m_descLayout6 && m_vk.vkCreateDescriptorSetLayout(m_device, &dsl, nullptr, &m_descLayout6) != ps2vk::VK_SUCCESS)
         return fail("scaled present descriptor layout");
     if (!m_tileScaledPipeline &&
         !createComputePipeline(ps2vk_shaders::kGsTileRasterScaledSpv, std::size(ps2vk_shaders::kGsTileRasterScaledSpv),
@@ -2848,15 +3000,15 @@ bool GSVulkanBackend::ensureScalePipelinesUnlocked()
         return fail("sample raster pipeline");
     if (!m_presentScaledPipeline &&
         !createComputePipeline(ps2vk_shaders::kGsPresentScaledSpv, std::size(ps2vk_shaders::kGsPresentScaledSpv),
-                               sizeof(PresentPush), m_descLayout5, m_presentScaledLayout, m_presentScaledPipeline))
+                               sizeof(PresentPush), m_descLayout6, m_presentScaledLayout, m_presentScaledPipeline))
         return fail("scaled present pipeline");
     if (!m_expandPipeline &&
         !createComputePipeline(ps2vk_shaders::kGsScaleExpandSpv, std::size(ps2vk_shaders::kGsScaleExpandSpv),
                                3u * sizeof(uint32_t), m_descLayout3, m_expandLayout, m_expandPipeline))
         return fail("scale expand pipeline");
 
-    // Per slot: scaled tile set (9) + expand set (3); plus the scaled present set (5).
-    const ps2vk::VkDescriptorPoolSize poolSize{ps2vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u * (9u + 3u) + 5u};
+    // Per slot: scaled tile set (9) + expand set (3); plus the scaled present set (6).
+    const ps2vk::VkDescriptorPoolSize poolSize{ps2vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2u * (9u + 3u) + 6u};
     ps2vk::VkDescriptorPoolCreateInfo poolInfo{};
     poolInfo.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     poolInfo.maxSets = 5u;
@@ -2865,7 +3017,7 @@ bool GSVulkanBackend::ensureScalePipelinesUnlocked()
     ps2vk::VkDescriptorPool pool = nullptr;
     if (m_vk.vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &pool) != ps2vk::VK_SUCCESS)
         return fail("scaled descriptor pool");
-    const ps2vk::VkDescriptorSetLayout layouts[5] = {m_descLayout9, m_descLayout3, m_descLayout9, m_descLayout3, m_descLayout5};
+    const ps2vk::VkDescriptorSetLayout layouts[5] = {m_descLayout9, m_descLayout3, m_descLayout9, m_descLayout3, m_descLayout6};
     ps2vk::VkDescriptorSet sets[5]{};
     ps2vk::VkDescriptorSetAllocateInfo allocInfo{};
     allocInfo.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
@@ -2960,6 +3112,13 @@ bool GSVulkanBackend::createScaleResourcesUnlocked(uint32_t scale)
 void GSVulkanBackend::releaseScaleResourcesUnlocked()
 {
     m_hwRaster.reset(); // its images are sized by the scale
+    if (m_presentImagePipeline)
+        m_vk.vkDestroyPipeline(m_device, m_presentImagePipeline, nullptr);
+    if (m_presentImageLayout)
+        m_vk.vkDestroyPipelineLayout(m_device, m_presentImageLayout, nullptr);
+    m_presentImagePipeline = nullptr;
+    m_presentImageLayout = nullptr;
+    m_presentImageTried = false;
     hwResetTargetsUnlocked();
     for (GpuBuffer &b : m_scaleGarbage)
         destroyBuffer(b);
@@ -2967,6 +3126,7 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     destroyBuffer(m_scalePool);
     destroyBuffer(m_scaleTable);
     destroyBuffer(m_scaleCpuCopy);
+    destroyBuffer(m_presentImagePages);
     // The host may still be copying the last scaled frame; the outputs go after the next present (presentImpl).
     for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback})
         if (b->buffer)
@@ -3077,6 +3237,7 @@ bool GSVulkanBackend::pushScaleExpandsUnlocked() const
         }
     }
     m_batchScaleExpand.fill(0ull);
+    mergeMasks(m_cmdWritePages, expandedPages);
     if (m_hwRaster)
         hwPlanesChangedUnlocked(expandedPages, -1, 1); // rebuilt from 1x: mode B drops their subsamples the same way
     if (pushed)
@@ -3091,32 +3252,48 @@ bool GSVulkanBackend::pushScaleExpandsUnlocked() const
 // A writer outside the raster changed pages [first, last] in 1x: their planes go stale until re-expanded.
 void GSVulkanBackend::invalidateScaledRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const
 {
+    PageMask range{};
+    setPageRange(range, firstPage, std::min(lastPage, kScalePageCount - 1u));
+    invalidateScaledPagesUnlocked(range);
+}
+
+// The same for any set of pages: one fill per run of them (a run bridges pages already stale, never a valid one
+// outside the set).
+void GSVulkanBackend::invalidateScaledPagesUnlocked(const PageMask &pages) const
+{
     if (m_scale.load(std::memory_order_relaxed) <= 1u)
         return;
-    lastPage = std::min(lastPage, kScalePageCount - 1u);
     if (m_hwRaster) // stale planes too: an image may hold a plane-less page's old 1x words
-    {
-        PageMask range{};
-        setPageRange(range, firstPage, lastPage);
-        hwPlanesChangedUnlocked(range, -1, 2);
-    }
+        hwPlanesChangedUnlocked(pages, -1, 2);
+    bool first = true;
+    auto fill = [&](uint32_t lo, uint32_t hi) {
+        PendingCmd cmd{};
+        cmd.kind = CmdKind::ScaleFill;
+        cmd.barrierBefore = first; // ordered after earlier expands of these pages (write-after-write on the table)
+        cmd.firstTile = lo;
+        cmd.tileCount = hi - lo + 1u;
+        m_cmds.push_back(cmd);
+        first = false;
+    };
     uint32_t lo = kScalePageCount, hi = 0u;
-    for (uint32_t page = firstPage; page <= lastPage; ++page)
+    for (uint32_t page = 0; page < kScalePageCount; ++page)
     {
+        const bool in = (pages[page >> 6u] >> (page & 63u)) & 1ull;
         if (!m_scalePages[page].valid)
             continue;
+        if (!in)
+        {
+            if (lo <= hi)
+                fill(lo, hi);
+            lo = kScalePageCount, hi = 0u;
+            continue;
+        }
         m_scalePages[page].valid = false;
         lo = std::min(lo, page);
         hi = page;
     }
-    if (lo > hi)
-        return;
-    PendingCmd cmd{};
-    cmd.kind = CmdKind::ScaleFill;
-    cmd.barrierBefore = true; // ordered after earlier expands of these pages (write-after-write on the table)
-    cmd.firstTile = lo;
-    cmd.tileCount = hi - lo + 1u;
-    m_cmds.push_back(cmd);
+    if (lo <= hi)
+        fill(lo, hi);
     // The page masks stay as they are: the caller's write is still pending for presentImpl's flush check.
 }
 
@@ -3300,6 +3477,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_vramSize = vramSize;
     m_cpuFallback.Initialize(vram, vramSize);
     m_cmds.clear();
+    m_cmdWritePages.fill(0ull);
     m_batchDraws.clear();
     m_deferredUploads.clear();
     m_stagingOffset = 0u;
@@ -3324,6 +3502,8 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_gpuClutDirty = false;
     m_batchWritePages.fill(0ull);
     m_batchReadPages.fill(0ull);
+    m_batchZReadPages.fill(0ull);
+    m_batchOwnWritePages.fill(0ull);
     m_batchPlanePages.fill(0ull);
     m_batchFrameKey = 0xFFFFFFFFu;
     m_batchReadsClut = false;
@@ -3441,11 +3621,19 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         else // CSM1: 8x2 (4-bit) or 16x16 entries at CBP
             g_hwb.clut(tex0.cpsm, tex0.cbp, 1u, 0, 0, fourBit ? 7 : 15, fourBit ? 1 : 15);
     }
-    if (!m_batchDraws.empty() &&
+    // The CLUT groups (16 u16 entries) the load writes, as gs_upload.comp's dstIdx.
+    uint32_t clutWritten = 0u;
+    for (uint32_t k = 0, g0 = destinationBase >> 4u; k < (entryCount >> 4u); ++k)
+        if (sixteenBit)
+            clutWritten |= 1u << ((g0 + k) & 31u);
+        else if (const uint32_t g = loadCsm1Suffix ? g0 + k : (g0 + k) & 15u; g < 16u)
+            clutWritten |= (1u << g) | (1u << (g + 16u));
+    if ((!m_batchDraws.empty() || m_hwSplit) &&
         (m_batchReadsClut || maskOverlapsRange(m_batchWritePages, clutFirst, clutLast)))
     {
         statClose(kCloseClut);
-        closeTileBatchUnlocked();
+        if (maskOverlapsRange(m_batchWritePages, clutFirst, clutLast) || !hwSplitUnlocked())
+            closeTileBatchUnlocked();
     }
 
     const bool needBarrier = !m_cmds.empty();
@@ -3466,21 +3654,11 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
                                     uint64_t(destinationBase) << 21u | uint64_t(fourBit) << 30u |
                                     uint64_t(texclut.cbw & 0x3Fu) << 31u | uint64_t(texclut.cou & 0x3Fu) << 37u |
                                     uint64_t(texclut.cov & 0x3FFu) << 43u) ^ mix64(gen);
-        auto put = [&](uint32_t g) { m_hwClutSig[g] = mix64(load ^ (uint64_t(g) << 56u)); };
-        const uint32_t g0 = destinationBase >> 4u, n = entryCount >> 4u;
-        if (sixteenBit)
-            for (uint32_t k = 0; k < n; ++k)
-                put((g0 + k) & 31u);
-        else
-            for (uint32_t k = 0; k < n; ++k)
-            {
-                const uint32_t g = loadCsm1Suffix ? g0 + k : (g0 + k) & 15u;
-                if (g < 16u)
-                {
-                    put(g);
-                    put(g + 16u);
-                }
-            }
+        for (uint32_t m = clutWritten; m; m &= m - 1u)
+        {
+            const uint32_t g = static_cast<uint32_t>(std::countr_zero(m));
+            m_hwClutSig[g] = mix64(load ^ (uint64_t(g) << 56u));
+        }
     }
 
     PendingCmd cmd{};
@@ -3595,7 +3773,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 
         materializeDeferredUploadsUnlocked(srcFirst, srcLast, false);
         materializeDeferredUploadsUnlocked(dstFirst, dstLast, false);
-        if (!m_batchDraws.empty() &&
+        if ((!m_batchDraws.empty() || m_hwSplit) &&
             (maskOverlapsRange(m_batchWritePages, srcFirst, srcLast) ||
              maskOverlapsRange(m_batchWritePages, dstFirst, dstLast) ||
              maskOverlapsRange(m_batchReadPages, dstFirst, dstLast)))
@@ -3635,14 +3813,16 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         cmd.transfer.ssay = command.trxpos.ssay;
         m_cmds.push_back(cmd);
         setPageRange(m_gpuReadPages, srcFirst, srcLast);
-        setPageRange(m_gpuWritePages, dstFirst, dstLast);
-        invalidateScaledRangeUnlocked(dstFirst, dstLast);
+        PageMask dst{}; // the rows' pages, not the gaps between them (see emitUploadCmdUnlocked)
+        if (!computePsmPageMask(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, command.bitbltbuf.dbw, command.trxpos.dsax,
+                                command.trxpos.dsay, command.trxpos.dsax + command.trxreg.rrw - 1u,
+                                command.trxpos.dsay + command.trxreg.rrh - 1u, dst))
+            setPageRange(dst, dstFirst, dstLast);
+        mergeMasks(m_gpuWritePages, dst);
+        mergeMasks(m_cmdWritePages, dst);
+        invalidateScaledPagesUnlocked(dst);
         if (m_hwRaster)
-        {
-            PageMask range{};
-            setPageRange(range, dstFirst, dstLast);
-            hwPagesWrittenUnlocked(range, 2u);
-        }
+            hwPagesWrittenUnlocked(dst, 2u);
 
         m_transferState.copiedPixels = total;
         m_transferState.direction = 3u;
@@ -3754,6 +3934,23 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
             // Large uploads (e.g., FMV frames) go straight to VRAM.
             if (totalPixels <= 4096u)
             {
+                // The words' hash, so a sprite drawn from them hits the texture cache while they repeat (the raster's
+                // cache only: 0 is 'no hash').
+                uint64_t hash = 0u;
+                if (m_hwRaster)
+                {
+                    const uint8_t *words = static_cast<const uint8_t *>(m_cur.uploadStaging.mapped) + m_activeTransferStagingOff;
+                    hash = mix64(m_activeTransferStagingBytes | uint64_t(dpsm) << 32u);
+                    for (uint32_t i = 0; i + 8u <= m_activeTransferStagingBytes; i += 8u)
+                    {
+                        uint64_t w;
+                        std::memcpy(&w, words + i, 8u);
+                        hash = mix64(hash ^ w);
+                    }
+                    for (uint32_t i = m_activeTransferStagingBytes & ~7u; i < m_activeTransferStagingBytes; ++i)
+                        hash = mix64(hash ^ words[i]);
+                    hash |= 1u;
+                }
                 bool replaced = false;
                 for (size_t i = 0u; i < m_deferredUploads.size(); )
                 {
@@ -3762,6 +3959,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
                         u.dsax == dsax && u.dsay == dsay && u.rrw == rrw && u.rrh == rrh)
                     {
                         u.stagingByteOffset = m_activeTransferStagingOff;
+                        u.hash = hash;
                         replaced = true;
                         ++i;
                     }
@@ -3794,7 +3992,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
                     if (m_deferredUploads.size() >= 16u)
                         materializeDeferredUploadsUnlocked(0u, 511u, true);
                     m_deferredUploads.push_back({dbp, dbw, dpsm, dsax, dsay, rrw, rrh,
-                                                 m_activeTransferStagingOff, totalPixels, firstPage, lastPage});
+                                                 m_activeTransferStagingOff, totalPixels, firstPage, lastPage, hash});
                 }
             }
             else
@@ -3919,7 +4117,8 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 // eligible and draws one target; the textures it reads are decoded into the atlas at its start, which is where the
 // compute reads them too (an upload or CLUT load over them closes the batch first).
 int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1,
-                                         uint32_t stagingTexOff, uint32_t stagingTexRect, uint32_t &slot) const
+                                         uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash,
+                                         uint32_t &slot) const
 {
     slot = 0u;
     if (!m_hwRaster)
@@ -3935,13 +4134,14 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
         key |= gshw::kKeyTex;
     else if (key >= 0 && (key & 3) == 1 && ((c.alpha >> 4u) & 3u) == 0u && !(c.fba & 1u) && !st.pabe && maxAlpha <= 128u)
         key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
-    if (key >= 0 && (!m_hwRaster->pipeline(key) || (((key >> 12) & 3) && !m_hwRaster->pipeline(key | gshw::kKeyFail))))
+    if (key >= 0 && (!m_hwRaster->pipeline(key) ||
+                     ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail))))
         key = -1; // a pipeline that fails keeps the draw in the compute (logged once)
     const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
     const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
     const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
                             m_hwOpen.zbp == zbp && m_hwOpen.zpsm == zpsm;
-    if (m_batchDraws.empty())
+    if (m_batchDraws.empty() && !m_hwSplit)
         hwDropOpenUnlocked();
     else if (key >= 0 ? !sameTarget : m_batchHw == 1)
     {
@@ -3984,19 +4184,31 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
         slot = it->second;
         return key;
     }
-    // The texture cache: a staging texture (a deferred upload's words, reused every submission) is never kept.
+    // The texture cache: a VRAM texture by its CLUT and page versions, a staging texture (a deferred upload's words,
+    // CT32, at a new offset every submission) by its words' hash and rect, with no pages to go stale.
     // PS2X_GS_HWTEXCACHE=0: every texture decoded again in each batch (the check that the cache changes no image).
     static const bool kCacheOn = [] { const char *v = std::getenv("PS2X_GS_HWTEXCACHE"); return !v || *v != '0'; }();
-    const bool cacheable = kCacheOn && (stagingTexOff & 0x80000000u) == 0u;
+    const bool staging = (stagingTexOff & 0x80000000u) != 0u;
+    const bool cacheable = kCacheOn && (!staging || stagingHash != 0u);
     HwTexKey ck = f;
     uint32_t first = 0u, last = 0u;
-    if (cacheable)
+    if (cacheable && staging)
+    {
+        const uint64_t sig = mix64(stagingHash ^ (uint64_t(stagingTexRect) << 32u));
+        ck[6] = static_cast<uint32_t>(sig);
+        ck[7] = static_cast<uint32_t>(sig >> 32u);
+        first = 1u; // empty range: only the words matter
+    }
+    else if (cacheable)
     {
         const uint64_t clut = hwClutReadSigUnlocked(c.tex0.psm, c.tex0.cpsm, c.tex0.csa);
         ck[6] = static_cast<uint32_t>(clut);
         ck[7] = static_cast<uint32_t>(clut >> 32u);
         computePsmPageRange(c.tex0.psm, c.tex0.tbp0, c.tex0.tbw, 0u, 0u, static_cast<uint32_t>(w - 1),
                             static_cast<uint32_t>(h - 1), first, last);
+    }
+    if (cacheable)
+    {
         int miss = 1;
         if (auto it = m_hwTexCache.find(ck); it != m_hwTexCache.end())
         {
@@ -4100,8 +4312,9 @@ void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t s
     const int32_t sx0 = static_cast<int32_t>(c.scissor.x0) * S, sy0 = static_cast<int32_t>(c.scissor.y0) * S;
     const int32_t sx1 = (static_cast<int32_t>(c.scissor.x1) + 1) * S, sy1 = (static_cast<int32_t>(c.scissor.y1) + 1) * S;
     gshw::Run *last = m_hwRuns.size() > m_hwOpen.firstRun ? &m_hwRuns.back() : nullptr;
-    // A two-pass run draws all its passing samples before its failing ones: exact while none of its draws overlap.
-    const bool twoPass = ((key >> 12) & 3) != 0;
+    // A two-pass run draws all its passing samples before its failing ones (or a partial FBMSK all its AND passes
+    // before its OR passes): exact while none of its draws overlap.
+    const bool twoPass = ((key >> 12) & 3) != 0 || (key & gshw::kKeyMsk) != 0;
     bool join = last && last->key == key && last->x0 == sx0 && last->y0 == sy0 && last->x1 == sx1 && last->y1 == sy1 &&
                 last->first + last->count == m_hwEntryCount;
     constexpr size_t kMaxGroup = 64; // shortcut: the overlap test is O(n^2) per run, a grid when longer runs pay
@@ -4125,6 +4338,46 @@ void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t s
     m_hwOpen.z = m_hwOpen.z || ((key >> 6) & 3) >= 2 || ((key >> 8) & 1) != 0;
 }
 
+// Ficha gpu-modo-c 3b: an upload or a CLUT load that changes only what the open raster batch's draws textured from
+// splits the batch instead of closing it: the draws' decodes and 1x pass go now, their runs stay in the batch, whose
+// render pass goes on until its target changes. Only while every page of the batch's rect is fresh in its images: the
+// loads at the batch's start would otherwise read 1x words the split's 1x pass has already drawn.
+// PS2X_GS_HWSPLIT=0: every such point closes the batch (the check that the split changes no image).
+bool GSVulkanBackend::hwSplitUnlocked() const
+{
+    static const bool kOn = [] { const char *v = std::getenv("PS2X_GS_HWSPLIT"); return !v || *v != '0'; }();
+    if (!kOn || m_batchHw != 1 || m_batchDraws.empty())
+        return false;
+    const gshw::Batch &bt = m_hwOpen;
+    for (int k = 0; k < (bt.z ? 2 : 1); ++k)
+    {
+        const bool z = k == 1;
+        const uint32_t bp = z ? bt.zbp : bt.fbp, psm = z ? bt.zpsm : bt.fpsm;
+        const int lo = z ? gshw::kTargets : 0, hi = z ? gshw::kTargets + gshw::kZTargets : gshw::kTargets;
+        int idx = -1;
+        for (int i = lo; i < hi && idx < 0; ++i) // as hwImageUnlocked, without taking an image
+            if (m_hwTargets[i].used && m_hwTargets[i].bp == bp && m_hwTargets[i].fbw == bt.fbw && m_hwTargets[i].psm == psm)
+                idx = i;
+        if (idx < 0)
+            return false;
+        PageMask pages{};
+        hwPagesUnlocked(m_hwTargets[idx], bt.x0, bt.y0, bt.x1, bt.y1, pages);
+        for (size_t w = 0; w < pages.size(); ++w)
+            if (pages[w] & ~m_hwTargets[idx].fresh[w])
+                return false;
+    }
+    const PageMask writes = m_batchWritePages, zReads = m_batchZReadPages;
+    const uint32_t frameKey = m_batchFrameKey;
+    m_hwSplitting = true;
+    closeTileBatchUnlocked();
+    m_hwSplitting = false;
+    // The batch still draws its target: uploads, copies and draws check against it as before.
+    m_batchWritePages = writes;
+    m_batchReadPages = m_batchZReadPages = zReads;
+    m_batchFrameKey = frameKey;
+    return true;
+}
+
 // The open batch closes empty: its runs and textures go.
 void GSVulkanBackend::hwDropOpenUnlocked() const
 {
@@ -4138,12 +4391,14 @@ void GSVulkanBackend::hwDropOpenUnlocked() const
     g_stats.hwTexDrop += g_stats.on ? m_hwTexNew.size() : 0u;
     m_hwTexNew.clear();
     m_batchHw = -1;
+    m_hwSplit = false;
     m_hwTexSeen.clear();
 }
 
 void GSVulkanBackend::hwClearSubmissionUnlocked() const
 {
     m_batchHw = -1;
+    m_hwSplit = false;
     m_hwTexSeen.clear();
     m_hwBatches.clear();
     m_hwRuns.clear();
@@ -4230,6 +4485,8 @@ bool GSVulkanBackend::hwStoreUnlocked(const PageMask &pages, int only, int excep
         }
         if (any)
             hwRectsUnlocked(i, m);
+        if (any)
+            mergeMasks(m_cmdWritePages, m);
     }
     const uint32_t count = static_cast<uint32_t>(m_hwSyncs.size()) - first;
     if (g_stats.on)
@@ -4393,7 +4650,7 @@ void GSVulkanBackend::hwTexFlushUnlocked() const
     m_hwClutSig.fill(mix64(++m_hwClutResets));
 }
 
-// The CLUT groups (16 u16 entries) a texture reads, as gs_common.glsl lookupClut: a superset for CT32 8-bit.
+// The same groups hashed with their load signatures (the texture cache's CLUT identity).
 uint64_t GSVulkanBackend::hwClutReadSigUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csa) const
 {
     const bool four = isFourBitIndexedPsm(static_cast<uint8_t>(tpsm));
@@ -4585,6 +4842,13 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                         static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), fbFirst, fbLast);
     computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), zFirst, zLast);
+    PageMask fbPages{}, zPages{};
+    if (!computeTargetPageMask(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), fbPages))
+        setPageRange(fbPages, fbFirst, fbLast);
+    if (!computeTargetPageMask(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), zPages))
+        setPageRange(zPages, zFirst, zLast);
 
     // If a framebuffer/Z write touches any deferred upload page, materialize it first.
     materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
@@ -4593,6 +4857,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     uint32_t stagingTexOff = 0u;
     uint32_t stagingTexRect = 0u;
+    uint64_t stagingHash = 0u;
     bool usesVramTex = false;
     uint32_t texFirst = 0u, texLast = 0u;
 
@@ -4625,6 +4890,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                             minV >= static_cast<int>(u.dsay) && maxV < static_cast<int>(u.dsay + u.rrh))
                         {
                             stagingTexOff = u.stagingByteOffset | 0x80000000u;
+                            stagingHash = u.hash;
                             stagingTexRect = (u.dsax & 0x7FFu) | ((u.dsay & 0x7FFu) << 11u) | ((u.rrw & 0x3FFu) << 22u);
                             break;
                         }
@@ -4645,8 +4911,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
     const bool batchHazard =
-        !m_batchDraws.empty() &&
-        ((usesVramTex && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ||
+        (!m_batchDraws.empty() || m_hwSplit) &&
+        ((usesVramTex && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ||
          (m_batchFrameKey != frameKey &&
           (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
            maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
@@ -4654,11 +4920,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
            (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
     if (batchHazard)
     {
-        statClose((usesVramTex && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
+        statClose((usesVramTex && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
     uint32_t hwSlot = 0u;
-    const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, hwSlot);
+    const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, hwSlot);
 
     GpuSpriteDraw d{};
     d.drawX0 = drawX0;
@@ -4743,14 +5009,21 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
-    setPageRange(m_batchWritePages, fbFirst, fbLast);
+    mergeMasks(m_batchWritePages, fbPages);
+    mergeMasks(m_batchOwnWritePages, fbPages);
     setPageRange(m_batchPlanePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask || ((ctx.test >> 17u) & 3u) >= 2u)
         setPageRange(m_batchPlanePages, zFirst, zLast);
     if (!ctx.zbuf.zmask)
-        setPageRange(m_batchWritePages, zFirst, zLast);
+    {
+        mergeMasks(m_batchWritePages, zPages);
+        mergeMasks(m_batchOwnWritePages, zPages);
+    }
     else if (((ctx.test >> 17u) & 3u) >= 2u)
-        setPageRange(m_batchReadPages, zFirst, zLast);
+    {
+        mergeMasks(m_batchReadPages, zPages);
+        mergeMasks(m_batchZReadPages, zPages);
+    }
     if (m_scale.load(std::memory_order_relaxed) > 1u)
     {
         noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));
@@ -4837,6 +5110,13 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                         static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), fbFirst, fbLast);
     computePsmPageRange(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                         static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), zFirst, zLast);
+    PageMask fbPages{}, zPages{};
+    if (!computeTargetPageMask(ctx.frame.psm, fbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), fbPages))
+        setPageRange(fbPages, fbFirst, fbLast);
+    if (!computeTargetPageMask(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
+                               static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), zPages))
+        setPageRange(zPages, zFirst, zLast);
     materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
     if (!ctx.zbuf.zmask)
         materializeDeferredUploadsUnlocked(zFirst, zLast, false);
@@ -4853,7 +5133,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
     const bool batchHazard =
         !m_batchDraws.empty() &&
-        ((state.prim.tme && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ||
+        ((state.prim.tme && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ||
          (m_batchFrameKey != frameKey &&
           (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
            maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
@@ -4861,11 +5141,11 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
            (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
     if (batchHazard)
     {
-        statClose((state.prim.tme && maskOverlapsRange(m_batchWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
+        statClose((state.prim.tme && maskOverlapsRange(m_batchOwnWritePages, texFirst, texLast)) ? kCloseTex : kCloseFrame);
         closeTileBatchUnlocked();
     }
     uint32_t hwSlot = 0u;
-    const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, hwSlot);
+    const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, hwSlot);
 
     auto packVtxColor = [](const GSVertex &v) -> uint32_t
     {
@@ -4977,14 +5257,21 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     }
     m_batchEstimatedIndices += tileSpan;
     m_batchFrameKey = frameKey;
-    setPageRange(m_batchWritePages, fbFirst, fbLast);
+    mergeMasks(m_batchWritePages, fbPages);
+    mergeMasks(m_batchOwnWritePages, fbPages);
     setPageRange(m_batchPlanePages, fbFirst, fbLast);
     if (!ctx.zbuf.zmask || ((ctx.test >> 17u) & 3u) >= 2u)
         setPageRange(m_batchPlanePages, zFirst, zLast);
     if (!ctx.zbuf.zmask)
-        setPageRange(m_batchWritePages, zFirst, zLast);
+    {
+        mergeMasks(m_batchWritePages, zPages);
+        mergeMasks(m_batchOwnWritePages, zPages);
+    }
     else if (((ctx.test >> 17u) & 3u) >= 2u)
-        setPageRange(m_batchReadPages, zFirst, zLast);
+    {
+        mergeMasks(m_batchReadPages, zPages);
+        mergeMasks(m_batchZReadPages, zPages);
+    }
     if (m_scale.load(std::memory_order_relaxed) > 1u)
     {
         noteScaledTargetUnlocked(fbFirst, fbLast, (ctx.frame.psm & 0x3Fu) | ((fbw & 0x3Fu) << 6u));
@@ -5222,6 +5509,16 @@ bool GSVulkanBackend::presentHeldFallbackUnlocked(const GSPresentationRequest &r
     // m_fallbackVram exists: the hold is only taken once it is allocated (presentImpl).
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
+    if (pool && m_hwRaster && !m_fallbackSyncs.empty()) // the planes the presents left behind the images (between full barriers)
+    {
+        const gshw::Buffers bufs{
+            reinterpret_cast<uint64_t>(m_vramGpu.buffer), reinterpret_cast<uint64_t>(m_clutGpu.buffer),
+            reinterpret_cast<uint64_t>(m_cur.uploadStaging.buffer), reinterpret_cast<uint64_t>(m_cur.spriteBuf.buffer),
+            reinterpret_cast<uint64_t>(m_cur.triangleBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwEntryBuf.buffer),
+            reinterpret_cast<uint64_t>(m_cur.hwSlotBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwDecodeBuf.buffer),
+            reinterpret_cast<uint64_t>(m_scaleTable.buffer), reinterpret_cast<uint64_t>(m_scalePool.buffer)};
+        m_hwRaster->store(m_presentCmdBuf, bufs, m_fallbackSyncs.data(), 0u, static_cast<uint32_t>(m_fallbackSyncs.size()));
+    }
     const ps2vk::VkBufferCopy vramCopy{0u, 0u, kVramBytes};
     m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_fallbackVram.buffer, 1u, &vramCopy);
     if (pool)
@@ -5372,8 +5669,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         return v && *v == '1';
     }();
     const bool scaleCheck = scaleCheckEnv && scale > 1u;
-    PageMask displayPages{};
-    auto markCircuitPages = [&](const PresentCircuitPush &c)
+    PageMask displayPages{}, circuitPages[2]{};
+    auto markCircuitPages = [&](const PresentCircuitPush &c, PageMask &mine)
     {
         if (c.width == 0u || c.height == 0u)
             return;
@@ -5381,19 +5678,90 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         const uint32_t bw = c.pitch != 0u ? c.pitch : 10u;
         computePsmPageRange(c.psm, c.baseBlock, bw, c.originX, c.originY,
                             c.originX + c.width - 1u, c.originY + c.height - 1u, p0, p1);
+        setPageRange(mine, p0, p1);
         setPageRange(displayPages, p0, p1);
         if (g_stats.on)
             g_hw.read(4, p0, p1);
     };
-    markCircuitPages(push.crt1);
-    markCircuitPages(push.crt2);
-    // C hybrid: what the target images drew over the display goes back to the planes the scaled present reads.
-    const bool hwStored = scale > 1u && hwFlushImagesUnlocked(displayPages, false);
+    markCircuitPages(push.crt1, circuitPages[0]);
+    markCircuitPages(push.crt2, circuitPages[1]);
+    // C hybrid: what the target images drew over the display goes back to the planes the scaled present reads, but for
+    // the pages a circuit reads straight from its buffer's color image (ficha gpu-modo-c passo 4).
+    PageMask storePages = displayPages;
+    m_presentImageSlot[0] = m_presentImageSlot[1] = -1;
+    // PS2X_GS_PRESENT_IMAGE=0 (tests): the old path, every display page stored to the planes first.
+    static const bool kPresentImage = [] { const char *v = std::getenv("PS2X_GS_PRESENT_IMAGE"); return !v || *v != '0'; }();
+    // A present that may fall back (presentHeldFallbackUnlocked) still reads the image: the rare fallback stores the
+    // pages whose planes are behind it first (m_fallbackSyncs, the hold below).
+    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
+    // PS2X_GS_FALLBACK_CHECK=old|new (tests): every possible fallback is taken, by the old path (m_mutex kept through
+    // the fence) or the held one; the two runs must hash alike.
+    static const int fallbackCheck = []
+    {
+        const char *v = std::getenv("PS2X_GS_FALLBACK_CHECK");
+        return !v ? 0 : std::strcmp(v, "old") == 0 ? 1 : std::strcmp(v, "new") == 0 ? 2 : 0;
+    }();
+    const bool holdable = mayFallback && fallbackCheck != 1 &&
+                          ensureHostBuffer(m_fallbackVram, kVramBytes, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    // The old fallback (no hold) reads the planes as they are: such a present stores its pages as before.
+    if (kPresentImage && !(mayFallback && !holdable) && scale > 1u && m_hwRaster && presentImagePipelineUnlocked())
+    {
+        if ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, displayPages))
+            closeTileBatchUnlocked(); // raster: its pages turn fresh in the image; compute: they stop being fresh
+        // Uploads still held (a transfer in progress, deferred ones) drop the image pages they write only once queued.
+        flushPartialContiguousTransferUnlocked();
+        for (const DeferredUpload &u : m_deferredUploads)
+            if (maskOverlapsRange(displayPages, u.firstPage, u.lastPage))
+            {
+                materializeDeferredUploadsUnlocked(0u, 511u, true);
+                break;
+            }
+        uint32_t *bits = static_cast<uint32_t *>(m_presentImagePages.mapped);
+        const PresentCircuitPush *circuits[2] = {&push.crt1, &push.crt2};
+        PageMask fromImage[2]{};
+        for (int ci = 0; ci < 2; ++ci)
+        {
+            const PresentCircuitPush &c = *circuits[ci];
+            const uint32_t bw = c.pitch != 0u ? c.pitch : 10u;
+            for (int i = 0; i < gshw::kTargets && c.width && (c.psm == GS_PSM_CT32 || c.psm == GS_PSM_CT24); ++i)
+            {
+                const HwTarget &t = m_hwTargets[i];
+                // The image holds the buffer the circuit reads (a CT24 circuit may read a CT32 image: its A is not shown).
+                if (!t.used || t.bp != c.baseBlock || t.fbw != bw || !(t.psm == c.psm || t.psm == GS_PSM_CT32) ||
+                    !m_hwRaster->colorSet(i))
+                    continue;
+                for (size_t w = 0; w < fromImage[ci].size(); ++w)
+                    fromImage[ci][w] = t.fresh[w] & circuitPages[ci][w];
+                m_presentImageSlot[ci] = i;
+                break;
+            }
+            for (size_t w = 0; w < fromImage[ci].size(); ++w)
+            {
+                bits[ci * 16 + 2 * w] = static_cast<uint32_t>(fromImage[ci][w]);
+                bits[ci * 16 + 2 * w + 1] = static_cast<uint32_t>(fromImage[ci][w] >> 32u);
+            }
+        }
+        for (size_t w = 0; w < storePages.size(); ++w)
+            storePages[w] = (circuitPages[0][w] & ~fromImage[0][w]) | (circuitPages[1][w] & ~fromImage[1][w]);
+        m_presentShown[1] = m_presentShown[0];
+        for (size_t w = 0; w < storePages.size(); ++w)
+            m_presentShown[0][w] = fromImage[0][w] | fromImage[1][w];
+    }
+    else
+        m_presentShown[0] = m_presentShown[1] = PageMask{};
+    if (g_stats.on && scale > 1u && m_hwRaster)
+        for (size_t w = 0; w < storePages.size(); ++w)
+        {
+            g_hwb.presPages[0] += static_cast<uint64_t>(std::popcount(displayPages[w] & ~storePages[w]));
+            g_hwb.presPages[1] += static_cast<uint64_t>(std::popcount(storePages[w]));
+        }
+    const bool hwStored = scale > 1u && hwFlushImagesUnlocked(storePages, false);
 
     bool displayDirtyInPending = hwStored || m_cpuVramDirtyForGpu ||
                                  m_activeTransferContiguous ||
                                  masksOverlap(displayPages, m_batchWritePages) ||
-                                 masksOverlap(displayPages, m_gpuWritePages);
+                                 masksOverlap(displayPages, m_gpuWritePages) ||
+                                 masksOverlap(displayPages, m_cmdWritePages); // m_gpuWritePages forgets them at a barrier
     if (!displayDirtyInPending)
     {
         for (const DeferredUpload &u : m_deferredUploads)
@@ -5411,7 +5779,6 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         submitPendingUnlocked(false, false);
     // The black-output CPU fallback below must read this field's VRAM: m_presentHold keeps the EE's submissions out
     // until it is decided.
-    const bool mayFallback = !usedPreferred && displayFbp == 0u && !(valid1 && valid2);
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
     const size_t bytesScaled = bytes1x * scale * scale;
     // Outputs replaced or dropped (scale change) before the previous present may still be read by the host's copy
@@ -5430,32 +5797,29 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                        ensureHostBuffer(m_presentScaled, bytesScaled,
                                         ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false) &&
                        (!readbackScaled || ensureHostBuffer(m_presentScaledReadback, bytesScaled, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true));
-        if (outputsReady && (m_presentScaledSetGen != m_scaleGen || m_presentScaled.buffer != oldScaledOut))
+        if (outputsReady && (m_presentScaledSetGen != m_scaleGen || m_presentScaled.buffer != oldScaledOut ||
+                             m_presentImagePages.buffer != m_presentImagePagesSet))
         {
-            const ps2vk::VkDescriptorBufferInfo infos[5] = {
+            // Binding 5 (GS_PRESENT_IMAGE only): the pages buffer once the raster made it, else any buffer.
+            const GpuBuffer &pages = m_presentImagePages.buffer ? m_presentImagePages : m_scaleTable;
+            const ps2vk::VkDescriptorBufferInfo infos[6] = {
                 {m_vramGpu.buffer, 0u, m_vramGpu.size},
                 {m_clutGpu.buffer, 0u, m_clutGpu.size},
                 {m_presentScaled.buffer, 0u, m_presentScaled.size},
                 {m_scaleTable.buffer, 0u, m_scaleTable.size},
                 {m_scalePool.buffer, 0u, m_scalePool.size},
+                {pages.buffer, 0u, pages.size},
             };
-            writeDescriptorSet(m_vk, m_device, m_presentScaledDescSet, infos, 5u);
+            writeDescriptorSet(m_vk, m_device, m_presentScaledDescSet, infos, 6u);
             m_presentScaledSetGen = m_scaleGen;
+            m_presentImagePagesSet = m_presentImagePages.buffer;
         }
     }
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
-    // PS2X_GS_FALLBACK_CHECK=old|new (tests): every possible fallback is taken, by the old path (m_mutex kept through
-    // the fence) or the held one; the two runs must hash alike.
-    static const int fallbackCheck = []
-    {
-        const char *v = std::getenv("PS2X_GS_FALLBACK_CHECK");
-        return !v ? 0 : std::strcmp(v, "old") == 0 ? 1 : std::strcmp(v, "new") == 0 ? 2 : 0;
-    }();
-    const bool hold = mayFallback && submitted && fallbackCheck != 1 &&
-                      ensureHostBuffer(m_fallbackVram, kVramBytes, ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT, true);
+    const bool hold = holdable && submitted;
     if (hold)
     {
         // What the fallback would read: everything recorded before the present goes to the queue now.
@@ -5464,6 +5828,13 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         {
             m_fallbackPages = m_scalePages;
             m_fallbackSlots = m_scaleSlotsUsed;
+            // Nothing is pending now: the images hold what their newer pages show at this present.
+            const size_t first = m_hwSyncs.size();
+            for (int i = 0; m_hwRaster && i < gshw::kTargets; ++i)
+                if (m_hwTargets[i].used)
+                    hwRectsUnlocked(i, m_hwTargets[i].newer);
+            m_fallbackSyncs.assign(m_hwSyncs.begin() + static_cast<ptrdiff_t>(first), m_hwSyncs.end());
+            m_hwSyncs.resize(first);
         }
         m_presentHold = true;
         m_presentHoldOwner = std::this_thread::get_id();
