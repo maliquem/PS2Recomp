@@ -1050,6 +1050,7 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
+            std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
             uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
             *reg = newVal;
@@ -1109,6 +1110,7 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
+            std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
             *reg = value;
         }
         return;

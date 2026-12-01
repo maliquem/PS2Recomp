@@ -363,6 +363,7 @@ public:
     // GS register accessors
     GSRegisters &gs() { return gs_regs; }
     const GSRegisters &gs() const { return gs_regs; }
+    std::mutex &gsRegMutex() const noexcept { return m_gsRegMutex; }
     uint8_t *getGSVRAM() { return m_gsVRAM; }
     const uint8_t *getGSVRAM() const { return m_gsVRAM; }
     bool hasSeenGifCopy() const { return m_seenGifCopy; }
@@ -387,6 +388,7 @@ public:
 
     // Registers
     GSRegisters gs_regs;
+    mutable std::mutex m_gsRegMutex;
     uint8_t *m_gsVRAM;
     VIFRegisters vif0_regs;
     VIFRegisters vif1_regs;

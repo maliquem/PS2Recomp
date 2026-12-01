@@ -51,9 +51,26 @@ public:
     virtual void Flush() = 0;
     virtual void TextureFlush() = 0;
     virtual void Sync(GSSyncReason reason) = 0;
+    using CommitCallback = void (*)(void *);
+
     virtual PresentationFrame Present(const GSPresentationRequest &request) = 0;
     // GPU-resident present for a host presenter; false when the backend has no GPU output.
     virtual bool PresentGpu(const GSPresentationRequest &, GSGpuFrame &) { return false; }
+    // Invokes onCommitted right after GPU work is queued and before any GPU wait.
+    virtual PresentationFrame PresentWithCommit(const GSPresentationRequest &request,
+                                                CommitCallback onCommitted, void *commitCtx)
+    {
+        (void)onCommitted;
+        (void)commitCtx;
+        return Present(request);
+    }
+    virtual bool PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
+                                      CommitCallback onCommitted, void *commitCtx)
+    {
+        (void)onCommitted;
+        (void)commitCtx;
+        return PresentGpu(request, out);
+    }
     virtual const GSHostGpuContext *HostGpuContext() const { return nullptr; }
 
     virtual bool ClearFramebuffer(const GSContext &context, uint32_t rgba) = 0;

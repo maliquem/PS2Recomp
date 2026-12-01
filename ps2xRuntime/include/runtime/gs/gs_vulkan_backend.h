@@ -52,6 +52,10 @@ public:
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
     bool PresentGpu(const GSPresentationRequest &request, GSGpuFrame &out) override;
+    PresentationFrame PresentWithCommit(const GSPresentationRequest &request,
+                                        CommitCallback onCommitted, void *commitCtx) override;
+    bool PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
+                              CommitCallback onCommitted, void *commitCtx) override;
     const GSHostGpuContext *HostGpuContext() const override;
 
     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
@@ -295,7 +299,8 @@ private:
     void syncGpuToCpuUnlocked() const;
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
-    PresentationFrame presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut);
+    PresentationFrame presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut,
+                                    CommitCallback onCommitted = nullptr, void *commitCtx = nullptr);
     // The VRAM (and mode B planes) the CPU fallback reads instead of m_vram: a copy taken at the present.
     struct FallbackView
     {

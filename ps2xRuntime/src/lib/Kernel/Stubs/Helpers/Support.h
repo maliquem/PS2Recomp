@@ -1881,7 +1881,9 @@ namespace
     {
         if (!runtime || !runtime->syncCoreSubsystems())
             return;
-        auto &regs = runtime->memory().gs();
+        auto &mem = runtime->memory();
+        std::lock_guard<std::mutex> gsLock(mem.gsRegMutex());
+        auto &regs = mem.gs();
         regs.pmode = env.pmode;
         regs.smode2 = env.smode2;
         regs.dispfb1 = env.dispfb;

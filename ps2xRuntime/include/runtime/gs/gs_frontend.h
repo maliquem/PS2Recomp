@@ -102,7 +102,7 @@ public:
     GS();
     ~GS() = default;
 
-    void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr);
+    void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr, std::mutex *privRegsMutex = nullptr);
     void reset();
     void setRasterBackend(std::unique_ptr<GSRasterBackend> backend);
     // Etapa C2: forwards to the backend (1..8, mode A or B); 1 when the backend has no scaled planes.
@@ -191,6 +191,7 @@ private:
     GSPrimitiveBatch buildDrawBatch(int vertexCount) const;
     void updatePreferredDisplaySourceForDraw(const GSPrimitiveBatch &batch);
     GSPresentationRequest buildPresentationRequestUnlocked() const;
+    bool buildHostPresentationRequestUnlocked(uint32_t fullFrameHeight, bool movie, GSPresentationRequest &request);
     bool buildHostPresentationRequest(uint32_t fullFrameHeight, bool movie, GSPresentationRequest &request);
     void storeLatchedFrameInfo(std::vector<uint8_t> &&pixels, uint32_t width, uint32_t height,
                                uint32_t displayFbp, uint32_t sourceFbp, bool usedPreferred, bool hasFrame);
@@ -201,6 +202,7 @@ private:
     uint8_t *m_localMemoryStorage = nullptr;
     uint32_t m_localMemorySize = 0u;
     struct GSRegisters *m_privRegs = nullptr;
+    std::mutex *m_privRegsMutex = nullptr;
     mutable std::recursive_mutex m_stateMutex;
     mutable std::mutex m_backendLifetimeMutex;
     mutable std::mutex m_presentationMutex;

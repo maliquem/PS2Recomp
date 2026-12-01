@@ -111,11 +111,12 @@ GS::GS()
     reset();
 }
 
-void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs)
+void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs, std::mutex *privRegsMutex)
 {
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
+    m_privRegsMutex = privRegsMutex;
     if (!m_backend)
         m_backend = std::make_unique<GSCpuBackend>();
     m_backend->Initialize(vram, vramSize);
@@ -510,14 +511,19 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
     GSPresentationRequest request{};
     if (!m_privRegs)
         return request;
-    request.pmode = m_privRegs->pmode;
-    request.smode2 = m_privRegs->smode2;
-    request.dispfb1 = m_privRegs->dispfb1;
-    request.display1 = m_privRegs->display1;
-    request.dispfb2 = m_privRegs->dispfb2;
-    request.display2 = m_privRegs->display2;
-    request.bgcolor = m_privRegs->bgcolor;
-    request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
+    {
+        std::unique_lock<std::mutex> regLock;
+        if (m_privRegsMutex)
+            regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
+        request.pmode = m_privRegs->pmode;
+        request.smode2 = m_privRegs->smode2;
+        request.dispfb1 = m_privRegs->dispfb1;
+        request.display1 = m_privRegs->display1;
+        request.dispfb2 = m_privRegs->dispfb2;
+        request.display2 = m_privRegs->display2;
+        request.bgcolor = m_privRegs->bgcolor;
+        request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
+    }
     request.contextFrames[0] = m_ctx[0].frame;
     request.contextFrames[1] = m_ctx[1].frame;
     request.preferredSource = m_preferredDisplaySourceFrame;
@@ -526,20 +532,17 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
     return request;
 }
 
-bool GS::buildHostPresentationRequest(uint32_t fullFrameHeight, bool movie, GSPresentationRequest &request)
+bool GS::buildHostPresentationRequestUnlocked(uint32_t fullFrameHeight, bool movie, GSPresentationRequest &request)
 {
+    if (!m_backend || !m_privRegs)
     {
-        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-        if (!m_backend || !m_privRegs)
-        {
-            std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
-            m_hostPresentationFrame.clear();
-            m_hasHostPresentationFrame = false;
-            m_hostPresentationWidth = m_hostPresentationHeight = 0u;
-            return false;
-        }
-        request = buildPresentationRequestUnlocked();
+        std::lock_guard<std::mutex> presentationLock(m_presentationMutex);
+        m_hostPresentationFrame.clear();
+        m_hasHostPresentationFrame = false;
+        m_hostPresentationWidth = m_hostPresentationHeight = 0u;
+        return false;
     }
+    request = buildPresentationRequestUnlocked();
     request.movie = movie;
 
     if (fullFrameHeight != 0u && fullFrameHeight <= 2048u && (request.smode2 & 3u) == 1u)
@@ -559,6 +562,12 @@ bool GS::buildHostPresentationRequest(uint32_t fullFrameHeight, bool movie, GSPr
             request.smode2 &= ~1ull;
     }
     return true;
+}
+
+bool GS::buildHostPresentationRequest(uint32_t fullFrameHeight, bool movie, GSPresentationRequest &request)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    return buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request);
 }
 
 void GS::storeLatchedFrameInfo(std::vector<uint8_t> &&pixels, uint32_t width, uint32_t height,
@@ -582,22 +591,36 @@ void GS::storeLatchedFrameInfo(std::vector<uint8_t> &&pixels, uint32_t width, ui
     }
 }
 
+namespace
+{
+    void releaseStateOnCommit(void *raw)
+    {
+        auto *stateLock = static_cast<std::unique_lock<std::recursive_mutex> *>(raw);
+        if (stateLock && stateLock->owns_lock())
+            stateLock->unlock();
+    }
+}
+
 void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie)
 {
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     GSPresentationRequest request{};
-    if (!buildHostPresentationRequest(fullFrameHeight, movie, request))
-        return;
-
     PresentationFrame frame{};
     {
-        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-        if (m_backend)
+        std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
+        if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
+            return;
+
         {
-            m_backend->Flush();
-            m_backend->Sync(GSSyncReason::Presentation);
-            frame = m_backend->Present(request);
+            std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+            if (m_backend)
+            {
+                m_backend->Flush();
+                m_backend->Sync(GSSyncReason::Presentation);
+                frame = m_backend->PresentWithCommit(request, &releaseStateOnCommit, &stateLock);
+            }
         }
+        releaseStateOnCommit(&stateLock);
     }
 
     const bool hasFrame = static_cast<bool>(frame);
@@ -610,18 +633,22 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     out = GSGpuFrame{};
     GSPresentationRequest request{};
-    if (!buildHostPresentationRequest(fullFrameHeight, movie, request))
-        return false;
-
     {
-        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-        if (m_backend)
+        std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
+        if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
+            return false;
+
         {
-            m_backend->Flush();
-            m_backend->Sync(GSSyncReason::Presentation);
-            if (!m_backend->PresentGpu(request, out))
-                out = GSGpuFrame{};
+            std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+            if (m_backend)
+            {
+                m_backend->Flush();
+                m_backend->Sync(GSSyncReason::Presentation);
+                if (!m_backend->PresentGpuWithCommit(request, out, &releaseStateOnCommit, &stateLock))
+                    out = GSGpuFrame{};
+            }
         }
+        releaseStateOnCommit(&stateLock);
     }
 
     // The pixels stay on the GPU, so the stored frame is empty and copyLatchedHostPresentationFrame returns nothing.

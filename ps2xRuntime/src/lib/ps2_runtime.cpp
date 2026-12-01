@@ -508,7 +508,7 @@ namespace
     // The GPU path keeps the field in the GS backend's output buffer (no readback).
     bool LatchHostFrame(PS2Runtime *rt, HostLatch &s, bool useFullMpegFrame)
     {
-        const uint64_t tick = rt->eeScheduler().currentVSyncTick();
+        const uint64_t tick = rt->eeScheduler().presentableVSyncTick();
         if (s.latched && tick == s.lastTick)
             return false;
         s.lastTick = tick;
@@ -728,7 +728,7 @@ bool PS2Runtime::syncCoreSubsystems()
         return true;
     }
 
-    m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
+    m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs(), &m_memory.gsRegMutex());
     {
 #if PS2X_HOST_RAYLIB
         const char *backendEnv = std::getenv("PS2X_GS_BACKEND");

@@ -2853,18 +2853,20 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         g_cap.present();
     }
 
-    auto hostBarrier = [&](ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize size, ps2vk::VkFlags srcStage, ps2vk::VkFlags srcAccess)
+    auto hostBarrier = [&](ps2vk::VkBuffer buffer, ps2vk::VkDeviceSize size, ps2vk::VkFlags srcStage, ps2vk::VkFlags srcAccess,
+                           ps2vk::VkFlags dstStage = ps2vk::VK_PIPELINE_STAGE_HOST_BIT,
+                           ps2vk::VkFlags dstAccess = ps2vk::VK_ACCESS_HOST_READ_BIT)
     {
         ps2vk::VkBufferMemoryBarrier b{};
         b.sType = ps2vk::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
         b.srcAccessMask = srcAccess;
-        b.dstAccessMask = ps2vk::VK_ACCESS_HOST_READ_BIT;
+        b.dstAccessMask = dstAccess;
         b.srcQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
         b.dstQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
         b.buffer = buffer;
         b.offset = 0u;
         b.size = size;
-        m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, srcStage, ps2vk::VK_PIPELINE_STAGE_HOST_BIT,
+        m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, srcStage, dstStage,
                                   0u, 0u, nullptr, 1u, &b, 0u, nullptr);
     };
 
@@ -2878,7 +2880,9 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         m_vk.vkCmdPushConstants(m_presentCmdBuf, m_presentLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &push1);
         m_vk.vkCmdDispatch(m_presentCmdBuf, (width + 15u) / 16u, (height + 7u) / 8u, 1u);
         hostBarrier(m_presentOut.buffer, static_cast<ps2vk::VkDeviceSize>(width) * height * 4u,
-                    ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ps2vk::VK_ACCESS_SHADER_WRITE_BIT);
+                    ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ps2vk::VK_ACCESS_SHADER_WRITE_BIT,
+                    ps2vk::VK_PIPELINE_STAGE_HOST_BIT | ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    ps2vk::VK_ACCESS_HOST_READ_BIT | ps2vk::VK_ACCESS_TRANSFER_READ_BIT);
     }
     if (scale > 1u)
     {
@@ -4137,6 +4141,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 
 void GSVulkanBackend::Reset()
 {
+    std::lock_guard<std::mutex> presentLock(m_presentMutex);
     std::lock_guard<std::mutex> lock(m_mutex);
     ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_gpuInFlight)
@@ -6143,6 +6148,19 @@ bool GSVulkanBackend::PresentGpu(const GSPresentationRequest &request, GSGpuFram
     return true;
 }
 
+PresentationFrame GSVulkanBackend::PresentWithCommit(const GSPresentationRequest &request,
+                                                     CommitCallback onCommitted, void *commitCtx)
+{
+    return presentImpl(request, nullptr, onCommitted, commitCtx);
+}
+
+bool GSVulkanBackend::PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
+                                          CommitCallback onCommitted, void *commitCtx)
+{
+    presentImpl(request, &out, onCommitted, commitCtx);
+    return true;
+}
+
 const GSHostGpuContext *GSVulkanBackend::HostGpuContext() const
 {
     return m_device ? &m_hostContext : nullptr;
@@ -6439,7 +6457,8 @@ bool GSVulkanBackend::presentHeldFallbackUnlocked(std::unique_lock<std::mutex> &
     return true;
 }
 
-PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut)
+PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &request, GSGpuFrame *gpuOut,
+                                                 CommitCallback onCommitted, void *commitCtx)
 {
     if (gpuOut)
         *gpuOut = GSGpuFrame{};
@@ -6830,6 +6849,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (hold || !mayFallback)
     {
         lock.unlock();
+        if (onCommitted)
+            onCommitted(commitCtx);
         ps2x::prof::t_phase.phase = profLock.prev;
     }
 

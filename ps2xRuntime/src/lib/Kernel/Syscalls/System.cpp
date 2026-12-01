@@ -11,7 +11,9 @@ namespace ps2_syscalls
 
         if (runtime)
         {
-            auto &gs = runtime->memory().gs();
+            auto &mem = runtime->memory();
+            std::lock_guard<std::mutex> gsLock(mem.gsRegMutex());
+            auto &gs = mem.gs();
             const uint64_t smode2 =
                 (static_cast<uint64_t>(interlaced) & 0x1ull) |
                 ((static_cast<uint64_t>(frameMode) & 0x1ull) << 1);

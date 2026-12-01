@@ -17,6 +17,7 @@
 #include "Stubs/Helpers/Support.h"
 #include "Stubs/GS.h"
 #include "ps2_prof.h"
+#include "ps2x/state_archive.h"
 
 #include <algorithm>
 #include <atomic>
@@ -168,6 +169,75 @@ namespace
 
     void testGsCallbackResume(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
     {
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    constexpr uint32_t kVSyncNoCbWaitPc = 0x00120100u;
+    constexpr uint32_t kVSyncNoCbDonePc = 0x00120110u;
+    constexpr uint32_t kVSyncCbMainPc = 0x00120120u;
+    constexpr uint32_t kVSyncCbFnPc = 0x00120130u;
+    constexpr uint32_t kVSyncCbAfterPc = 0x00120140u;
+    constexpr uint32_t kVSyncCbAfterClearPc = 0x00120150u;
+
+    struct VSyncGateTrace
+    {
+        std::atomic<uint64_t> noCbCurrent{0};
+        std::atomic<uint64_t> noCbPresentable{0};
+        std::atomic<uint64_t> inCbCurrent{0};
+        std::atomic<uint64_t> inCbPresentable{0};
+        std::atomic<uint64_t> afterCbCurrent{0};
+        std::atomic<uint64_t> afterCbPresentable{0};
+        std::atomic<uint64_t> afterClearCurrent{0};
+        std::atomic<uint64_t> afterClearPresentable{0};
+    };
+    VSyncGateTrace g_vsyncGateTrace;
+
+    void testVSyncNoCbWait(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        ctx->pc = kVSyncNoCbDonePc;
+        ps2_syscalls::WaitVSyncTick(rdram, ctx, runtime, -1);
+    }
+
+    void testVSyncNoCbDone(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_vsyncGateTrace.noCbCurrent.store(runtime->eeScheduler().currentVSyncTick(), std::memory_order_release);
+        g_vsyncGateTrace.noCbPresentable.store(runtime->eeScheduler().presentableVSyncTick(), std::memory_order_release);
+        ctx->pc = 0u;
+        runtime->requestStop();
+    }
+
+    void testVSyncCbFn(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_vsyncGateTrace.inCbCurrent.store(runtime->eeScheduler().currentVSyncTick(), std::memory_order_release);
+        g_vsyncGateTrace.inCbPresentable.store(runtime->eeScheduler().presentableVSyncTick(), std::memory_order_release);
+        ctx->pc = 0u;
+    }
+
+    void testVSyncCbMain(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        setRegU32(*ctx, 4, kVSyncCbFnPc);
+        setRegU32(*ctx, 28, kGsCallbackGp);
+        setRegU32(*ctx, 29, kGsCallbackCallerSp);
+        ps2_stubs::sceGsSyncVCallback(rdram, ctx, runtime);
+        ctx->pc = kVSyncCbAfterPc;
+        ps2_syscalls::WaitVSyncTick(rdram, ctx, runtime, -1);
+    }
+
+    void testVSyncCbAfter(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_vsyncGateTrace.afterCbCurrent.store(runtime->eeScheduler().currentVSyncTick(), std::memory_order_release);
+        g_vsyncGateTrace.afterCbPresentable.store(runtime->eeScheduler().presentableVSyncTick(), std::memory_order_release);
+        setRegU32(*ctx, 4, 0u);
+        ps2_stubs::sceGsSyncVCallback(rdram, ctx, runtime);
+        ctx->pc = kVSyncCbAfterClearPc;
+        ps2_syscalls::WaitVSyncTick(rdram, ctx, runtime, -1);
+    }
+
+    void testVSyncCbAfterClear(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        g_vsyncGateTrace.afterClearCurrent.store(runtime->eeScheduler().currentVSyncTick(), std::memory_order_release);
+        g_vsyncGateTrace.afterClearPresentable.store(runtime->eeScheduler().presentableVSyncTick(), std::memory_order_release);
         ctx->pc = 0u;
         runtime->requestStop();
     }
@@ -6644,6 +6714,339 @@ void register_ps2_gs_tests()
             t.Equals(vkHw->ReadVram(GS_PSM_Z16S, 140u * 32u, 10u, 8u, 230u),
                      cpu.ReadVram(GS_PSM_Z16S, 140u * 32u, 10u, 8u, 230u),
                      "draw touching stale blocks of Z16S page must reload them cleanly");
+        });
+
+        tc.Run("GS host presentation observes atomic DispEnv and 64-bit register writes", [](TestCase &t)
+        {
+            struct TornCheckBackend final : GSRasterBackend
+            {
+                std::atomic<uint64_t> presents{0};
+                std::atomic<uint64_t> tornCount{0};
+                GsDispEnvMem envA{};
+                GsDispEnvMem envB{};
+                bool checkSingleDispfbOnly = false;
+
+                void Initialize(uint8_t *, uint32_t) override {}
+                void Reset() override {}
+                void Submit(const GSPrimitiveBatch &) override {}
+                void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+                void BeginTransfer(const GSTransferCommand &) override {}
+                void UploadImage(const uint8_t *, uint32_t) override {}
+                void Flush() override {}
+                void TextureFlush() override {}
+                void Sync(GSSyncReason) override {}
+                bool ClearFramebuffer(const GSContext &, uint32_t) override { return true; }
+                uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+                uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+                void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+                void SnapshotVram(std::vector<uint8_t> &) const override {}
+                GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+
+                PresentationFrame Present(const GSPresentationRequest &req) override
+                {
+                    presents.fetch_add(1u, std::memory_order_relaxed);
+                    if (checkSingleDispfbOnly)
+                    {
+                        if (req.dispfb2 != envA.dispfb && req.dispfb2 != envB.dispfb)
+                            tornCount.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    else
+                    {
+                        auto matches = [&](const GsDispEnvMem &e)
+                        {
+                            return req.pmode == e.pmode && req.smode2 == e.smode2 &&
+                                   req.dispfb1 == e.dispfb && req.display1 == e.display &&
+                                   req.dispfb2 == e.dispfb && req.display2 == e.display &&
+                                   req.bgcolor == e.bgcolor;
+                        };
+                        if (!matches(envA) && !matches(envB))
+                            tornCount.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                    PresentationFrame frame{};
+                    frame.width = 640u;
+                    frame.height = 224u;
+                    frame.pixels.resize(size_t(frame.width) * frame.height * 4u, 0xFFu);
+                    return frame;
+                }
+            };
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            t.IsTrue(runtime.syncCoreSubsystems(), "runtime subsystems should initialize");
+
+            GsDispEnvMem envA{};
+            envA.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0x80u);
+            envA.smode2 = 1ull;
+            envA.dispfb = makeDispFb(0u, 10u, GS_PSM_CT32, 0u, 0u) | (0x1234ull << 43);
+            envA.display = makeDisplay(636u, 32u, 3u, 0u, 2559u, 223u);
+            envA.bgcolor = 0x00112233ull;
+
+            GsDispEnvMem envB{};
+            envB.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0xFFu);
+            envB.smode2 = 3ull;
+            envB.dispfb = makeDispFb(70u, 10u, GS_PSM_CT32, 0u, 0u) | (0x0ABCull << 43);
+            envB.display = makeDisplay(636u, 32u, 3u, 0u, 2559u, 447u);
+            envB.bgcolor = 0x00445566ull;
+
+            applyGsDispEnv(&runtime, envA);
+            auto backendOwned = std::make_unique<TornCheckBackend>();
+            TornCheckBackend *backend = backendOwned.get();
+            backend->envA = envA;
+            backend->envB = envB;
+            runtime.gs().setRasterBackend(std::move(backendOwned));
+
+            {
+                std::atomic<bool> stop{false};
+                std::thread writer([&]
+                {
+                    for (int i = 0; i < 6000; ++i)
+                        applyGsDispEnv(&runtime, (i & 1) ? envB : envA);
+                    stop.store(true, std::memory_order_release);
+                });
+                while (!stop.load(std::memory_order_acquire) || backend->presents.load(std::memory_order_acquire) < 200u)
+                    runtime.gs().latchHostPresentationFrame();
+                writer.join();
+            }
+            t.Equals(backend->tornCount.load(std::memory_order_acquire), uint64_t{0},
+                     "applyGsDispEnv must never produce torn DispEnv snapshots during host latch");
+
+            // Same guarantee when the EE updates DISPFB2 via PS2Memory::write64.
+            applyGsDispEnv(&runtime, envA);
+            backend->checkSingleDispfbOnly = true;
+            backend->presents.store(0u, std::memory_order_relaxed);
+            backend->tornCount.store(0u, std::memory_order_relaxed);
+            {
+                std::atomic<bool> stop{false};
+                std::thread writer([&]
+                {
+                    for (int i = 0; i < 6000; ++i)
+                        runtime.memory().write64(PS2_GS_BASE + 0x90u, (i & 1) ? envB.dispfb : envA.dispfb);
+                    stop.store(true, std::memory_order_release);
+                });
+                while (!stop.load(std::memory_order_acquire) || backend->presents.load(std::memory_order_acquire) < 200u)
+                    runtime.gs().latchHostPresentationFrame();
+                writer.join();
+            }
+            t.Equals(backend->tornCount.load(std::memory_order_acquire), uint64_t{0},
+                     "PS2Memory::write64 on DISPFB2 must never tear against host latch");
+            runtime.gs().setRasterBackend(nullptr);
+        });
+
+        tc.Run("GS latch holds state lock until Present[Gpu]WithCommit commits, then releases before slow wait", [](TestCase &t)
+        {
+            struct CommitSyncBackend final : GSRasterBackend
+            {
+                GSHostGpuContext gpuCtx{};
+                std::atomic<bool> waitForClearStart{false};
+                std::atomic<bool> eeClearStarted{false};
+                std::atomic<uint64_t> clearCount{0};
+                std::atomic<uint64_t> clearsBeforeCommit{0};
+                std::atomic<uint64_t> commitSeenClears{0};
+                bool timeoutWaitingAfterCommit = false;
+
+                void Initialize(uint8_t *, uint32_t) override {}
+                void Reset() override {}
+                void Submit(const GSPrimitiveBatch &) override {}
+                void LoadClut(const GSTex0Reg &, const GSTexClutReg &) override {}
+                void BeginTransfer(const GSTransferCommand &) override {}
+                void UploadImage(const uint8_t *, uint32_t) override {}
+                void Flush() override {}
+                void TextureFlush() override {}
+                void Sync(GSSyncReason) override {}
+                const GSHostGpuContext *HostGpuContext() const override { return &gpuCtx; }
+                bool ClearFramebuffer(const GSContext &, uint32_t) override
+                {
+                    clearCount.fetch_add(1u, std::memory_order_release);
+                    return true;
+                }
+                uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
+                uint32_t ReadVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) const override { return 0u; }
+                void WriteVram(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) override {}
+                void SnapshotVram(std::vector<uint8_t> &) const override {}
+                GSTransferSnapshot GetTransferSnapshot() const override { return {}; }
+                PresentationFrame Present(const GSPresentationRequest &) override { return {}; }
+
+                void runCommitWindow(CommitCallback onCommitted, void *commitCtx)
+                {
+                    const uint64_t base = clearCount.load(std::memory_order_acquire);
+                    waitForClearStart.store(true, std::memory_order_release);
+                    waitUntil([&] { return eeClearStarted.load(std::memory_order_acquire); },
+                              std::chrono::milliseconds(500));
+                    // Give EE thread a brief window to contend on GS::m_stateMutex before commit.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                    if (clearCount.load(std::memory_order_acquire) != base)
+                        clearsBeforeCommit.fetch_add(1u, std::memory_order_relaxed);
+                    if (onCommitted)
+                        onCommitted(commitCtx);
+                    // Simulate slow GPU fence wait inside Present*WithCommit: EE clear must finish DURING this wait.
+                    if (!waitUntil([&] { return clearCount.load(std::memory_order_acquire) > base; },
+                                   std::chrono::milliseconds(1000)))
+                    {
+                        timeoutWaitingAfterCommit = true;
+                    }
+                    commitSeenClears.store(clearCount.load(std::memory_order_acquire), std::memory_order_release);
+                }
+
+                PresentationFrame PresentWithCommit(const GSPresentationRequest &,
+                                                    CommitCallback onCommitted, void *commitCtx) override
+                {
+                    runCommitWindow(onCommitted, commitCtx);
+                    PresentationFrame frame{};
+                    frame.width = 640u;
+                    frame.height = 224u;
+                    frame.pixels.resize(size_t(frame.width) * frame.height * 4u, 0xFFu);
+                    return frame;
+                }
+
+                bool PresentGpuWithCommit(const GSPresentationRequest &, GSGpuFrame &out,
+                                          CommitCallback onCommitted, void *commitCtx) override
+                {
+                    runCommitWindow(onCommitted, commitCtx);
+                    out.buffer = 1ull;
+                    out.width = 640u;
+                    out.height = 224u;
+                    out.rowPixels = 640u;
+                    return true;
+                }
+            };
+
+            PS2Runtime runtime;
+            t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+            t.IsTrue(runtime.syncCoreSubsystems(), "runtime subsystems should initialize");
+
+            GsDispEnvMem env{};
+            env.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0x80u);
+            env.dispfb = makeDispFb(70u, 10u, GS_PSM_CT32, 0u, 0u);
+            env.display = makeDisplay(636u, 32u, 3u, 0u, 2559u, 223u);
+            applyGsDispEnv(&runtime, env);
+
+            auto backendOwned = std::make_unique<CommitSyncBackend>();
+            CommitSyncBackend *backend = backendOwned.get();
+            runtime.gs().setRasterBackend(std::move(backendOwned));
+
+            {
+                std::thread ee([&]
+                {
+                    waitUntil([&] { return backend->waitForClearStart.load(std::memory_order_acquire); },
+                              std::chrono::milliseconds(1000));
+                    backend->eeClearStarted.store(true, std::memory_order_release);
+                    runtime.gs().clearFramebufferContext(0u, 0x000000FFu);
+                });
+                runtime.gs().latchHostPresentationFrame();
+                ee.join();
+            }
+            t.Equals(backend->clearsBeforeCommit.load(std::memory_order_acquire), uint64_t{0},
+                     "EE ClearFramebuffer must stay blocked until PresentWithCommit commits");
+            t.IsTrue(!backend->timeoutWaitingAfterCommit && backend->commitSeenClears.load(std::memory_order_acquire) == 1u,
+                     "EE ClearFramebuffer must unblock during PresentWithCommit post-commit wait");
+
+            backend->waitForClearStart.store(false, std::memory_order_relaxed);
+            backend->eeClearStarted.store(false, std::memory_order_relaxed);
+            {
+                std::thread ee([&]
+                {
+                    waitUntil([&] { return backend->waitForClearStart.load(std::memory_order_acquire); },
+                              std::chrono::milliseconds(1000));
+                    backend->eeClearStarted.store(true, std::memory_order_release);
+                    runtime.gs().clearFramebufferContext(0u, 0x000000FFu);
+                });
+                GSGpuFrame gpuOut{};
+                t.IsTrue(runtime.gs().latchHostPresentationFrameGpu(0u, gpuOut),
+                         "latchHostPresentationFrameGpu should succeed on GPU mock backend");
+                ee.join();
+            }
+            t.Equals(backend->clearsBeforeCommit.load(std::memory_order_acquire), uint64_t{0},
+                     "EE ClearFramebuffer must stay blocked until PresentGpuWithCommit commits");
+            t.IsTrue(!backend->timeoutWaitingAfterCommit && backend->commitSeenClears.load(std::memory_order_acquire) == 2u,
+                     "EE ClearFramebuffer must unblock during PresentGpuWithCommit post-commit wait");
+            runtime.gs().setRasterBackend(nullptr);
+        });
+
+        tc.Run("EeScheduler presentableVSyncTick waits for VSync callback completion and survives stateIo", [](TestCase &t)
+        {
+            g_vsyncGateTrace.noCbCurrent.store(0u, std::memory_order_relaxed);
+            g_vsyncGateTrace.noCbPresentable.store(0u, std::memory_order_relaxed);
+            g_vsyncGateTrace.inCbCurrent.store(0u, std::memory_order_relaxed);
+            g_vsyncGateTrace.inCbPresentable.store(0u, std::memory_order_relaxed);
+            g_vsyncGateTrace.afterCbCurrent.store(0u, std::memory_order_relaxed);
+            g_vsyncGateTrace.afterCbPresentable.store(0u, std::memory_order_relaxed);
+            g_vsyncGateTrace.afterClearCurrent.store(0u, std::memory_order_relaxed);
+            g_vsyncGateTrace.afterClearPresentable.store(0u, std::memory_order_relaxed);
+
+            // 1. Without a VSync callback, presentableVSyncTick advances right on VBlankStart.
+            {
+                PS2Runtime runtime;
+                t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+                std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+                runtime.registerFunction(kVSyncNoCbWaitPc, testVSyncNoCbWait);
+                runtime.registerFunction(kVSyncNoCbDonePc, testVSyncNoCbDone);
+
+                R5900Context mainCtx{};
+                mainCtx.pc = kVSyncNoCbWaitPc;
+                runtime.eeScheduler().reset(rdram.data(), mainCtx);
+                runtime.eeScheduler().run();
+
+                t.IsTrue(g_vsyncGateTrace.noCbCurrent.load(std::memory_order_acquire) > 0u,
+                         "VBlank without callback should advance currentVSyncTick");
+                t.Equals(g_vsyncGateTrace.noCbPresentable.load(std::memory_order_acquire),
+                         g_vsyncGateTrace.noCbCurrent.load(std::memory_order_acquire),
+                         "without callback, presentableVSyncTick must match currentVSyncTick");
+            }
+
+            // 2. With sceGsSyncVCallback registered, presentableVSyncTick holds behind currentVSyncTick inside
+            //    the callback and catches up once it returns, as well as after unregistering the callback.
+            std::vector<uint8_t> savedSchedulerState;
+            uint64_t expectedTick = 0u;
+            {
+                PS2Runtime runtime;
+                t.IsTrue(runtime.memory().initialize(), "runtime memory initialize should succeed");
+                std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+                runtime.configureGuestHeap(0x01F00000u, 0x01F00000u);
+                runtime.registerFunction(kVSyncCbMainPc, testVSyncCbMain);
+                runtime.registerFunction(kVSyncCbFnPc, testVSyncCbFn);
+                runtime.registerFunction(kVSyncCbAfterPc, testVSyncCbAfter);
+                runtime.registerFunction(kVSyncCbAfterClearPc, testVSyncCbAfterClear);
+
+                R5900Context mainCtx{};
+                mainCtx.pc = kVSyncCbMainPc;
+                runtime.eeScheduler().reset(rdram.data(), mainCtx);
+                runtime.eeScheduler().run();
+
+                const uint64_t inCur = g_vsyncGateTrace.inCbCurrent.load(std::memory_order_acquire);
+                const uint64_t inPres = g_vsyncGateTrace.inCbPresentable.load(std::memory_order_acquire);
+                const uint64_t afterCur = g_vsyncGateTrace.afterCbCurrent.load(std::memory_order_acquire);
+                const uint64_t afterPres = g_vsyncGateTrace.afterCbPresentable.load(std::memory_order_acquire);
+                const uint64_t clearedCur = g_vsyncGateTrace.afterClearCurrent.load(std::memory_order_acquire);
+                const uint64_t clearedPres = g_vsyncGateTrace.afterClearPresentable.load(std::memory_order_acquire);
+
+                t.IsTrue(inCur > 0u && inPres < inCur,
+                         "while VSync callback is executing, presentableVSyncTick must stay behind currentVSyncTick");
+                t.Equals(afterPres, afterCur,
+                         "once VSync callback returns, presentableVSyncTick must catch up to currentVSyncTick");
+                t.IsTrue(clearedCur > afterCur && clearedPres == clearedCur,
+                         "after clearing VSync callback, next VBlank advances presentableVSyncTick immediately");
+
+                expectedTick = clearedCur;
+                ps2x::state::Archive out(savedSchedulerState);
+                runtime.eeScheduler().stateIo(out);
+            }
+
+            // 3. stateIo load must restore presentableVSyncTick alongside currentVSyncTick.
+            {
+                PS2Runtime loaded;
+                t.IsTrue(loaded.memory().initialize(), "loaded runtime memory initialize should succeed");
+                std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+                R5900Context dummyCtx{};
+                dummyCtx.pc = kVSyncCbMainPc;
+                loaded.eeScheduler().reset(rdram.data(), dummyCtx);
+
+                ps2x::state::Archive in(savedSchedulerState.data(), savedSchedulerState.size());
+                loaded.eeScheduler().stateIo(in);
+                t.Equals(loaded.eeScheduler().currentVSyncTick(), expectedTick,
+                         "stateIo load should restore currentVSyncTick");
+                t.Equals(loaded.eeScheduler().presentableVSyncTick(), expectedTick,
+                         "stateIo load should restore presentableVSyncTick");
+            }
         });
     });
 }
