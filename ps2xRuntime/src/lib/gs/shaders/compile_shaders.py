@@ -22,7 +22,9 @@ SHADERS = (
     # Ficha gs-hibrido-b: mode B on the GPU's raster (draw records shared with the compute).
     ('kGsHwVertSpv', 'gs_hw.vert', 'GS_HW_GAME'),
     ('kGsHwFragSpv', 'gs_hw.frag', 'GS_HW_GAME'),
+    ('kGsHwFragSingleSpv', 'gs_hw.frag', 'GS_HW_GAME_SINGLE'),
     ('kGsHwFragExactZSpv', 'gs_hw.frag', 'GS_HW_GAME_EXACT_Z'),
+    ('kGsHwFragExactZSingleSpv', 'gs_hw.frag', 'GS_HW_GAME_EXACT_Z_SINGLE'),
     ('kGsHwLoadVertSpv', 'gs_hw_load.vert'),
     ('kGsHwLoadFragSpv', 'gs_hw_load.frag'),
     ('kGsHwStoreSpv', 'gs_hw_store.comp'),

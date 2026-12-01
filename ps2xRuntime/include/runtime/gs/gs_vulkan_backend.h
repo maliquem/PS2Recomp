@@ -536,7 +536,23 @@ private:
     std::vector<GpuBuffer> m_presentGarbagePrev;
     mutable std::array<ScalePage, 512> m_scalePages{};
     mutable PageMask m_batchScaleExpand{};
+    using BlockMask = std::array<uint32_t, 512>; // 32 x 256B blocks per 8KB page (Estudo 19 passo 3)
+    struct BatchBlockBox
+    {
+        bool valid = false;
+        uint32_t psm = 0u, bp = 0u, bw = 1u;
+        int32_t x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+    };
+    void addBatchBoxUnlocked(BatchBlockBox &box, uint32_t psm, uint32_t bp, uint32_t bw,
+                             int32_t x0, int32_t y0, int32_t x1, int32_t y1) const;
+    void flushBatchBoxesUnlocked() const;
+    void clearBatchBoxesUnlocked() const;
     mutable PageMask m_dirty1x{};                // ficha imagem-autoridade: see reduceUnlocked
+    mutable BlockMask m_dirty1xBlocks{};         // fine 256B block mask synced with m_dirty1x
+    mutable BatchBlockBox m_batchFbBox{};
+    mutable BatchBlockBox m_batchZBox{};
+    mutable BlockMask m_batchWriteBlocks{};
+    mutable bool m_batchWriteBlocksUsed = false;
     mutable std::vector<uint32_t> m_reduceCopies; // Reduce commands' (page | slot << 16), cleared on submission
     mutable uint32_t m_scaleSlotsUsed = 0u;
     mutable uint32_t m_scalePoolSlots = 0u;

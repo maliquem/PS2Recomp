@@ -6394,5 +6394,235 @@ void register_ps2_gs_tests()
             std::filesystem::remove(cacheFile, ec);
             setEnvVar("PS2X_PIPELINE_CACHE", oldEnv ? savedEnv.c_str() : nullptr);
         });
+
+        tc.Run("GSVulkanBackend Estudo 19 single-source blend, exact-Z triangles, and 256B block dirty filter", [](TestCase &t)
+        {
+            auto vkHw = GSVulkanBackend::CreateIfAvailable();
+            if (!vkHw || !vkHw->HardwareRasterAvailable())
+                return;
+            auto vkRef = GSVulkanBackend::CreateIfAvailable();
+            t.IsTrue(vkRef != nullptr, "reference Vulkan backend must initialize");
+
+            constexpr uint32_t kScale = 2u;
+            std::vector<uint8_t> cpuVram(PS2_GS_VRAM_SIZE, 0u), hwVram(PS2_GS_VRAM_SIZE, 0u), refVram(PS2_GS_VRAM_SIZE, 0u);
+            GSCpuBackend cpu;
+            cpu.Initialize(cpuVram.data(), static_cast<uint32_t>(cpuVram.size()));
+            vkHw->Initialize(hwVram.data(), static_cast<uint32_t>(hwVram.size()));
+            vkHw->SetRenderScale(kScale, GSScaleMode::Hardware);
+            vkRef->Initialize(refVram.data(), static_cast<uint32_t>(refVram.size()));
+            vkRef->SetRenderScale(kScale, GSScaleMode::Sample);
+
+            auto submitAll = [&](const GSPrimitiveBatch &b)
+            {
+                cpu.Submit(b);
+                vkHw->Submit(b);
+                vkRef->Submit(b);
+            };
+            auto uploadRect = [&](uint32_t dbp, uint32_t dbw, uint8_t dpsm, uint32_t w, uint32_t h, const std::vector<uint8_t> &bytes)
+            {
+                GSTransferCommand cmd{};
+                cmd.bitbltbuf.dbp = dbp;
+                cmd.bitbltbuf.dbw = dbw;
+                cmd.bitbltbuf.dpsm = dpsm;
+                cmd.trxreg.rrw = w;
+                cmd.trxreg.rrh = h;
+                cmd.direction = 0u;
+                for (GSRasterBackend *b : {static_cast<GSRasterBackend *>(&cpu), static_cast<GSRasterBackend *>(vkHw.get()),
+                                           static_cast<GSRasterBackend *>(vkRef.get())})
+                {
+                    b->BeginTransfer(cmd);
+                    b->UploadImage(bytes.data(), static_cast<uint32_t>(bytes.size()));
+                }
+            };
+            auto makeSprite = [](uint32_t fbp, uint32_t zbp, uint8_t zpsm, bool zmask, float x0, float y0, float x1, float y1,
+                                 uint8_t r, uint8_t g, uint8_t b, uint8_t a, double z = 100.0)
+            {
+                GSPrimitiveBatch p{};
+                p.vertexCount = 2u;
+                p.state.prim.type = GS_PRIM_SPRITE;
+                p.state.context.frame = {fbp, 10u, GS_PSM_CT32, 0u};
+                p.state.context.zbuf = {zbp, zpsm, zmask};
+                p.state.context.scissor = {0u, 639u, 0u, 223u};
+                p.state.context.test = (1ull << 17u); // ZTE=1, ZTST=ALWAYS
+                p.vertices[0] = {x0, y0, z, r, g, b, a, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                p.vertices[1] = {x1, y1, z, r, g, b, a, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                return p;
+            };
+
+            // (1) Single-source blend when alpha channel is masked (fbmsk = 0xFF000000) or kKeySingle (As <= 128).
+            submitAll(makeSprite(0u, 140u, GS_PSM_Z16S, false, 0.0f, 0.0f, 640.0f, 224.0f, 40u, 80u, 120u, 0x55u, 1000.0));
+            {
+                GSPrimitiveBatch b = makeSprite(0u, 140u, GS_PSM_Z16S, true, 8.0f, 8.0f, 72.0f, 56.0f, 200u, 100u, 40u, 0x60u, 2000.0);
+                b.state.prim.abe = true;
+                b.state.context.alpha = 0x44ull; // (Cs - Cd) * As + Cd
+                b.state.context.frame.fbmsk = 0xFF000000u; // colorMask=7 -> fsSingle without dual-source o1
+                submitAll(b);
+
+                GSPrimitiveBatch s = makeSprite(0u, 140u, GS_PSM_Z16S, true, 80.0f, 8.0f, 144.0f, 56.0f, 180u, 60u, 220u, 0x40u, 2000.0);
+                s.state.prim.abe = true;
+                s.state.context.alpha = 0x44ull; // kKeySingle (As <= 128, full RGBA write)
+                submitAll(s);
+
+                // noAlphaWrite single-source with ALPHA.C=FIX (0x84, FIX=0x50, As=0xC0 > 128) and FBA=1 (forces !kKeySingle).
+                GSPrimitiveBatch fixB = makeSprite(0u, 140u, GS_PSM_Z16S, true, 8.0f, 60.0f, 72.0f, 96.0f, 220u, 140u, 60u, 0xC0u, 2000.0);
+                fixB.state.prim.abe = true;
+                fixB.state.context.alpha = 0x84ull | (0x50ull << 32u); // (Cs - Cd) * FIX + Cd
+                fixB.state.context.frame.fbmsk = 0xFF000000u;
+                submitAll(fixB);
+
+                GSPrimitiveBatch fbaB = makeSprite(0u, 140u, GS_PSM_Z16S, true, 80.0f, 60.0f, 144.0f, 96.0f, 90u, 170u, 210u, 0x50u, 2000.0);
+                fbaB.state.prim.abe = true;
+                fbaB.state.context.fba = 1ull; // disables kKeySingle, exercises noAlphaWrite single-source path
+                fbaB.state.context.alpha = 0x44ull;
+                fbaB.state.context.frame.fbmsk = 0xFF000000u;
+                submitAll(fbaB);
+            }
+
+            // (2) Exact-Z two-pass triangles (AFAIL=RGB_ONLY, both sloped Z and flat Z) vs mode B subsample-for-subsample.
+            auto makeTri = [](float x0, float y0, double z0, uint8_t a0, float x1, float y1, double z1, uint8_t a1,
+                              float x2, float y2, double z2, uint8_t a2)
+            {
+                GSPrimitiveBatch p{};
+                p.vertexCount = 3u;
+                p.state.prim.type = GS_PRIM_TRIANGLE;
+                p.state.prim.iip = true;
+                p.state.prim.abe = true;
+                p.state.context.frame = {0u, 10u, GS_PSM_CT32, 0u};
+                p.state.context.zbuf = {140u, GS_PSM_Z16S, false};
+                p.state.context.scissor = {0u, 639u, 0u, 223u};
+                p.state.context.alpha = 0x44ull;
+                // ATE=1, ATST=GREATER(5), AREF=0x40, AFAIL=RGB_ONLY(2), ZTE=1, ZTST=GEQUAL(2)
+                p.state.context.test = 1ull | (5ull << 1u) | (0x40ull << 4u) | (2ull << 12u) | (2ull << 17u);
+                p.vertices[0] = {x0, y0, z0, 240u, 30u, 30u, a0, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                p.vertices[1] = {x1, y1, z1, 30u, 240u, 30u, a1, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                p.vertices[2] = {x2, y2, z2, 30u, 30u, 240u, a2, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                return p;
+            };
+            submitAll(makeTri(160.25f, 10.25f, 500.0, 0x20u, 230.75f, 20.5f, 2500.0, 0x70u, 175.5f, 95.25f, 1800.0, 0x10u));
+            submitAll(makeTri(240.25f, 12.25f, 1500.0, 0x18u, 305.5f, 18.25f, 1500.0, 0x68u, 255.25f, 88.75f, 1500.0, 0x58u));
+
+            // (3) 256B block filter: Z16S at zbp=140 (640x224 = 3.5 pages) writes blocks 0..15 of pages 170..179;
+            // place a 16-entry CT32 CLUT in page 170 block 16 (free half-page) and a T4 texture in page 171 block 16.
+            const uint32_t clutCbp = 170u * 32u + 16u;
+            const uint32_t texTbp = 171u * 32u + 16u;
+            std::vector<uint8_t> clutBytes(8u * 2u * 4u, 0u);
+            for (uint32_t i = 0u; i < 16u; ++i)
+            {
+                clutBytes[i * 4u + 0u] = static_cast<uint8_t>(20u + i * 14u);
+                clutBytes[i * 4u + 1u] = static_cast<uint8_t>(240u - i * 12u);
+                clutBytes[i * 4u + 2u] = static_cast<uint8_t>(60u + i * 8u);
+                clutBytes[i * 4u + 3u] = 0x80u;
+            }
+            uploadRect(clutCbp, 1u, GS_PSM_CT32, 8u, 2u, clutBytes);
+            std::vector<uint8_t> texBytes(32u * 16u / 2u, 0x5Au);
+            uploadRect(texTbp, 1u, GS_PSM_T4, 32u, 16u, texBytes);
+
+            // Re-write Z16S (top half of pages 170..179), then load CLUT + draw textured sprite from bottom half.
+            submitAll(makeSprite(0u, 140u, GS_PSM_Z16S, false, 0.0f, 180.0f, 640.0f, 224.0f, 20u, 40u, 60u, 0x80u, 1200.0));
+            GSTex0Reg tex0{};
+            tex0.tbp0 = texTbp;
+            tex0.tbw = 1u;
+            tex0.psm = GS_PSM_T4;
+            tex0.tw = 5u;
+            tex0.th = 4u;
+            tex0.tcc = 1u;
+            tex0.tfx = 1u; // DECAL
+            tex0.cbp = clutCbp;
+            tex0.cpsm = GS_PSM_CT32;
+            tex0.csm = 0u;
+            tex0.cld = 1u;
+            GSTexClutReg texclut{};
+            for (GSRasterBackend *b : {static_cast<GSRasterBackend *>(&cpu), static_cast<GSRasterBackend *>(vkHw.get()),
+                                       static_cast<GSRasterBackend *>(vkRef.get())})
+                b->LoadClut(tex0, texclut);
+
+            GSPrimitiveBatch tSpr = makeSprite(0u, 140u, GS_PSM_Z16S, true, 16.0f, 110.0f, 48.0f, 126.0f, 128u, 128u, 128u, 0x80u, 2000.0);
+            tSpr.state.prim.tme = true;
+            tSpr.state.prim.fst = true;
+            tSpr.state.context.tex0 = tex0;
+            tSpr.state.textureWidth = 32u;
+            tSpr.state.textureHeight = 16u;
+            tSpr.vertices[0].u = 0; tSpr.vertices[0].v = 0;
+            tSpr.vertices[1].u = 32 * 16; tSpr.vertices[1].v = 16 * 16;
+            submitAll(tSpr);
+
+            // Also test real block overlap: draw to FB page 200 blocks 0..15, then sample FB page 200 as CT32 texture
+            // into FB 0, and partially overwrite page 200 blocks 16..31 via upload (blocks 0..15 must survive!).
+            submitAll(makeSprite(200u, 140u, GS_PSM_Z16S, true, 0.0f, 0.0f, 64.0f, 16.0f, 210u, 150u, 70u, 0x80u, 2000.0));
+            std::vector<uint8_t> patch(64u * 16u * 4u, 0x33u);
+            GSTransferCommand up{};
+            up.bitbltbuf = {0u, 0u, 0u, 200u * 32u, 1u, GS_PSM_CT32};
+            up.trxpos = {0u, 0u, 0u, 16u, 0u};
+            up.trxreg = {64u, 16u};
+            up.direction = 0u;
+            for (GSRasterBackend *b : {static_cast<GSRasterBackend *>(&cpu), static_cast<GSRasterBackend *>(vkHw.get()),
+                                       static_cast<GSRasterBackend *>(vkRef.get())})
+            {
+                b->BeginTransfer(up);
+                b->UploadImage(patch.data(), static_cast<uint32_t>(patch.size()));
+            }
+            GSPrimitiveBatch fbSample = makeSprite(0u, 140u, GS_PSM_Z16S, true, 80.0f, 110.0f, 144.0f, 142.0f, 128u, 128u, 128u, 0x80u, 2000.0);
+            fbSample.state.prim.tme = true;
+            fbSample.state.prim.fst = true;
+            fbSample.state.context.tex0.tbp0 = 200u * 32u;
+            fbSample.state.context.tex0.tbw = 1u;
+            fbSample.state.context.tex0.psm = GS_PSM_CT32;
+            fbSample.state.context.tex0.tw = 6u;
+            fbSample.state.context.tex0.th = 5u;
+            fbSample.state.context.tex0.tcc = 1u;
+            fbSample.state.context.tex0.tfx = 1u;
+            fbSample.state.textureWidth = 64u;
+            fbSample.state.textureHeight = 32u;
+            fbSample.vertices[0].u = 0; fbSample.vertices[0].v = 0;
+            fbSample.vertices[1].u = 64 * 16; fbSample.vertices[1].v = 32 * 16;
+            submitAll(fbSample);
+
+            GSPresentationRequest req{};
+            req.pmode = 0x1ull;
+            req.dispfb1 = (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            req.display1 = (static_cast<uint64_t>(320u - 1u) << 32u) | (static_cast<uint64_t>(224u - 1u) << 44u);
+            const PresentationFrame fHw = vkHw->Present(req);
+            const PresentationFrame fRef = vkRef->Present(req);
+            t.Equals(fHw.width, fRef.width, "Estudo 19 HW raster width must match mode B reference");
+            t.Equals(fHw.height, fRef.height, "Estudo 19 HW raster height must match mode B reference");
+            t.Equals(fHw.pixels, fRef.pixels, "Estudo 19 HW raster (Passos 1-3) must match mode B at every subsample");
+
+            // Check 1x VRAM alpha preservation under fbmsk = 0xFF000000 via ReadVram (reduces + syncs GPU->CPU).
+            const uint32_t cpuPx = cpu.ReadVram(GS_PSM_CT32, 0u, 10u, 16u, 16u);
+            const uint32_t hwPx = vkHw->ReadVram(GS_PSM_CT32, 0u, 10u, 16u, 16u);
+            t.Equals(hwPx, cpuPx, "fbmsk=0xFF000000 single-source blend must match CPU including preserved alpha");
+
+            // (4) Partial-word upload (CT24) over dirty page 201 must preserve alpha (not drop dirty blocks),
+            // full-block CT32 upload over dirty page 202 (else branch), and Local->Local copy (dir==2) block filter.
+            submitAll(makeSprite(201u, 140u, GS_PSM_Z16S, true, 0.0f, 0.0f, 64.0f, 32.0f, 10u, 20u, 30u, 0x77u, 2000.0));
+            std::vector<uint8_t> ct24Bytes(64u * 32u * 3u, 0x99u);
+            uploadRect(201u * 32u, 1u, GS_PSM_CT24, 64u, 32u, ct24Bytes);
+            t.Equals(vkHw->ReadVram(GS_PSM_CT32, 201u * 32u, 1u, 4u, 4u),
+                     cpu.ReadVram(GS_PSM_CT32, 201u * 32u, 1u, 4u, 4u),
+                     "CT24 upload over dirty page must preserve dirty alpha channel");
+
+            submitAll(makeSprite(202u, 140u, GS_PSM_Z16S, true, 0.0f, 0.0f, 64.0f, 32.0f, 11u, 22u, 33u, 0x80u, 2000.0));
+            std::vector<uint8_t> fullPage(64u * 32u * 4u, 0x66u);
+            uploadRect(202u * 32u, 1u, GS_PSM_CT32, 64u, 32u, fullPage);
+            t.Equals(vkHw->ReadVram(GS_PSM_CT32, 202u * 32u, 1u, 12u, 12u),
+                     cpu.ReadVram(GS_PSM_CT32, 202u * 32u, 1u, 12u, 12u),
+                     "full-block CT32 upload over dirty page must match CPU");
+
+            submitAll(makeSprite(203u, 140u, GS_PSM_Z16S, true, 0.0f, 0.0f, 64.0f, 16.0f, 250u, 120u, 40u, 0x80u, 2000.0));
+            submitAll(makeSprite(204u, 140u, GS_PSM_Z16S, true, 0.0f, 0.0f, 64.0f, 16.0f, 30u, 90u, 210u, 0x80u, 2000.0));
+            GSTransferCommand l2l{};
+            l2l.bitbltbuf = {203u * 32u, 1u, GS_PSM_CT32, 204u * 32u, 1u, GS_PSM_CT32};
+            l2l.trxpos = {0u, 0u, 0u, 16u, 0u};
+            l2l.trxreg = {64u, 16u};
+            l2l.direction = 2u;
+            for (GSRasterBackend *b : {static_cast<GSRasterBackend *>(&cpu), static_cast<GSRasterBackend *>(vkHw.get())})
+                b->BeginTransfer(l2l);
+            t.Equals(vkHw->ReadVram(GS_PSM_CT32, 204u * 32u, 1u, 8u, 4u),
+                     cpu.ReadVram(GS_PSM_CT32, 204u * 32u, 1u, 8u, 4u),
+                     "Local->Local copy into bottom half must preserve dirty top half");
+            t.Equals(vkHw->ReadVram(GS_PSM_CT32, 204u * 32u, 1u, 8u, 20u),
+                     cpu.ReadVram(GS_PSM_CT32, 204u * 32u, 1u, 8u, 20u),
+                     "Local->Local copy must read reduced dirty source blocks");
+        });
     });
 }

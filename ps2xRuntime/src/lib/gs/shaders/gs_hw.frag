@@ -11,10 +11,17 @@ layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 2, std430) readonly buffer StagingMemory { uint staging[]; };
 
-#ifdef GS_HW_GAME_EXACT_Z // the backend's alpha-test pipelines: the PS2's integer Z and exact weights (they discard,
-#define GS_HW_GAME              // so the early depth test is off anyway); a GEQUAL over a coplanar Z then matches
+#ifdef GS_HW_GAME_EXACT_Z_SINGLE
+#define GS_HW_GAME_EXACT_Z
+#define GS_HW_SINGLE
+#endif
+#ifdef GS_HW_GAME_SINGLE
+#define GS_HW_GAME
+#define GS_HW_SINGLE
+#endif
+#ifdef GS_HW_GAME_EXACT_Z // two-pass AFAIL pipelines: exact PS2 integer Z (Estudo 19 passo 2: GPU-interpolated color/fog/UV)
+#define GS_HW_GAME
 #define GS_HW_EXACT_Z
-#define GS_HW_HYBRID // the exact weights, which the Z needs, choose the texel too
 #endif
 #ifdef GS_HW_GAME // the backend's variant: GPU-interpolated color, fog and texture coordinates (ficha imagem-autoridade
 #define GS_HW_HWINTERP // passo 5, decision hers 2026-11-30), textures from the backend's atlas, bilinear by its sampler
@@ -173,13 +180,17 @@ void gsShadeTriangleMin(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, vec2
 }
 #endif
 layout(location = 0, index = 0) out vec4 o0;
+#ifndef GS_HW_SINGLE
 layout(location = 0, index = 1) out vec4 o1;
+#endif
 
 void main()
 {
 #ifdef GS_HW_TRIVIAL // bench only: the raster's floor (no shading)
     o0 = vec4(float(vEntry & 255u) / 255.0);
+#ifndef GS_HW_SINGLE
     o1 = vec4(0.5);
+#endif
     return;
 #endif
     ivec2 X = ivec2(gl_FragCoord.xy);
@@ -201,11 +212,11 @@ void main()
     }
     else
         o0 = vec4(0.5);
+#ifndef GS_HW_SINGLE
     o1 = vec4(0.5);
+#endif
     return;
 #endif
-    ivec2 px = X / S;
-    ivec2 sub = X - px * S;
     uint idx = vEntry & 0x7FFFFFFFu;
     GsShade s = gsShadeZero();
 #ifdef GS_HW_TEXCLASS
@@ -218,6 +229,9 @@ void main()
     if ((vEntry & 0x80000000u) != 0u)
     {
         TriangleDraw d = tris[idx];
+#if defined(GS_HW_BMIN) || !defined(GS_HW_HWINTERP) || defined(GS_HW_HYBRID) || defined(GS_HW_TEXCLASS)
+        ivec2 px = X / S;
+        ivec2 sub = X - px * S;
         // Subsample 0 is the 1x sample point: the 1x math, as the compute does (exact at any S).
 #ifdef GS_HW_NOFIRST // bench only: every subsample on the S grid (cost of the 1x rule)
         const bool first = false;
@@ -229,6 +243,7 @@ void main()
         ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
         ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
         ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
+#endif
 #if defined(GS_HW_BMIN)
         if (kTex)
             gsShadeTriangle(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw, false, s);
@@ -246,6 +261,28 @@ void main()
             gsShadeTriangleHw(d, s);
 #elif defined(GS_HW_HWINTERP)
         gsShadeTriangleHw(d, s);
+#ifdef GS_HW_EXACT_Z
+        if (vZ.zw == vec2(0.0) && vZ1 == vec2(0.0))
+            s.zVal = uint(clamp(d.z2, 0.0lf, 4294967295.0lf));
+        else
+        {
+#ifndef GS_HW_TEXCLASS
+            ivec2 px = X / S;
+            ivec2 sub = X - px * S;
+#ifdef GS_HW_NOFIRST
+            const bool first = false;
+#else
+            bool first = sub.x == 0 && sub.y == 0;
+#endif
+            int St = first ? 1 : S;
+            ivec2 p = (px * St + (first ? ivec2(0) : sub)) * 16;
+            ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
+            ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
+            ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
+#endif
+            s.zVal = gsExactTriangleZ(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw);
+        }
+#endif
 #ifdef GS_HW_TEXCLASS // bench only (estudo 18, medida 2): with GS_HW_COUNT, which texel the GPU's interpolation swaps
         if (kTex && ((s.frameInfo >> 26u) & 1u) != 0u)
         {
@@ -261,6 +298,7 @@ void main()
     }
     else
     {
+        ivec2 px = X / S;
         SpriteDraw d = sprites[idx];
         ivec2 l = clamp(px - ivec2(d.drawX0, d.drawY0), ivec2(0), ivec2(d.drawW - 1, d.drawH - 1));
         gsShadeSprite(d, l.x, l.y, d.drawY0 + l.y, s);
@@ -363,8 +401,12 @@ void main()
 #else
     const bool single = kSingle;
 #endif
+#ifdef GS_HW_SINGLE
+    o0 = vec4(rgb / 255.0, single ? factor : float(outA) / 255.0);
+#else
     o0 = vec4(rgb / 255.0, single && alphaFactor ? factor : float(outA) / 255.0);
     o1 = vec4(factor);
+#endif
     if (kMskPass != 0u)
     {
         uvec4 m = uvec4(s.fbmsk, s.fbmsk >> 8u, s.fbmsk >> 16u, s.fbmsk >> 24u) & 255u;

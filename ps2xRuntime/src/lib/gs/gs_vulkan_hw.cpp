@@ -70,7 +70,9 @@ uint64_t shaderCacheHash()
     using namespace ps2vk_shaders;
     mix(kGsHwVertSpv, std::size(kGsHwVertSpv));
     mix(kGsHwFragSpv, std::size(kGsHwFragSpv));
+    mix(kGsHwFragSingleSpv, std::size(kGsHwFragSingleSpv));
     mix(kGsHwFragExactZSpv, std::size(kGsHwFragExactZSpv));
+    mix(kGsHwFragExactZSingleSpv, std::size(kGsHwFragExactZSingleSpv));
     mix(kGsHwLoadVertSpv, std::size(kGsHwLoadVertSpv));
     mix(kGsHwLoadFragSpv, std::size(kGsHwLoadFragSpv));
     mix(kGsHwStoreSpv, std::size(kGsHwStoreSpv));
@@ -160,7 +162,8 @@ public:
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE, dslColor = VK_NULL_HANDLE, dslDepth = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, fsExactZ = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE, loadFs = VK_NULL_HANDLE,
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, fsSingle = VK_NULL_HANDLE, fsExactZ = VK_NULL_HANDLE,
+                   fsExactZSingle = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE, loadFs = VK_NULL_HANDLE,
                    storeCs = VK_NULL_HANDLE, store1xCs = VK_NULL_HANDLE, decodeCs = VK_NULL_HANDLE;
     VkPipeline loadColorPipe = VK_NULL_HANDLE, loadZPipe = VK_NULL_HANDLE, storePipe = VK_NULL_HANDLE,
                store1xPipe = VK_NULL_HANDLE, decodePipe = VK_NULL_HANDLE;
@@ -233,7 +236,7 @@ public:
                 vkDestroyPipeline(dev, p, nullptr);
         if (pipeCache)
             vkDestroyPipelineCache(dev, pipeCache, nullptr);
-        for (VkShaderModule m : {vs, fs, fsExactZ, loadVs, loadFs, storeCs, store1xCs, decodeCs})
+        for (VkShaderModule m : {vs, fs, fsSingle, fsExactZ, fsExactZSingle, loadVs, loadFs, storeCs, store1xCs, decodeCs})
             if (m)
                 vkDestroyShaderModule(dev, m, nullptr);
         if (pool)
@@ -325,12 +328,21 @@ public:
     VkPipeline graphics(int key)
     {
         const bool load = key < 0;
+        const bool msk = (key & kKeyMsk) != 0, fail = (key & kKeyFail) != 0; // partial FBMSK: AND pass, then OR (fail)
+        const int afail = (!load && fail) ? ((key >> 12) & 3) : 0; // the failing samples write what AFAIL keeps
+        const VkColorComponentFlags colorMask = load ? VkColorComponentFlags(key == -1 ? 0xF : 0)
+            : VkColorComponentFlags(afail == 2 ? 0 : ((key >> 2) & 0xF) & (afail == 3 ? 0x7 : 0xF));
+        const int blend = load ? 0 : (key & 3);
+        // Single-source FS (Estudo 19 passo 1): no dual-source o1 export whenever blend != 1, kKeySingle,
+        // or alpha is not written (CT24, fbmsk alpha=0xFF, RGB_ONLY pass 2, ZB_ONLY).
+        const bool noAlphaWrite = !load && (colorMask & 8) == 0;
+        const bool single = !load && ((key & kKeySingle) != 0 || (blend == 1 && (noAlphaWrite || (skipBits() & 256u))));
+        const bool useSingleMod = !load && (blend != 1 || single);
+        const bool exactZ = !load && ((key >> 12) & 3) != 0 && !(skipBits() & 64u);
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, load ? loadVs : vs, "main"};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-              load ? loadFs : ((key >> 12) & 3) && !(skipBits() & 64u) ? fsExactZ : fs, "main"}; // a two-pass AFAIL: the exact Z (gs_hw.frag; ficha gpu-modo-c passo 5: KEEP takes the raster's)
-        const bool single = (key & kKeySingle) != 0 || (!load && (skipBits() & 256u) && (key & 3) == 1);
-        const bool msk = (key & kKeyMsk) != 0, fail = (key & kKeyFail) != 0; // partial FBMSK: AND pass, then OR (fail)
+                 load ? loadFs : exactZ ? (useSingleMod ? fsExactZSingle : fsExactZ) : (useSingleMod ? fsSingle : fs), "main"};
         const uint32_t sc[5] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single), VkBool32(fail && !msk),
                                 msk ? (fail ? 2u : 1u) : 0u}; // kAlphaTest, kTex, kSingle, kAlphaFail, kMskPass
         const VkSpecializationMapEntry se[5] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}};
@@ -350,22 +362,19 @@ public:
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
         VkPipelineColorBlendAttachmentState cba{};
+        cba.colorWriteMask = colorMask;
         if (load)
         {
             ds.depthTestEnable = ds.depthWriteEnable = key == -2 ? VK_TRUE : VK_FALSE;
             ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-            cba.colorWriteMask = key == -1 ? 0xF : 0;
         }
         else
         {
             const int ztst = (key >> 6) & 3;
             ds.depthTestEnable = VK_TRUE;
-            const int afail = (key & kKeyFail) ? (key >> 12) & 3 : 0; // the failing samples write what AFAIL keeps
             ds.depthWriteEnable = ((key >> 8) & 1) && (afail == 0 || afail == 2) && (!msk || fail); // Z with the OR pass
             ds.depthCompareOp = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS
                                 : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
-            cba.colorWriteMask = VkColorComponentFlags(afail == 2 ? 0 : ((key >> 2) & 0xF) & (afail == 3 ? 0x7 : 0xF));
-            const int blend = key & 3;
             if (blend)
             {
                 const bool integer = blend >= 2; // Cd + (Cs * C >> 7) or Cd - that: the ROP adds or subtracts integers
@@ -514,13 +523,15 @@ public:
         using namespace ps2vk_shaders;
         vs = module(kGsHwVertSpv, std::size(kGsHwVertSpv));
         fs = module(kGsHwFragSpv, std::size(kGsHwFragSpv));
+        fsSingle = module(kGsHwFragSingleSpv, std::size(kGsHwFragSingleSpv));
         fsExactZ = module(kGsHwFragExactZSpv, std::size(kGsHwFragExactZSpv));
+        fsExactZSingle = module(kGsHwFragExactZSingleSpv, std::size(kGsHwFragExactZSingleSpv));
         loadVs = module(kGsHwLoadVertSpv, std::size(kGsHwLoadVertSpv));
         loadFs = module(kGsHwLoadFragSpv, std::size(kGsHwLoadFragSpv));
         storeCs = module(kGsHwStoreSpv, std::size(kGsHwStoreSpv));
         store1xCs = module(kGsHwStore1xSpv, std::size(kGsHwStore1xSpv));
         decodeCs = module(kGsHwTexDecodeSpv, std::size(kGsHwTexDecodeSpv));
-        if (!vs || !fs || !fsExactZ || !loadVs || !loadFs || !storeCs || !store1xCs || !decodeCs)
+        if (!vs || !fs || !fsSingle || !fsExactZ || !fsExactZSingle || !loadVs || !loadFs || !storeCs || !store1xCs || !decodeCs)
             return false;
 
         pipeCachePath = resolvePipeCachePath();
