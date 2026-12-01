@@ -356,11 +356,13 @@ private:
     void hwClearSubmissionUnlocked() const;
     // Ficha gs-hibrido-c passo 1, the persistent target images: which pages each holds newer than the planes, or as
     // the planes have them, kept in the order of m_cmds (see gs_vulkan_backend.cpp, "Target images").
+    using BlockMask = std::array<uint32_t, 512>; // 32 x 256B blocks per 8KB page (Estudo 19 passo 3)
     struct HwTarget
     {
         bool used = false;
         uint32_t bp = 0, fbw = 0, psm = 0; // the buffer: FRAME (fbp, fpsm) of a color image, ZBUF of a depth image
         PageMask fresh{}, newer{}; // fresh: the image holds the planes' content (or newer); newer: the planes are behind
+        BlockMask usedBlocks{}, staleBlocks{}; // 256B blocks used by draws / overwritten by uploads while fresh
         uint64_t lastUse = 0;
     };
     void hwPagesUnlocked(const HwTarget &t, int32_t x0, int32_t y0, int32_t x1, int32_t y1, PageMask &out) const;
@@ -536,7 +538,6 @@ private:
     std::vector<GpuBuffer> m_presentGarbagePrev;
     mutable std::array<ScalePage, 512> m_scalePages{};
     mutable PageMask m_batchScaleExpand{};
-    using BlockMask = std::array<uint32_t, 512>; // 32 x 256B blocks per 8KB page (Estudo 19 passo 3)
     struct BatchBlockBox
     {
         bool valid = false;

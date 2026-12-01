@@ -38,7 +38,7 @@ layout(location = 5) flat in vec4 vZ;
 layout(location = 6) flat in vec2 vZ1;
 #endif
 #endif
-#if defined(GS_HW_TEXIMG) || defined(GS_HW_TEXCACHE)
+#if !defined(GS_HW_GAME) && (defined(GS_HW_TEXIMG) || defined(GS_HW_TEXCACHE))
 layout(binding = 7, rgba8) readonly uniform image2D gsTexImg;
 #endif
 #ifdef GS_HW_SAMPLER // the atlas through a linear sampler (gsTexture: bilinear taps inside the texture's rect)
@@ -47,7 +47,7 @@ layout(binding = 7, rgba8) readonly uniform image2D gsTexImg;
 #endif
 layout(binding = GS_HW_SMP_BINDING) uniform sampler2D gsTexSmp;
 #endif
-#ifdef GS_HW_TEXCACHE
+#if defined(GS_HW_TEXCACHE) && !defined(GS_HW_GAME)
 layout(binding = 8, std430) readonly buffer TexSlots { uint texSlot[]; }; // sprites at idx, triangles at 2^20 + idx
 #endif
 #include "gs_common.glsl"
@@ -86,6 +86,15 @@ layout(early_fragment_tests) in;
 #define GS_HW_BIAS 0.49609375
 #endif
 
+#ifdef GS_HW_GAME // Estudo 19 passo 4: packed flat draw state from gs_hw.vert (zero SSBO reads on triangles & untextured sprites)
+layout(location = 0) flat in uvec4 vDraw0; // x: entry, y: flags/test/alpha/tfx/tcc/fst/zpsm, z: fogColor|alphaFix, w: fbmsk
+layout(location = 1) flat in uvec4 vDraw1; // x: texDim, y: clampLo, z: clampHi, w: texSlot
+layout(location = 2) noperspective in vec4 vCol;
+layout(location = 3) noperspective in vec4 vTex; // xyz: U/V or S/T/Q, w: fog
+#ifdef GS_HW_EXACT_Z
+layout(location = 4) flat in vec4 vInv;
+#endif
+#else
 layout(location = 0) flat in uint vEntry;
 layout(location = 1) flat in vec4 vInv; // triangles: invArea and invAreaSample as fp32 pairs
 #ifdef GS_HW_HWINTERP
@@ -148,6 +157,7 @@ void gsShadeTriangleHw(TriangleDraw d, inout GsShade s)
 #endif
 }
 #endif
+#endif
 #ifdef GS_HW_BMIN
 // Bench only (estudo B mínimo): gsShadeTriangle for draws without a texture: the same exact w0, w1 (pairs) and the
 // same color and fog math, without the third weight, the fp64 Z (the raster's) and the texture coordinates.
@@ -186,6 +196,89 @@ layout(location = 0, index = 1) out vec4 o1;
 
 void main()
 {
+#ifdef GS_HW_GAME
+    uint entry = vDraw0.x;
+    uint idx = entry & 0x7FFFFFFFu;
+    uint flags = vDraw0.y;
+    GsShade s = gsShadeZero();
+    s.frameInfo = flags & 0xFC000000u;
+    s.fbmsk = vDraw0.w;
+    s.depthInfo = ((flags >> 24u) & 3u) << 14u;
+    s.testLo = flags & 0xFFFu;
+    s.alphaLo = (flags >> 12u) & 0xFFu;
+    s.alphaFix = vDraw0.z >> 24u;
+    s.color = clamp(ivec4(vCol), 0, 255);
+    s.fog = uint(clamp(int(vTex.w), 0, 255));
+    s.fogColor = ivec3(vDraw0.z & 255u, (vDraw0.z >> 8u) & 255u, (vDraw0.z >> 16u) & 255u);
+    if (kTex)
+    {
+        s.texMeta = ((flags >> 20u) & 7u) << 12u;
+        s.texDim = vDraw1.x;
+        s.clampLo = vDraw1.y;
+        s.clampHi = vDraw1.z;
+        gsTexOrigin = ivec2(vDraw1.w & 0xFFFFu, vDraw1.w >> 16u);
+        bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
+        if ((entry & 0x80000000u) != 0u)
+        {
+            int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
+            float texUf, texVf;
+            if (((flags >> 23u) & 1u) != 0u)
+            {
+                texUf = float(uint(vTex.x) & 0xFFFFu) / 16.0;
+                texVf = float(uint(vTex.y) & 0xFFFFu) / 16.0;
+            }
+            else
+            {
+                float invQ = 1.0 / (abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0);
+                texUf = vTex.x * invQ * float(texW);
+                texVf = vTex.y * invQ * float(texH);
+            }
+            if (!linear)
+            {
+                s.u0 = int(floor(texUf));
+                s.v0 = int(floor(texVf));
+            }
+            else
+            {
+                float su = texUf - 0.5, sv = texVf - 0.5;
+                s.u0 = int(floor(su));
+                s.v0 = int(floor(sv));
+                s.fx = su - float(s.u0);
+                s.fy = sv - float(s.v0);
+                s.texMode = 2;
+            }
+        }
+        else
+        {
+            int S = int(pc.scale);
+            ivec2 px = ivec2(gl_FragCoord.xy) / S;
+            SpriteDraw d = sprites[idx];
+            ivec2 l = clamp(px - ivec2(d.drawX0, d.drawY0), ivec2(0), ivec2(d.drawW - 1, d.drawH - 1));
+            gsShadeSpriteTex(d, l.x, d.drawY0 + l.y, linear, ((flags >> 23u) & 1u) != 0u, s);
+        }
+        gsTexture(s);
+    }
+#ifdef GS_HW_EXACT_Z
+    if ((entry & 0x80000000u) == 0u || (vZ.zw == vec2(0.0) && vZ1 == vec2(0.0)))
+        s.zVal = uint(clamp(double(vZ.x) + double(vZ.y), 0.0lf, 4294967295.0lf));
+    else
+    {
+        int S = int(pc.scale);
+        ivec2 X = ivec2(gl_FragCoord.xy);
+        ivec2 px = X / S;
+        ivec2 sub = X - px * S;
+        bool first = sub.x == 0 && sub.y == 0;
+        int St = first ? 1 : S;
+        TriangleDraw d = tris[idx];
+        ivec2 p = (px * St + (first ? ivec2(0) : sub)) * 16;
+        ivec2 a = ivec2(d.vx.x, d.vy.x) * St;
+        ivec2 b = ivec2(d.vx.y, d.vy.y) * St;
+        ivec2 c = ivec2(d.vx.z, d.vy.z) * St;
+        s.zVal = gsExactTriangleZ(d, p, a, b, c, first ? d.invArea : d.invAreaSample, first ? vInv.xy : vInv.zw);
+    }
+    gl_FragDepth = float(clampDepth((s.depthInfo >> 14u) & 0x3Fu, s.zVal)) * exp2(-32.0);
+#endif
+#else
 #ifdef GS_HW_TRIVIAL // bench only: the raster's floor (no shading)
     o0 = vec4(float(vEntry & 255u) / 255.0);
 #ifndef GS_HW_SINGLE
@@ -339,6 +432,7 @@ void main()
     // The PS2's integer Z (D32_SFLOAT holds it exactly below 2^24) instead of the raster's interpolation.
     gl_FragDepth = float(clampDepth((s.depthInfo >> 14u) & 0x3Fu, s.zVal)) * exp2(-32.0);
 #endif
+#endif // GS_HW_GAME
 #ifdef GS_HW_COUNT
     atomicAdd(hwCount[0], 1u);
 #endif

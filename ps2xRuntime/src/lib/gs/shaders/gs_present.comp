@@ -18,8 +18,8 @@ shared uint sNonBlack;
 #endif
 #ifdef GS_PRESENT_IMAGE
 layout(binding = 5, std430) readonly buffer ImagePages { uint imagePages[32]; }; // per circuit: 512 page bits
-layout(set = 1, binding = 0, rgba8) readonly uniform image2D crt1Image; // gs_hw_store's set of a color image
-layout(set = 2, binding = 0, rgba8) readonly uniform image2D crt2Image;
+layout(set = 1, binding = 0) uniform sampler2D crt1Image; // gs_hw_store's set of a color image (no STORAGE_BIT -> keeps DCC)
+layout(set = 2, binding = 0) uniform sampler2D crt2Image;
 #endif
 
 #include "gs_common.glsl"
@@ -61,7 +61,7 @@ uint readCircuitColor(Circuit c, uvec2 pos, uint k, bool preserveAlpha, uint ci)
         if (((imagePages[ci * 16u + (page >> 5u)] >> (page & 31u)) & 1u) != 0u)
         {
             ivec2 X = ivec2(x * gs.scale + k % gs.scale, y * gs.scale + k / gs.scale);
-            color = packUnorm4x8(ci == 0u ? imageLoad(crt1Image, X) : imageLoad(crt2Image, X)); // fresh pages lie inside the image
+            color = packUnorm4x8(ci == 0u ? texelFetch(crt1Image, X, 0) : texelFetch(crt2Image, X, 0)); // fresh pages lie inside the image
         }
         else
             color = fetchWord(wordIdx, k);

@@ -69,6 +69,7 @@ uint64_t shaderCacheHash()
     };
     using namespace ps2vk_shaders;
     mix(kGsHwVertSpv, std::size(kGsHwVertSpv));
+    mix(kGsHwVertExactZSpv, std::size(kGsHwVertExactZSpv));
     mix(kGsHwFragSpv, std::size(kGsHwFragSpv));
     mix(kGsHwFragSingleSpv, std::size(kGsHwFragSingleSpv));
     mix(kGsHwFragExactZSpv, std::size(kGsHwFragExactZSpv));
@@ -124,7 +125,7 @@ struct SyncPush // gs_hw_load / gs_hw_store
     float ndc[2];
     uint32_t pad, scale;
     int32_t rect[4];
-    uint32_t fbp, fbw, fpsm, zbp, zpsm, flags;
+    uint32_t fbp, fbw, fpsm, zbp, zpsm, flags, blockMask;
 };
 static_assert(sizeof(SyncPush) <= 64, "push range");
 
@@ -152,19 +153,21 @@ public:
     {
         Img img;
         VkDescriptorSet set = VK_NULL_HANDLE;
-        bool made = false, ready = false; // ready: in GENERAL (the first command that uses it moves it there)
+        VkImageLayout curLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool made = false, ready = false;
     };
     Slot colors[kTargets], depths[kZTargets];
     VkFramebuffer fbs[kTargets][kZTargets]{}; // made on the first batch of the pair
     Img atlas;
     VkSampler sampler = VK_NULL_HANDLE, linear = VK_NULL_HANDLE; // linear: the atlas's (gs_hw.frag GS_HW_SAMPLER)
     VkRenderPass pass = VK_NULL_HANDLE;
-    VkDescriptorSetLayout dsl = VK_NULL_HANDLE, dslColor = VK_NULL_HANDLE, dslDepth = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl = VK_NULL_HANDLE, dslTarget = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, fsSingle = VK_NULL_HANDLE, fsExactZ = VK_NULL_HANDLE,
-                   fsExactZSingle = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE, loadFs = VK_NULL_HANDLE,
-                   storeCs = VK_NULL_HANDLE, store1xCs = VK_NULL_HANDLE, decodeCs = VK_NULL_HANDLE;
+    VkShaderModule vs = VK_NULL_HANDLE, vsExactZ = VK_NULL_HANDLE, fs = VK_NULL_HANDLE, fsSingle = VK_NULL_HANDLE,
+                   fsExactZ = VK_NULL_HANDLE, fsExactZSingle = VK_NULL_HANDLE, loadVs = VK_NULL_HANDLE,
+                   loadFs = VK_NULL_HANDLE, storeCs = VK_NULL_HANDLE, store1xCs = VK_NULL_HANDLE,
+                   decodeCs = VK_NULL_HANDLE;
     VkPipeline loadColorPipe = VK_NULL_HANDLE, loadZPipe = VK_NULL_HANDLE, storePipe = VK_NULL_HANDLE,
                store1xPipe = VK_NULL_HANDLE, decodePipe = VK_NULL_HANDLE;
     VkPipelineCache pipeCache = VK_NULL_HANDLE;
@@ -236,14 +239,14 @@ public:
                 vkDestroyPipeline(dev, p, nullptr);
         if (pipeCache)
             vkDestroyPipelineCache(dev, pipeCache, nullptr);
-        for (VkShaderModule m : {vs, fs, fsSingle, fsExactZ, fsExactZSingle, loadVs, loadFs, storeCs, store1xCs, decodeCs})
+        for (VkShaderModule m : {vs, vsExactZ, fs, fsSingle, fsExactZ, fsExactZSingle, loadVs, loadFs, storeCs, store1xCs, decodeCs})
             if (m)
                 vkDestroyShaderModule(dev, m, nullptr);
         if (pool)
             vkDestroyDescriptorPool(dev, pool, nullptr);
         if (layout)
             vkDestroyPipelineLayout(dev, layout, nullptr);
-        for (VkDescriptorSetLayout l : {dsl, dslColor, dslDepth})
+        for (VkDescriptorSetLayout l : {dsl, dslTarget})
             if (l)
                 vkDestroyDescriptorSetLayout(dev, l, nullptr);
         for (auto &row : fbs)
@@ -340,7 +343,8 @@ public:
         const bool useSingleMod = !load && (blend != 1 || single);
         const bool exactZ = !load && ((key >> 12) & 3) != 0 && !(skipBits() & 64u);
         VkPipelineShaderStageCreateInfo st[2]{};
-        st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, load ? loadVs : vs, "main"};
+        st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
+                 load ? loadVs : (exactZ ? vsExactZ : vs), "main"};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
                  load ? loadFs : exactZ ? (useSingleMod ? fsExactZSingle : fsExactZ) : (useSingleMod ? fsSingle : fs), "main"};
         const uint32_t sc[5] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single), VkBool32(fail && !msk),
@@ -451,8 +455,8 @@ public:
         if (vkCreateSampler(dev, &smp, nullptr, &linear) != VK_SUCCESS)
             return false;
 
-        // Both attachments stay in GENERAL (the store reads them as a storage image and a sampled depth); the image
-        // lives across batches, so the render pass keeps what it holds.
+        // Color and depth attachments stay in their optimal attachment layouts across raster batches (Estudo 19 passo 5:
+        // preserves GPU DCC compression) and transition to read-only only when sampled by store or present.
         VkAttachmentDescription att[2]{};
         att[0].format = VK_FORMAT_R8G8B8A8_UNORM;
         att[1].format = VK_FORMAT_D32_SFLOAT;
@@ -463,11 +467,11 @@ public:
             a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_GENERAL;
         }
-        const bool opt = (skipBits() & 1024u) != 0; // the subpass in the attachment layouts (the pass moves them and back)
-        const VkAttachmentReference cref{0, opt ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL},
-            dref{1, opt ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
+        att[0].initialLayout = att[0].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        att[1].initialLayout = att[1].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        const VkAttachmentReference cref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+            dref{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription sub{};
         sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         sub.colorAttachmentCount = 1;
@@ -482,7 +486,7 @@ public:
             return false;
 
         // Set 0: gs_hw.vert/.frag 0-5, 7, 8, 11 (the atlas sampled); gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
-        // Set 1 (one per color image), set 2 (one per depth image): gs_hw_store's image and depth.
+        // Set 1: gs_hw_store's sampled target image (color or depth); also shared with gs_present's sets 1 and 2.
         VkDescriptorSetLayoutBinding bs[12];
         for (uint32_t i = 0; i < 12; ++i)
             bs[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
@@ -493,26 +497,23 @@ public:
         dl.pBindings = bs;
         if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dsl) != VK_SUCCESS)
             return false;
-        VkDescriptorSetLayoutBinding bi{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        VkDescriptorSetLayoutBinding bi{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         dl.bindingCount = 1;
         dl.pBindings = &bi;
-        if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dslColor) != VK_SUCCESS)
+        if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dslTarget) != VK_SUCCESS)
             return false;
-        bi.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dslDepth) != VK_SUCCESS)
-            return false;
-        const VkDescriptorSetLayout setLayouts[3] = {dsl, dslColor, dslDepth};
+        const VkDescriptorSetLayout setLayouts[2] = {dsl, dslTarget};
         const VkPushConstantRange pr{VK_SHADER_STAGE_ALL, 0, 64};
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        li.setLayoutCount = 3;
+        li.setLayoutCount = 2;
         li.pSetLayouts = setLayouts;
         li.pushConstantRangeCount = 1;
         li.pPushConstantRanges = &pr;
         if (vkCreatePipelineLayout(dev, &li, nullptr, &layout) != VK_SUCCESS)
             return false;
         const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * 4},
-                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4 + kTargets},
-                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + kZTargets}};
+                                            {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + kTargets + kZTargets}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 4 + kTargets + kZTargets;
         pi.poolSizeCount = 3;
@@ -522,6 +523,7 @@ public:
 
         using namespace ps2vk_shaders;
         vs = module(kGsHwVertSpv, std::size(kGsHwVertSpv));
+        vsExactZ = module(kGsHwVertExactZSpv, std::size(kGsHwVertExactZSpv));
         fs = module(kGsHwFragSpv, std::size(kGsHwFragSpv));
         fsSingle = module(kGsHwFragSingleSpv, std::size(kGsHwFragSingleSpv));
         fsExactZ = module(kGsHwFragExactZSpv, std::size(kGsHwFragExactZSpv));
@@ -531,7 +533,8 @@ public:
         storeCs = module(kGsHwStoreSpv, std::size(kGsHwStoreSpv));
         store1xCs = module(kGsHwStore1xSpv, std::size(kGsHwStore1xSpv));
         decodeCs = module(kGsHwTexDecodeSpv, std::size(kGsHwTexDecodeSpv));
-        if (!vs || !fs || !fsSingle || !fsExactZ || !fsExactZSingle || !loadVs || !loadFs || !storeCs || !store1xCs || !decodeCs)
+        if (!vs || !vsExactZ || !fs || !fsSingle || !fsExactZ || !fsExactZSingle || !loadVs || !loadFs || !storeCs ||
+            !store1xCs || !decodeCs)
             return false;
 
         pipeCachePath = resolvePipeCachePath();
@@ -616,17 +619,18 @@ public:
         if (t.img.image) // shortcut: a slot that failed once stays unmade (no retry per batch)
             return false;
         if (!(z ? image(t.img, W, H, VK_FORMAT_D32_SFLOAT, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_DEPTH_BIT)
-                : image(t.img, W, H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_ASPECT_COLOR_BIT)))
+                : image(t.img, W, H, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT)))
             return false;
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = pool;
         ai.descriptorSetCount = 1;
-        ai.pSetLayouts = z ? &dslDepth : &dslColor;
+        ai.pSetLayouts = &dslTarget;
         if (vkAllocateDescriptorSets(dev, &ai, &t.set) != VK_SUCCESS)
             return false;
-        const VkDescriptorImageInfo ii{z ? sampler : VK_NULL_HANDLE, t.img.view, VK_IMAGE_LAYOUT_GENERAL};
+        const VkDescriptorImageInfo ii{sampler, t.img.view,
+                                       z ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, t.set, 0, 0, 1,
-                                z ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
+                                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
         wr.pImageInfo = &ii;
         vkUpdateDescriptorSets(dev, 1, &wr, 0, nullptr);
         // Its framebuffers now: record() must not fail after the backend counted a batch as drawn in the image.
@@ -698,24 +702,9 @@ public:
         return it->second;
     }
 
-    // Every earlier command (this and earlier submissions, compute, transfer, raster) before every later one.
-    void fullBarrier(VkCommandBuffer cb)
-    {
-        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                           VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT |
-                           VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
-                           VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                           VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0,
-                             nullptr, 0, nullptr);
-    }
-
     // PS2X_GS_HWSKIP (estudo 14, timing only: the image is wrong): bits 1 decode, 2 load, 4 runs, 8 store,
-    // 16 the barrier between the decode and the render pass, 32 the whole render pass. Estudo 17: 64 alpha-test
-    // pipelines without the exact Z, 128 no second (failing) pass, 256 every dual blend as one source, 512 no full
-    // barrier around a batch, 1024 the subpass in the attachment layouts (this one keeps the image right).
+    // 16 unused, 32 the whole render pass. Estudo 17: 64 alpha-test pipelines without the exact Z, 128 no second
+    // (failing) pass, 256 every dual blend as one source, 512 no barriers around a batch.
     static unsigned skipBits()
     {
         static const unsigned skip = [] {
@@ -725,35 +714,75 @@ public:
         return skip;
     }
 
-    // The atlas and a target's images go from UNDEFINED to GENERAL on their first use (the content is not kept).
+    void transitionSlot(VkCommandBuffer cb, Slot &s, bool z, VkImageLayout want)
+    {
+        if (s.curLayout == want)
+            return;
+        VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        ib.oldLayout = s.curLayout;
+        ib.newLayout = want;
+        ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ib.image = s.img.image;
+        ib.subresourceRange = {static_cast<VkImageAspectFlags>(z ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT),
+                               0, 1, 0, 1};
+        VkPipelineStageFlags srcStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        if (s.curLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        {
+            srcStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            ib.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+        else if (s.curLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        {
+            srcStage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            ib.srcAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        else if (s.curLayout != VK_IMAGE_LAYOUT_UNDEFINED)
+        {
+            srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            ib.srcAccessMask = 0;
+        }
+        VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        if (want == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
+        {
+            dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            ib.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        }
+        else if (want == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        {
+            dstStage = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+            ib.dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        }
+        else
+        {
+            dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        }
+        vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &ib);
+        s.curLayout = want;
+        s.ready = true;
+    }
+
+    // Moves the atlas into GENERAL once and target slots into their optimal attachment layouts.
     void makeReady(VkCommandBuffer cb, Slot *t, Slot *d)
     {
-        VkImageMemoryBarrier ib[3]{};
-        uint32_t n = 0;
-        auto add = [&](VkImage image, VkImageAspectFlags aspect) {
-            ib[n] = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            ib[n].dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            ib[n].oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            ib[n].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-            ib[n].srcQueueFamilyIndex = ib[n].dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            ib[n].image = image;
-            ib[n].subresourceRange = {aspect, 0, 1, 0, 1};
-            ++n;
-        };
         if (!atlasReady)
-            add(atlas.image, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (t && !t->ready)
-            add(t->img.image, VK_IMAGE_ASPECT_COLOR_BIT);
-        if (d && !d->ready)
-            add(d->img.image, VK_IMAGE_ASPECT_DEPTH_BIT);
-        if (n)
-            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
-                                 0, nullptr, n, ib);
-        atlasReady = true;
+        {
+            VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image = atlas.image;
+            ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, 1, &ib);
+            atlasReady = true;
+        }
         if (t)
-            t->ready = true;
+            transitionSlot(cb, *t, false, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
         if (d)
-            d->ready = true;
+            transitionSlot(cb, *d, true, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
     }
 
     // One dispatch per run of textures with the same 8x8 group grid (z = the texture), so a big texture does not size
@@ -791,7 +820,7 @@ public:
     SyncPush syncPush(const Sync &s, const int32_t r[4]) const
     {
         return {{2.0f / float(VW), 2.0f / float(VH)}, 0u, S, {r[0], r[1], r[2], r[3]}, s.fbp, s.fbw, s.fpsm, s.zbp,
-                s.zpsm, s.flags};
+                s.zpsm, s.flags, s.blockMask};
     }
 
     bool record(void *cmd, const Buffers &b, const Batch &bt, const Run *runs, const Decode *decodes,
@@ -831,28 +860,43 @@ public:
         if (g_partHook)
             g_partHook(cb, kPartDecode);
         makeReady(cb, &t, &depths[zs]);
-        if (!(skip & 512u))
-            fullBarrier(cb);
-        unsettled = false;
-        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
         if (bt.decodeCount && !(skip & 1u))
         {
-            dispatchDecodes(cb, decodes, bt.firstDecode, bt.decodeCount);
-            if (!(skip & (16u | 512u))) // the atlas the decodes wrote, before the fragments read it
+            if (!(skip & 512u))
             {
-                VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-                ib.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-                ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-                ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-                ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-                ib.image = atlas.image;
-                ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
-                                     nullptr, 0, nullptr, 1, &ib);
+                // Order earlier VRAM/CLUT uploads/reduces and any prior fragment reads of the atlas before decode writes.
+                VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
             }
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
+            dispatchDecodes(cb, decodes, bt.firstDecode, bt.decodeCount);
         }
         if (empty)
             return true;
+
+        unsettled = false;
+        if (!(skip & 512u))
+        {
+            // Order prior attachment writes and compute/transfer buffer/atlas writes before raster.
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                               VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                               VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            vkCmdPipelineBarrier(cb,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
 
         if (!(skip & 32u))
         {
@@ -915,10 +959,9 @@ public:
             vkCmdEndRenderPass(cb);
         }
         // A load reads the 1x words of a page without planes, which the batch's 1x pass then writes: it waits.
-        if (!(skip & 512u) && bt.loadCount)
-            fullBarrier(cb);
-        else
-            unsettled = !(skip & 512u);
+        unsettled = !(skip & 512u);
+        if (bt.loadCount)
+            settle(cb);
         return true;
     }
 
@@ -936,14 +979,29 @@ public:
     void settle(void *cmd) override
     {
         if (unsettled)
-            fullBarrier(static_cast<VkCommandBuffer>(cmd));
+        {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(static_cast<VkCommandBuffer>(cmd),
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
         unsettled = false;
     }
 
-    void *colorSetLayout() override { return dslColor; }
+    void *colorSetLayout() override { return dslTarget; }
     void *colorSet(int slot) override
     {
         return slot >= 0 && slot < kTargets && colors[slot].ready ? static_cast<void *>(colors[slot].set) : nullptr;
+    }
+    void prepareColorRead(void *cmd, int slot) override
+    {
+        if (slot >= 0 && slot < kTargets && colors[slot].ready)
+            transitionSlot(static_cast<VkCommandBuffer>(cmd), colors[slot], false, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     }
 
     void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) override
@@ -952,29 +1010,34 @@ public:
         const VkDescriptorSet set = setFor(b);
         if (!set || (skipBits() & 8u))
             return;
-        fullBarrier(cb);
-        unsettled = false;
+        settle(cb);
+        {
+            // Order any prior compute/transfer writes to vram/scalePool (e.g., ScaleExpand) before store writes.
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
         VkPipeline pipe = VK_NULL_HANDLE;
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, 1, &set, 0, nullptr);
-        // The shader reads one of the two; the other set is slot 0's (always made, ready once anything was drawn).
-        int bound[2] = {-1, -1};
+        VkDescriptorSet boundSrc = VK_NULL_HANDLE;
         for (uint32_t i = first; i < first + count; ++i)
         {
             const Sync &s = syncs[i];
             const bool z = (s.flags & kSyncZ) != 0;
-            const Slot *own = z ? (s.slot >= 0 && s.slot < kZTargets ? &depths[s.slot] : nullptr)
-                                : (s.slot >= 0 && s.slot < kTargets ? &colors[s.slot] : nullptr);
+            Slot *own = z ? (s.slot >= 0 && s.slot < kZTargets ? &depths[s.slot] : nullptr)
+                          : (s.slot >= 0 && s.slot < kTargets ? &colors[s.slot] : nullptr);
             int32_t r[4];
-            if (!own || !own->ready || !colors[0].ready || !depths[0].ready || !subRect(s.x0, s.y0, s.x1, s.y1, r))
+            if (!own || !own->ready || !subRect(s.x0, s.y0, s.x1, s.y1, r))
                 continue; // a slot never drawn holds nothing newer than the planes
-            const int want[2] = {z ? 0 : s.slot, z ? s.slot : 0};
-            for (int k = 0; k < 2; ++k)
-                if (want[k] != bound[k])
-                {
-                    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1u + k, 1,
-                                            k ? &depths[want[k]].set : &colors[want[k]].set, 0, nullptr);
-                    bound[k] = want[k];
-                }
+            transitionSlot(cb, *own, z,
+                           z ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            if (own->set != boundSrc)
+            {
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 1u, 1, &own->set, 0, nullptr);
+                boundSrc = own->set;
+            }
             const bool one = (s.flags & kSync1x) != 0;
             if (pipe != (one ? store1xPipe : storePipe))
             {
@@ -986,7 +1049,16 @@ public:
             const uint32_t d = one ? S : 1u; // kSync1x: one invocation per 1x pixel
             vkCmdDispatch(cb, (uint32_t(r[2] - r[0]) / d + 15) / 16, (uint32_t(r[3] - r[1]) / d + 15) / 16, 1);
         }
-        fullBarrier(cb);
+        {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                                     VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
+        }
     }
 };
 } // namespace

@@ -137,6 +137,29 @@ bool gsSpriteSampleCovers(uint alphaLo, int drawW, int drawH, int si, int sj, in
     return inX && inY;
 }
 
+void gsShadeSpriteTex(SpriteDraw d, int lx, int row, bool linear, bool fieldBlend, inout GsShade s)
+{
+    float ty = (float(row - d.unclippedY0) + 0.5) * d.invH;
+    float texVf = d.v0f + (d.v1f - d.v0f) * ty;
+    int vFixed = int((texVf - (linear ? 0.5 : 0.0)) * 65536.0);
+    int uCur = d.uBaseFixed + lx * d.uStepFixed;
+    s.u0 = uCur >> 16;
+    s.v0 = vFixed >> 16;
+    s.fx4 = uint((uCur >> 12) & 15);
+    s.fy4 = uint((vFixed >> 12) & 15);
+    if (linear && (s.fx4 != 0u || s.fy4 != 0u))
+        s.texMode = 1;
+    // Field blend (game option, texMeta bit 27, nearest only): also the row the other interlace field
+    // shows, half a line toward the lower v (a flipped sprite stays inside itself).
+    if (fieldBlend)
+    {
+        float tyField = float(row - d.unclippedY0 + (d.v1f < d.v0f ? 1 : 0)) * d.invH;
+        s.vField = int((d.v0f + (d.v1f - d.v0f) * tyField) * 65536.0) >> 16;
+        if (s.vField != s.v0)
+            s.texMode = 3;
+    }
+}
+
 // Sprite pixel (lx, ly) of the span; row = the 1x screen row the texture v is taken at.
 void gsShadeSprite(SpriteDraw d, int lx, int ly, int row, inout GsShade s)
 {
@@ -162,26 +185,7 @@ void gsShadeSprite(SpriteDraw d, int lx, int ly, int row, inout GsShade s)
         s.texaPacked = d.texaPacked;
         s.stagingTexOff = d.stagingTexOff;
         s.stagingTexRect = d.stagingTexRect;
-
-        float ty = (float(row - d.unclippedY0) + 0.5) * d.invH;
-        float texVf = d.v0f + (d.v1f - d.v0f) * ty;
-        int vFixed = int((texVf - (linear ? 0.5 : 0.0)) * 65536.0);
-        int uCur = d.uBaseFixed + lx * d.uStepFixed;
-        s.u0 = uCur >> 16;
-        s.v0 = vFixed >> 16;
-        s.fx4 = uint((uCur >> 12) & 15);
-        s.fy4 = uint((vFixed >> 12) & 15);
-        if (linear && (s.fx4 != 0u || s.fy4 != 0u))
-            s.texMode = 1;
-        // Field blend (game option, texMeta bit 27, nearest only): also the row the other interlace field
-        // shows, half a line toward the lower v (a flipped sprite stays inside itself).
-        if (((s.texMeta >> 27u) & 1u) != 0u)
-        {
-            float tyField = float(row - d.unclippedY0 + (d.v1f < d.v0f ? 1 : 0)) * d.invH;
-            s.vField = int((d.v0f + (d.v1f - d.v0f) * tyField) * 65536.0) >> 16;
-            if (s.vField != s.v0)
-                s.texMode = 3;
-        }
+        gsShadeSpriteTex(d, lx, row, linear, ((s.texMeta >> 27u) & 1u) != 0u, s);
     }
 }
 
@@ -405,7 +409,11 @@ uint gsCachedTexel(GsShade s, int texW, int texH, int u, int v)
     uint minU = (s.clampLo >> 4u) & 0x3FFu, maxU = (s.clampLo >> 14u) & 0x3FFu;
     uint minV = ((s.clampLo >> 24u) & 0xFFu) | ((s.clampHi & 3u) << 8u), maxV = (s.clampHi >> 2u) & 0x3FFu;
     ivec2 t = ivec2(wrapTexCoord(u, texW, wrapU, minU, maxU), wrapTexCoord(v, texH, wrapV, minV, maxV));
+#ifdef GS_HW_SAMPLER
+    return packUnorm4x8(texelFetch(gsTexSmp, gsTexOrigin + t, 0));
+#else
     return packUnorm4x8(imageLoad(gsTexImg, gsTexOrigin + t));
+#endif
 }
 #ifdef GS_HW_SAMPLER
 // The sampler's bilinear reads texels u0..u0+1 x v0..v0+1 of the atlas as they are: only where the wrap maps them to

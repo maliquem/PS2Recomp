@@ -6623,6 +6623,27 @@ void register_ps2_gs_tests()
             t.Equals(vkHw->ReadVram(GS_PSM_CT32, 204u * 32u, 1u, 8u, 20u),
                      cpu.ReadVram(GS_PSM_CT32, 204u * 32u, 1u, 8u, 20u),
                      "Local->Local copy must read reduced dirty source blocks");
+
+            // (5) Passo 5: upload into unused bottom half of fresh Z16S page 170 (BlockTableZ16S y=224..255 -> blocks
+            // {4..7, 12..15, 20..23, 28..31}, matching CT16S 64x32 at bp=170*32+4) keeps Z16S fresh without clobbering
+            // the upload on store, and a later draw reaching y >= 224 reloads stale blocks cleanly.
+            submitAll(makeSprite(0u, 140u, GS_PSM_Z16S, false, 0.0f, 192.0f, 64.0f, 224.0f, 80u, 120u, 160u, 0x80u, 3000.0));
+            std::vector<uint8_t> zFreeHalf(64u * 32u * 2u, 0xA5u);
+            uploadRect(170u * 32u + 4u, 1u, GS_PSM_CT16S, 64u, 32u, zFreeHalf);
+            submitAll(makeSprite(0u, 140u, GS_PSM_Z16S, false, 0.0f, 192.0f, 32.0f, 220.0f, 200u, 50u, 90u, 0x80u, 3500.0));
+            t.Equals(vkHw->ReadVram(GS_PSM_CT16S, 170u * 32u + 4u, 1u, 4u, 4u),
+                     cpu.ReadVram(GS_PSM_CT16S, 170u * 32u + 4u, 1u, 4u, 4u),
+                     "store with blockMask must not clobber upload in unused half of Z16S page");
+            t.Equals(vkHw->ReadVram(GS_PSM_Z16S, 140u * 32u, 10u, 8u, 200u),
+                     cpu.ReadVram(GS_PSM_Z16S, 140u * 32u, 10u, 8u, 200u),
+                     "top half of Z16S page must stay intact after block-masked store");
+            GSPrimitiveBatch zReach = makeSprite(0u, 140u, GS_PSM_Z16S, false, 0.0f, 224.0f, 32.0f, 240.0f, 40u, 210u, 70u, 0x80u, 4000.0);
+            zReach.state.context.scissor = {0u, 639u, 0u, 255u};
+            zReach.state.context.test = (2ull << 17u); // ZTE=1, ZTST=GEQUAL (tests against uploaded Z bytes!)
+            submitAll(zReach);
+            t.Equals(vkHw->ReadVram(GS_PSM_Z16S, 140u * 32u, 10u, 8u, 230u),
+                     cpu.ReadVram(GS_PSM_Z16S, 140u * 32u, 10u, 8u, 230u),
+                     "draw touching stale blocks of Z16S page must reload them cleanly");
         });
     });
 }

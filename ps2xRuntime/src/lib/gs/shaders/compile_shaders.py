@@ -21,6 +21,7 @@ SHADERS = (
     ('kGsTileRasterSampleSpv', 'gs_tile_raster.comp', 'GS_SAMPLE'),
     # Ficha gs-hibrido-b: mode B on the GPU's raster (draw records shared with the compute).
     ('kGsHwVertSpv', 'gs_hw.vert', 'GS_HW_GAME'),
+    ('kGsHwVertExactZSpv', 'gs_hw.vert', 'GS_HW_GAME_EXACT_Z'),
     ('kGsHwFragSpv', 'gs_hw.frag', 'GS_HW_GAME'),
     ('kGsHwFragSingleSpv', 'gs_hw.frag', 'GS_HW_GAME_SINGLE'),
     ('kGsHwFragExactZSpv', 'gs_hw.frag', 'GS_HW_GAME_EXACT_Z'),

@@ -38,6 +38,7 @@ struct Sync
     uint32_t flags;             // kSyncColor or kSyncZ
     int32_t x0, y0, x1, y1;     // 1x pixels, end exclusive
     uint32_t fbp, fbw, fpsm, zbp, zpsm; // as Batch
+    uint32_t blockMask = 0xFFFFFFFFu;   // 256B blocks of the page to write in gs_hw_store
 };
 // kSync1x (ficha imagem-autoridade passo 4): a store of subsample 0 straight into the 1x words, not into the planes.
 constexpr uint32_t kSyncZ = 1u, kSyncColor = 2u, kSync1x = 4u;
@@ -85,9 +86,11 @@ public:
     virtual void decode(void *cmd, const Buffers &b, const Decode *decodes, uint32_t first, uint32_t count) = 0;
     // The full barrier a record() left pending, before any command but a batch's 1x pass and the next record().
     virtual void settle(void *cmd) = 0;
-    // gs_hw_store's descriptor set layout of a color image (one storage image, binding 0), and color image slot's set
-    // once a recorded batch drew it (null before): the scaled present reads the image through it (ficha gpu-modo-c passo 4).
+    // gs_hw_store's descriptor set layout of a color image (one combined image sampler, binding 0), and color image
+    // slot's set once a recorded batch drew it (null before): the scaled present reads the image through it.
     virtual void *colorSetLayout() = 0;
     virtual void *colorSet(int slot) = 0;
+    // Transitions color image slot into SHADER_READ_ONLY_OPTIMAL before gs_present.comp samples it.
+    virtual void prepareColorRead(void *cmd, int slot) = 0;
 };
 } // namespace gshw

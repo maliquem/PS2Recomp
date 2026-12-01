@@ -15,8 +15,7 @@ layout(binding = 0, std430) readonly buffer LocalMemory { uint vram[]; };
 layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
 layout(binding = 6, std430) readonly buffer ScalePages { uint scalePages[]; };
 layout(binding = 9, std430) buffer ScalePool { uint scalePool[]; };
-layout(set = 1, binding = 0, rgba8) readonly uniform image2D colorImg; // one set per color image
-layout(set = 2, binding = 0) uniform sampler2D depthImg;                // one set per depth image
+layout(set = 1, binding = 0) uniform sampler2D srcImg; // color or depth target image (no STORAGE_BIT -> keeps DCC)
 // Push block shared by gs_hw_load and gs_hw_store (pc.scale: the GS_SAMPLE addressing reads it).
 layout(push_constant, std430) uniform HwSyncPush
 {
@@ -25,7 +24,8 @@ layout(push_constant, std430) uniform HwSyncPush
     uint scale;
     ivec4 rect; // subsamples x0, y0, x1, y1 (end exclusive)
     uint fbp, fbw, fpsm, zbp, zpsm;
-    uint flags; // 1: Z, 2: color (gshw::kSyncZ / kSyncColor)
+    uint flags;     // 1: Z, 2: color (gshw::kSyncZ / kSyncColor)
+    uint blockMask; // 256B blocks of the page to write (0xFFFFFFFF = whole page)
 } pc;
 
 #ifdef GS_HW_STORE_1X
@@ -52,11 +52,24 @@ void main()
     ivec2 sub = X - px * S;
     gsSampleK = uint(sub.y * S + sub.x);
 #endif
+    if (pc.blockMask != 0xFFFFFFFFu)
+    {
+        uint b;
+        if ((pc.flags & 1u) != 0u)
+            b = (pc.zpsm & 2u) != 0u ? (addrHalf16(pc.zbp, pc.fbw, uint(px.x), uint(px.y), pc.zpsm) >> 7u)
+                                     : (addrWord32(pc.zbp, pc.fbw, uint(px.x), uint(px.y),
+                                                   (pc.zpsm == PSM_Z32 || pc.zpsm == PSM_Z24) ? 24u : 0u) >> 6u);
+        else
+            b = (pc.fpsm & 2u) != 0u ? (addrHalf16(pc.fbp, pc.fbw, uint(px.x), uint(px.y), pc.fpsm) >> 7u)
+                                     : (addrWord32(pc.fbp, pc.fbw, uint(px.x), uint(px.y), 0u) >> 6u);
+        if (((pc.blockMask >> (b & 31u)) & 1u) == 0u)
+            return;
+    }
     if ((pc.flags & 2u) != 0u)
-        GS_FB_STORE(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y), packUnorm4x8(imageLoad(colorImg, X)));
+        GS_FB_STORE(pc.fpsm, pc.fbp, pc.fbw, uint(px.x), uint(px.y), packUnorm4x8(texelFetch(srcImg, X, 0)));
     if ((pc.flags & 1u) != 0u)
     {
-        double z = min(round(double(texelFetch(depthImg, X, 0).r) * 4294967296.0lf), 4294967295.0lf);
+        double z = min(round(double(texelFetch(srcImg, X, 0).r) * 4294967296.0lf), 4294967295.0lf);
         GS_FB_STORE(pc.zpsm, pc.zbp, pc.fbw, uint(px.x), uint(px.y), uint(z));
     }
 }
