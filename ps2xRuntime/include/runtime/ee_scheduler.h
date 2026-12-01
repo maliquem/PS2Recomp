@@ -343,7 +343,13 @@ public:
     void dispatchIrq(bool dmac, uint32_t cause);
     void setVSyncFlag(uint32_t flagAddress, uint32_t tickAddress);
     [[nodiscard]] uint64_t currentVSyncTick() const noexcept;
-    [[nodiscard]] uint64_t presentableVSyncTick() const noexcept { return m_presentVsyncTick.load(std::memory_order_acquire); }
+    [[nodiscard]] uint64_t presentableVSyncTick(bool *outCallbackInFlight = nullptr) const noexcept
+    {
+        const uint64_t state = m_presentVsyncState.load(std::memory_order_acquire);
+        if (outCallbackInFlight)
+            *outCallbackInFlight = (state & 1ull) != 0ull;
+        return state >> 1u;
+    }
     uint32_t setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_t sp);
 
     [[noreturn]] void waitVSync(uint64_t afterTick, int fixedResult = -1, std::function<void(R5900Context &)> completion = {});
@@ -403,6 +409,7 @@ private:
     void processPendingEvents();
     void processDueDeadlines();
     void processEvent(const EeEvent &event);
+    void finishGsVSyncCallbacks(int finishedCount);
     void finishEventWaiters(EeEventFlag &flag, bool interruptSafe);
     [[nodiscard]] static bool eventCondition(uint32_t current, uint32_t requested, uint32_t mode);
     static int waitObjectId(const EeWaitState &wait);
@@ -450,8 +457,8 @@ private:
     std::atomic<bool> m_guestExecuting{false};
     std::atomic<bool> m_stopRequested{false};
     std::atomic<bool> m_checkpointPending{false};
-    std::atomic<int> m_pendingGsCallbacks{0};
-    std::atomic<uint64_t> m_presentVsyncTick{0};
+    int m_pendingGsCallbacks = 0;
+    std::atomic<uint64_t> m_presentVsyncState{0}; // (presentableTick << 1) | singleCallbackInFlight
     uint32_t m_debugPublishCountdown = 0u;
 
     mutable std::mutex m_eventMutex;

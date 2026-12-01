@@ -76,8 +76,66 @@ void PS2Memory::stateIo(Archive &ar)
     ar.raw(m_vu0Data, PS2_VU0_DATA_SIZE);
     ar.raw(m_vu1Code, PS2_VU1_CODE_SIZE);
     ar.raw(m_vu1Data, PS2_VU1_DATA_SIZE);
-    // GSRegisters holds atomics (vsyncTick, CSR); the struct is plain storage otherwise.
-    ar.raw(&gs_regs, sizeof(gs_regs));
+    {
+        // Keep exact on-disk layout of GSRegisters while avoiding torn/unsynchronized atomic access.
+        struct PlainGSRegisters
+        {
+            uint64_t pmode, smode1, smode2, srfsh, synch1, synch2, syncv;
+            uint64_t dispfb1, display1, dispfb2, display2;
+            uint64_t extbuf, extdata, extwrite, bgcolor;
+            uint64_t csr, vsyncTick, imr, busdir, siglblid;
+        };
+        static_assert(sizeof(PlainGSRegisters) == sizeof(GSRegisters));
+        std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
+        PlainGSRegisters plain{};
+        if (!ar.loading())
+        {
+            plain.pmode = gs_regs.pmode;
+            plain.smode1 = gs_regs.smode1;
+            plain.smode2 = gs_regs.smode2;
+            plain.srfsh = gs_regs.srfsh;
+            plain.synch1 = gs_regs.synch1;
+            plain.synch2 = gs_regs.synch2;
+            plain.syncv = gs_regs.syncv;
+            plain.dispfb1 = gs_regs.dispfb1;
+            plain.display1 = gs_regs.display1;
+            plain.dispfb2 = gs_regs.dispfb2;
+            plain.display2 = gs_regs.display2;
+            plain.extbuf = gs_regs.extbuf;
+            plain.extdata = gs_regs.extdata;
+            plain.extwrite = gs_regs.extwrite;
+            plain.bgcolor = gs_regs.bgcolor;
+            plain.csr = gs_regs.csr.load(std::memory_order_acquire);
+            plain.vsyncTick = gs_regs.vsyncTick.load(std::memory_order_acquire);
+            plain.imr = gs_regs.imr;
+            plain.busdir = gs_regs.busdir;
+            plain.siglblid = gs_regs.siglblid;
+        }
+        ar.raw(&plain, sizeof(plain));
+        if (ar.loading())
+        {
+            gs_regs.pmode = plain.pmode;
+            gs_regs.smode1 = plain.smode1;
+            gs_regs.smode2 = plain.smode2;
+            gs_regs.srfsh = plain.srfsh;
+            gs_regs.synch1 = plain.synch1;
+            gs_regs.synch2 = plain.synch2;
+            gs_regs.syncv = plain.syncv;
+            gs_regs.dispfb1 = plain.dispfb1;
+            gs_regs.display1 = plain.display1;
+            gs_regs.dispfb2 = plain.dispfb2;
+            gs_regs.display2 = plain.display2;
+            gs_regs.extbuf = plain.extbuf;
+            gs_regs.extdata = plain.extdata;
+            gs_regs.extwrite = plain.extwrite;
+            gs_regs.bgcolor = plain.bgcolor;
+            gs_regs.csr.store(plain.csr, std::memory_order_release);
+            gs_regs.vsyncTick.store(plain.vsyncTick, std::memory_order_release);
+            gs_regs.imr = plain.imr;
+            gs_regs.busdir = plain.busdir;
+            gs_regs.siglblid = plain.siglblid;
+        }
+    }
     ar(m_seenGifCopy, m_ioRegisters, vif0_regs, vif1_regs, dma_regs);
     uint64_t tlbCount = ar.size(m_tlbEntries.size());
     if (ar.loading())

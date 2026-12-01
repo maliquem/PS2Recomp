@@ -123,8 +123,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_sliceEndCycle = kDefaultTimeSliceCycles;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
-    m_pendingGsCallbacks.store(0, std::memory_order_release);
-    m_presentVsyncTick.store(0u, std::memory_order_release);
+    m_pendingGsCallbacks = 0;
+    m_presentVsyncState.store(0u, std::memory_order_release);
     m_debugPublishCountdown = 0u;
     {
         std::lock_guard lock(m_eventMutex);
@@ -249,14 +249,7 @@ void EeScheduler::run()
                 GuestInvocation completed = std::move(running->invocations.back());
                 running->invocations.pop_back();
                 if (completed.kind == GuestInvocationKind::GsCallback)
-                {
-                    const int left = m_pendingGsCallbacks.fetch_sub(1, std::memory_order_acq_rel) - 1;
-                    if (left <= 0)
-                    {
-                        m_pendingGsCallbacks.store(0, std::memory_order_release);
-                        m_presentVsyncTick.store(m_vsyncTick, std::memory_order_release);
-                    }
-                }
+                    finishGsVSyncCallbacks(1);
                 if (completed.onComplete)
                 {
                     try
@@ -1531,8 +1524,8 @@ uint32_t EeScheduler::setGsVSyncCallback(uint32_t callback, uint32_t gp, uint32_
     m_gsVSyncCallback = callback;
     m_gsVSyncCallbackGp = gp;
     m_gsVSyncCallbackSp = 0u;
-    if (callback == 0u && m_pendingGsCallbacks.load(std::memory_order_acquire) <= 0)
-        m_presentVsyncTick.store(m_vsyncTick, std::memory_order_release);
+    if (callback == 0u && m_pendingGsCallbacks <= 0)
+        m_presentVsyncState.store(m_vsyncTick << 1u, std::memory_order_release);
     return previous;
 }
 
@@ -1881,14 +1874,18 @@ void EeScheduler::makeDormant(GuestThread &item)
         if (inv.kind == GuestInvocationKind::GsCallback)
             ++lostGsCb;
     item.invocations.clear();
-    if (lostGsCb > 0)
+    finishGsVSyncCallbacks(lostGsCb);
+}
+
+void EeScheduler::finishGsVSyncCallbacks(int finishedCount)
+{
+    if (finishedCount <= 0)
+        return;
+    m_pendingGsCallbacks -= finishedCount;
+    if (m_pendingGsCallbacks <= 0)
     {
-        const int left = m_pendingGsCallbacks.fetch_sub(lostGsCb, std::memory_order_acq_rel) - lostGsCb;
-        if (left <= 0)
-        {
-            m_pendingGsCallbacks.store(0, std::memory_order_release);
-            m_presentVsyncTick.store(m_vsyncTick, std::memory_order_release);
-        }
+        m_pendingGsCallbacks = 0;
+        m_presentVsyncState.store(m_vsyncTick << 1u, std::memory_order_release);
     }
 }
 
@@ -2157,16 +2154,23 @@ void EeScheduler::processEvent(const EeEvent &event)
             SET_GPR_U32(&invocation.context, 28, m_gsVSyncCallbackGp);
             SET_GPR_U32(&invocation.context, 29, m_gsVSyncCallbackSp);
             SET_GPR_U32(&invocation.context, 31, 0u);
-            const int pending = m_pendingGsCallbacks.fetch_add(1, std::memory_order_acq_rel) + 1;
-            // Safety cap: if an earlier VSync callback is still running across VBlanks, keep host pacing moving.
-            if (pending > 1 && m_vsyncTick > 1u &&
-                m_presentVsyncTick.load(std::memory_order_relaxed) < m_vsyncTick - 1u)
-                m_presentVsyncTick.store(m_vsyncTick - 1u, std::memory_order_release);
+            ++m_pendingGsCallbacks;
+            const uint64_t prevTick = m_presentVsyncState.load(std::memory_order_relaxed) >> 1u;
+            if (m_pendingGsCallbacks == 1)
+            {
+                m_presentVsyncState.store((prevTick << 1u) | 1ull, std::memory_order_release);
+            }
+            else
+            {
+                // Safety cap: if an earlier VSync callback is still running across VBlanks, keep host pacing moving.
+                const uint64_t nextTick = (m_vsyncTick > 1u && prevTick < m_vsyncTick - 1u) ? (m_vsyncTick - 1u) : prevTick;
+                m_presentVsyncState.store(nextTick << 1u, std::memory_order_release);
+            }
             queueInvocation(std::move(invocation));
         }
-        else if (m_pendingGsCallbacks.load(std::memory_order_acquire) <= 0)
+        else if (m_pendingGsCallbacks <= 0)
         {
-            m_presentVsyncTick.store(m_vsyncTick, std::memory_order_release);
+            m_presentVsyncState.store(m_vsyncTick << 1u, std::memory_order_release);
         }
         dispatchIrq(false, 2u);
         break;
@@ -2515,9 +2519,10 @@ void EeScheduler::stateIo(ps2x::state::Archive &ar)
             for (const GuestInvocation &inv : th.invocations)
                 if (inv.kind == GuestInvocationKind::GsCallback)
                     ++activeGsCb;
-        m_pendingGsCallbacks.store(activeGsCb, std::memory_order_release);
-        m_presentVsyncTick.store(activeGsCb == 0 ? m_vsyncTick : (m_vsyncTick > 0u ? m_vsyncTick - 1u : 0u),
-                                 std::memory_order_release);
+        m_pendingGsCallbacks = activeGsCb;
+        const uint64_t loadedTick = (activeGsCb == 0) ? m_vsyncTick : (m_vsyncTick > 0u ? m_vsyncTick - 1u : 0u);
+        const uint64_t busyBit = (activeGsCb == 1) ? 1ull : 0ull;
+        m_presentVsyncState.store((loadedTick << 1u) | busyBit, std::memory_order_release);
         m_runtime.memory().gs().vsyncTick.store(m_vsyncTick, std::memory_order_release); // read by the host thread
         publishSnapshot();
     }

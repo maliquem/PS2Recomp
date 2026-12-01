@@ -601,7 +601,7 @@ namespace
     }
 }
 
-void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie)
+void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie, std::optional<uint64_t> vsyncTickOverride)
 {
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     GSPresentationRequest request{};
@@ -610,6 +610,8 @@ void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie)
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
         if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
             return;
+        if (vsyncTickOverride.has_value())
+            request.vsyncTick = *vsyncTickOverride;
 
         {
             std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
@@ -628,7 +630,7 @@ void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie)
                           frame.displayFbp, frame.sourceFbp, frame.usedPreferred, hasFrame);
 }
 
-bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out, bool movie)
+bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out, bool movie, std::optional<uint64_t> vsyncTickOverride)
 {
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     out = GSGpuFrame{};
@@ -637,6 +639,8 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
         if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
             return false;
+        if (vsyncTickOverride.has_value())
+            request.vsyncTick = *vsyncTickOverride;
 
         {
             std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
@@ -1570,6 +1574,9 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     {
         if (m_privRegs)
         {
+            std::unique_lock<std::mutex> regLock;
+            if (m_privRegsMutex)
+                regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
             uint32_t mask = static_cast<uint32_t>(value >> 32);
             uint32_t lo = static_cast<uint32_t>(m_privRegs->siglblid & 0xFFFFFFFF);
@@ -1594,6 +1601,9 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     {
         if (m_privRegs)
         {
+            std::unique_lock<std::mutex> regLock;
+            if (m_privRegsMutex)
+                regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
             uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFF);
             uint32_t mask = static_cast<uint32_t>(value >> 32);
             uint32_t hi = static_cast<uint32_t>(m_privRegs->siglblid >> 32);
@@ -1603,24 +1613,26 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
         break;
     }
     case 0x59:
-        if (m_privRegs)
-            m_privRegs->dispfb1 = value;
-        break;
     case 0x5a:
-        if (m_privRegs)
-            m_privRegs->display1 = value;
-        break;
     case 0x5b:
-        if (m_privRegs)
-            m_privRegs->dispfb2 = value;
-        break;
     case 0x5c:
-        if (m_privRegs)
-            m_privRegs->display2 = value;
-        break;
     case 0x5f:
         if (m_privRegs)
-            m_privRegs->bgcolor = value;
+        {
+            std::unique_lock<std::mutex> regLock;
+            if (m_privRegsMutex)
+                regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
+            if (regAddr == 0x59)
+                m_privRegs->dispfb1 = value;
+            else if (regAddr == 0x5a)
+                m_privRegs->display1 = value;
+            else if (regAddr == 0x5b)
+                m_privRegs->dispfb2 = value;
+            else if (regAddr == 0x5c)
+                m_privRegs->display2 = value;
+            else
+                m_privRegs->bgcolor = value;
+        }
         break;
     default:
         break;

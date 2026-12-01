@@ -454,8 +454,33 @@ namespace
         out << "  FBA    0x" << std::hex << std::setw(16) << std::setfill('0') << ctx.fba << std::setfill(' ') << std::dec << "\n";
     }
 
+    struct GsPrivSnapshot
+    {
+        uint64_t pmode = 0, smode2 = 0, dispfb1 = 0, display1 = 0, dispfb2 = 0, display2 = 0;
+        uint64_t bgcolor = 0, csr = 0, imr = 0, busdir = 0, siglblid = 0;
+    };
+
+    GsPrivSnapshot snapshotGsPrivRegs(PS2Runtime &runtime)
+    {
+        std::lock_guard<std::mutex> regLock(runtime.memory().gsRegMutex());
+        const GSRegisters &regs = runtime.memory().gs();
+        GsPrivSnapshot snap{};
+        snap.pmode = regs.pmode;
+        snap.smode2 = regs.smode2;
+        snap.dispfb1 = regs.dispfb1;
+        snap.display1 = regs.display1;
+        snap.dispfb2 = regs.dispfb2;
+        snap.display2 = regs.display2;
+        snap.bgcolor = regs.bgcolor;
+        snap.csr = regs.csr.load(std::memory_order_acquire);
+        snap.imr = regs.imr;
+        snap.busdir = regs.busdir;
+        snap.siglblid = regs.siglblid;
+        return snap;
+    }
+
     bool writeGsDebugDump(const std::filesystem::path &path,
-                          const GSRegisters &regs,
+                          const GsPrivSnapshot &regs,
                           const GSDebugSnapshot &gs,
                           const std::vector<GSDebugHistoryEntry> &history,
                           bool currentFrameOnly,
@@ -488,7 +513,7 @@ namespace
             out << "DISPFB2  0x" << std::setw(16) << regs.dispfb2 << "\n";
             out << "DISPLAY2 0x" << std::setw(16) << regs.display2 << "\n";
             out << "BGCOLOR  0x" << std::setw(16) << regs.bgcolor << "\n";
-            out << "CSR      0x" << std::setw(16) << regs.csr.load() << "\n";
+            out << "CSR      0x" << std::setw(16) << regs.csr << "\n";
             out << "IMR      0x" << std::setw(16) << regs.imr << "\n";
             out << "BUSDIR   0x" << std::setw(16) << regs.busdir << "\n";
             out << "SIGLBLID 0x" << std::setw(16) << regs.siglblid << "\n\n";
@@ -1515,7 +1540,7 @@ namespace
 
     void drawGsTab(PS2Runtime &runtime)
     {
-        GSRegisters &regs = runtime.memory().gs();
+        const GsPrivSnapshot regs = snapshotGsPrivRegs(runtime);
         const GSDebugSnapshot gs = runtime.gs().getDebugSnapshot();
 
         ImGui::SeparatorText("GS private registers");
@@ -1545,7 +1570,7 @@ namespace
             row64("DISPFB2", regs.dispfb2);
             row64("DISPLAY2", regs.display2);
             row64("BGCOLOR", regs.bgcolor);
-            row64("CSR", regs.csr.load());
+            row64("CSR", regs.csr);
             row64("IMR", regs.imr);
             row64("BUSDIR", regs.busdir);
             row64("SIGLBLID", regs.siglblid);

@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <vector>
 
 #include "runtime/gs/gs_backend.h"
@@ -136,10 +137,15 @@ public:
     void setDebugHistoryPaused(bool paused);
     bool getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const;
     // movie: an MPEG movie is on screen; the backend then presents at 1x (the host scales movies itself).
-    void latchHostPresentationFrame(uint32_t fullFrameHeight = 0u, bool movie = false);
+    void latchHostPresentationFrame(uint32_t fullFrameHeight = 0u,
+                                    bool movie = false,
+                                    std::optional<uint64_t> vsyncTickOverride = std::nullopt);
     // Latches the field into the backend's GPU buffer without reading it back; false when there is
     // no frame (out is cleared). Use only when hostGpuContext() is non-null.
-    bool latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out, bool movie = false);
+    bool latchHostPresentationFrameGpu(uint32_t fullFrameHeight,
+                                       GSGpuFrame &out,
+                                       bool movie = false,
+                                       std::optional<uint64_t> vsyncTickOverride = std::nullopt);
     const GSHostGpuContext *hostGpuContext() const;
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,

@@ -1263,6 +1263,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
+            std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
             const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
             *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
         }

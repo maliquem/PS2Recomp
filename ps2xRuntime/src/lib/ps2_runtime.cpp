@@ -401,11 +401,13 @@ static void UploadFrame(Texture2D &tex, PS2Runtime *rt, uint32_t &outWidth, uint
     static std::vector<uint8_t> s_scratch;
     static std::vector<uint8_t> s_uploadBuffer(DEFAULT_FB_SIZE, 0u);
 
-    const uint64_t currentTick = rt->eeScheduler().currentVSyncTick();
-    const bool needsLatch = !s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick;
+    bool cbBusy = false;
+    const uint64_t currentTick = rt->eeScheduler().presentableVSyncTick(&cbBusy);
+    const bool needsLatch = !cbBusy && (!s_hasLatchedInitialFrame || currentTick != s_lastPresentationTick);
     if (needsLatch)
     {
-        rt->gs().latchHostPresentationFrame(useFullMpegFrame ? ps2_stubs::mpegPresentationHeight() : 0u);
+        rt->gs().latchHostPresentationFrame(useFullMpegFrame ? ps2_stubs::mpegPresentationHeight() : 0u,
+                                            false, currentTick);
         s_lastPresentationTick = currentTick;
         s_hasLatchedInitialFrame = true;
     }
@@ -508,8 +510,9 @@ namespace
     // The GPU path keeps the field in the GS backend's output buffer (no readback).
     bool LatchHostFrame(PS2Runtime *rt, HostLatch &s, bool useFullMpegFrame)
     {
-        const uint64_t tick = rt->eeScheduler().presentableVSyncTick();
-        if (s.latched && tick == s.lastTick)
+        bool cbBusy = false;
+        const uint64_t tick = rt->eeScheduler().presentableVSyncTick(&cbBusy);
+        if (cbBusy || (s.latched && tick == s.lastTick))
             return false;
         s.lastTick = tick;
         s.latched = true;
@@ -517,11 +520,11 @@ namespace
         const uint32_t fullFrameHeight = useFullMpegFrame ? mpegHeight : 0u;
         if (ps2host::gpuPresent())
         {
-            rt->gs().latchHostPresentationFrameGpu(fullFrameHeight, s.gpu, mpegHeight != 0u);
+            rt->gs().latchHostPresentationFrameGpu(fullFrameHeight, s.gpu, mpegHeight != 0u, tick);
             s.gpu.movie = mpegHeight != 0u;
             return true;
         }
-        rt->gs().latchHostPresentationFrame(fullFrameHeight, mpegHeight != 0u);
+        rt->gs().latchHostPresentationFrame(fullFrameHeight, mpegHeight != 0u, tick);
         if (!rt->gs().copyLatchedHostPresentationFrame(s.pixels, s.width, s.height))
         {
             s.width = 0u;
