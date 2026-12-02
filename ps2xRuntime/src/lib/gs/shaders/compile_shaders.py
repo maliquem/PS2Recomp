@@ -31,6 +31,13 @@ SHADERS = (
     ('kGsHwStoreSpv', 'gs_hw_store.comp'),
     ('kGsHwStore1xSpv', 'gs_hw_store.comp', 'GS_HW_STORE_1X'),
     ('kGsHwTexDecodeSpv', 'gs_hw_texdecode.comp'),
+    # Etapa D (frame graph post-processing passes).
+    ('kPpDeinterlaceSpv', 'pp_deinterlace.comp'),
+    ('kPpTonemapSpv', 'pp_tonemap.comp'),
+    ('kPpFxaaSpv', 'pp_fxaa.comp'),
+    ('kPpCasSpv', 'pp_cas.comp'),
+    ('kPpCrtSpv', 'pp_crt.comp'),
+    ('kPpLutSpv', 'pp_lut.comp'),
 )
 
 

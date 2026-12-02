@@ -7,6 +7,7 @@
 
 class GS;
 struct GSGpuFrame;
+struct FramePacket;
 
 // raylib-named input shim kept for the debug panel (F1 keys) and the raylib build; the game reads
 // ps2host::padInput (rebindable, see ps2_input.cpp) and the SDL host reports no gamepad here.
@@ -107,6 +108,7 @@ namespace ps2host
     // False when the user asked to close the window.
     bool pumpEvents();
     // `fresh` = a new field was latched; otherwise the last one is drawn again.
+    void presentFramePacket(const FramePacket &packet, bool fresh);
     void presentGpuFrame(const GSGpuFrame &frame, bool fresh);
     void presentPixels(const uint8_t *rgba, uint32_t rowPixels, uint32_t width, uint32_t height, bool fresh);
     // 60 Hz host loop pacing, as raylib SetTargetFPS(60) did.

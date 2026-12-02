@@ -42,6 +42,8 @@ add_library(ps2_test_lib STATIC
     src/ps2_audio_tests.cpp
     src/ps2_gs_dump_tests.cpp
     src/ps2_hd_texture_tests.cpp
+    src/ps2_frame_packet_tests.cpp
+    src/ps2_framegraph_tests.cpp
     src/gs_dump_replay.cpp
 )
 

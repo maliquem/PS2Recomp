@@ -18,7 +18,7 @@ namespace
     using Value = toml::ordered_value;
 
     constexpr const char *kTemplate = R"(# PS2Recomp player settings. Delete this file to get the defaults back.
-# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
+# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_DEINTERLACE, PS2X_TONEMAP, PS2X_FXAA, PS2X_CAS*, PS2X_CRT, PS2X_LUT*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
 # The pause menu (Esc, or Guide / Back+Start on a controller) changes most of these and saves them here.
 
 [display]
@@ -50,6 +50,21 @@ tex_anisotropy = 1
 hd_textures = false
 # Optional override path to the HD texture pack folder; empty uses default textures/<GAME_ID>.
 hd_textures_path = ""
+# Deinterlacing in interlaced field mode (SMODE2 INT=1, FFMD=0), run after scaling: "auto" (bob with half-pixel compensation), "bob", "adaptive" (motion-adaptive), or "off".
+deinterlace = "auto"
+# Optional post-processing passes (all off by default for exact output).
+# Tone mapping curve: "off", "aces", "reinhard" or "filmic".
+tonemap = "off"
+# Fast Approximate Anti-Aliasing (FXAA).
+fxaa = false
+# AMD FidelityFX Contrast Adaptive Sharpening (CAS) and its strength (0.0 to 1.0).
+cas = false
+cas_strength = 0.5
+# Optional CRT scanline/aperture-grille filter (respects native PS2 resolution).
+crt = false
+# Color grading 3D LUT preset ("off", "warm", "cool", "vivid", "vintage", "custom") and optional .cube file path.
+lut = "off"
+lut_path = ""
 
 [gs]
 # "vulkan" (default) or "cpu".
@@ -244,6 +259,19 @@ namespace ps2cfg
         return def;
     }
 
+    double getDouble(const char *key, double def)
+    {
+        const Value *v = find(key);
+        if (!v)
+            return def;
+        if (v->is_floating())
+            return v->as_floating();
+        if (v->is_integer())
+            return static_cast<double>(v->as_integer());
+        typeWarning(key, "a number");
+        return def;
+    }
+
     std::string getString(const char *key, const std::string &def)
     {
         const Value *v = find(key);
@@ -282,6 +310,7 @@ namespace ps2cfg
 
     void setBool(const char *key, bool value) { slot(key) = value; }
     void setInt(const char *key, int value) { slot(key) = static_cast<std::int64_t>(value); }
+    void setDouble(const char *key, double value) { slot(key) = value; }
     void setString(const char *key, const std::string &value) { slot(key) = value; }
 
     void setStringList(const char *key, const std::vector<std::string> &value)
@@ -362,5 +391,17 @@ namespace ps2cfg
         if (envSet(env))
             return std::atoi(std::getenv(env));
         return getInt(key, def);
+    }
+
+    double envDouble(const char *env, const char *key, double def)
+    {
+        if (envSet(env))
+        {
+            const char *s = std::getenv(env);
+            char *end = nullptr;
+            const double val = std::strtod(s, &end);
+            return (end != s) ? val : def;
+        }
+        return getDouble(key, def);
     }
 }

@@ -16,6 +16,7 @@ add_library(ps2_gs_cache_backend_under_test STATIC
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_frontend.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/ps2_gs_memory.cpp"
     "${PS2_GS_RUNTIME_DIR}/src/lib/gs/gs_backend_state.cpp"
+    "${PS2_GS_RUNTIME_DIR}/src/lib/ps2_prof.cpp"
 )
 target_include_directories(ps2_gs_cache_backend_under_test PUBLIC "${PS2_GS_RUNTIME_DIR}/include" "${PS2_GS_RUNTIME_DIR}/../ps2xIOP/include")
 target_compile_features(ps2_gs_cache_backend_under_test PUBLIC cxx_std_20)

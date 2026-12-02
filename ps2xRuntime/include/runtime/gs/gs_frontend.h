@@ -155,6 +155,10 @@ public:
                                        GSGpuFrame &out,
                                        bool movie = false,
                                        std::optional<uint64_t> vsyncTickOverride = std::nullopt);
+    bool latchHostFramePacketGpu(uint32_t fullFrameHeight,
+                                 FramePacket &out,
+                                 bool movie = false,
+                                 std::optional<uint64_t> vsyncTickOverride = std::nullopt);
     const GSHostGpuContext *hostGpuContext() const;
     bool copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,

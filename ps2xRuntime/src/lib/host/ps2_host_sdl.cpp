@@ -4,6 +4,7 @@
 #include "ps2_menu.h"
 #include "ps2_user_config.h"
 #include "ps2_fmv.h"
+#include "ps2_postprocess.h"
 #include "ps2_vk_presenter.h"
 
 #include "runtime/gs/gs_frontend.h"
@@ -193,6 +194,7 @@ namespace ps2host
             if (hdTex && (!hdPath.empty() || !gs.hdGameId().empty()))
                 gs.setHdTextures(true, hdPath, gs.hdGameId());
         }
+        ps2post::loadFromUserConfig();
         g_baseTitle = title;
         const GSHostGpuContext *ctx = gs.hostGpuContext();
         const bool tryVulkan = ctx && ctx->swapchainEnabled;
@@ -337,12 +339,17 @@ namespace ps2host
         return keepRunning && !ps2menu::host::quitRequested();
     }
 
-    void presentGpuFrame(const GSGpuFrame &frame, bool fresh)
+    void presentFramePacket(const FramePacket &packet, bool fresh)
     {
         ImDrawData *ui = g_imguiFrameReady ? ImGui::GetDrawData() : nullptr;
         g_imguiFrameReady = false;
         if (g_presenter)
-            g_presenter->present(fresh ? &frame : nullptr, ui);
+            g_presenter->present(fresh ? &packet : nullptr, ui);
+    }
+
+    void presentGpuFrame(const GSGpuFrame &frame, bool fresh)
+    {
+        presentFramePacket(FramePacket::fromGpuFrame(frame), fresh);
     }
 
     void presentPixels(const uint8_t *rgba, uint32_t rowPixels, uint32_t width, uint32_t height, bool fresh)

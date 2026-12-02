@@ -1,0 +1,860 @@
+#include "MiniTest.h"
+#include "host/ps2_frame_graph.h"
+#include "ps2_postprocess.h"
+#include "ps2_user_config.h"
+#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_types.h"
+#include "runtime/ps2_memory.h"
+
+#include <vulkan/vulkan.h>
+
+std::unique_ptr<GSRasterBackend> ps2testCreateVulkanBackend();
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace
+{
+    namespace fs = std::filesystem;
+
+    struct EnvVarGuard
+    {
+        std::string name;
+        bool hadOld = false;
+        std::string oldVal;
+
+        EnvVarGuard(const char *n, const char *val) : name(n)
+        {
+            if (const char *cur = std::getenv(n))
+            {
+                hadOld = true;
+                oldVal = cur;
+            }
+            set(val);
+        }
+        ~EnvVarGuard()
+        {
+            set(hadOld ? oldVal.c_str() : nullptr);
+        }
+        void set(const char *val)
+        {
+#ifdef _WIN32
+            _putenv_s(name.c_str(), val ? val : "");
+#else
+            if (val)
+                setenv(name.c_str(), val, 1);
+            else
+                unsetenv(name.c_str());
+#endif
+        }
+    };
+
+    struct TempFileGuard
+    {
+        fs::path path;
+        explicit TempFileGuard(const char *tag, const char *ext)
+        {
+            const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+            path = fs::temp_directory_path() / ("ps2x_fg_" + std::string(tag) + "_" + std::to_string(tick) + ext);
+        }
+        ~TempFileGuard()
+        {
+            std::error_code ec;
+            fs::remove(path, ec);
+        }
+    };
+
+    struct PostStateGuard
+    {
+        int deint;
+        int tm;
+        bool fx;
+        bool casOn;
+        float casStr;
+        bool crtOn;
+        int lutPreset;
+        std::string lutP;
+
+        PostStateGuard()
+            : deint(ps2post::deinterlace.load()),
+              tm(ps2post::tonemap.load()),
+              fx(ps2post::fxaa.load()),
+              casOn(ps2post::cas.load()),
+              casStr(ps2post::casStrength.load()),
+              crtOn(ps2post::crt.load()),
+              lutPreset(ps2post::lut.load()),
+              lutP(ps2post::lutPath())
+        {
+            ps2post::resetDefaults();
+        }
+        ~PostStateGuard()
+        {
+            ps2post::deinterlace.store(deint);
+            ps2post::tonemap.store(tm);
+            ps2post::fxaa.store(fx);
+            ps2post::cas.store(casOn);
+            ps2post::casStrength.store(casStr);
+            ps2post::crt.store(crtOn);
+            ps2post::lut.store(lutPreset);
+            ps2post::setLutPath(lutP);
+            ps2post::bumpLutGeneration();
+        }
+    };
+
+    // Lightweight headless Vulkan test harness borrowing GSVulkanBackend's compute device.
+    struct VkTestRunner
+    {
+        std::unique_ptr<GSRasterBackend> backend;
+        std::vector<uint8_t> vram;
+        const GSHostGpuContext *ctx = nullptr;
+        VkPhysicalDevice phys = VK_NULL_HANDLE;
+        VkDevice dev = VK_NULL_HANDLE;
+        VkQueue queue = VK_NULL_HANDLE;
+
+        PFN_vkGetPhysicalDeviceMemoryProperties vkGetMemProps = nullptr;
+        PFN_vkCreateCommandPool vkCreateCmdPool = nullptr;
+        PFN_vkDestroyCommandPool vkDestroyCmdPool = nullptr;
+        PFN_vkAllocateCommandBuffers vkAllocCmds = nullptr;
+        PFN_vkBeginCommandBuffer vkBeginCmd = nullptr;
+        PFN_vkEndCommandBuffer vkEndCmd = nullptr;
+        PFN_vkQueueSubmit vkSubmit = nullptr;
+        PFN_vkCreateFence vkCreateFence = nullptr;
+        PFN_vkDestroyFence vkDestroyFence = nullptr;
+        PFN_vkWaitForFences vkWaitFences = nullptr;
+        PFN_vkResetFences vkResetFences = nullptr;
+        PFN_vkCreateImage vkCreateImage = nullptr;
+        PFN_vkDestroyImage vkDestroyImage = nullptr;
+        PFN_vkGetImageMemoryRequirements vkGetImgReq = nullptr;
+        PFN_vkAllocateMemory vkAllocMem = nullptr;
+        PFN_vkFreeMemory vkFreeMem = nullptr;
+        PFN_vkBindImageMemory vkBindImgMem = nullptr;
+        PFN_vkCreateImageView vkCreateImgView = nullptr;
+        PFN_vkDestroyImageView vkDestroyImgView = nullptr;
+        PFN_vkCreateBuffer vkCreateBuffer = nullptr;
+        PFN_vkDestroyBuffer vkDestroyBuffer = nullptr;
+        PFN_vkGetBufferMemoryRequirements vkGetBufReq = nullptr;
+        PFN_vkBindBufferMemory vkBindBufMem = nullptr;
+        PFN_vkMapMemory vkMapMem = nullptr;
+        PFN_vkCmdPipelineBarrier vkBarrier = nullptr;
+        PFN_vkCmdCopyBufferToImage vkCopyBufToImg = nullptr;
+        PFN_vkCmdCopyImageToBuffer vkCopyImgToBuf = nullptr;
+
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        ps2vk::FrameGraph fg;
+
+        bool init()
+        {
+            backend = ps2testCreateVulkanBackend();
+            if (!backend)
+                return false;
+            vram.assign(PS2_GS_VRAM_SIZE, 0u);
+            backend->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            ctx = backend->HostGpuContext();
+            if (!ctx || !ctx->device || !ctx->instance || !ctx->getInstanceProcAddr)
+                return false;
+
+            auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx->getInstanceProcAddr);
+            auto inst = static_cast<VkInstance>(ctx->instance);
+            phys = static_cast<VkPhysicalDevice>(ctx->physicalDevice);
+            dev = static_cast<VkDevice>(ctx->device);
+            queue = static_cast<VkQueue>(ctx->queue);
+
+            auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(inst, "vkGetDeviceProcAddr"));
+            vkGetMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
+            if (!gdpa || !vkGetMemProps)
+                return false;
+
+#define LOAD_FN(member, sym)                                   \
+    member = reinterpret_cast<PFN_##sym>(gdpa(dev, #sym));     \
+    if (!member)                                               \
+        return false;
+            LOAD_FN(vkCreateCmdPool, vkCreateCommandPool);
+            LOAD_FN(vkDestroyCmdPool, vkDestroyCommandPool);
+            LOAD_FN(vkAllocCmds, vkAllocateCommandBuffers);
+            LOAD_FN(vkBeginCmd, vkBeginCommandBuffer);
+            LOAD_FN(vkEndCmd, vkEndCommandBuffer);
+            LOAD_FN(vkSubmit, vkQueueSubmit);
+            LOAD_FN(vkCreateFence, vkCreateFence);
+            LOAD_FN(vkDestroyFence, vkDestroyFence);
+            LOAD_FN(vkWaitFences, vkWaitForFences);
+            LOAD_FN(vkResetFences, vkResetFences);
+            LOAD_FN(vkCreateImage, vkCreateImage);
+            LOAD_FN(vkDestroyImage, vkDestroyImage);
+            LOAD_FN(vkGetImgReq, vkGetImageMemoryRequirements);
+            LOAD_FN(vkAllocMem, vkAllocateMemory);
+            LOAD_FN(vkFreeMem, vkFreeMemory);
+            LOAD_FN(vkBindImgMem, vkBindImageMemory);
+            LOAD_FN(vkCreateImgView, vkCreateImageView);
+            LOAD_FN(vkDestroyImgView, vkDestroyImageView);
+            LOAD_FN(vkCreateBuffer, vkCreateBuffer);
+            LOAD_FN(vkDestroyBuffer, vkDestroyBuffer);
+            LOAD_FN(vkGetBufReq, vkGetBufferMemoryRequirements);
+            LOAD_FN(vkBindBufMem, vkBindBufferMemory);
+            LOAD_FN(vkMapMem, vkMapMemory);
+            LOAD_FN(vkBarrier, vkCmdPipelineBarrier);
+            LOAD_FN(vkCopyBufToImg, vkCmdCopyBufferToImage);
+            LOAD_FN(vkCopyImgToBuf, vkCmdCopyImageToBuffer);
+#undef LOAD_FN
+
+            VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+            pi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+            pi.queueFamilyIndex = ctx->queueFamily;
+            VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+            VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+            if (vkCreateCmdPool(dev, &pi, nullptr, &pool) != VK_SUCCESS ||
+                (ai.commandPool = pool, ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ai.commandBufferCount = 1,
+                 vkAllocCmds(dev, &ai, &cmd) != VK_SUCCESS) ||
+                vkCreateFence(dev, &fi, nullptr, &fence) != VK_SUCCESS)
+                return false;
+
+            return fg.init(*ctx);
+        }
+
+        ~VkTestRunner()
+        {
+            fg.shutdown();
+            if (dev)
+            {
+                if (fence)
+                    vkDestroyFence(dev, fence, nullptr);
+                if (pool)
+                    vkDestroyCmdPool(dev, pool, nullptr);
+            }
+        }
+
+        uint32_t findMem(uint32_t bits, VkMemoryPropertyFlags want)
+        {
+            VkPhysicalDeviceMemoryProperties props{};
+            vkGetMemProps(phys, &props);
+            for (uint32_t i = 0; i < props.memoryTypeCount; ++i)
+                if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want)
+                    return i;
+            for (uint32_t i = 0; i < props.memoryTypeCount; ++i)
+                if (bits & (1u << i))
+                    return i;
+            return UINT32_MAX;
+        }
+
+        bool runPass(uint32_t inW,
+                     uint32_t inH,
+                     uint32_t targetW,
+                     uint32_t targetH,
+                     const std::vector<uint8_t> &inputRgba,
+                     FramePacket packet,
+                     bool fresh,
+                     std::vector<uint8_t> &outRgba,
+                     uint32_t &outW,
+                     uint32_t &outH,
+                     bool &outProcessed)
+        {
+            const VkDeviceSize inBytes = VkDeviceSize(inW) * inH * 4u;
+            const VkDeviceSize maxBytes = std::max(inBytes, VkDeviceSize(targetW) * targetH * 4u);
+
+            VkBuffer stg = VK_NULL_HANDLE;
+            VkDeviceMemory stgMem = VK_NULL_HANDLE;
+            VkImage img = VK_NULL_HANDLE;
+            VkDeviceMemory imgMem = VK_NULL_HANDLE;
+            VkImageView view = VK_NULL_HANDLE;
+
+            auto cleanup = [&]() {
+                if (view) vkDestroyImgView(dev, view, nullptr);
+                if (img) vkDestroyImage(dev, img, nullptr);
+                if (imgMem) vkFreeMem(dev, imgMem, nullptr);
+                if (stg) vkDestroyBuffer(dev, stg, nullptr);
+                if (stgMem) vkFreeMem(dev, stgMem, nullptr);
+            };
+
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = maxBytes;
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            if (vkCreateBuffer(dev, &bi, nullptr, &stg) != VK_SUCCESS)
+            {
+                cleanup();
+                return false;
+            }
+            VkMemoryRequirements breq{};
+            vkGetBufReq(dev, stg, &breq);
+            VkMemoryAllocateInfo bai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            bai.allocationSize = breq.size;
+            bai.memoryTypeIndex = findMem(breq.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            void *mapped = nullptr;
+            if (bai.memoryTypeIndex == UINT32_MAX || vkAllocMem(dev, &bai, nullptr, &stgMem) != VK_SUCCESS)
+            {
+                cleanup();
+                return false;
+            }
+            vkBindBufMem(dev, stg, stgMem, 0);
+            if (vkMapMem(dev, stgMem, 0, VK_WHOLE_SIZE, 0, &mapped) != VK_SUCCESS || !mapped)
+            {
+                cleanup();
+                return false;
+            }
+            std::memcpy(mapped, inputRgba.data(), static_cast<size_t>(inBytes));
+
+            VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.extent = {inW, inH, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+            ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(dev, &ii, nullptr, &img) != VK_SUCCESS)
+            {
+                cleanup();
+                return false;
+            }
+            VkMemoryRequirements ireq{};
+            vkGetImgReq(dev, img, &ireq);
+            VkMemoryAllocateInfo iai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            iai.allocationSize = ireq.size;
+            iai.memoryTypeIndex = findMem(ireq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            if (iai.memoryTypeIndex == UINT32_MAX || vkAllocMem(dev, &iai, nullptr, &imgMem) != VK_SUCCESS)
+            {
+                cleanup();
+                return false;
+            }
+            vkBindImgMem(dev, img, imgMem, 0);
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = img;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            if (vkCreateImgView(dev, &vi, nullptr, &view) != VK_SUCCESS)
+            {
+                cleanup();
+                return false;
+            }
+
+            packet.color.width = inW;
+            packet.color.height = inH;
+            packet.color.rowPixels = inW;
+
+            VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCmd(cmd, &cbi);
+
+            VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            b.srcAccessMask = 0;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = img;
+            b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+
+            VkBufferImageCopy reg{};
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageExtent = {inW, inH, 1};
+            vkCopyBufToImg(cmd, stg, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+
+            b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            b.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+            b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            vkBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
+
+            fg.notifyInputRecreated();
+            const ps2vk::FrameGraphOutput fgOut = fg.execute(cmd, img, view, inW, inH, targetW, targetH, packet, fresh);
+            outW = fgOut.width;
+            outH = fgOut.height;
+            outProcessed = fgOut.processed;
+
+            reg.imageExtent = {fgOut.width, fgOut.height, 1};
+            vkCopyImgToBuf(cmd, fgOut.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg, 1, &reg);
+
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            vkEndCmd(cmd);
+
+            VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &cmd;
+            vkResetFences(dev, 1, &fence);
+            if (vkSubmit(queue, 1, &si, fence) != VK_SUCCESS ||
+                vkWaitFences(dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+            {
+                cleanup();
+                return false;
+            }
+
+            const size_t outBytes = static_cast<size_t>(outW) * outH * 4u;
+            outRgba.resize(outBytes);
+            std::memcpy(outRgba.data(), mapped, outBytes);
+            cleanup();
+            return true;
+        }
+    };
+
+    // Simulates gs_present.comp field pairing: each pair (2k, 2k+1) of 1x rows holds row (2k + parity) at scale S.
+    std::vector<uint8_t> makeInterlacedFieldImage(uint32_t w1x,
+                                                  uint32_t h1x,
+                                                  uint32_t scale,
+                                                  uint32_t parity,
+                                                  const std::vector<uint8_t> &fullProgressiveRgba)
+    {
+        const uint32_t w = w1x * scale;
+        const uint32_t h = h1x * scale;
+        std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4u, 0u);
+        for (uint32_t y = 0u; y < h; ++y)
+        {
+            const uint32_t r1x = y / scale;
+            const uint32_t subY = y % scale;
+            const uint32_t srcR1x = std::min(h1x - 1u, (r1x & ~1u) + parity);
+            const uint32_t srcY = srcR1x * scale + subY;
+            std::memcpy(out.data() + static_cast<size_t>(y) * w * 4u,
+                        fullProgressiveRgba.data() + static_cast<size_t>(srcY) * w * 4u,
+                        static_cast<size_t>(w) * 4u);
+        }
+        return out;
+    }
+
+    double verticalCentroid(const std::vector<uint8_t> &rgba, uint32_t w, uint32_t h, uint32_t x)
+    {
+        double num = 0.0, den = 0.0;
+        for (uint32_t y = 0u; y < h; ++y)
+        {
+            const double val = rgba[(static_cast<size_t>(y) * w + x) * 4u];
+            num += static_cast<double>(y) * val;
+            den += val;
+        }
+        return den > 0.0 ? num / den : -1.0;
+    }
+} // namespace
+
+void register_ps2_framegraph_tests()
+{
+    MiniTest::Case("FrameGraph", [](TestCase &tc)
+    {
+        tc.Run("parseCubeLutString validates headers, domain, ordering, and rejects malformed files", [](TestCase &t)
+        {
+            ps2post::Lut3D lut;
+            std::string err;
+            const std::string validCube =
+                "# Comment line\n"
+                "TITLE \"Swap RB\"\n"
+                "LUT_3D_SIZE 2\n"
+                "DOMAIN_MIN 0.0 0.0 0.0\n"
+                "DOMAIN_MAX 1.0 1.0 1.0\n"
+                "0.0 0.0 0.0\n"
+                "0.0 0.0 1.0\n" // R=1, G=0, B=0 -> mapped to B=1
+                "0.0 1.0 0.0\n"
+                "0.0 1.0 1.0\n"
+                "1.0 0.0 0.0\n"
+                "1.0 0.0 1.0\n"
+                "1.0 1.0 0.0\n"
+                "1.0 1.0 1.0\n";
+            t.IsTrue(ps2post::parseCubeLutString(validCube, lut, err), "valid 2x2x2 .cube must parse: " + err);
+            t.Equals(lut.size, 2u, "LUT size must be 2");
+            // Entry (r=1, g=0, b=0) is at index 1*4.
+            t.IsTrue(std::fabs(lut.rgba[4 + 2] - 1.0f) < 1e-5f && std::fabs(lut.rgba[4 + 0]) < 1e-5f,
+                     "R-fastest entry ordering must be preserved");
+
+            t.IsFalse(ps2post::parseCubeLutString("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n", lut, err),
+                      "1D LUT must be rejected");
+            t.IsFalse(ps2post::parseCubeLutString("LUT_3D_SIZE 2\n0 0 0\n", lut, err),
+                      "truncated .cube table must be rejected");
+            t.IsFalse(ps2post::parseCubeLutString("LUT_3D_SIZE 1\n0 0 0\n", lut, err),
+                      "size < 2 must be rejected");
+            t.IsFalse(ps2post::parseCubeLutString("LUT_3D_SIZE 2\nDOMAIN_MIN 1 0 0\nDOMAIN_MAX 0 1 1\n"
+                                                  "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n",
+                                                  lut, err),
+                      "inverted domain must be rejected");
+        });
+
+        tc.Run("postprocess config reads TOML and honors PS2X_* env overrides", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            TempFileGuard cfgFile("cfg", ".toml");
+            {
+                std::ofstream out(cfgFile.path, std::ios::binary);
+                out << "[video]\n"
+                    << "deinterlace = \"adaptive\"\n"
+                    << "tonemap = \"reinhard\"\n"
+                    << "fxaa = true\n"
+                    << "cas = true\n"
+                    << "cas_strength = 0.8\n"
+                    << "crt = true\n"
+                    << "lut = \"cool\"\n";
+            }
+            const std::string cfgStr = cfgFile.path.string();
+            EnvVarGuard eCfg("PS2X_CONFIG", cfgStr.c_str());
+            EnvVarGuard eDeint("PS2X_DEINTERLACE", "bob");
+            EnvVarGuard eTm("PS2X_TONEMAP", "");
+            EnvVarGuard eFxaa("PS2X_FXAA", "0");
+            EnvVarGuard eCas("PS2X_CAS", "");
+            EnvVarGuard eCasS("PS2X_CAS_STRENGTH", "0.35");
+            EnvVarGuard eCrt("PS2X_CRT", "");
+            EnvVarGuard eLut("PS2X_LUT", "");
+            EnvVarGuard eLutP("PS2X_LUT_PATH", "");
+
+            ps2post::loadFromUserConfig();
+            t.Equals(ps2post::deinterlace.load(), static_cast<int>(ps2post::DeinterlaceMode::Bob),
+                     "PS2X_DEINTERLACE env must override TOML");
+            t.Equals(ps2post::tonemap.load(), static_cast<int>(ps2post::TonemapMode::Reinhard),
+                     "video.tonemap must load from TOML");
+            t.IsFalse(ps2post::fxaa.load(), "PS2X_FXAA=0 must override TOML true");
+            t.IsTrue(ps2post::cas.load(), "video.cas must load from TOML");
+            t.IsTrue(std::fabs(ps2post::casStrength.load() - 0.35f) < 1e-4f,
+                     "PS2X_CAS_STRENGTH must override TOML");
+            t.IsTrue(ps2post::crt.load(), "video.crt must load from TOML");
+            t.Equals(ps2post::lut.load(), static_cast<int>(ps2post::LutPreset::Cool),
+                     "video.lut must load from TOML");
+        });
+
+        tc.Run("FrameGraph Regra 1 bypass, pluggable passes, and GPU shaders", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            // 1. Regra 1: defaults (deinterlace=auto, all PP off) on progressive frame -> zero passes, zero cost.
+            FramePacket progPkt{};
+            progPkt.nativeWidth = 32u;
+            progPkt.nativeHeight = 32u;
+            progPkt.scale = 1u;
+            progPkt.fieldMode = false;
+            t.Equals(vk.fg.activePassNames(progPkt).size(), size_t(0),
+                     "defaults must leave all frame graph passes off in progressive mode");
+
+            std::vector<uint8_t> solid(32u * 32u * 4u, 0x7Au);
+            std::vector<uint8_t> out;
+            uint32_t outW = 0u, outH = 0u;
+            bool processed = true;
+            t.IsTrue(vk.runPass(32u, 32u, 64u, 64u, solid, progPkt, true, out, outW, outH, processed),
+                     "bypass runPass must succeed");
+            t.IsFalse(processed, "Regra 1 bypass must report processed=false");
+            t.IsTrue(out == solid, "Regra 1 bypass must preserve exact input bytes");
+
+            // Even in field mode, deinterlace=off must bypass completely.
+            FramePacket fieldPkt = progPkt;
+            fieldPkt.smode2 = 1ull;
+            fieldPkt.fieldMode = true;
+            ps2post::deinterlace = static_cast<int>(ps2post::DeinterlaceMode::Off);
+            t.Equals(vk.fg.activePassNames(fieldPkt).size(), size_t(0),
+                     "deinterlace=off must stay inactive in field mode");
+            t.IsTrue(vk.runPass(32u, 32u, 64u, 64u, solid, fieldPkt, true, out, outW, outH, processed) && !processed,
+                     "deinterlace=off must report processed=false");
+
+            // 2. Pluggable pass ordering.
+            ps2post::deinterlace = static_cast<int>(ps2post::DeinterlaceMode::Auto);
+            ps2post::tonemap = static_cast<int>(ps2post::TonemapMode::Aces);
+            ps2post::fxaa = true;
+            ps2post::cas = true;
+            ps2post::crt = true;
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Warm);
+            vk.fg.registerPass(ps2vk::FramePass{"custom_hook", false, [](const FramePacket &) { return true; }, nullptr, nullptr},
+                               "color_grade");
+            const auto names = vk.fg.activePassNames(fieldPkt);
+            const std::vector<std::string> expected{"deinterlace", "tonemap", "fxaa", "cas", "crt", "custom_hook", "color_grade"};
+            t.Equals(names == expected, true, "activePassNames must preserve modular frame graph order");
+        });
+
+        tc.Run("Deinterlacing Bob (half-pixel compensated) aligns even/odd fields at 1x and 2x", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            // Sharp horizontal bar in rows 6..15 of a 16x16 progressive pattern (at 1x and 2x).
+            for (uint32_t scale : {1u, 2u})
+            {
+                const uint32_t nw = 16u, nh = 16u;
+                const uint32_t w = nw * scale, h = nh * scale;
+                std::vector<uint8_t> prog(static_cast<size_t>(w) * h * 4u, 0u);
+                for (uint32_t y = 6u * scale; y < h; ++y)
+                    for (uint32_t x = 0u; x < w; ++x)
+                    {
+                        const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                        prog[idx + 0] = prog[idx + 1] = prog[idx + 2] = 255u;
+                        prog[idx + 3] = 255u;
+                    }
+
+                const auto evenIn = makeInterlacedFieldImage(nw, nh, scale, 0u, prog);
+                const auto oddIn = makeInterlacedFieldImage(nw, nh, scale, 1u, prog);
+
+                // Movie flag disables deinterlacing even when Auto/Bob is active.
+                ps2post::deinterlace = static_cast<int>(ps2post::DeinterlaceMode::Auto);
+                FramePacket pkt{};
+                pkt.nativeWidth = nw;
+                pkt.nativeHeight = nh;
+                pkt.scale = scale;
+                pkt.smode2 = 1ull;
+                pkt.fieldMode = true;
+
+                std::vector<uint8_t> evenOut, oddOut, movieOut;
+                uint32_t ow = 0u, oh = 0u;
+                bool proc = false;
+
+                pkt.oddField = false;
+                t.IsTrue(vk.runPass(w, h, w, h, evenIn, pkt, true, evenOut, ow, oh, proc) && proc,
+                         "Auto deinterlace must run in field mode");
+                pkt.oddField = true;
+                t.IsTrue(vk.runPass(w, h, w, h, oddIn, pkt, true, oddOut, ow, oh, proc) && proc,
+                         "Auto deinterlace must run on odd field");
+
+                const double cEven = verticalCentroid(evenOut, w, h, w / 2u);
+                const double cOdd = verticalCentroid(oddOut, w, h, w / 2u);
+                t.IsTrue(std::fabs(cEven - cOdd) < 0.05,
+                         "Half-pixel compensated Bob must align even and odd fields (" +
+                             std::to_string(cEven) + " vs " + std::to_string(cOdd) + ", scale=" + std::to_string(scale) + ")");
+
+                pkt.movie = true;
+                t.IsTrue(vk.runPass(w, h, w, h, oddIn, pkt, true, movieOut, ow, oh, proc) && !proc,
+                         "Deinterlace must not run on MPEG movie frames");
+            }
+        });
+
+        tc.Run("Deinterlacing Adaptive weaves static 1px lines and bobs moving regions", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            ps2post::deinterlace = static_cast<int>(ps2post::DeinterlaceMode::Adaptive);
+            const uint32_t w = 32u, h = 16u;
+
+            // Left half (x < 16): static alternating 1-pixel horizontal lines (even=240, odd=20).
+            // Right half (x >= 16): moving horizontal bar shifting each field.
+            auto makeFull = [&](int barY) {
+                std::vector<uint8_t> img(w * h * 4u, 255u);
+                for (uint32_t y = 0u; y < h; ++y)
+                {
+                    for (uint32_t x = 0u; x < w; ++x)
+                    {
+                        uint8_t v = 0u;
+                        if (x < 16u)
+                            v = (y & 1u) == 0u ? 240u : 20u;
+                        else
+                            v = (static_cast<int>(y) >= barY && static_cast<int>(y) < barY + 4) ? 255u : 0u;
+                        const size_t idx = (y * w + x) * 4u;
+                        img[idx + 0] = img[idx + 1] = img[idx + 2] = v;
+                        img[idx + 3] = 255u;
+                    }
+                }
+                return img;
+            };
+
+            FramePacket pkt{};
+            pkt.nativeWidth = w;
+            pkt.nativeHeight = h;
+            pkt.scale = 1u;
+            pkt.smode2 = 1ull;
+            pkt.fieldMode = true;
+
+            std::vector<uint8_t> out;
+            uint32_t ow = 0u, oh = 0u;
+            bool proc = false;
+            const int barYs[4] = {2, 6, 10, 4};
+            for (int f = 0; f < 4; ++f)
+            {
+                const uint32_t parity = static_cast<uint32_t>(f & 1);
+                pkt.oddField = parity != 0u;
+                const auto in = makeInterlacedFieldImage(w, h, 1u, parity, makeFull(barYs[f]));
+                t.IsTrue(vk.runPass(w, h, w, h, in, pkt, true, out, ow, oh, proc) && proc,
+                         "Adaptive pass must execute");
+            }
+
+            // Static left half on frame 3 (odd parity): must restore exact even=240, odd=20 1px stripe!
+            const uint8_t staticEven = out[(4u * w + 4u) * 4u];
+            const uint8_t staticOdd = out[(5u * w + 4u) * 4u];
+            t.Equals(staticEven, static_cast<uint8_t>(240u), "Adaptive must weave static even row cleanly");
+            t.Equals(staticOdd, static_cast<uint8_t>(20u), "Adaptive must weave static odd row cleanly");
+
+            // Moving right half at row 4..5: previous bar at y=10..13 (0 at y=4..5) must NOT leak 255 from t-1 or weave stale lines;
+            // wait: at f=3 (barY=4, oddField), odd rows 5, 7 are 255 in current field while y=4 (bobbed) is > 0!
+            const uint8_t movingRow4 = out[(4u * w + 24u) * 4u];
+            t.IsTrue(movingRow4 > 100u, "Adaptive must Bob moving region instead of weaving stale t-1 black row");
+        });
+
+        tc.Run("Post-processing shaders: Tonemap, FXAA, CAS, CRT, LUT, and chained execution", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            const uint32_t w = 32u, h = 32u;
+            FramePacket pkt{};
+            pkt.nativeWidth = 16u;
+            pkt.nativeHeight = 16u;
+            pkt.scale = 2u;
+
+            std::vector<uint8_t> out;
+            uint32_t ow = 0u, oh = 0u;
+            bool proc = false;
+
+            // 1. Tonemap: black->0, white->255, mid-gray differs from bypass across ACES/Reinhard/Filmic.
+            std::vector<uint8_t> ramp(w * h * 4u, 255u);
+            for (uint32_t y = 0u; y < h; ++y)
+                for (uint32_t x = 0u; x < w; ++x)
+                {
+                    const uint8_t v = (x == 0u) ? 0u : (x == 1u) ? 255u : 128u;
+                    const size_t idx = (y * w + x) * 4u;
+                    ramp[idx + 0] = ramp[idx + 1] = ramp[idx + 2] = v;
+                }
+            std::array<uint8_t, 3> mids{};
+            for (int m = 1; m <= 3; ++m)
+            {
+                ps2post::resetDefaults();
+                ps2post::tonemap = m;
+                t.IsTrue(vk.runPass(w, h, w, h, ramp, pkt, true, out, ow, oh, proc) && proc,
+                         "Tonemap pass must run");
+                t.Equals(out[0], static_cast<uint8_t>(0u), "Tonemap must preserve black");
+                t.Equals(out[4], static_cast<uint8_t>(255u), "Tonemap must preserve white");
+                mids[m - 1] = out[8];
+            }
+            t.IsTrue(mids[0] != mids[1] && mids[1] != mids[2],
+                     "ACES, Reinhard and Filmic must apply distinct tone curves");
+
+            // 2. FXAA: flat untouched, diagonal stair smoothed.
+            ps2post::resetDefaults();
+            ps2post::fxaa = true;
+            std::vector<uint8_t> diag(w * h * 4u, 255u);
+            for (uint32_t y = 0u; y < h; ++y)
+                for (uint32_t x = 0u; x < w; ++x)
+                {
+                    const uint8_t v = (x < y) ? 255u : 0u;
+                    const size_t idx = (y * w + x) * 4u;
+                    diag[idx + 0] = diag[idx + 1] = diag[idx + 2] = v;
+                }
+            t.IsTrue(vk.runPass(w, h, w, h, diag, pkt, true, out, ow, oh, proc) && proc, "FXAA pass must run");
+            t.Equals(out[(2u * w + 28u) * 4u], static_cast<uint8_t>(0u), "FXAA must leave flat dark interior pixel untouched");
+            t.Equals(out[(28u * w + 2u) * 4u], static_cast<uint8_t>(255u), "FXAA must leave flat bright interior pixel untouched");
+            bool hasSmoothed = false;
+            for (size_t i = 0; i < out.size(); i += 4u)
+                if (out[i] > 10u && out[i] < 245u)
+                    hasSmoothed = true;
+            t.IsTrue(hasSmoothed, "FXAA must smooth high-contrast diagonal edge");
+
+            // 3. CAS: sharp edge boosts contrast more at higher strength.
+            std::vector<uint8_t> edge(w * h * 4u, 255u);
+            for (uint32_t y = 0u; y < h; ++y)
+                for (uint32_t x = 0u; x < w; ++x)
+                {
+                    const uint8_t v = (x == 16u) ? 180u : 100u;
+                    const size_t idx = (y * w + x) * 4u;
+                    edge[idx + 0] = edge[idx + 1] = edge[idx + 2] = v;
+                }
+            ps2post::resetDefaults();
+            ps2post::cas = true;
+            ps2post::casStrength = 0.2f;
+            std::vector<uint8_t> casLow, casHigh;
+            t.IsTrue(vk.runPass(w, h, w, h, edge, pkt, true, casLow, ow, oh, proc) && proc,
+                     "CAS low strength pass must run");
+            ps2post::casStrength = 1.0f;
+            t.IsTrue(vk.runPass(w, h, w, h, edge, pkt, true, casHigh, ow, oh, proc) && proc,
+                     "CAS high strength pass must run");
+            const uint8_t peakLow = casLow[(16u * w + 16u) * 4u];
+            const uint8_t peakHigh = casHigh[(16u * w + 16u) * 4u];
+            t.IsTrue(peakLow >= 180u && peakHigh > peakLow,
+                     "CAS must sharpen edge proportionally to strength");
+
+            // 4. CRT: outputs target letterbox size (64x64) with scanlines aligned to nativeHeight (16 -> 4px period).
+            ps2post::resetDefaults();
+            ps2post::crt = true;
+            std::vector<uint8_t> midGray(w * h * 4u, 160u);
+            for (size_t i = 3; i < midGray.size(); i += 4u)
+                midGray[i] = 255u;
+            t.IsTrue(vk.runPass(w, h, 64u, 64u, midGray, pkt, true, out, ow, oh, proc) && proc,
+                     "CRT pass must run");
+            t.Equals(ow, 64u, "CRT must output target letterbox width");
+            t.Equals(oh, 64u, "CRT must output target letterbox height");
+            double rowMin = 255.0, rowMax = 0.0;
+            for (uint32_t y = 0u; y < oh; ++y)
+            {
+                double sum = 0.0;
+                for (uint32_t x = 0u; x < ow; ++x)
+                    sum += out[(y * ow + x) * 4u];
+                const double avg = sum / ow;
+                rowMin = std::min(rowMin, avg);
+                rowMax = std::max(rowMax, avg);
+            }
+            t.IsTrue(rowMax - rowMin > 15.0,
+                     "CRT must produce visible native-resolution scanline modulation");
+
+            // 5. Color grading: preset Warm (R > B) and custom .cube (swap R <-> B).
+            ps2post::resetDefaults();
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Warm);
+            t.IsTrue(vk.runPass(w, h, w, h, midGray, pkt, true, out, ow, oh, proc) && proc, "Warm LUT must run");
+            t.IsTrue(out[0] > out[2], "Warm LUT must push red above blue on neutral gray");
+
+            TempFileGuard cubeFile("swap", ".cube");
+            {
+                std::ofstream f(cubeFile.path, std::ios::binary);
+                f << "LUT_3D_SIZE 2\n"
+                  << "0 0 0\n"
+                  << "0 0 1\n"
+                  << "0 1 0\n"
+                  << "0 1 1\n"
+                  << "1 0 0\n"
+                  << "1 0 1\n"
+                  << "1 1 0\n"
+                  << "1 1 1\n";
+            }
+            ps2post::setLutPath(cubeFile.path.string());
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Custom);
+            std::vector<uint8_t> pureRed(w * h * 4u, 0u);
+            for (size_t i = 0; i < pureRed.size(); i += 4u)
+            {
+                pureRed[i + 0] = 255u;
+                pureRed[i + 3] = 255u;
+            }
+            t.IsTrue(vk.runPass(w, h, w, h, pureRed, pkt, true, out, ow, oh, proc) && proc,
+                     "Custom .cube LUT pass must run");
+            t.IsTrue(out[0] < 5u && out[2] > 250u,
+                     "Custom R<->B swap .cube must convert pure red to pure blue");
+
+            // 6. Full chain ping-pong: all passes on together (including CRT resize before LUT).
+            ps2post::deinterlace = static_cast<int>(ps2post::DeinterlaceMode::Bob);
+            ps2post::tonemap = static_cast<int>(ps2post::TonemapMode::Filmic);
+            ps2post::fxaa = true;
+            ps2post::cas = true;
+            ps2post::casStrength = 0.5f;
+            ps2post::crt = true;
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Cool);
+            pkt.smode2 = 1ull;
+            pkt.fieldMode = true;
+            t.IsTrue(vk.runPass(w, h, 64u, 64u, diag, pkt, true, out, ow, oh, proc) && proc,
+                     "Full chained frame graph must succeed");
+            t.Equals(ow, 64u, "Chained frame graph ending with CRT+LUT must keep target width");
+            t.Equals(oh, 64u, "Chained frame graph ending with CRT+LUT must keep target height");
+
+            // Regression check: subsequent resize after CRT+LUT and clean bypass prune when passes turn off.
+            t.IsTrue(vk.runPass(w, h, 96u, 72u, diag, pkt, true, out, ow, oh, proc) && proc,
+                     "Resized chained frame graph must succeed");
+            t.Equals(ow, 96u, "Resized chained frame graph must output new target width");
+            t.Equals(oh, 72u, "Resized chained frame graph must output new target height");
+
+            ps2post::resetDefaults();
+            pkt.fieldMode = false;
+            t.IsTrue(vk.runPass(w, h, 96u, 72u, diag, pkt, true, out, ow, oh, proc) && !proc,
+                     "Resetting passes off after chained execution must bypass cleanly");
+            t.IsTrue(out == diag, "Bypass after chained execution must preserve exact input bytes");
+        });
+    });
+}

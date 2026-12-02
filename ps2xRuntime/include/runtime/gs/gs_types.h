@@ -323,8 +323,75 @@ struct GSGpuFrame
     uint32_t sourceFbp = 0;
     bool usedPreferred = false;
     bool movie = false; // an MPEG movie frame (sceMpeg presentation active): the presenter may scale it with a filter
+    uint64_t smode2 = 0;
+    uint64_t vsyncTick = 0;
+    uint32_t nativeWidth = 0;
+    uint32_t nativeHeight = 0;
+    uint32_t scale = 1u;
+    bool fieldMode = false; // SMODE2 INT=1, FFMD=0
+    bool oddField = false;  // vsyncTick parity
 
     explicit operator bool() const { return buffer != 0u && width != 0u && height != 0u; }
+};
+
+// Extensible frame payload between the GS core and VkPresenter (plan §2.1 / study 02 §7.2).
+// Kept free of Vulkan/SDL headers so runtime and host layers share one contract cleanly.
+struct FramePacket
+{
+    struct OptionalPlane
+    {
+        uint64_t buffer = 0;
+        uint64_t image = 0;
+        uint32_t width = 0;
+        uint32_t height = 0;
+        uint32_t format = 0;
+        bool valid = false;
+    };
+
+    struct CameraData
+    {
+        float view[16]{};
+        float proj[16]{};
+        float viewport[4]{};
+        bool valid = false;
+    };
+
+    GSGpuFrame color{};
+
+    // Video mode metadata for deinterlacing, CRT scanline grid, grain, etc.
+    uint64_t smode2 = 0;
+    uint64_t vsyncTick = 0;
+    uint32_t nativeWidth = 0;
+    uint32_t nativeHeight = 0;
+    uint32_t scale = 1u;
+    bool fieldMode = false;
+    bool oddField = false;
+    bool movie = false;
+
+    // Extensible hooks for future stages (UI tags, VU1 matrices, Z buffer, motion vectors):
+    // unused planes keep valid=false and dependent passes remain off.
+    OptionalPlane depth{};
+    OptionalPlane uiMask{};
+    OptionalPlane motionVectors{};
+    CameraData camera{};
+    uint32_t drawTagMask = 0u;
+
+    explicit operator bool() const { return static_cast<bool>(color); }
+
+    static FramePacket fromGpuFrame(const GSGpuFrame &gpu)
+    {
+        FramePacket pkt{};
+        pkt.color = gpu;
+        pkt.smode2 = gpu.smode2;
+        pkt.vsyncTick = gpu.vsyncTick;
+        pkt.nativeWidth = gpu.nativeWidth ? gpu.nativeWidth : gpu.width;
+        pkt.nativeHeight = gpu.nativeHeight ? gpu.nativeHeight : gpu.height;
+        pkt.scale = gpu.scale ? gpu.scale : 1u;
+        pkt.fieldMode = gpu.fieldMode;
+        pkt.oddField = gpu.oddField;
+        pkt.movie = gpu.movie;
+        return pkt;
+    }
 };
 
 // Vulkan objects a host presenter may share with the GS backend (handles as opaque pointers so this

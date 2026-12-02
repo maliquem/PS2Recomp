@@ -581,9 +581,11 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2_runtime PRIVATE
         src/lib/host/ps2_host_sdl.cpp
         src/lib/host/ps2_vk_presenter.cpp
+        src/lib/host/ps2_frame_graph.cpp
         src/lib/host/ps2_input.cpp
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp
+        src/lib/ps2_postprocess.cpp
         src/lib/gs/gs_hd_texture_pack.cpp
         src/lib/gs/gs_hd_texture_manager.cpp
         src/lib/gs/gs_vulkan_hw.cpp # ficha gs-hibrido-b: the GPU raster path (Khronos headers)
@@ -595,6 +597,8 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     # Portuguese UI literals: UTF-8 source, kept out of unity batches so /utf-8 stays per file.
     set_source_files_properties(src/lib/host/ps2_input.cpp src/lib/host/ps2_menu.cpp PROPERTIES
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>" SKIP_UNITY_BUILD_INCLUSION TRUE)
+    set_source_files_properties(src/lib/host/ps2_frame_graph.cpp src/lib/host/ps2_vk_presenter.cpp PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION TRUE)
 endif()
 if(UNIX AND NOT PS2X_IS_VITA)
     target_link_libraries(ps2_runtime PUBLIC ${CMAKE_DL_LIBS})

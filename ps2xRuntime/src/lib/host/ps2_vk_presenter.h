@@ -29,8 +29,8 @@ inline OutputRect letterbox43(float w, float h)
 // unreadable file is deleted here; a valid one stays until the caller has taken the dump and deletes it.
 std::string readDumpRequest(const char *path);
 
-// Presents the GS output buffer through a Vulkan swapchain on the GS backend's device: buffer -> scene
-// image -> (post-process passes, none yet) -> letterboxed blit -> ImGui pass -> present. No CPU readback.
+// Presents the GS FramePacket through a Vulkan swapchain on the GS backend's device: buffer -> scene
+// image -> modular FrameGraph (deinterlace, tonemap, FXAA, CAS, CRT, LUT) -> letterboxed blit -> ImGui pass -> present.
 class VkPresenter
 {
 public:
@@ -42,8 +42,8 @@ public:
 
     // Waits until the last present stopped reading the GS buffer; call before the GS writes it again.
     void waitFrame();
-    // `frame` null or not fresh = draw the last scene again. `imgui` may be null.
-    void present(const GSGpuFrame *frame, ImDrawData *imgui);
+    // `packet` null or not fresh = draw the last scene again. `imgui` may be null.
+    void present(const FramePacket *packet, ImDrawData *imgui);
     void requestResize() { m_resizePending = true; }
     void setVsync(bool vsync);
 

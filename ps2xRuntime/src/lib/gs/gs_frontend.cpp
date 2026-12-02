@@ -661,6 +661,19 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     return hasFrame;
 }
 
+bool GS::latchHostFramePacketGpu(uint32_t fullFrameHeight, FramePacket &out, bool movie, std::optional<uint64_t> vsyncTickOverride)
+{
+    GSGpuFrame gpu{};
+    if (!latchHostPresentationFrameGpu(fullFrameHeight, gpu, movie, vsyncTickOverride))
+    {
+        out = FramePacket{};
+        return false;
+    }
+    gpu.movie = movie;
+    out = FramePacket::fromGpuFrame(gpu);
+    return static_cast<bool>(out);
+}
+
 const GSHostGpuContext *GS::hostGpuContext() const
 {
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);

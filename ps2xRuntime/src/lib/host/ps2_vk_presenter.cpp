@@ -7,6 +7,7 @@
 #include "imgui.h"
 #include "imgui_impl_vulkan.h"
 #include "ps2_fmv.h"
+#include "ps2_frame_graph.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
 
 #include <algorithm>
@@ -106,10 +107,6 @@ namespace
         uint32_t filter, deband;
         float sharpen;
     };
-
-    // §4 extension point: post-process passes run here on the scene image, between the GS copy and the
-    // letterbox blit. None exist yet, so the pass is named but disabled.
-    constexpr bool kPostProcessEnabled = false;
 }
 
 struct VkPresenter::Impl
@@ -150,6 +147,10 @@ struct VkPresenter::Impl
     bool sceneValid = false;
     bool sceneInitialized = false;
     bool sceneMovie = false; // the scene holds an MPEG movie frame (kept for redraws of the same scene)
+    FramePacket lastPacket{};
+    ps2vk::FrameGraph frameGraph;
+    VkImage dumpSceneImage = VK_NULL_HANDLE;
+    uint32_t dumpSceneW = 0, dumpSceneH = 0;
 
     // FMV steps 2/5 (fmv_scale.comp): a movie frame is scaled into fmvOut, sized to the letterbox rect, which is
     // then copied 1:1. Built on the first movie frame; if anything fails, movies keep the nearest blit.
@@ -379,13 +380,15 @@ struct VkPresenter::Impl
         if (scene && w <= sceneCapW && h <= sceneCapH)
             return true;
         destroyImage(scene, sceneMemory, sceneView);
+        frameGraph.notifyInputRecreated();
         fmvSetStale = true;
         // Sized by the frames the GS hands over (render scale S: (w*S)x(h*S)); grows, never shrinks.
         sceneCapW = std::max(w, sceneCapW);
         sceneCapH = std::max(h, sceneCapH);
         sceneInitialized = false;
         if (createImage(sceneCapW, sceneCapH,
-                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                         scene, sceneMemory, sceneView))
             return true;
         destroyImage(scene, sceneMemory, sceneView); // half-built: next call starts over
@@ -469,8 +472,10 @@ struct VkPresenter::Impl
         {
             destroyImage(fmvOut, fmvOutMemory, fmvOutView);
             destroyImage(fmvSharp, fmvSharpMemory, fmvSharpView);
+            frameGraph.notifyInputRecreated();
         }
-        const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+        const VkImageUsageFlags usage =
+            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         if (!fmvOut)
         {
             fmvSetStale = true;
@@ -478,6 +483,7 @@ struct VkPresenter::Impl
                 return false;
             fmvOutW = w;
             fmvOutH = h;
+            frameGraph.notifyInputRecreated();
         }
         // fmvSharp (step 3) only exists while sharpening is on: ~25 MB at 4K otherwise.
         if (sharpen && !fmvSharp)
@@ -485,9 +491,13 @@ struct VkPresenter::Impl
             fmvSetStale = true;
             if (!createImage(w, h, usage, fmvSharp, fmvSharpMemory, fmvSharpView))
                 return false;
+            frameGraph.notifyInputRecreated();
         }
         else if (!sharpen && fmvSharp)
+        {
             destroyImage(fmvSharp, fmvSharpMemory, fmvSharpView); // its set is rewritten before it is used again
+            frameGraph.notifyInputRecreated();
+        }
         if (fmvSetStale)
         {
             const VkDescriptorImageInfo img[4] = {{VK_NULL_HANDLE, sceneView, VK_IMAGE_LAYOUT_GENERAL},
@@ -541,9 +551,12 @@ struct VkPresenter::Impl
         vk.vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
 
-    void recordSceneCopy(const GSGpuFrame &frame)
+    void recordSceneCopy(const FramePacket &packet)
     {
-        sceneMovie = frame.movie;
+        const GSGpuFrame &frame = packet.color;
+        lastPacket = packet;
+        lastPacket.color.mapped = nullptr; // avoid holding transient mapped pointer across frames
+        sceneMovie = packet.movie;
         const VkImageLayout from = sceneInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         imageBarrier(vk, cmd, scene, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
@@ -566,9 +579,12 @@ struct VkPresenter::Impl
     // Records the readback copies after the ImGui pass (image in PRESENT_SRC); false if no host buffer.
     bool recordDump(VkImage target)
     {
+        const VkImage scImg = dumpSceneImage ? dumpSceneImage : scene;
+        const uint32_t scW = dumpSceneImage ? dumpSceneW : sceneW;
+        const uint32_t scH = dumpSceneImage ? dumpSceneH : sceneH;
         const VkDeviceSize presentBytes = VkDeviceSize(extent.width) * extent.height * 4u;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = presentBytes + VkDeviceSize(sceneW) * sceneH * 4u;
+        bi.size = presentBytes + VkDeviceSize(scW) * scH * 4u;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (vk.vkCreateBuffer(device, &bi, nullptr, &dumpBuffer) != VK_SUCCESS)
             return false;
@@ -600,8 +616,8 @@ struct VkPresenter::Impl
         region.imageExtent = {extent.width, extent.height, 1};
         vk.vkCmdCopyImageToBuffer(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dumpBuffer, 1, &region);
         region.bufferOffset = presentBytes;
-        region.imageExtent = {sceneW, sceneH, 1};
-        vk.vkCmdCopyImageToBuffer(cmd, scene, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dumpBuffer, 1, &region);
+        region.imageExtent = {scW, scH, 1};
+        vk.vkCmdCopyImageToBuffer(cmd, scImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dumpBuffer, 1, &region);
         imageBarrier(vk, cmd, target, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
                      VK_ACCESS_TRANSFER_READ_BIT, 0,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
@@ -639,9 +655,11 @@ struct VkPresenter::Impl
                 }
                 std::fclose(f);
             };
+            const uint32_t scW = dumpSceneImage ? dumpSceneW : sceneW;
+            const uint32_t scH = dumpSceneImage ? dumpSceneH : sceneH;
             const auto *bytes = static_cast<const uint8_t *>(mapped);
             write(dumpPrefix + ".present.ppm", bytes, extent.width, extent.height, bgra);
-            write(dumpPrefix + ".scene.ppm", bytes + size_t(extent.width) * extent.height * 4u, sceneW, sceneH, false);
+            write(dumpPrefix + ".scene.ppm", bytes + size_t(extent.width) * extent.height * 4u, scW, scH, false);
             std::fprintf(stderr, "[host] present dump %s (format=%d colorspace=%d)\n", dumpPrefix.c_str(),
                          static_cast<int>(format.format), static_cast<int>(format.colorSpace));
         }
@@ -656,10 +674,18 @@ struct VkPresenter::Impl
         dumpMemory = VK_NULL_HANDLE;
     }
 
-    void recordPostProcess()
+    ps2vk::FrameGraphOutput recordPostProcess(const OutputRect &r, bool fresh)
     {
-        if (!kPostProcessEnabled)
-            return;
+        if (!sceneValid)
+            return {};
+        const VkImage fmvImg = recordFmvScale(r);
+        const VkImage inImg = fmvImg ? fmvImg : scene;
+        const VkImageView inView = fmvImg ? ((fmvImg == fmvSharp) ? fmvSharpView : fmvOutView) : sceneView;
+        const uint32_t inW = fmvImg ? fmvOutW : sceneW;
+        const uint32_t inH = fmvImg ? fmvOutH : sceneH;
+        const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
+        const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h)));
+        return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh);
     }
 
     // FMV steps 2/3/5: scales the movie scene into fmvOut (rect size), then optionally sharpens it into fmvSharp.
@@ -721,11 +747,8 @@ struct VkPresenter::Impl
         return result;
     }
 
-    void recordLetterbox(VkImage target)
+    void recordLetterbox(VkImage target, const OutputRect &r, const ps2vk::FrameGraphOutput &postOut)
     {
-        const OutputRect r = letterbox43(static_cast<float>(extent.width), static_cast<float>(extent.height));
-        const VkImage filtered = recordFmvScale(r);
-        const bool scaled = filtered != VK_NULL_HANDLE;
         imageBarrier(vk, cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -733,21 +756,30 @@ struct VkPresenter::Impl
         black.float32[3] = 1.0f;
         VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         vk.vkCmdClearColorImage(cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &range);
-        if (sceneValid)
+        if (sceneValid && postOut.image && postOut.width > 0u && postOut.height > 0u)
         {
+            dumpSceneImage = postOut.image;
+            dumpSceneW = postOut.width;
+            dumpSceneH = postOut.height;
             const int32_t x0 = static_cast<int32_t>(r.x);
             const int32_t y0 = static_cast<int32_t>(r.y);
             const float dw = r.w, dh = r.h;
             VkImageBlit blit{};
             blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            blit.srcOffsets[1] = {static_cast<int32_t>(scaled ? fmvOutW : sceneW),
-                                  static_cast<int32_t>(scaled ? fmvOutH : sceneH), 1};
+            blit.srcOffsets[1] = {static_cast<int32_t>(postOut.width),
+                                  static_cast<int32_t>(postOut.height), 1};
             blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             blit.dstOffsets[0] = {x0, y0, 0};
             blit.dstOffsets[1] = {x0 + static_cast<int32_t>(dw), y0 + static_cast<int32_t>(dh), 1};
-            // Point filtering, as the raylib path drew it; a filtered movie frame is already rect-sized (1:1).
-            vk.vkCmdBlitImage(cmd, scaled ? filtered : scene, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
+            // Point filtering, as the raylib path drew it; FMV/CRT passes already target the output rect (1:1).
+            vk.vkCmdBlitImage(cmd, postOut.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+        }
+        else
+        {
+            dumpSceneImage = VK_NULL_HANDLE;
+            dumpSceneW = 0u;
+            dumpSceneH = 0u;
         }
         imageBarrier(vk, cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -904,6 +936,8 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
         error = "presenter command/sync objects failed";
         return false;
     }
+    if (!p.frameGraph.init(ctx))
+        std::fprintf(stderr, "[host] frame graph unavailable; post-processing disabled\n");
     m_resizePending = true;
     std::fprintf(stderr, "[host] Vulkan swapchain format=%d colorspace=%d present_mode=%d vsync=%d\n",
                  static_cast<int>(p.format.format), static_cast<int>(p.format.colorSpace),
@@ -928,6 +962,7 @@ void VkPresenter::shutdown()
     if (p.surface)
         p.vk.vkDestroySurfaceKHR(p.instance, p.surface, nullptr);
     p.destroyFmv();
+    p.frameGraph.shutdown();
     p.destroyImage(p.scene, p.sceneMemory, p.sceneView);
     if (p.renderPass)
         p.vk.vkDestroyRenderPass(p.device, p.renderPass, nullptr);
@@ -946,7 +981,7 @@ void VkPresenter::waitFrame()
         m->waitFence();
 }
 
-void VkPresenter::present(const GSGpuFrame *frame, ImDrawData *imgui)
+void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
 {
     Impl &p = *m;
     if (!p.device)
@@ -974,12 +1009,18 @@ void VkPresenter::present(const GSGpuFrame *frame, ImDrawData *imgui)
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     p.vk.vkBeginCommandBuffer(p.cmd, &bi);
-    if (frame && *frame && p.ensureScene(frame->width, frame->height))
-        p.recordSceneCopy(*frame);
-    else if (frame)
+    const bool fresh = packet && *packet;
+    if (fresh)
+    {
+        if (p.ensureScene(packet->color.width, packet->color.height))
+            p.recordSceneCopy(*packet);
+    }
+    else if (packet)
         p.sceneValid = false; // a latched tick without a field shows black, as the raylib path did
-    p.recordPostProcess();
-    p.recordLetterbox(p.images[index]);
+    const OutputRect rect = p.sceneValid ? letterbox43(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height))
+                                         : OutputRect{};
+    const ps2vk::FrameGraphOutput postOut = p.recordPostProcess(rect, fresh);
+    p.recordLetterbox(p.images[index], rect, postOut);
 
     // Shared queue: ImGui's texture uploads submit on it too, so hold the lock from here.
     auto lock = p.lockQueue();
@@ -1000,7 +1041,7 @@ void VkPresenter::present(const GSGpuFrame *frame, ImDrawData *imgui)
     if (dumpNow && !dump)
         std::fprintf(stderr, "[host] present dump skipped at present %llu (no scene or no host memory)\n",
                      static_cast<unsigned long long>(p.presentCount));
-    p.vk.vkEndCommandBuffer(p.cmd);
+    const VkResult endRes = p.vk.vkEndCommandBuffer(p.cmd);
 
     const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -1012,9 +1053,11 @@ void VkPresenter::present(const GSGpuFrame *frame, ImDrawData *imgui)
     si.signalSemaphoreCount = 1;
     si.pSignalSemaphores = &p.renderDone[index];
     p.vk.vkResetFences(p.device, 1, &p.fence);
-    if (p.vk.vkQueueSubmit(p.queue, 1, &si, p.fence) != VK_SUCCESS)
+    const VkResult subRes = p.vk.vkQueueSubmit(p.queue, 1, &si, p.fence);
+    if (endRes != VK_SUCCESS || subRes != VK_SUCCESS)
     {
-        std::fprintf(stderr, "[host] present submit failed\n");
+        std::fprintf(stderr, "[host] present submit failed (end=%d submit=%d)\n",
+                     static_cast<int>(endRes), static_cast<int>(subRes));
         if (dump)
             p.freeDump();
         return;

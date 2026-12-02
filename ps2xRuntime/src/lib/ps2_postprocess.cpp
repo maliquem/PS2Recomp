@@ -1,0 +1,464 @@
+#include "ps2_postprocess.h"
+#include "ps2_user_config.h"
+
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <string_view>
+
+namespace
+{
+    std::mutex g_lutMutex;
+    std::string g_lutPath;
+    std::atomic<uint64_t> g_lutGen{1u};
+
+    ps2post::Lut3D g_cachedLut{};
+    bool g_cachedOk = false;
+    std::string g_cachedErr;
+    uint64_t g_cachedGen = 0u;
+    int g_cachedPreset = -1;
+
+    bool eqAsciiNoCase(std::string_view a, std::string_view b)
+    {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0; i < a.size(); ++i)
+            if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i])))
+                return false;
+        return true;
+    }
+
+    template <typename Enum, size_t N>
+    Enum enumByName(const char *name, const char *const (&names)[N], Enum fallback)
+    {
+        if (!name || !*name)
+            return fallback;
+        std::string_view sv(name);
+        for (size_t i = 0; i < N; ++i)
+            if (eqAsciiNoCase(sv, names[i]))
+                return static_cast<Enum>(i);
+        std::fprintf(stderr, "[post] unknown option value \"%s\", using \"%s\"\n", name, names[static_cast<size_t>(fallback)]);
+        return fallback;
+    }
+
+    bool parseFloatToken(std::string_view sv, float &out)
+    {
+        if (sv.empty())
+            return false;
+        if (sv.front() == '+')
+            sv.remove_prefix(1);
+        if (sv.empty())
+            return false;
+        const char *begin = sv.data();
+        const char *end = begin + sv.size();
+        const auto res = std::from_chars(begin, end, out);
+        return res.ec == std::errc{} && res.ptr == end && std::isfinite(out);
+    }
+
+    bool parseU32Token(std::string_view sv, uint32_t &out)
+    {
+        if (sv.empty())
+            return false;
+        const char *begin = sv.data();
+        const char *end = begin + sv.size();
+        const auto res = std::from_chars(begin, end, out);
+        return res.ec == std::errc{} && res.ptr == end;
+    }
+
+    void splitTokens(std::string_view line, std::vector<std::string_view> &tokens)
+    {
+        tokens.clear();
+        size_t i = 0;
+        while (i < line.size())
+        {
+            while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r'))
+                ++i;
+            if (i >= line.size() || line[i] == '#')
+                break;
+            const size_t start = i;
+            while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' && line[i] != '#')
+                ++i;
+            tokens.push_back(line.substr(start, i - start));
+        }
+    }
+
+    float smoothCurve(float x, float strength)
+    {
+        x = std::clamp(x, 0.0f, 1.0f);
+        const float s = x * x * (3.0f - 2.0f * x);
+        return x + (s - x) * strength;
+    }
+} // namespace
+
+namespace ps2post
+{
+    DeinterlaceMode deinterlaceByName(const char *name)
+    {
+        return enumByName(name, kDeinterlaceNames, DeinterlaceMode::Auto);
+    }
+
+    TonemapMode tonemapByName(const char *name)
+    {
+        return enumByName(name, kTonemapNames, TonemapMode::Off);
+    }
+
+    LutPreset lutByName(const char *name)
+    {
+        return enumByName(name, kLutNames, LutPreset::Off);
+    }
+
+    void setLutPath(const std::string &path)
+    {
+        std::lock_guard<std::mutex> lock(g_lutMutex);
+        if (g_lutPath != path)
+        {
+            g_lutPath = path;
+            g_lutGen.fetch_add(1u, std::memory_order_release);
+        }
+    }
+
+    std::string lutPath()
+    {
+        std::lock_guard<std::mutex> lock(g_lutMutex);
+        return g_lutPath;
+    }
+
+    void bumpLutGeneration()
+    {
+        g_lutGen.fetch_add(1u, std::memory_order_release);
+    }
+
+    uint64_t lutGeneration()
+    {
+        return g_lutGen.load(std::memory_order_acquire);
+    }
+
+    void resetDefaults()
+    {
+        deinterlace.store(static_cast<int>(DeinterlaceMode::Auto), std::memory_order_relaxed);
+        tonemap.store(static_cast<int>(TonemapMode::Off), std::memory_order_relaxed);
+        fxaa.store(false, std::memory_order_relaxed);
+        cas.store(false, std::memory_order_relaxed);
+        casStrength.store(0.5f, std::memory_order_relaxed);
+        crt.store(false, std::memory_order_relaxed);
+        lut.store(static_cast<int>(LutPreset::Off), std::memory_order_relaxed);
+        setLutPath("");
+        bumpLutGeneration();
+    }
+
+    void loadFromUserConfig()
+    {
+        const std::string deintStr = ps2cfg::envString("PS2X_DEINTERLACE", "video.deinterlace", "auto");
+        deinterlace.store(static_cast<int>(deinterlaceByName(deintStr.c_str())), std::memory_order_relaxed);
+
+        const std::string tmStr = ps2cfg::envString("PS2X_TONEMAP", "video.tonemap", "off");
+        tonemap.store(static_cast<int>(tonemapByName(tmStr.c_str())), std::memory_order_relaxed);
+
+        fxaa.store(ps2cfg::envBool("PS2X_FXAA", "video.fxaa", false), std::memory_order_relaxed);
+
+        const char *casEnv = std::getenv("PS2X_CAS");
+        const char *casStrengthEnv = std::getenv("PS2X_CAS_STRENGTH");
+        const float strength = std::clamp(
+            static_cast<float>(ps2cfg::envDouble("PS2X_CAS_STRENGTH", "video.cas_strength", 0.5)), 0.0f, 1.0f);
+        casStrength.store(strength, std::memory_order_relaxed);
+        bool casOn = ps2cfg::envBool("PS2X_CAS", "video.cas", false);
+        if (!(casEnv && *casEnv) && casStrengthEnv && *casStrengthEnv && strength > 0.0f)
+            casOn = true;
+        cas.store(casOn, std::memory_order_relaxed);
+
+        crt.store(ps2cfg::envBool("PS2X_CRT", "video.crt", false), std::memory_order_relaxed);
+
+        const std::string lutPathVal = ps2cfg::envString("PS2X_LUT_PATH", "video.lut_path", "");
+        setLutPath(lutPathVal);
+        const char *lutEnv = std::getenv("PS2X_LUT");
+        const char *lutPathEnv = std::getenv("PS2X_LUT_PATH");
+        if (lutEnv && *lutEnv)
+        {
+            lut.store(static_cast<int>(lutByName(lutEnv)), std::memory_order_relaxed);
+        }
+        else if (lutPathEnv && *lutPathEnv)
+        {
+            lut.store(static_cast<int>(LutPreset::Custom), std::memory_order_relaxed);
+        }
+        else
+        {
+            const std::string lutStr = ps2cfg::getString("video.lut", "off");
+            lut.store(static_cast<int>(lutByName(lutStr.c_str())), std::memory_order_relaxed);
+        }
+        bumpLutGeneration();
+    }
+
+    bool parseCubeLutString(const std::string &text, Lut3D &out, std::string &error)
+    {
+        out = Lut3D{};
+        error.clear();
+
+        uint32_t size = 0u;
+        bool hasSize = false;
+        std::array<float, 3> domainMin{0.0f, 0.0f, 0.0f};
+        std::array<float, 3> domainMax{1.0f, 1.0f, 1.0f};
+        std::vector<float> rgba;
+        std::vector<std::string_view> tokens;
+
+        size_t pos = 0;
+        size_t lineNo = 0;
+        while (pos < text.size())
+        {
+            const size_t nl = text.find('\n', pos);
+            const std::string_view line(text.data() + pos, (nl == std::string::npos ? text.size() : nl) - pos);
+            pos = (nl == std::string::npos) ? text.size() : nl + 1;
+            ++lineNo;
+
+            splitTokens(line, tokens);
+            if (tokens.empty())
+                continue;
+
+            if (tokens[0] == "TITLE")
+                continue;
+            if (tokens[0] == "LUT_1D_SIZE")
+            {
+                error = "1D .cube LUTs are not supported (expected LUT_3D_SIZE)";
+                return false;
+            }
+            if (tokens[0] == "LUT_3D_SIZE")
+            {
+                if (tokens.size() != 2 || !parseU32Token(tokens[1], size) || size < 2u || size > 65u)
+                {
+                    error = "invalid LUT_3D_SIZE at line " + std::to_string(lineNo);
+                    return false;
+                }
+                if (hasSize)
+                {
+                    error = "duplicate LUT_3D_SIZE at line " + std::to_string(lineNo);
+                    return false;
+                }
+                hasSize = true;
+                rgba.reserve(static_cast<size_t>(size) * size * size * 4u);
+                continue;
+            }
+            if (tokens[0] == "DOMAIN_MIN" || tokens[0] == "DOMAIN_MAX")
+            {
+                if (tokens.size() != 4)
+                {
+                    error = "invalid " + std::string(tokens[0]) + " at line " + std::to_string(lineNo);
+                    return false;
+                }
+                std::array<float, 3> &dst = (tokens[0] == "DOMAIN_MIN") ? domainMin : domainMax;
+                for (int c = 0; c < 3; ++c)
+                {
+                    if (!parseFloatToken(tokens[1 + c], dst[c]))
+                    {
+                        error = "invalid domain float at line " + std::to_string(lineNo);
+                        return false;
+                    }
+                }
+                continue;
+            }
+            if (tokens[0] == "LUT_1D_INPUT_RANGE" || tokens[0] == "LUT_3D_INPUT_RANGE")
+                continue;
+
+            float r = 0.0f, g = 0.0f, b = 0.0f;
+            if (tokens.size() != 3 || !parseFloatToken(tokens[0], r) || !parseFloatToken(tokens[1], g) || !parseFloatToken(tokens[2], b))
+            {
+                error = "unexpected .cube token at line " + std::to_string(lineNo);
+                return false;
+            }
+            if (!hasSize)
+            {
+                error = "LUT data found before LUT_3D_SIZE";
+                return false;
+            }
+            const size_t maxFloats = static_cast<size_t>(size) * size * size * 4u;
+            if (rgba.size() >= maxFloats)
+            {
+                error = "too many .cube entries for declared LUT_3D_SIZE";
+                return false;
+            }
+            rgba.push_back(r);
+            rgba.push_back(g);
+            rgba.push_back(b);
+            rgba.push_back(1.0f);
+        }
+
+        if (!hasSize)
+        {
+            error = "missing LUT_3D_SIZE";
+            return false;
+        }
+        for (int c = 0; c < 3; ++c)
+        {
+            if (domainMax[c] <= domainMin[c] + 1e-6f)
+            {
+                error = "invalid .cube domain range (DOMAIN_MAX <= DOMAIN_MIN)";
+                return false;
+            }
+        }
+        const size_t wantFloats = static_cast<size_t>(size) * size * size * 4u;
+        if (rgba.size() != wantFloats)
+        {
+            error = "incomplete .cube LUT table (" + std::to_string(rgba.size() / 4u) + " of " +
+                    std::to_string(wantFloats / 4u) + " entries)";
+            return false;
+        }
+
+        out.size = size;
+        out.domainMin = domainMin;
+        out.domainMax = domainMax;
+        out.rgba = std::move(rgba);
+        return true;
+    }
+
+    bool parseCubeLutFile(const std::string &path, Lut3D &out, std::string &error)
+    {
+        if (path.empty())
+        {
+            error = "empty .cube path";
+            return false;
+        }
+        std::error_code ec;
+#if defined(__cpp_char8_t)
+        const std::filesystem::path fsPath(reinterpret_cast<const char8_t *>(path.c_str()));
+#else
+        const std::filesystem::path fsPath = std::filesystem::u8path(path);
+#endif
+        const uintmax_t bytes = std::filesystem::file_size(fsPath, ec);
+        if (ec)
+        {
+            error = "cannot stat .cube file: " + path;
+            return false;
+        }
+        constexpr uintmax_t kMaxCubeBytes = 16ull * 1024ull * 1024ull;
+        if (bytes > kMaxCubeBytes)
+        {
+            error = ".cube file exceeds 16 MiB limit";
+            return false;
+        }
+        std::ifstream in(fsPath, std::ios::binary);
+        if (!in)
+        {
+            error = "cannot open .cube file: " + path;
+            return false;
+        }
+        std::ostringstream ss;
+        ss << in.rdbuf();
+        return parseCubeLutString(ss.str(), out, error);
+    }
+
+    Lut3D generatePresetLut(LutPreset preset, uint32_t size)
+    {
+        size = std::clamp(size, 2u, 65u);
+        Lut3D out{};
+        out.size = size;
+        out.rgba.resize(static_cast<size_t>(size) * size * size * 4u);
+
+        const float inv = 1.0f / static_cast<float>(size - 1u);
+        for (uint32_t b = 0; b < size; ++b)
+        {
+            const float fb = static_cast<float>(b) * inv;
+            for (uint32_t g = 0; g < size; ++g)
+            {
+                const float fg = static_cast<float>(g) * inv;
+                for (uint32_t r = 0; r < size; ++r)
+                {
+                    const float fr = static_cast<float>(r) * inv;
+                    float cr = fr, cg = fg, cb = fb;
+                    switch (preset)
+                    {
+                    case LutPreset::Warm:
+                        cr = smoothCurve(std::clamp(fr * 1.06f + 0.025f * (1.0f - fb), 0.0f, 1.0f), 0.15f);
+                        cg = smoothCurve(std::clamp(fg * 1.01f + 0.01f * (1.0f - fb), 0.0f, 1.0f), 0.15f);
+                        cb = smoothCurve(std::clamp(fb * 0.89f, 0.0f, 1.0f), 0.15f);
+                        break;
+                    case LutPreset::Cool:
+                        cr = smoothCurve(std::clamp(fr * 0.90f, 0.0f, 1.0f), 0.18f);
+                        cg = smoothCurve(std::clamp(fg * 0.99f + 0.01f * (1.0f - fr), 0.0f, 1.0f), 0.18f);
+                        cb = smoothCurve(std::clamp(fb * 1.08f + 0.025f * (1.0f - fr), 0.0f, 1.0f), 0.18f);
+                        break;
+                    case LutPreset::Vivid:
+                    {
+                        const float ar = smoothCurve(fr, 0.35f);
+                        const float ag = smoothCurve(fg, 0.35f);
+                        const float ab = smoothCurve(fb, 0.35f);
+                        const float luma = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab;
+                        constexpr float kSat = 1.24f;
+                        cr = std::clamp(luma + (ar - luma) * kSat, 0.0f, 1.0f);
+                        cg = std::clamp(luma + (ag - luma) * kSat, 0.0f, 1.0f);
+                        cb = std::clamp(luma + (ab - luma) * kSat, 0.0f, 1.0f);
+                        break;
+                    }
+                    case LutPreset::Vintage:
+                    {
+                        const float luma = 0.299f * fr + 0.587f * fg + 0.114f * fb;
+                        const float mr = fr + (luma - fr) * 0.22f;
+                        const float mg = fg + (luma - fg) * 0.22f;
+                        const float mb = fb + (luma - fb) * 0.22f;
+                        cr = std::clamp(0.035f + mr * 0.96f, 0.0f, 1.0f);
+                        cg = std::clamp(0.030f + mg * 0.92f, 0.0f, 1.0f);
+                        cb = std::clamp(0.020f + mb * 0.82f, 0.0f, 1.0f);
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                    const size_t idx = (static_cast<size_t>(r) + static_cast<size_t>(size) * (g + static_cast<size_t>(size) * b)) * 4u;
+                    out.rgba[idx + 0u] = cr;
+                    out.rgba[idx + 1u] = cg;
+                    out.rgba[idx + 2u] = cb;
+                    out.rgba[idx + 3u] = 1.0f;
+                }
+            }
+        }
+        return out;
+    }
+
+    bool resolveActiveLut(Lut3D &out, std::string &error)
+    {
+        const int presetInt = lut.load(std::memory_order_acquire);
+        const LutPreset preset = (presetInt >= 0 && presetInt < static_cast<int>(LutPreset::Count))
+                                     ? static_cast<LutPreset>(presetInt)
+                                     : LutPreset::Off;
+        if (preset == LutPreset::Off)
+        {
+            out = Lut3D{};
+            error.clear();
+            return false;
+        }
+
+        const uint64_t gen = lutGeneration();
+        std::lock_guard<std::mutex> lock(g_lutMutex);
+        if (g_cachedGen == gen && g_cachedPreset == static_cast<int>(preset))
+        {
+            if (g_cachedOk)
+                out = g_cachedLut;
+            error = g_cachedErr;
+            return g_cachedOk;
+        }
+
+        g_cachedGen = gen;
+        g_cachedPreset = static_cast<int>(preset);
+        g_cachedErr.clear();
+        if (preset == LutPreset::Custom)
+        {
+            g_cachedOk = parseCubeLutFile(g_lutPath, g_cachedLut, g_cachedErr);
+            if (!g_cachedOk)
+                std::fprintf(stderr, "[post] LUT load failed: %s\n", g_cachedErr.c_str());
+        }
+        else
+        {
+            g_cachedLut = generatePresetLut(preset, 32u);
+            g_cachedOk = g_cachedLut.valid();
+        }
+        if (g_cachedOk)
+            out = g_cachedLut;
+        error = g_cachedErr;
+        return g_cachedOk;
+    }
+} // namespace ps2post

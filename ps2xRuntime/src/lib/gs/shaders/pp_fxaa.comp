@@ -1,0 +1,175 @@
+#version 450
+// Etapa D: FXAA 3.11 edge smoothing pass using linear texture sampling.
+// Handles source textures whose backing capacity exceeds pc.size (e.g. presenter scene image).
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D srcTex;
+layout(binding = 1, rgba8) uniform writeonly image2D dst;
+
+layout(push_constant, std430) uniform Params
+{
+    ivec2 size;
+    vec2 rcpFrame;
+} pc;
+
+float fxaaLuma(vec3 rgb)
+{
+    return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+
+vec3 sampleClamped(vec2 uv, vec2 uvMin, vec2 uvMax)
+{
+    return textureLod(srcTex, clamp(uv, uvMin, uvMax), 0.0).rgb;
+}
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, pc.size)))
+        return;
+
+    vec2 texDim = max(vec2(textureSize(srcTex, 0)), vec2(1.0));
+    vec2 rcpTex = 1.0 / texDim;
+    vec2 uvMin = 0.5 * rcpTex;
+    vec2 uvMax = (vec2(pc.size) - 0.5) * rcpTex;
+    vec2 uv = (vec2(q) + 0.5) * rcpTex;
+
+    vec4 centerPx = texelFetch(srcTex, q, 0);
+
+    float lumaM = fxaaLuma(centerPx.rgb);
+    float lumaN = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(0, -1), ivec2(0), pc.size - 1), 0).rgb);
+    float lumaS = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(0, 1), ivec2(0), pc.size - 1), 0).rgb);
+    float lumaW = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(-1, 0), ivec2(0), pc.size - 1), 0).rgb);
+    float lumaE = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(1, 0), ivec2(0), pc.size - 1), 0).rgb);
+
+    float rangeMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+    float rangeMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+    float range = rangeMax - rangeMin;
+
+    if (range < max(0.0312, rangeMax * 0.125))
+    {
+        imageStore(dst, q, centerPx);
+        return;
+    }
+
+    float lumaNW = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(-1, -1), ivec2(0), pc.size - 1), 0).rgb);
+    float lumaNE = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(1, -1), ivec2(0), pc.size - 1), 0).rgb);
+    float lumaSW = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(-1, 1), ivec2(0), pc.size - 1), 0).rgb);
+    float lumaSE = fxaaLuma(texelFetch(srcTex, clamp(q + ivec2(1, 1), ivec2(0), pc.size - 1), 0).rgb);
+
+    float lumaNS = lumaN + lumaS;
+    float lumaWE = lumaW + lumaE;
+    float subpixRcpRange = 1.0 / range;
+    float subpixNSWE = lumaNS + lumaWE;
+    float edgeHorz1 = (-2.0 * lumaM) + lumaNS;
+    float edgeVert1 = (-2.0 * lumaM) + lumaWE;
+
+    float lumaNESE = lumaNE + lumaSE;
+    float lumaNWNE = lumaNW + lumaNE;
+    float edgeHorz2 = (-2.0 * lumaE) + lumaNESE;
+    float edgeVert2 = (-2.0 * lumaN) + lumaNWNE;
+
+    float lumaNWSW = lumaNW + lumaSW;
+    float lumaSWSE = lumaSW + lumaSE;
+    float edgeHorz4 = (abs(edgeHorz1) * 2.0) + abs(edgeHorz2);
+    float edgeVert4 = (abs(edgeVert1) * 2.0) + abs(edgeVert2);
+    float edgeHorz3 = (-2.0 * lumaW) + lumaNWSW;
+    float edgeVert3 = (-2.0 * lumaS) + lumaSWSE;
+    float edgeHorz = abs(edgeHorz3) + edgeHorz4;
+    float edgeVert = abs(edgeVert3) + edgeVert4;
+
+    float subpixNWSWNESE = lumaNWSW + lumaNESE;
+    float lengthSign = rcpTex.x;
+    bool horzSpan = edgeHorz >= edgeVert;
+    float subpixA = subpixNSWE * 2.0 + subpixNWSWNESE;
+
+    if (!horzSpan)
+        lumaN = lumaW;
+    if (!horzSpan)
+        lumaS = lumaE;
+    if (horzSpan)
+        lengthSign = rcpTex.y;
+    float subpixB = (subpixA * (1.0 / 12.0)) - lumaM;
+
+    float gradientN = lumaN - lumaM;
+    float gradientS = lumaS - lumaM;
+    float lumaNN = lumaN + lumaM;
+    float lumaSS = lumaS + lumaM;
+    bool pairN = abs(gradientN) >= abs(gradientS);
+    float gradient = max(abs(gradientN), abs(gradientS));
+    if (pairN)
+        lengthSign = -lengthSign;
+    float subpixC = clamp(abs(subpixB) * subpixRcpRange, 0.0, 1.0);
+
+    vec2 posB = uv;
+    vec2 offNP;
+    offNP.x = (!horzSpan) ? 0.0 : rcpTex.x;
+    offNP.y = (horzSpan) ? 0.0 : rcpTex.y;
+    if (!horzSpan)
+        posB.x += lengthSign * 0.5;
+    if (horzSpan)
+        posB.y += lengthSign * 0.5;
+
+    vec2 posN = posB - offNP;
+    vec2 posP = posB + offNP;
+    float subpixD = ((-2.0) * subpixC) + 3.0;
+    float lumaEndN = fxaaLuma(sampleClamped(posN, uvMin, uvMax));
+    float subpixE = subpixC * subpixC;
+    float lumaEndP = fxaaLuma(sampleClamped(posP, uvMin, uvMax));
+
+    if (!pairN)
+        lumaNN = lumaSS;
+    float gradientScaled = gradient * (1.0 / 4.0);
+    float lumaMM = lumaM - lumaNN * 0.5;
+    float subpixF = subpixD * subpixE;
+    bool lumaMLTZero = lumaMM < 0.0;
+
+    lumaEndN -= lumaNN * 0.5;
+    lumaEndP -= lumaNN * 0.5;
+    bool doneN = abs(lumaEndN) >= gradientScaled;
+    bool doneP = abs(lumaEndP) >= gradientScaled;
+    if (!doneN)
+        posN -= offNP * 1.5;
+    bool doneNP = (!doneN) || (!doneP);
+    if (!doneP)
+        posP += offNP * 1.5;
+
+    const float kSteps[4] = float[4](2.0, 2.0, 4.0, 8.0);
+    for (int i = 0; i < 4 && doneNP; ++i)
+    {
+        if (!doneN)
+            lumaEndN = fxaaLuma(sampleClamped(posN, uvMin, uvMax)) - lumaNN * 0.5;
+        if (!doneP)
+            lumaEndP = fxaaLuma(sampleClamped(posP, uvMin, uvMax)) - lumaNN * 0.5;
+        doneN = abs(lumaEndN) >= gradientScaled;
+        doneP = abs(lumaEndP) >= gradientScaled;
+        doneNP = (!doneN) || (!doneP);
+        if (!doneN)
+            posN -= offNP * kSteps[i];
+        if (!doneP)
+            posP += offNP * kSteps[i];
+    }
+
+    float dstN = horzSpan ? (uv.x - posN.x) : (uv.y - posN.y);
+    float dstP = horzSpan ? (posP.x - uv.x) : (posP.y - uv.y);
+    bool directionN = dstN < dstP;
+    float dstNearest = min(dstN, dstP);
+    bool goodSpan = ((directionN ? lumaEndN : lumaEndP) < 0.0) != lumaMLTZero;
+    float spanLength = dstP + dstN;
+    float pixelOffset = (-dstNearest / max(spanLength, 1e-6)) + 0.5;
+
+    float subpixG = subpixF * subpixF;
+    float pixelOffsetGood = goodSpan ? pixelOffset : 0.0;
+    float subpixH = subpixG * 0.75;
+    float finalOffset = max(pixelOffsetGood, subpixH);
+
+    vec2 finalUv = uv;
+    if (!horzSpan)
+        finalUv.x += finalOffset * lengthSign;
+    if (horzSpan)
+        finalUv.y += finalOffset * lengthSign;
+
+    vec3 outRgb = sampleClamped(finalUv, uvMin, uvMax);
+    imageStore(dst, q, vec4(outRgb, centerPx.a));
+}

@@ -1,0 +1,99 @@
+#version 450
+// Etapa D (plan §3.1): Post-scale deinterlacing for GS field mode (SMODE2 INT=1, FFMD=0).
+// Runs after SxS scaling on the presenter's scene image.
+// - mode 1 (Bob): half-pixel compensated vertical interpolation that aligns even/odd fields
+//   while preserving every SxS subpixel row inside each active field line.
+// - mode 2 (Adaptive): weaves static regions with the previous field (t-1) using 3-field
+//   motion detection (t vs t-2) and smoothly blends to compensated Bob where motion occurs.
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0, rgba8) uniform readonly image2D src;
+layout(binding = 1, rgba8) uniform readonly image2D prev1;
+layout(binding = 2, rgba8) uniform readonly image2D prev2;
+layout(binding = 3, rgba8) uniform writeonly image2D dst;
+
+layout(push_constant, std430) uniform Params
+{
+    ivec2 size;
+    uint scale;
+    uint parity;     // 0 = even field, 1 = odd field
+    uint mode;       // 1 = bob (half-pixel compensated), 2 = motion-adaptive
+    uint hasHistory; // 1 when prev1 (t-1) and prev2 (t-2) are valid
+} pc;
+
+vec3 loadImg(int x, int y)
+{
+    ivec2 p = clamp(ivec2(x, y), ivec2(0), pc.size - 1);
+    return imageLoad(src, p).rgb;
+}
+
+vec3 bobDeinterlace(int x, int y)
+{
+    int S = max(int(pc.scale), 1);
+    int H1x = pc.size.y / S;
+    int maxFieldM = max(0, (H1x - 1 - int(pc.parity)) / 2);
+    if (H1x < 2 || maxFieldM < 0)
+        return loadImg(x, y);
+
+    float fS = float(S);
+    float u = float(y) - 0.5 * fS;
+    if (u <= 0.0)
+        return loadImg(x, int(pc.parity) * S);
+
+    float period = 2.0 * fS;
+    int m = int(floor(u / period));
+    if (m > maxFieldM)
+        return loadImg(x, (2 * maxFieldM + int(pc.parity)) * S + (S - 1));
+
+    float loc = u - float(m) * period;
+    if (loc < fS - 1.0)
+    {
+        int s0 = int(floor(loc));
+        int s1 = min(s0 + 1, S - 1);
+        float t = loc - float(s0);
+        int baseY = (2 * m + int(pc.parity)) * S;
+        return mix(loadImg(x, baseY + s0), loadImg(x, baseY + s1), t);
+    }
+
+    int mNext = min(m + 1, maxFieldM);
+    float t = (loc - (fS - 1.0)) / (fS + 1.0);
+    int y0 = (2 * m + int(pc.parity)) * S + (S - 1);
+    int y1 = (2 * mNext + int(pc.parity)) * S;
+    return mix(loadImg(x, y0), loadImg(x, y1), clamp(t, 0.0, 1.0));
+}
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, pc.size)))
+        return;
+
+    vec3 bob = bobDeinterlace(q.x, q.y);
+    if (pc.mode != 2u || pc.hasHistory == 0u)
+    {
+        imageStore(dst, q, vec4(bob, 1.0));
+        return;
+    }
+
+    int S = max(int(pc.scale), 1);
+    uint r1x = uint(q.y) / uint(S);
+    uint rowParity = r1x & 1u;
+    vec3 weave = (rowParity == pc.parity) ? imageLoad(src, q).rgb : imageLoad(prev1, q).rgb;
+
+    float maxDiff = 0.0;
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        int sy = clamp(q.y + dy * S, 0, pc.size.y - 1);
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int sx = clamp(q.x + dx, 0, pc.size.x - 1);
+            vec3 d = abs(imageLoad(src, ivec2(sx, sy)).rgb - imageLoad(prev2, ivec2(sx, sy)).rgb);
+            maxDiff = max(maxDiff, max(d.r, max(d.g, d.b)));
+        }
+    }
+
+    float motion = smoothstep(4.0 / 255.0, 20.0 / 255.0, maxDiff);
+    vec3 outRgb = mix(weave, bob, motion);
+    imageStore(dst, q, vec4(clamp(outRgb, 0.0, 1.0), 1.0));
+}

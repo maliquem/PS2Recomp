@@ -6829,6 +6829,14 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
         gpuOut->displayFbp = frame.displayFbp;
         gpuOut->sourceFbp = frame.sourceFbp;
         gpuOut->usedPreferred = frame.usedPreferred;
+        gpuOut->movie = request.movie;
+        gpuOut->smode2 = request.smode2;
+        gpuOut->vsyncTick = request.vsyncTick;
+        gpuOut->nativeWidth = frame.width;
+        gpuOut->nativeHeight = frame.height;
+        gpuOut->scale = scale;
+        gpuOut->fieldMode = ((request.smode2 & 0x1ull) != 0ull) && (((request.smode2 >> 1u) & 0x1ull) == 0ull);
+        gpuOut->oddField = (request.vsyncTick & 1ull) != 0ull;
         return frame;
     }
     if (scale > 1u)
@@ -7649,6 +7657,14 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         gpuOut->displayFbp = displayFbp;
         gpuOut->sourceFbp = sourceFbp;
         gpuOut->usedPreferred = usedPreferred;
+        gpuOut->movie = request.movie;
+        gpuOut->smode2 = request.smode2;
+        gpuOut->vsyncTick = request.vsyncTick;
+        gpuOut->nativeWidth = presentWidth;
+        gpuOut->nativeHeight = presentHeight;
+        gpuOut->scale = scale;
+        gpuOut->fieldMode = fieldMode;
+        gpuOut->oddField = oddField;
     }
     return result;
 }

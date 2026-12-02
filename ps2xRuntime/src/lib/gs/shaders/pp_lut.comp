@@ -1,0 +1,68 @@
+#version 450
+// Etapa D: 3D Color Grading LUT pass (.cube files and built-in presets) with FP32 trilinear interpolation.
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0, rgba8) uniform readonly image2D src;
+layout(binding = 1, rgba8) uniform writeonly image2D dst;
+layout(binding = 2, std430) readonly buffer LutData
+{
+    vec4 entries[]; // size^3 RGBA entries, R fastest, then G, then B
+} lut;
+
+layout(push_constant, std430) uniform Params
+{
+    ivec2 size;
+    uint lutSize;
+    uint pad;
+    vec4 domainMin;
+    vec4 domainMax;
+} pc;
+
+vec3 fetchLut(int r, int g, int b, int n)
+{
+    int idx = r + n * (g + n * b);
+    return lut.entries[idx].rgb;
+}
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, pc.size)))
+        return;
+
+    vec4 px = imageLoad(src, q);
+    int n = int(pc.lutSize);
+    if (n < 2)
+    {
+        imageStore(dst, q, px);
+        return;
+    }
+
+    vec3 span = max(pc.domainMax.rgb - pc.domainMin.rgb, vec3(1e-5));
+    vec3 norm = clamp((px.rgb - pc.domainMin.rgb) / span, 0.0, 1.0);
+    vec3 scaled = norm * float(n - 1);
+
+    ivec3 i0 = min(ivec3(floor(scaled)), ivec3(n - 1));
+    ivec3 i1 = min(i0 + 1, ivec3(n - 1));
+    vec3 f = scaled - vec3(i0);
+
+    vec3 c000 = fetchLut(i0.r, i0.g, i0.b, n);
+    vec3 c100 = fetchLut(i1.r, i0.g, i0.b, n);
+    vec3 c010 = fetchLut(i0.r, i1.g, i0.b, n);
+    vec3 c110 = fetchLut(i1.r, i1.g, i0.b, n);
+    vec3 c001 = fetchLut(i0.r, i0.g, i1.b, n);
+    vec3 c101 = fetchLut(i1.r, i0.g, i1.b, n);
+    vec3 c011 = fetchLut(i0.r, i1.g, i1.b, n);
+    vec3 c111 = fetchLut(i1.r, i1.g, i1.b, n);
+
+    vec3 c00 = mix(c000, c100, f.r);
+    vec3 c10 = mix(c010, c110, f.r);
+    vec3 c01 = mix(c001, c101, f.r);
+    vec3 c11 = mix(c011, c111, f.r);
+    vec3 c0 = mix(c00, c10, f.g);
+    vec3 c1 = mix(c01, c11, f.g);
+    vec3 outRgb = mix(c0, c1, f.b);
+
+    imageStore(dst, q, vec4(clamp(outRgb, 0.0, 1.0), px.a));
+}

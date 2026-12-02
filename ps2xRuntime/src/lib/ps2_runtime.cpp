@@ -500,7 +500,7 @@ namespace
     {
         uint64_t lastTick = std::numeric_limits<uint64_t>::max();
         bool latched = false;
-        GSGpuFrame gpu{};
+        FramePacket packet{};
         std::vector<uint8_t> pixels;
         uint32_t width = 0u;
         uint32_t height = 0u;
@@ -520,8 +520,7 @@ namespace
         const uint32_t fullFrameHeight = useFullMpegFrame ? mpegHeight : 0u;
         if (ps2host::gpuPresent())
         {
-            rt->gs().latchHostPresentationFrameGpu(fullFrameHeight, s.gpu, mpegHeight != 0u, tick);
-            s.gpu.movie = mpegHeight != 0u;
+            rt->gs().latchHostFramePacketGpu(fullFrameHeight, s.packet, mpegHeight != 0u, tick);
             return true;
         }
         rt->gs().latchHostPresentationFrame(fullFrameHeight, mpegHeight != 0u, tick);
@@ -2612,7 +2611,7 @@ void PS2Runtime::run()
         if (!skipPresent)
         {
             if (ps2host::gpuPresent())
-                ps2host::presentGpuFrame(hostLatch.gpu, freshField);
+                ps2host::presentFramePacket(hostLatch.packet, freshField);
             else
                 ps2host::presentPixels(hostLatch.pixels.data(), hostLatch.width, hostLatch.width, hostLatch.height, freshField);
         }

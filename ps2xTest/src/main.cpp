@@ -23,6 +23,8 @@ void register_ps2_savestate_tests();
 void register_ps2_audio_tests();
 void register_ps2_gs_dump_tests();
 void register_ps2_hd_texture_tests();
+void register_ps2_frame_packet_tests();
+void register_ps2_framegraph_tests();
 void reset_ps2_test_function_table();
 
 int main()
@@ -50,6 +52,8 @@ int main()
     register_ps2_audio_tests();
     register_ps2_gs_dump_tests();
     register_ps2_hd_texture_tests();
+    register_ps2_frame_packet_tests();
+    register_ps2_framegraph_tests();
     int res = MiniTest::Run();
     std::cout.flush();
     std::cerr.flush();
