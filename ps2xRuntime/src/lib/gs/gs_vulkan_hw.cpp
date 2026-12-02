@@ -36,6 +36,8 @@ namespace
 #define GSHW_DEV_FNS(X)                                                                                                \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkAllocateMemory) X(vkFreeMemory)             \
     X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler)             \
+    X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory)                        \
+    X(vkMapMemory) X(vkUnmapMemory) X(vkCmdCopyBufferToImage)                                                          \
     X(vkCreateRenderPass) X(vkDestroyRenderPass) X(vkCreateFramebuffer) X(vkDestroyFramebuffer)                         \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)    \
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines)      \
@@ -118,7 +120,7 @@ uint32_t currentPid()
 struct DrawPush
 {
     float ndc[2];
-    uint32_t firstEntry, scale;
+    uint32_t firstEntry, scale, texFilter;
 };
 struct SyncPush // gs_hw_load / gs_hw_store
 {
@@ -148,6 +150,10 @@ public:
     bool hasDevProps = false;
     uint32_t S = 1, W = 0, H = 0, VW = 1, VH = 1;
     bool logicOp = false; // VkPhysicalDeviceFeatures::logicOp: the partial FBMSK keys (kKeyMsk)
+    bool anisoEnabled = false;
+    bool bcEnabled = false;
+    uint32_t curTexFilter = 0u;
+    uint32_t curAnisoIdx = 0u;
     // A persistent target image (ficha gs-hibrido-c passo 1), color or depth, and its store set.
     struct Slot
     {
@@ -159,7 +165,43 @@ public:
     Slot colors[kTargets], depths[kZTargets];
     VkFramebuffer fbs[kTargets][kZTargets]{}; // made on the first batch of the pair
     Img atlas;
-    VkSampler sampler = VK_NULL_HANDLE, linear = VK_NULL_HANDLE; // linear: the atlas's (gs_hw.frag GS_HW_SAMPLER)
+    VkSampler sampler = VK_NULL_HANDLE, linearAniso[5]{}; // linearAniso[0..4]: 1x, 2x, 4x, 8x, 16x
+    VkSampler hdAniso[5]{};
+    static constexpr uint32_t kHdArrayDim = 4096u;
+    static constexpr uint32_t kHdMaxArrayDim = 8192u;
+    static constexpr uint32_t kHdAlign = 64u;
+    static constexpr uint32_t kHdMaxIds = 16384u;
+    static constexpr size_t kHdStageBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kHdStageMaxBytes = 136u * 1024u * 1024u;
+    struct HdBuf
+    {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void *mapped = nullptr;
+        size_t size = 0u;
+    };
+    struct HdPool
+    {
+        Img img{};
+        uint32_t dim = 0u;
+        uint32_t layers = 0u;
+        uint32_t mipLevels = 1u;
+        uint32_t curLayer = 0u;
+        int32_t shelfX = 0;
+        int32_t shelfY = 0;
+        int32_t shelfH = 0;
+        std::vector<VkImageLayout> layerLayouts;
+        std::vector<std::vector<uint32_t>> layerIds;
+        bool valid() const { return img.view != VK_NULL_HANDLE; }
+    };
+    Img hdDummy{};
+    bool hdDummyReady = false;
+    HdBuf hdMetaBuf{}, hdStage[2]{};
+    uint32_t *hdMetaMapped = nullptr;
+    uint32_t nextHdId = 1u;
+    std::vector<uint32_t> freeHdIds;
+    HdPool hdRgba{}, hdBc7{};
+    uint32_t hdGen = 0u;
     VkRenderPass pass = VK_NULL_HANDLE;
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE, dslTarget = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -174,9 +216,16 @@ public:
     std::filesystem::path pipeCachePath;
     bool pipeCacheDirty = false;
     std::map<int, VkPipeline> pipes;
-    // One set per frame slot (keyed by its sprite buffer); rewritten when a buffer behind it changed, which happens
+    struct SetEntry
+    {
+        Buffers buffers{};
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        uint32_t anisoIdx = UINT32_MAX;
+        uint32_t hdGen = UINT32_MAX;
+    };
+    // One set per frame slot (keyed by its sprite buffer); rewritten when a buffer or sampler changes, which happens
     // only while that slot records (its previous submission is done).
-    std::vector<std::pair<Buffers, VkDescriptorSet>> sets;
+    std::vector<SetEntry> sets;
     bool atlasReady = false;
     bool unsettled = false; // a record()'s closing barrier, left for settle()
 
@@ -255,10 +304,19 @@ public:
                     vkDestroyFramebuffer(dev, f, nullptr);
         if (pass)
             vkDestroyRenderPass(dev, pass, nullptr);
-        for (VkSampler s : {sampler, linear})
+        if (sampler)
+            vkDestroySampler(dev, sampler, nullptr);
+        for (VkSampler s : linearAniso)
             if (s)
                 vkDestroySampler(dev, s, nullptr);
-        std::vector<Img *> imgs{&atlas};
+        for (VkSampler s : hdAniso)
+            if (s)
+                vkDestroySampler(dev, s, nullptr);
+        destroyBuffer(hdMetaBuf);
+        for (HdBuf &st : hdStage)
+            destroyBuffer(st);
+        hdMetaMapped = nullptr;
+        std::vector<Img *> imgs{&atlas, &hdDummy, &hdRgba.img, &hdBc7.img};
         for (Slot &t : colors)
             imgs.push_back(&t.img);
         for (Slot &t : depths)
@@ -274,13 +332,22 @@ public:
         }
     }
 
-    bool image(Img &out, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect)
+    bool imageEx(Img &out,
+                 uint32_t w,
+                 uint32_t h,
+                 uint32_t mips,
+                 uint32_t layers,
+                 VkImageViewType viewType,
+                 VkFormat fmt,
+                 VkImageUsageFlags usage,
+                 VkImageAspectFlags aspect)
     {
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.imageType = VK_IMAGE_TYPE_2D;
         ci.format = fmt;
         ci.extent = {w, h, 1};
-        ci.mipLevels = ci.arrayLayers = 1;
+        ci.mipLevels = mips;
+        ci.arrayLayers = layers;
         ci.samples = VK_SAMPLE_COUNT_1_BIT;
         ci.tiling = VK_IMAGE_TILING_OPTIMAL;
         ci.usage = usage;
@@ -301,10 +368,58 @@ public:
             return false;
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = out.image;
-        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.viewType = viewType;
         vi.format = fmt;
-        vi.subresourceRange = {aspect, 0, 1, 0, 1};
+        vi.subresourceRange = {aspect, 0, mips, 0, layers};
         return vkCreateImageView(dev, &vi, nullptr, &out.view) == VK_SUCCESS;
+    }
+
+    bool image(Img &out, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect)
+    {
+        return imageEx(out, w, h, 1u, 1u, VK_IMAGE_VIEW_TYPE_2D, fmt, usage, aspect);
+    }
+
+    bool createBuffer(HdBuf &out, size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags wantProps, bool mapIt)
+    {
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = usage;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        if (vkCreateBuffer(dev, &bi, nullptr, &out.buf) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req;
+        vkGetBufferMemoryRequirements(dev, out.buf, &req);
+        uint32_t type = UINT32_MAX;
+        for (uint32_t i = 0; i < mem.memoryTypeCount && type == UINT32_MAX; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (mem.memoryTypes[i].propertyFlags & wantProps) == wantProps)
+                type = i;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = type;
+        if (type == UINT32_MAX || vkAllocateMemory(dev, &ai, nullptr, &out.mem) != VK_SUCCESS ||
+            vkBindBufferMemory(dev, out.buf, out.mem, 0) != VK_SUCCESS)
+        {
+            destroyBuffer(out);
+            return false;
+        }
+        out.size = bytes;
+        if (mapIt && vkMapMemory(dev, out.mem, 0, bytes, 0, &out.mapped) != VK_SUCCESS)
+        {
+            destroyBuffer(out);
+            return false;
+        }
+        return true;
+    }
+
+    void destroyBuffer(HdBuf &b)
+    {
+        if (b.mapped && b.mem)
+            vkUnmapMemory(dev, b.mem);
+        if (b.buf)
+            vkDestroyBuffer(dev, b.buf, nullptr);
+        if (b.mem)
+            vkFreeMemory(dev, b.mem, nullptr);
+        b = {};
     }
 
     VkShaderModule module(const uint32_t *code, size_t words)
@@ -452,8 +567,45 @@ public:
         if (vkCreateSampler(dev, &smp, nullptr, &sampler) != VK_SUCCESS)
             return false;
         smp.magFilter = smp.minFilter = VK_FILTER_LINEAR;
-        if (vkCreateSampler(dev, &smp, nullptr, &linear) != VK_SUCCESS)
+        for (uint32_t i = 0u; i < 5u; ++i)
+        {
+            smp.anisotropyEnable = VK_FALSE;
+            smp.maxAnisotropy = 1.0f;
+            if (i > 0u && anisoEnabled && hasDevProps && devProps.limits.maxSamplerAnisotropy >= 2.0f)
+            {
+                smp.anisotropyEnable = VK_TRUE;
+                smp.maxAnisotropy = std::min(static_cast<float>(1u << i), devProps.limits.maxSamplerAnisotropy);
+            }
+            if (vkCreateSampler(dev, &smp, nullptr, &linearAniso[i]) != VK_SUCCESS)
+                return false;
+        }
+        {
+            VkSamplerCreateInfo hsmp = smp;
+            hsmp.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            hsmp.minLod = 0.0f;
+            hsmp.maxLod = 16.0f;
+            for (uint32_t i = 0u; i < 5u; ++i)
+            {
+                hsmp.anisotropyEnable = VK_FALSE;
+                hsmp.maxAnisotropy = 1.0f;
+                if (i > 0u && anisoEnabled && hasDevProps && devProps.limits.maxSamplerAnisotropy >= 2.0f)
+                {
+                    hsmp.anisotropyEnable = VK_TRUE;
+                    hsmp.maxAnisotropy = std::min(static_cast<float>(1u << i), devProps.limits.maxSamplerAnisotropy);
+                }
+                if (vkCreateSampler(dev, &hsmp, nullptr, &hdAniso[i]) != VK_SUCCESS)
+                    return false;
+            }
+        }
+        if (!imageEx(hdDummy, 1u, 1u, 1u, 1u, VK_IMAGE_VIEW_TYPE_2D_ARRAY, VK_FORMAT_R8G8B8A8_UNORM,
+                     VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
             return false;
+        if (!createBuffer(hdMetaBuf, size_t{kHdMaxIds} * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true))
+            return false;
+        hdMetaMapped = static_cast<uint32_t *>(hdMetaBuf.mapped);
+        std::memset(hdMetaMapped, 0, hdMetaBuf.size);
+        writeHdPoolDimsMeta();
 
         // Color and depth attachments stay in their optimal attachment layouts across raster batches (Estudo 19 passo 5:
         // preserves GPU DCC compression) and transition to read-only only when sampled by store or present.
@@ -485,15 +637,17 @@ public:
         if (vkCreateRenderPass(dev, &rp, nullptr, &pass) != VK_SUCCESS)
             return false;
 
-        // Set 0: gs_hw.vert/.frag 0-5, 7, 8, 11 (the atlas sampled); gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
+        // Set 0: gs_hw.vert/.frag 0-5, 7, 8, 11-14; gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
         // Set 1: gs_hw_store's sampled target image (color or depth); also shared with gs_present's sets 1 and 2.
-        VkDescriptorSetLayoutBinding bs[12];
-        for (uint32_t i = 0; i < 12; ++i)
+        VkDescriptorSetLayoutBinding bs[15];
+        for (uint32_t i = 0; i < 15; ++i)
             bs[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
         bs[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         bs[11].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bs[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bs[13].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dl.bindingCount = 12;
+        dl.bindingCount = 15;
         dl.pBindings = bs;
         if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dsl) != VK_SUCCESS)
             return false;
@@ -511,9 +665,9 @@ public:
         li.pPushConstantRanges = &pr;
         if (vkCreatePipelineLayout(dev, &li, nullptr, &layout) != VK_SUCCESS)
             return false;
-        const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 10 * 4},
+        const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * 4},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
-                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4 + kTargets + kZTargets}};
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * 4 + kTargets + kZTargets}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 4 + kTargets + kZTargets;
         pi.poolSizeCount = 3;
@@ -659,13 +813,383 @@ public:
         return f;
     }
 
+    void setTextureFilter(uint32_t filter, uint32_t anisotropy) override
+    {
+        curTexFilter = filter <= 6u ? filter : 0u;
+        curAnisoIdx = anisotropy >= 16u ? 4u
+                      : anisotropy >= 8u ? 3u
+                      : anisotropy >= 4u ? 2u
+                      : anisotropy >= 2u ? 1u
+                                         : 0u;
+    }
+
     bool pipeline(int key) override { return (!(key & kKeyMsk) || logicOp) && drawPipe(key) != VK_NULL_HANDLE; }
+
+    bool bcCompressionAvailable() const override { return bcEnabled; }
+
+    uint32_t maxHdTextureDim() const override
+    {
+        const uint32_t devMax = hasDevProps ? devProps.limits.maxImageDimension2D : kHdArrayDim;
+        return std::min(kHdMaxArrayDim, std::max(kHdArrayDim, devMax));
+    }
+
+    void writeHdPoolDimsMeta()
+    {
+        if (!hdMetaMapped)
+            return;
+        hdMetaMapped[0] = hdRgba.dim ? hdRgba.dim : kHdArrayDim;
+        hdMetaMapped[1] = hdBc7.dim ? hdBc7.dim : kHdArrayDim;
+        hdMetaMapped[2] = 0u;
+        hdMetaMapped[3] = 0u;
+    }
+
+    bool allocHdPool(HdPool &p, bool isBc7, uint32_t targetDim)
+    {
+        if (isBc7 && !bcEnabled)
+            return false;
+        const uint32_t dim = std::min(targetDim, maxHdTextureDim());
+        const uint32_t layers = (dim > kHdArrayDim) ? (isBc7 ? 2u : 1u) : (isBc7 ? 4u : 2u);
+        const uint32_t mips = isBc7 ? 5u : 1u;
+        const VkFormat fmt = isBc7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
+        if (!imageEx(p.img, dim, dim, mips, layers, VK_IMAGE_VIEW_TYPE_2D_ARRAY, fmt,
+                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+            return false;
+        p.dim = dim;
+        p.layers = layers;
+        p.mipLevels = mips;
+        p.curLayer = 0u;
+        p.shelfX = p.shelfY = p.shelfH = 0;
+        p.layerLayouts.assign(layers, VK_IMAGE_LAYOUT_UNDEFINED);
+        p.layerIds.assign(layers, {});
+        writeHdPoolDimsMeta();
+        ++hdGen;
+        return true;
+    }
+
+    bool ensureHdPool(bool isBc7, uint32_t minDim)
+    {
+        HdPool &p = isBc7 ? hdBc7 : hdRgba;
+        if (p.valid())
+            return p.dim >= minDim;
+        const uint32_t wanted = (minDim > kHdArrayDim) ? kHdMaxArrayDim : kHdArrayDim;
+        return allocHdPool(p, isBc7, wanted);
+    }
+
+    uint32_t allocHdId()
+    {
+        if (!freeHdIds.empty())
+        {
+            const uint32_t id = freeHdIds.back();
+            freeHdIds.pop_back();
+            return id;
+        }
+        return nextHdId < kHdMaxIds ? nextHdId++ : 0u;
+    }
+
+    void resetHdPoolState(HdPool &p)
+    {
+        p.curLayer = 0u;
+        p.shelfX = p.shelfY = p.shelfH = 0;
+        for (auto &ids : p.layerIds)
+            ids.clear();
+    }
+
+    void resetHdCache() override
+    {
+        resetHdPoolState(hdRgba);
+        resetHdPoolState(hdBc7);
+        freeHdIds.clear();
+        nextHdId = 1u;
+        if (hdMetaMapped)
+        {
+            std::memset(hdMetaMapped, 0, hdMetaBuf.size);
+            writeHdPoolDimsMeta();
+        }
+    }
+
+    // Caller must wait for GPU idle on prior frames (waitForInFlightUnlocked) before evicting or growing pools.
+    bool evictNextHdLayer(bool isBc7, uint32_t &outEvictedLayer) override
+    {
+        HdPool &p = isBc7 ? hdBc7 : hdRgba;
+        if (!p.valid() || p.layers == 0u || !hdMetaMapped)
+            return false;
+        const uint32_t target = (p.layers > 1u) ? ((p.curLayer + 1u) % p.layers) : 0u;
+        for (uint32_t deadId : p.layerIds[target])
+        {
+            std::memset(hdMetaMapped + deadId * 4u, 0, 16u);
+            freeHdIds.push_back(deadId);
+        }
+        p.layerIds[target].clear();
+        p.curLayer = target;
+        p.shelfX = p.shelfY = p.shelfH = 0;
+        outEvictedLayer = target;
+        return true;
+    }
+
+    bool growHdPoolTo8k(bool isBc7) override
+    {
+        HdPool &p = isBc7 ? hdBc7 : hdRgba;
+        const uint32_t maxDim = maxHdTextureDim();
+        if (maxDim <= kHdArrayDim)
+            return false;
+        if (p.valid() && p.dim >= maxDim)
+            return true;
+        if (hdMetaMapped)
+        {
+            for (const auto &ids : p.layerIds)
+            {
+                for (uint32_t deadId : ids)
+                {
+                    std::memset(hdMetaMapped + deadId * 4u, 0, 16u);
+                    freeHdIds.push_back(deadId);
+                }
+            }
+        }
+        if (p.img.view)
+            vkDestroyImageView(dev, p.img.view, nullptr);
+        if (p.img.image)
+            vkDestroyImage(dev, p.img.image, nullptr);
+        if (p.img.memory)
+            vkFreeMemory(dev, p.img.memory, nullptr);
+        p = HdPool{};
+        return allocHdPool(p, isBc7, maxDim);
+    }
+
+    void uploadHdTextures(void *cmd,
+                          uint32_t frameSlotIdx,
+                          const HdUpload *uploads,
+                          uint32_t count,
+                          HdUploadBatchResult &outResult) override
+    {
+        outResult = {};
+        if (!cmd || !uploads || count == 0u || !hdMetaMapped)
+            return;
+        outResult.statuses.assign(count, HdUploadStatus::Retry);
+
+        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
+        HdBuf &stage = hdStage[frameSlotIdx & 1u];
+        if (!stage.buf && !createBuffer(stage, kHdStageBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true))
+            return;
+
+        struct QueuedCopy
+        {
+            bool isBc7;
+            uint32_t layer;
+            uint32_t mipCount;
+            std::vector<VkBufferImageCopy> regions;
+        };
+        std::vector<QueuedCopy> copies;
+        size_t stagePos = 0u;
+        const uint32_t maxDim = maxHdTextureDim();
+
+        auto alignUp = [](uint32_t v, uint32_t a) -> uint32_t { return (v + a - 1u) & ~(a - 1u); };
+
+        for (uint32_t idx = 0u; idx < count; ++idx)
+        {
+            const HdUpload &u = uploads[idx];
+            if (!u.data || u.dataBytes == 0u || u.hdW == 0u || u.hdH == 0u ||
+                u.hdW > maxDim || u.hdH > maxDim || u.origW == 0u || u.origH == 0u ||
+                (u.isBc7 && !bcEnabled))
+            {
+                outResult.statuses[idx] = HdUploadStatus::Failed;
+                continue;
+            }
+
+            const uint32_t reqDim = std::max(u.hdW, u.hdH);
+            HdPool &poolRef = u.isBc7 ? hdBc7 : hdRgba;
+            if (!poolRef.valid())
+            {
+                if (!ensureHdPool(u.isBc7, reqDim))
+                {
+                    outResult.statuses[idx] = HdUploadStatus::Failed;
+                    continue;
+                }
+            }
+            else if (poolRef.dim < reqDim)
+            {
+                outResult.needsGrow8k = true;
+                outResult.growBc7 = u.isBc7;
+                break;
+            }
+
+            uint32_t usableMips = 1u;
+            size_t totalUploadBytes = 0u;
+            if (u.isBc7 && u.mips)
+            {
+                usableMips = 0u;
+                const uint32_t mipCap = std::min(u.mipCount, poolRef.mipLevels);
+                while (usableMips < mipCap)
+                {
+                    const uint32_t mw = u.mips[usableMips].width;
+                    const uint32_t mh = u.mips[usableMips].height;
+                    if (mw < 4u || mh < 4u || (mw % 4u) != 0u || (mh % 4u) != 0u)
+                        break;
+                    totalUploadBytes += u.mips[usableMips].size;
+                    ++usableMips;
+                }
+            }
+            else if (!u.isBc7)
+            {
+                totalUploadBytes = static_cast<size_t>(u.hdW) * u.hdH * 4u;
+            }
+            if (usableMips == 0u || totalUploadBytes == 0u || totalUploadBytes > u.dataBytes ||
+                totalUploadBytes > kHdStageMaxBytes)
+            {
+                outResult.statuses[idx] = HdUploadStatus::Failed;
+                continue;
+            }
+
+            size_t alignedStagePos = (stagePos + 15u) & ~size_t{15u};
+            if (alignedStagePos + totalUploadBytes > stage.size)
+            {
+                if (!copies.empty())
+                    break;
+                // Only hit for a single oversized (>16 MiB) 4K+/8K texture: resize this staging slot while GPU idle.
+                vkDeviceWaitIdle(dev);
+                destroyBuffer(stage);
+                if (!createBuffer(stage, totalUploadBytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true))
+                {
+                    outResult.statuses[idx] = HdUploadStatus::Failed;
+                    break;
+                }
+                alignedStagePos = 0u;
+                stagePos = 0u;
+            }
+
+            // Leave >= 16 px padding from right/bottom neighbor when the texture is smaller than the pool layer.
+            const uint32_t allocW = (u.hdW + 16u <= poolRef.dim) ? std::min(poolRef.dim, alignUp(u.hdW + 16u, kHdAlign))
+                                                                 : poolRef.dim;
+            const uint32_t allocH = (u.hdH + 16u <= poolRef.dim) ? std::min(poolRef.dim, alignUp(u.hdH + 16u, kHdAlign))
+                                                                 : poolRef.dim;
+            if (poolRef.shelfX + static_cast<int32_t>(allocW) > static_cast<int32_t>(poolRef.dim))
+            {
+                poolRef.shelfX = 0;
+                poolRef.shelfY += poolRef.shelfH;
+                poolRef.shelfH = 0;
+            }
+            if (poolRef.shelfY + static_cast<int32_t>(allocH) > static_cast<int32_t>(poolRef.dim))
+            {
+                const uint32_t nextLayer = (poolRef.layers > 1u) ? ((poolRef.curLayer + 1u) % poolRef.layers) : 0u;
+                if (!poolRef.layerIds[nextLayer].empty())
+                {
+                    outResult.needsEvict = true;
+                    outResult.evictBc7 = u.isBc7;
+                    break;
+                }
+                poolRef.curLayer = nextLayer;
+                poolRef.shelfX = poolRef.shelfY = poolRef.shelfH = 0;
+            }
+
+            const uint32_t hdId = allocHdId();
+            if (hdId == 0u)
+            {
+                outResult.needsEvict = true;
+                outResult.evictBc7 = u.isBc7;
+                break;
+            }
+
+            const int32_t ax = poolRef.shelfX;
+            const int32_t ay = poolRef.shelfY;
+            poolRef.shelfX += static_cast<int32_t>(allocW);
+            poolRef.shelfH = std::max(poolRef.shelfH, static_cast<int32_t>(allocH));
+            poolRef.layerIds[poolRef.curLayer].push_back(hdId);
+
+            QueuedCopy qc{u.isBc7, poolRef.curLayer, usableMips, {}};
+            size_t curStage = alignedStagePos;
+            for (uint32_t m = 0u; m < usableMips; ++m)
+            {
+                const uint32_t mw = (u.isBc7 && u.mips) ? u.mips[m].width : u.hdW;
+                const uint32_t mh = (u.isBc7 && u.mips) ? u.mips[m].height : u.hdH;
+                const size_t srcOff = (u.isBc7 && u.mips) ? u.mips[m].offset : 0u;
+                const size_t srcLen = (u.isBc7 && u.mips) ? u.mips[m].size : totalUploadBytes;
+                std::memcpy(static_cast<uint8_t *>(stage.mapped) + curStage, u.data + srcOff, srcLen);
+
+                VkBufferImageCopy r{};
+                r.bufferOffset = static_cast<VkDeviceSize>(curStage);
+                r.bufferRowLength = 0u;
+                r.bufferImageHeight = 0u;
+                r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, m, poolRef.curLayer, 1u};
+                r.imageOffset = {ax >> m, ay >> m, 0};
+                r.imageExtent = {std::max(1u, mw), std::max(1u, mh), 1u};
+                qc.regions.push_back(r);
+                curStage += srcLen;
+            }
+            stagePos = curStage;
+            copies.push_back(std::move(qc));
+
+            uint32_t *meta = hdMetaMapped + hdId * 4u;
+            meta[0] = (static_cast<uint32_t>(ax) & 0xFFFFu) | ((static_cast<uint32_t>(ay) & 0xFFFFu) << 16u);
+            meta[1] = (u.hdW & 0xFFFFu) | ((u.hdH & 0xFFFFu) << 16u);
+            meta[2] = (u.origW & 0xFFFFu) | ((u.origH & 0xFFFFu) << 16u);
+            meta[3] = (poolRef.curLayer & 0xFFu) |
+                      ((u.isBc7 ? 1u : 0u) << 8u) |
+                      ((u.alphaFull255 ? 1u : 0u) << 9u) |
+                      (((usableMips - 1u) & 0xFFu) << 16u);
+
+            outResult.statuses[idx] = HdUploadStatus::Uploaded;
+            outResult.uploaded.push_back(HdUploaded{u.key, hdId, poolRef.curLayer, u.isBc7});
+        }
+
+        if (copies.empty())
+            return;
+
+        auto transitionLayers = [&](HdPool &p, VkImageLayout dstLayout,
+                                    VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                                    VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage) {
+            if (!p.valid())
+                return;
+            std::vector<VkImageMemoryBarrier> bars;
+            for (uint32_t l = 0u; l < p.layers; ++l)
+            {
+                if (p.layerLayouts[l] == dstLayout)
+                    continue;
+                VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                b.oldLayout = p.layerLayouts[l];
+                b.newLayout = dstLayout;
+                b.srcAccessMask = (p.layerLayouts[l] == VK_IMAGE_LAYOUT_UNDEFINED) ? 0u : srcAccess;
+                b.dstAccessMask = dstAccess;
+                b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                b.image = p.img.image;
+                b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, p.mipLevels, l, 1u};
+                bars.push_back(b);
+                p.layerLayouts[l] = dstLayout;
+            }
+            if (!bars.empty())
+            {
+                const VkPipelineStageFlags actualSrc =
+                    (srcStage == VK_PIPELINE_STAGE_TRANSFER_BIT) ? VK_PIPELINE_STAGE_TRANSFER_BIT
+                                                                 : (VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+                vkCmdPipelineBarrier(cb, actualSrc, dstStage, 0u, 0u, nullptr, 0u, nullptr,
+                                     static_cast<uint32_t>(bars.size()), bars.data());
+            }
+        };
+
+        transitionLayers(hdRgba, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        transitionLayers(hdBc7, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_ACCESS_SHADER_READ_BIT,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+
+        for (const QueuedCopy &qc : copies)
+        {
+            const HdPool &p = qc.isBc7 ? hdBc7 : hdRgba;
+            vkCmdCopyBufferToImage(cb, stage.buf, p.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   static_cast<uint32_t>(qc.regions.size()), qc.regions.data());
+        }
+
+        transitionLayers(hdRgba, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        transitionLayers(hdBc7, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_ACCESS_SHADER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
 
     VkDescriptorSet setFor(const Buffers &b)
     {
-        auto it = std::find_if(sets.begin(), sets.end(), [&](const auto &e) { return e.first.sprites == b.sprites; });
-        if (it != sets.end() && std::memcmp(&it->first, &b, sizeof(b)) == 0)
-            return it->second;
+        auto it = std::find_if(sets.begin(), sets.end(), [&](const auto &e) { return e.buffers.sprites == b.sprites; });
+        if (it != sets.end() && it->anisoIdx == curAnisoIdx && it->hdGen == hdGen &&
+            std::memcmp(&it->buffers, &b, sizeof(b)) == 0)
+            return it->set;
         if (it == sets.end())
         {
             if (sets.size() >= 4) // shortcut: frame slots never change while the raster lives (it is rebuilt with the planes)
@@ -677,29 +1201,42 @@ public:
             VkDescriptorSet s = VK_NULL_HANDLE;
             if (vkAllocateDescriptorSets(dev, &ai, &s) != VK_SUCCESS)
                 return VK_NULL_HANDLE;
-            sets.push_back({b, s});
+            sets.push_back({b, s, UINT32_MAX, UINT32_MAX});
             it = sets.end() - 1;
         }
-        it->first = b;
+        it->buffers = b;
+        it->anisoIdx = curAnisoIdx;
+        it->hdGen = hdGen;
         const uint64_t bufs[11] = {b.vram, b.clut, b.staging, b.sprites, b.tris, b.entries, b.scaleTable, 0, b.slots,
                                    b.scalePool, b.decodes};
-        VkDescriptorBufferInfo bi[11]{};
-        VkWriteDescriptorSet wr[12]{};
+        VkDescriptorBufferInfo bi[12]{};
+        VkWriteDescriptorSet wr[15]{};
         for (uint32_t i = 0; i < 11; ++i)
         {
-            wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->second, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+            wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
             bi[i] = {reinterpret_cast<VkBuffer>(bufs[i]), 0, VK_WHOLE_SIZE};
             wr[i].pBufferInfo = &bi[i];
         }
         const VkDescriptorImageInfo atlasInfo{VK_NULL_HANDLE, atlas.view, VK_IMAGE_LAYOUT_GENERAL},
-            atlasSmp{linear, atlas.view, VK_IMAGE_LAYOUT_GENERAL};
+            atlasSmp{linearAniso[curAnisoIdx], atlas.view, VK_IMAGE_LAYOUT_GENERAL},
+            hdRgbaInfo{hdAniso[curAnisoIdx], hdRgba.valid() ? hdRgba.img.view : hdDummy.view,
+                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            hdBc7Info{hdAniso[curAnisoIdx], hdBc7.valid() ? hdBc7.img.view : hdDummy.view,
+                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         wr[7].pBufferInfo = nullptr;
         wr[7].pImageInfo = &atlasInfo;
-        wr[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->second, 11, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+        wr[11] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, 11, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
         wr[11].pImageInfo = &atlasSmp;
-        vkUpdateDescriptorSets(dev, 12, wr, 0, nullptr);
-        return it->second;
+        wr[12] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, 12, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+        wr[12].pImageInfo = &hdRgbaInfo;
+        wr[13] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, 13, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+        wr[13].pImageInfo = &hdBc7Info;
+        bi[11] = {hdMetaBuf.buf, 0, VK_WHOLE_SIZE};
+        wr[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+        wr[14].pBufferInfo = &bi[11];
+        vkUpdateDescriptorSets(dev, 15, wr, 0, nullptr);
+        return it->set;
     }
 
     // PS2X_GS_HWSKIP (estudo 14, timing only: the image is wrong): bits 1 decode, 2 load, 4 runs, 8 store,
@@ -778,6 +1315,19 @@ public:
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0,
                                  nullptr, 0, nullptr, 1, &ib);
             atlasReady = true;
+        }
+        if (!hdDummyReady && hdDummy.image)
+        {
+            VkImageMemoryBarrier ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+            ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ib.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            ib.image = hdDummy.image;
+            ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ib);
+            hdDummyReady = true;
         }
         if (t)
             transitionSlot(cb, *t, false, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
@@ -938,7 +1488,7 @@ public:
                 const int32_t x1 = std::min(q.x1, area[2]), y1 = std::min(q.y1, area[3]);
                 if (x1 <= x0 || y1 <= y0)
                     continue;
-                const DrawPush dp{{2.0f / float(VW), 2.0f / float(VH)}, q.first, S};
+                const DrawPush dp{{2.0f / float(VW), 2.0f / float(VH)}, q.first, S, curTexFilter};
                 vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(dp), &dp);
                 const VkRect2D sc{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
                 vkCmdSetScissor(cb, 0, 1, &sc);
@@ -1064,7 +1614,8 @@ public:
 } // namespace
 
 std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance, void *physicalDevice, void *device,
-                                       uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why)
+                                       uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why,
+                                       bool anisoCapable, bool bcCapable)
 {
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
     const VkInstance inst = static_cast<VkInstance>(instance);
@@ -1103,6 +1654,8 @@ std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance
     r->S = scale;
     r->W = imageW1x * scale;
     r->H = imageH1x * scale;
+    r->anisoEnabled = anisoCapable;
+    r->bcEnabled = bcCapable;
     if (!r->init())
     {
         why = "could not create the raster's images, pipelines or sets";

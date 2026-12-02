@@ -1,0 +1,956 @@
+#include "MiniTest.h"
+#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_hd_texture_manager.h"
+#include "runtime/gs/gs_hd_texture_pack.h"
+#include "runtime/gs/gs_texture_key.h"
+#include "runtime/gs/gs_types.h"
+#include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/ps2_gs_memory.h"
+#include "runtime/ps2_memory.h"
+
+#include <thread>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <system_error>
+#include <vector>
+
+namespace
+{
+    namespace fs = std::filesystem;
+
+    struct TempDirGuard
+    {
+        fs::path dir;
+        explicit TempDirGuard(const char *tag)
+        {
+            const auto tick = std::chrono::steady_clock::now().time_since_epoch().count();
+            dir = fs::temp_directory_path() / ("ps2x_hdtex_" + std::string(tag) + "_" + std::to_string(tick));
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+            fs::create_directories(dir, ec);
+        }
+        ~TempDirGuard()
+        {
+            std::error_code ec;
+            fs::remove_all(dir, ec);
+        }
+    };
+
+    void pushU32Le(std::vector<uint8_t> &out, uint32_t v)
+    {
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+    }
+
+    void pushU32Be(std::vector<uint8_t> &out, uint32_t v)
+    {
+        out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
+        out.push_back(static_cast<uint8_t>(v & 0xFFu));
+    }
+
+    uint32_t crc32(const uint8_t *data, size_t len)
+    {
+        uint32_t crc = 0xFFFFFFFFu;
+        for (size_t i = 0u; i < len; ++i)
+        {
+            crc ^= data[i];
+            for (int b = 0; b < 8; ++b)
+                crc = (crc & 1u) ? ((crc >> 1u) ^ 0xEDB88320u) : (crc >> 1u);
+        }
+        return crc ^ 0xFFFFFFFFu;
+    }
+
+    uint32_t adler32(const uint8_t *data, size_t len)
+    {
+        uint32_t s1 = 1u, s2 = 0u;
+        for (size_t i = 0u; i < len; ++i)
+        {
+            s1 = (s1 + data[i]) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        return (s2 << 16u) | s1;
+    }
+
+    void appendPngChunk(std::vector<uint8_t> &png, const char type[4], const std::vector<uint8_t> &payload)
+    {
+        pushU32Be(png, static_cast<uint32_t>(payload.size()));
+        const size_t typePos = png.size();
+        png.insert(png.end(), type, type + 4);
+        png.insert(png.end(), payload.begin(), payload.end());
+        pushU32Be(png, crc32(png.data() + typePos, 4u + payload.size()));
+    }
+
+    // Builds a valid uncompressed RGBA PNG (< 64 KiB raw scanlines).
+    std::vector<uint8_t> makeTestPng(uint32_t w, uint32_t h, const std::vector<uint8_t> &rgba)
+    {
+        std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
+        std::vector<uint8_t> ihdr;
+        pushU32Be(ihdr, w);
+        pushU32Be(ihdr, h);
+        ihdr.push_back(8u); // bit depth
+        ihdr.push_back(6u); // RGBA
+        ihdr.push_back(0u);
+        ihdr.push_back(0u);
+        ihdr.push_back(0u);
+        appendPngChunk(png, "IHDR", ihdr);
+
+        std::vector<uint8_t> raw;
+        raw.reserve(static_cast<size_t>(h) * (1u + static_cast<size_t>(w) * 4u));
+        for (uint32_t y = 0u; y < h; ++y)
+        {
+            raw.push_back(0u); // filter None
+            const size_t rowOff = static_cast<size_t>(y) * w * 4u;
+            raw.insert(raw.end(), rgba.begin() + static_cast<std::ptrdiff_t>(rowOff),
+                       rgba.begin() + static_cast<std::ptrdiff_t>(rowOff + w * 4u));
+        }
+
+        const uint16_t rawLen = static_cast<uint16_t>(raw.size());
+        const uint16_t nlen = static_cast<uint16_t>(~rawLen);
+        std::vector<uint8_t> idat;
+        idat.push_back(0x78u);
+        idat.push_back(0x01u);
+        idat.push_back(0x01u); // BFINAL=1, BTYPE=00 (stored)
+        idat.push_back(static_cast<uint8_t>(rawLen & 0xFFu));
+        idat.push_back(static_cast<uint8_t>(rawLen >> 8u));
+        idat.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+        idat.push_back(static_cast<uint8_t>(nlen >> 8u));
+        idat.insert(idat.end(), raw.begin(), raw.end());
+        pushU32Be(idat, adler32(raw.data(), raw.size()));
+        appendPngChunk(png, "IDAT", idat);
+        appendPngChunk(png, "IEND", {});
+        return png;
+    }
+
+    // Builds a valid DX10 BC7_UNORM DDS file with deterministic mip payload (or solid 16-byte block).
+    std::vector<uint8_t> makeTestDdsBc7(uint32_t w,
+                                        uint32_t h,
+                                        uint32_t mipCount,
+                                        uint32_t dxgiFormat = 98u,
+                                        const std::array<uint8_t, 16> *solidBlock = nullptr)
+    {
+        std::vector<uint8_t> dds;
+        dds.reserve(148u + 4096u);
+        // "DDS "
+        pushU32Le(dds, 0x20534444u);
+        // DDS_HEADER (124 bytes = 31 uint32)
+        pushU32Le(dds, 124u);                                  // dwSize
+        pushU32Le(dds, 0x1u | 0x2u | 0x4u | 0x1000u | (mipCount > 1u ? 0x20000u : 0u)); // dwFlags
+        pushU32Le(dds, h);                                     // dwHeight
+        pushU32Le(dds, w);                                     // dwWidth
+        pushU32Le(dds, ((w + 3u) / 4u) * 16u);                 // dwPitchOrLinearSize
+        pushU32Le(dds, 0u);                                    // dwDepth
+        pushU32Le(dds, mipCount);                              // dwMipMapCount
+        for (int i = 0; i < 11; ++i)
+            pushU32Le(dds, 0u);                                // dwReserved1[11]
+        // DDS_PIXELFORMAT (32 bytes = 8 uint32)
+        pushU32Le(dds, 32u);                                   // ddspf.dwSize
+        pushU32Le(dds, 0x4u);                                  // ddspf.dwFlags = DDPF_FOURCC
+        pushU32Le(dds, 0x30315844u);                           // ddspf.dwFourCC = "DX10"
+        for (int i = 0; i < 5; ++i)
+            pushU32Le(dds, 0u);                                // RGBBitCount + masks
+        pushU32Le(dds, 0x1000u | (mipCount > 1u ? 0x400008u : 0u)); // dwCaps
+        pushU32Le(dds, 0u);                                    // dwCaps2
+        pushU32Le(dds, 0u);                                    // dwCaps3
+        pushU32Le(dds, 0u);                                    // dwCaps4
+        pushU32Le(dds, 0u);                                    // dwReserved2
+        // DDS_HEADER_DXT10 (20 bytes = 5 uint32)
+        pushU32Le(dds, dxgiFormat);                            // dxgiFormat
+        pushU32Le(dds, 3u);                                    // resourceDimension = TEXTURE2D
+        pushU32Le(dds, 0u);                                    // miscFlag
+        pushU32Le(dds, 1u);                                    // arraySize
+        pushU32Le(dds, 0u);                                    // miscFlags2
+
+        uint32_t mw = w, mh = h;
+        for (uint32_t m = 0u; m < mipCount; ++m)
+        {
+            const size_t blocks = static_cast<size_t>((mw + 3u) / 4u) * ((mh + 3u) / 4u);
+            if (solidBlock)
+            {
+                for (size_t blk = 0u; blk < blocks; ++blk)
+                    dds.insert(dds.end(), solidBlock->begin(), solidBlock->end());
+            }
+            else
+            {
+                const size_t sliceBytes = blocks * 16u;
+                for (size_t b = 0u; b < sliceBytes; ++b)
+                    dds.push_back(static_cast<uint8_t>((m * 37u + b) & 0xFFu));
+            }
+            mw = std::max(1u, mw >> 1u);
+            mh = std::max(1u, mh >> 1u);
+        }
+        return dds;
+    }
+
+    std::string hex64(uint64_t v)
+    {
+        char buf[17]{};
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(v));
+        return std::string(buf);
+    }
+
+    void writeBinaryFile(const fs::path &p, const std::vector<uint8_t> &bytes)
+    {
+        fs::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+
+    void writeTextFile(const fs::path &p, const std::string &text)
+    {
+        fs::create_directories(p.parent_path());
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    }
+
+    void writeClutEntry32(std::vector<uint8_t> &clut1024, uint32_t idx, uint32_t rgba)
+    {
+        const uint16_t lo = static_cast<uint16_t>(rgba & 0xFFFFu);
+        const uint16_t hi = static_cast<uint16_t>(rgba >> 16u);
+        const size_t loOff = static_cast<size_t>(idx & 0xFFu) * 2u;
+        const size_t hiOff = static_cast<size_t>((idx & 0xFFu) + 256u) * 2u;
+        std::memcpy(clut1024.data() + loOff, &lo, sizeof(lo));
+        std::memcpy(clut1024.data() + hiOff, &hi, sizeof(hi));
+    }
+
+    uint32_t readU32Le(const uint8_t *p)
+    {
+        uint32_t v = 0u;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+} // namespace
+
+void register_ps2_hd_texture_tests()
+{
+    MiniTest::Case("PS2HdTextures", [](TestCase &tc)
+    {
+        tc.Run("XXH3-64 and PS2T v1 canonical key", [](TestCase &t)
+        {
+            // Official XXH3_64bits("", 0) test vector.
+            t.Equals(ps2gs::xxh3_64("", 0u), uint64_t{0x2d06800538d394c2ULL},
+                     "XXH3_64bits empty string vector must match reference");
+
+            std::vector<uint8_t> rgba(16u * 8u * 4u, 0u);
+            for (size_t i = 0u; i < rgba.size(); i += 4u)
+            {
+                rgba[i + 0u] = static_cast<uint8_t>((i / 4u) & 0xFFu);
+                rgba[i + 1u] = static_cast<uint8_t>(((i / 4u) * 3u) & 0xFFu);
+                rgba[i + 2u] = 0x5Au;
+                rgba[i + 3u] = 0x80u;
+            }
+            const uint64_t k1 = ps2gs::computeCanonicalTextureKey(16u, 8u, rgba.data());
+            const uint64_t k2 = ps2gs::computeCanonicalTextureKey(16u, 8u, rgba.data());
+            const uint64_t kDiffDim = ps2gs::computeCanonicalTextureKey(8u, 16u, rgba.data());
+            t.IsTrue(k1 != 0u && k1 == k2, "PS2T key must be non-zero and deterministic");
+            t.IsTrue(kDiffDim != k1, "PS2T key must encode width/height in 16B header");
+
+            rgba[10] ^= 0x01u;
+            const uint64_t kDiffPix = ps2gs::computeCanonicalTextureKey(16u, 8u, rgba.data());
+            t.IsTrue(kDiffPix != k1, "PS2T key must change on any pixel bit flip");
+            t.Equals(ps2gs::computeCanonicalTextureKey(0u, 8u, rgba.data()), uint64_t{0u},
+                     "zero width must return 0");
+        });
+
+        tc.Run("ps2_128 alpha bijection across 0..128", [](TestCase &t)
+        {
+            t.Equals(ps2gs::ps2AlphaToDisk(0u), uint8_t{0u}, "0 must map to 0");
+            t.Equals(ps2gs::ps2AlphaToDisk(64u), uint8_t{128u}, "64 must map to 128");
+            t.Equals(ps2gs::ps2AlphaToDisk(128u), uint8_t{255u}, "128 must map to 255");
+            for (uint32_t a = 0u; a <= 128u; ++a)
+            {
+                const uint8_t disk = ps2gs::ps2AlphaToDisk(static_cast<uint8_t>(a));
+                const uint8_t back = ps2gs::diskAlphaToPs2(disk);
+                t.Equals(static_cast<uint32_t>(back), a,
+                         "ps2AlphaToDisk -> diskAlphaToPs2 must round-trip exact at alpha=" + std::to_string(a));
+            }
+        });
+
+        tc.Run("VRAM decode matches PS2T canonical rules for CT32/CT24/CT16/T8/T4", [](TestCase &t)
+        {
+            GSMem::InitLookupTables();
+            std::vector<uint8_t> vram(GSMem::MEMORY_SIZE, 0u);
+            std::vector<uint8_t> clut(1024u, 0u);
+            std::vector<uint8_t> decoded;
+
+            // 1) CT32 4x2 at tbp0=0, tbw=1
+            std::vector<uint32_t> expected32 = {
+                0x80112233u, 0x40445566u, 0x00778899u, 0xFFAABBCCu,
+                0x10203040u, 0x80506070u, 0x80010203u, 0x01FEFDFCu,
+            };
+            for (uint32_t y = 0u; y < 2u; ++y)
+                for (uint32_t x = 0u; x < 4u; ++x)
+                    GSMem::WriteCT32(vram.data(), 0u, 1u, x, y, expected32[y * 4u + x]);
+            t.IsTrue(ps2gs::decodeVramTextureToCanonicalRgba32(
+                         vram.data(), nullptr, 0u, 1u, GS_PSM_CT32, 4u, 2u, GS_PSM_CT32, 0u, 0u, decoded),
+                     "CT32 decode must succeed");
+            for (size_t i = 0u; i < expected32.size(); ++i)
+                t.Equals(readU32Le(decoded.data() + i * 4u), expected32[i], "CT32 pre-TEXA pixel mismatch");
+
+            // 2) CT24 2x2 at tbp0=32, tbw=1 -> canonical A=0 (pre-TEXA)
+            GSMem::WriteCT24(vram.data(), 32u, 1u, 0u, 0u, 0x00ABCDEFu);
+            GSMem::WriteCT24(vram.data(), 32u, 1u, 1u, 0u, 0xFF123456u);
+            GSMem::WriteCT24(vram.data(), 32u, 1u, 0u, 1u, 0x00000000u);
+            GSMem::WriteCT24(vram.data(), 32u, 1u, 1u, 1u, 0x80FEDCBAu);
+            t.IsTrue(ps2gs::decodeVramTextureToCanonicalRgba32(
+                         vram.data(), nullptr, 32u, 1u, GS_PSM_CT24, 2u, 2u, GS_PSM_CT32, 0u, 0u, decoded),
+                     "CT24 decode must succeed");
+            t.Equals(readU32Le(decoded.data() + 0u), 0x00ABCDEFu, "CT24 pixel 0 A must be 0");
+            t.Equals(readU32Le(decoded.data() + 4u), 0x00123456u, "CT24 pixel 1 A must be 0");
+
+            // 3) CT16 2x1 -> rgba5551To8888 (bit15 -> 0x80 in alpha)
+            GSMem::WriteCT16(vram.data(), 64u, 1u, 0u, 0u, 0x801Fu); // R=31, A=1 -> 0x800000F8
+            GSMem::WriteCT16(vram.data(), 64u, 1u, 1u, 0u, 0x03E0u); // G=31, A=0 -> 0x0000F800
+            t.IsTrue(ps2gs::decodeVramTextureToCanonicalRgba32(
+                         vram.data(), nullptr, 64u, 1u, GS_PSM_CT16, 2u, 1u, GS_PSM_CT32, 0u, 0u, decoded),
+                     "CT16 decode must succeed");
+            t.Equals(readU32Le(decoded.data() + 0u), 0x800000F8u, "CT16 pixel 0 mismatch");
+            t.Equals(readU32Le(decoded.data() + 4u), 0x0000F800u, "CT16 pixel 1 mismatch");
+
+            // 4) T8 + loaded CLUT (CSM=0, CSA=1 blocks of 16)
+            for (uint32_t i = 0u; i < 256u; ++i)
+                writeClutEntry32(clut, i, 0x80000000u | (i * 0x010101u));
+            GSMem::WriteP8(vram.data(), 96u, 1u, 0u, 0u, 0x08u);
+            GSMem::WriteP8(vram.data(), 96u, 1u, 1u, 0u, 0xF5u);
+            t.IsTrue(ps2gs::decodeVramTextureToCanonicalRgba32(
+                         vram.data(), clut.data(), 96u, 1u, GS_PSM_T8, 2u, 1u, GS_PSM_CT32, 0u, 1u, decoded),
+                     "T8 decode must succeed");
+            // CSA=1 -> clutBase=16: idx=0x08 -> blk=min(0+16,240)=16, ci=24; idx=0xF5 -> blk=min(0xF0+16,240)=240, ci=245
+            t.Equals(readU32Le(decoded.data() + 0u), 0x80181818u, "T8 CSA=1 blk clamp pixel 0");
+            t.Equals(readU32Le(decoded.data() + 4u), 0x80F5F5F5u, "T8 CSA=1 blk clamp pixel 1");
+
+            // 5) T4 sub-palettes (CSA = 0..5, like BTLBG/BT_01.BG) produce distinct keys per bank
+            writeClutEntry32(clut, 0x03u, 0x80102030u);
+            writeClutEntry32(clut, 0x53u, 0x80A0B0C0u);
+            GSMem::WriteP4(vram.data(), 128u, 1u, 0u, 0u, 0x03u);
+            const uint64_t kCsa0 = ps2gs::computeCanonicalTextureKeyFromVram(
+                vram.data(), clut.data(), 128u, 1u, GS_PSM_T4, 1u, 1u, GS_PSM_CT32, 0u, 0u);
+            const uint64_t kCsa5 = ps2gs::computeCanonicalTextureKeyFromVram(
+                vram.data(), clut.data(), 128u, 1u, GS_PSM_T4, 1u, 1u, GS_PSM_CT32, 0u, 5u);
+            t.IsTrue(kCsa0 != 0u && kCsa5 != 0u && kCsa0 != kCsa5,
+                     "T4 different CSA banks must yield distinct canonical keys");
+        });
+
+        tc.Run("DDS BC7 parser validation", [](TestCase &t)
+        {
+            ps2gs::DdsBc7Header hdr{};
+            std::string err;
+            auto good = makeTestDdsBc7(64u, 32u, 7u, 98u);
+            t.IsTrue(ps2gs::parseDdsBc7Header(good.data(), good.size(), hdr, &err), "valid 64x32 7-mip BC7 must pass");
+            t.Equals(hdr.width, 64u, "DDS width");
+            t.Equals(hdr.height, 32u, "DDS height");
+            t.Equals(hdr.mipCount, 7u, "DDS mipCount");
+            t.Equals(hdr.mips.size(), size_t{7}, "DDS mip slice vector size");
+            t.Equals(hdr.mips.back().width, 1u, "last mip width must be 1");
+            t.Equals(hdr.mips.back().height, 1u, "last mip height must be 1");
+
+            // Reject sRGB DXGI_FORMAT = 99
+            auto badSrgb = makeTestDdsBc7(64u, 32u, 7u, 99u);
+            t.IsFalse(ps2gs::parseDdsBc7Header(badSrgb.data(), badSrgb.size(), hdr, &err),
+                      "sRGB BC7_UNORM_SRGB (99) must be rejected");
+
+            // Reject non-multiple-of-4
+            auto badOdd = makeTestDdsBc7(62u, 32u, 1u, 98u);
+            t.IsFalse(ps2gs::parseDdsBc7Header(badOdd.data(), badOdd.size(), hdr, &err),
+                      "non-multiple-of-4 DDS BC7 must be rejected");
+
+            // Reject truncated payload
+            auto truncated = good;
+            truncated.pop_back();
+            t.IsFalse(ps2gs::parseDdsBc7Header(truncated.data(), truncated.size(), hdr, &err),
+                      "truncated DDS BC7 must be rejected");
+
+            // Reject trailing garbage byte
+            auto trailing = good;
+            trailing.push_back(0u);
+            t.IsFalse(ps2gs::parseDdsBc7Header(trailing.data(), trailing.size(), hdr, &err),
+                      "DDS with trailing bytes must be rejected");
+        });
+
+        tc.Run("HdTexturePack manifest, decode, security and negative checks", [](TestCase &t)
+        {
+            TempDirGuard tmp("valid");
+            const uint32_t pw = 16u, ph = 16u;
+            std::vector<uint8_t> pngPixels(static_cast<size_t>(pw) * ph * 4u, 0u);
+            for (size_t i = 0u; i < pngPixels.size(); i += 4u)
+            {
+                pngPixels[i + 0u] = static_cast<uint8_t>((i * 7u) & 0xFFu);
+                pngPixels[i + 1u] = 0x90u;
+                pngPixels[i + 2u] = 0x33u;
+                pngPixels[i + 3u] = 0xFFu;
+            }
+            const auto pngBytes = makeTestPng(pw, ph, pngPixels);
+            const auto ddsBytes = makeTestDdsBc7(64u, 32u, 7u, 98u);
+
+            const uint64_t kPng = 0x0123456789abcdefULL;
+            const uint64_t kDds = 0xfedcba9876543210ULL;
+            const std::string hPng = hex64(ps2gs::xxh3_64(pngBytes.data(), pngBytes.size()));
+            const std::string hDds = hex64(ps2gs::xxh3_64(ddsBytes.data(), ddsBytes.size()));
+
+            const std::string relPng = "ui/" + hex64(kPng) + ".png";
+            const std::string relDds = "mps/scene01/" + hex64(kDds) + ".dds";
+            writeBinaryFile(tmp.dir / fs::path(relPng), pngBytes);
+            writeBinaryFile(tmp.dir / fs::path(relDds), ddsBytes);
+
+            const std::string packToml =
+                "format_version = 1\n"
+                "game_id = \"SLUS-20347\"\n"
+                "hash = \"ps2t-v1-xxh3-64\"\n"
+                "index = \"textures.tsv\"\n"
+                "name = \"Unit Test Pack\"\n";
+            const std::string validTsv =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                hex64(kPng) + "\t8\t8\t2\tpng\tct32\tfull_255\t" + hPng + "\t" + relPng + "\n" +
+                hex64(kDds) + "\t16\t8\t4\tdds_bc7\tct32\tps2_128\t" + hDds + "\t" + relDds + "\r\n";
+
+            writeTextFile(tmp.dir / "pack.toml", packToml);
+            writeTextFile(tmp.dir / "textures.tsv", validTsv);
+
+            ps2gs::HdTexturePack pack;
+            const auto okRes = pack.load(tmp.dir, {"SLUS-20347", true});
+            t.IsTrue(okRes.ok, "valid PNG + DDS BC7 pack must pass: " + okRes.error);
+            t.Equals(okRes.entryCount, size_t{2}, "pack entryCount must be 2");
+            t.Equals(okRes.totalFileBytes, static_cast<uint64_t>(pngBytes.size() + ddsBytes.size()),
+                     "totalFileBytes mismatch");
+
+            const auto *ePng = pack.find(kPng);
+            const auto *eDds = pack.find(kDds);
+            t.IsNotNull(ePng, "PNG entry lookup");
+            t.IsNotNull(eDds, "DDS entry lookup");
+
+            ps2gs::HdDecodedImage imgPng, imgDds;
+            std::string decErr;
+            t.IsTrue(pack.decodeEntry(*ePng, imgPng, &decErr), "PNG decodeEntry must succeed: " + decErr);
+            t.Equals(imgPng.width, 16u, "decoded PNG width");
+            t.Equals(imgPng.height, 16u, "decoded PNG height");
+            t.IsTrue(imgPng.data == pngPixels, "decoded PNG RGBA must match original pixels");
+
+            t.IsTrue(pack.decodeEntry(*eDds, imgDds, &decErr), "DDS BC7 decodeEntry must succeed: " + decErr);
+            t.Equals(imgDds.width, 64u, "decoded DDS width");
+            t.Equals(imgDds.height, 32u, "decoded DDS height");
+            t.Equals(imgDds.mipCount, 7u, "decoded DDS mipCount");
+            t.Equals(imgDds.data.size(), ddsBytes.size() - ps2gs::kDdsBc7HeaderBytes, "DDS payload size");
+
+            // Wrong game_id
+            const auto badGame = pack.load(tmp.dir, {"SLUS-99999", true});
+            t.IsFalse(badGame.ok, "wrong expectedGameId must fail");
+            t.IsTrue(pack.empty(), "failed load must clear previous entries");
+
+            // Traversal '..' and backslash
+            std::string dummyErr;
+            t.IsFalse(ps2gs::isSafeRelativePackPath("../evil.png", &dummyErr), "'..' must be rejected");
+            t.IsFalse(ps2gs::isSafeRelativePackPath("a\\b.png", &dummyErr), "backslash must be rejected");
+            t.IsFalse(ps2gs::isSafeRelativePackPath("C:a.png", &dummyErr), "drive colon must be rejected");
+
+            // Duplicate key
+            const std::string dupKeyTsv =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                hex64(kPng) + "\t8\t8\t2\tpng\tct32\tfull_255\t" + hPng + "\tui/a.png\n" +
+                hex64(kPng) + "\t8\t8\t2\tpng\tct32\tfull_255\t" + hPng + "\tui/b.png\n";
+            writeBinaryFile(tmp.dir / "ui/a.png", pngBytes);
+            writeBinaryFile(tmp.dir / "ui/b.png", pngBytes);
+            writeTextFile(tmp.dir / "textures.tsv", dupKeyTsv);
+            t.IsFalse(pack.load(tmp.dir, {"SLUS-20347", false}).ok, "duplicate key must fail");
+
+            // Case-insensitive path collision
+            const std::string dupPathTsv =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                hex64(kPng) + "\t8\t8\t2\tpng\tct32\tfull_255\t" + hPng + "\tui/Tex.png\n" +
+                hex64(kDds) + "\t8\t8\t2\tpng\tct32\tfull_255\t" + hPng + "\tui/tex.png\n";
+            writeTextFile(tmp.dir / "textures.tsv", dupPathTsv);
+            t.IsFalse(pack.load(tmp.dir, {"SLUS-20347", false}).ok, "case-insensitive path collision must fail");
+
+            // Non-multiple-of-4 DDS BC7
+            const std::string oddDdsTsv =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                hex64(kDds) + "\t15\t8\t2\tdds_bc7\tct32\tps2_128\t" + hDds + "\t" + relDds + "\n";
+            writeTextFile(tmp.dir / "textures.tsv", oddDdsTsv);
+            t.IsFalse(pack.load(tmp.dir, {"SLUS-20347", false}).ok, "30x16 dds_bc7 must fail %4 check");
+
+            // Hash mismatch
+            const std::string badHashTsv =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                hex64(kPng) + "\t8\t8\t2\tpng\tct32\tfull_255\t0000000000000000\t" + relPng + "\n";
+            writeTextFile(tmp.dir / "textures.tsv", badHashTsv);
+            t.IsFalse(pack.load(tmp.dir, {"SLUS-20347", true}).ok, "file_xxh3 mismatch must fail");
+
+            // Dimension mismatch (manifest says 32x32, PNG is 16x16)
+            const std::string badDimTsv =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                hex64(kPng) + "\t16\t16\t2\tpng\tct32\tfull_255\t" + hPng + "\t" + relPng + "\n";
+            writeTextFile(tmp.dir / "textures.tsv", badDimTsv);
+            t.IsFalse(pack.load(tmp.dir, {"SLUS-20347", true}).ok, "PNG dimension mismatch must fail");
+
+            // Corrupt DDS payload size (header mismatch)
+            auto corruptDds = ddsBytes;
+            corruptDds.pop_back();
+            const std::string hCorruptDds = hex64(ps2gs::xxh3_64(corruptDds.data(), corruptDds.size()));
+            writeBinaryFile(tmp.dir / "mps/scene01/bad.dds", corruptDds);
+            const std::string badDdsTsv =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                hex64(kDds) + "\t16\t8\t4\tdds_bc7\tct32\tps2_128\t" + hCorruptDds + "\tmps/scene01/bad.dds\n";
+            writeTextFile(tmp.dir / "textures.tsv", badDdsTsv);
+            t.IsFalse(pack.load(tmp.dir, {"SLUS-20347", true}).ok, "corrupt DDS length must fail");
+
+            // Symlink rejection (when OS permits creating symlinks without elevation)
+            std::error_code symEc;
+            const fs::path symTarget = tmp.dir / fs::path(relPng);
+            const fs::path symLinkPath = tmp.dir / "ui/link.png";
+            fs::create_symlink(symTarget, symLinkPath, symEc);
+            if (!symEc)
+            {
+                const std::string symTsv =
+                    "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                    hex64(kPng) + "\t8\t8\t2\tpng\tct32\tfull_255\t" + hPng + "\tui/link.png\n";
+                writeTextFile(tmp.dir / "textures.tsv", symTsv);
+                t.IsFalse(pack.load(tmp.dir, {"SLUS-20347", true}).ok, "symlink inside pack must be rejected");
+            }
+        });
+
+        tc.Run("GSTexFilter parsing, anisotropy clamping and GS forwarding", [](TestCase &t)
+        {
+            const struct { const char *input; GSTexFilter expected; const char *canon; } kCases[] = {
+                {"ps2", GSTexFilter::Ps2, "ps2"},
+                {"PS2", GSTexFilter::Ps2, "ps2"},
+                {"nearest", GSTexFilter::Nearest, "nearest"},
+                {"bilinear", GSTexFilter::Bilinear, "bilinear"},
+                {"Sharp_Bilinear", GSTexFilter::SharpBilinear, "sharp_bilinear"},
+                {"bicubic", GSTexFilter::Bicubic, "bicubic"},
+                {"jinc2", GSTexFilter::Jinc2, "jinc2"},
+                {"XBR", GSTexFilter::Xbr, "xbr"},
+                {"unknown", GSTexFilter::Ps2, "ps2"},
+                {"", GSTexFilter::Ps2, "ps2"},
+            };
+            for (const auto &c : kCases)
+            {
+                const GSTexFilter f = gsTexFilterByName(c.input);
+                t.Equals(static_cast<int>(f), static_cast<int>(c.expected),
+                         std::string("filter parse mismatch for ") + c.input);
+                t.Equals(std::string(gsTexFilterName(f)), std::string(c.canon),
+                         std::string("filter canon mismatch for ") + c.input);
+            }
+
+            t.Equals(gsClampAnisotropy(0), 1u, "aniso 0 -> 1");
+            t.Equals(gsClampAnisotropy(1), 1u, "aniso 1 -> 1");
+            t.Equals(gsClampAnisotropy(2), 2u, "aniso 2 -> 2");
+            t.Equals(gsClampAnisotropy(3), 2u, "aniso 3 -> 2");
+            t.Equals(gsClampAnisotropy(4), 4u, "aniso 4 -> 4");
+            t.Equals(gsClampAnisotropy(7), 4u, "aniso 7 -> 4");
+            t.Equals(gsClampAnisotropy(8), 8u, "aniso 8 -> 8");
+            t.Equals(gsClampAnisotropy(12), 8u, "aniso 12 -> 8");
+            t.Equals(gsClampAnisotropy(16), 16u, "aniso 16 -> 16");
+            t.Equals(gsClampAnisotropy(32), 16u, "aniso 32 -> 16");
+
+            GS gs;
+            t.Equals(static_cast<int>(gs.textureFilter()), static_cast<int>(GSTexFilter::Ps2),
+                     "default GS textureFilter must be Ps2");
+            t.Equals(gs.textureAnisotropy(), 1u, "default GS textureAnisotropy must be 1");
+            t.IsFalse(gs.hdTexturesEnabled(), "default GS hdTexturesEnabled must be false");
+
+            gs.setTextureFilter(GSTexFilter::Bicubic, 12u);
+            t.Equals(static_cast<int>(gs.textureFilter()), static_cast<int>(GSTexFilter::Bicubic),
+                     "GS::setTextureFilter must store filter");
+            t.Equals(gs.textureAnisotropy(), 8u, "GS::setTextureFilter must clamp anisotropy");
+
+            TempDirGuard gidTmp("gs_gameid");
+            const std::vector<uint8_t> png = makeTestPng(8u, 8u, std::vector<uint8_t>(8u * 8u * 4u, 255u));
+            const std::string keyHex = hex64(0x1122334455667788ull);
+            const std::string hHex = hex64(ps2gs::xxh3_64(png.data(), png.size()));
+            writeBinaryFile(gidTmp.dir / "tex.png", png);
+            writeTextFile(gidTmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(gidTmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              keyHex + "\t4\t4\t2\tpng\tct32\tfull_255\t" + hHex + "\ttex.png\n");
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (vkOwned)
+            {
+                std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+                PS2Memory mem;
+                t.IsTrue(mem.initialize(), "memory initialize should succeed");
+                gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+                gs.setRasterBackend(std::move(vkOwned));
+                gs.setHdGameId("SLUS-20347");
+                gs.setHdTextures(true, gidTmp.dir.string(), "");
+                t.IsTrue(gs.hdTexturesEnabled(), "setHdTextures with empty gameId must reuse setHdGameId");
+                t.Equals(gs.hdTextureCount(), size_t{1}, "pack matching preserved gameId must load");
+                gs.setHdTextures(false, "", "");
+                gs.setRasterBackend(nullptr);
+            }
+        });
+
+        auto runGpuHdReplacementTest = [](TestCase &t, bool useBc7, uint32_t bc7Mips) {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+
+            // Upload a 16x8 solid blue (R=0, G=0, B=255, A=128) CT32 texture at tbp0=0x1900 (page 200).
+            constexpr uint32_t kTexW = 16u, kTexH = 8u;
+            std::vector<uint8_t> blueRgba(kTexW * kTexH * 4u, 0u);
+            for (size_t i = 0u; i < blueRgba.size(); i += 4u)
+            {
+                blueRgba[i + 0u] = 0u;
+                blueRgba[i + 1u] = 0u;
+                blueRgba[i + 2u] = 255u;
+                blueRgba[i + 3u] = 128u;
+            }
+            const uint64_t canonicalKey = ps2gs::computeCanonicalTextureKey(kTexW, kTexH, blueRgba.data());
+            t.IsTrue(canonicalKey != 0u, "canonical key must be non-zero");
+
+            const uint64_t bitblt = (0x1900ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56);
+            gs.uploadImageNative(bitblt, 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 blueRgba.data(), static_cast<uint32_t>(blueRgba.size()));
+
+            auto drawTexturedSprite = [&]() {
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17)); // ZTE=1, ZTST=ALWAYS, ATE=0
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);                      // CLAMP on both U and V
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);                       // Nearest
+                // TEX0: tbp0=0x1900, tbw=1, psm=CT32, tw=4 (16), th=3 (8), tcc=1, tfx=1 (DECAL)
+                const uint64_t tex0 = 0x1900ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                      (4ull << 26) | (3ull << 30) | (1ull << 34) | (1ull << 35);
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8)); // SPRITE | TME | FST
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((8ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+            };
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8); // EN2=1, CRTMD=1, ALP=0x80
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+
+            // Baseline: HD OFF -> draws original blue sprite.
+            t.IsTrue(gs.clearFramebufferContext(0u, 0x80000000u), "clear must succeed");
+            drawTexturedSprite();
+            const PresentationFrame baseFrame = vk->Present(req);
+            const size_t sampleOff = (size_t(16u) * baseFrame.width + 16u) * 4u;
+            const bool baseOk = static_cast<bool>(baseFrame) && baseFrame.width > 16u &&
+                                baseFrame.pixels.size() > sampleOff + 3u;
+            t.IsTrue(baseOk, "baseline present must succeed");
+            if (baseOk)
+            {
+                const uint8_t *basePx = baseFrame.pixels.data() + sampleOff;
+                t.IsTrue(basePx[0] < 8u && basePx[1] < 8u && basePx[2] > 240u,
+                         "baseline sprite pixel must be blue before HD replacement");
+            }
+
+            // Prepare 2x (32x16) solid green PNG or BC7 DDS pack replacing canonicalKey.
+            TempDirGuard tmp(useBc7 ? "gpu_hd_bc7" : "gpu_hd_png");
+            constexpr uint32_t kHdW = 32u, kHdH = 16u;
+            std::vector<uint8_t> hdBytes;
+            if (useBc7)
+            {
+                // BC7 Mode 6 constant block (R=0, G=254, B=0, A=254) with 5 mip levels (32x16..2x1, testing <4 mips).
+                std::array<uint8_t, 16> greenBlock{};
+                const uint64_t lo64 = (1ull << 6u) | (0x3FFFull << 21u) | (0x3FFFull << 49u);
+                std::memcpy(greenBlock.data(), &lo64, sizeof(lo64));
+                hdBytes = makeTestDdsBc7(kHdW, kHdH, bc7Mips, 98u, &greenBlock);
+            }
+            else
+            {
+                std::vector<uint8_t> greenPixels(kHdW * kHdH * 4u, 0u);
+                for (size_t i = 0u; i < greenPixels.size(); i += 4u)
+                {
+                    greenPixels[i + 1u] = 255u;
+                    greenPixels[i + 3u] = 255u;
+                }
+                hdBytes = makeTestPng(kHdW, kHdH, greenPixels);
+            }
+
+            const std::string keyHex = hex64(canonicalKey);
+            const std::string fileHash = hex64(ps2gs::xxh3_64(hdBytes.data(), hdBytes.size()));
+            const std::string ext = useBc7 ? ".dds" : ".png";
+            const std::string fmt = useBc7 ? "dds_bc7" : "png";
+            const std::string relPath = "sprites/" + keyHex + ext;
+            writeBinaryFile(tmp.dir / fs::path(relPath), hdBytes);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              keyHex + "\t16\t8\t2\t" + fmt + "\tct32\tfull_255\t" + fileHash + "\t" + relPath + "\n");
+
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            t.IsTrue(gs.hdTexturesEnabled(), "hdTexturesEnabled must be true");
+            t.Equals(gs.hdTextureCount(), size_t{1}, "hdTextureCount must be 1");
+
+            // Draw until async worker finishes decoding and GPU uploads the green HD texture.
+            bool swappedToGreen = false;
+            for (int attempt = 0; attempt < 25; ++attempt)
+            {
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                drawTexturedSprite();
+                const PresentationFrame f = vk->Present(req);
+                if (f && f.width > 16u && f.pixels.size() > (size_t(16u) * f.width + 16u) * 4u + 3u)
+                {
+                    const uint8_t *px = f.pixels.data() + (size_t(16u) * f.width + 16u) * 4u;
+                    if (px[0] < 8u && px[1] > 240u && px[2] < 8u)
+                    {
+                        swappedToGreen = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(swappedToGreen, "GPU output must swap from blue 1x texture to green 2x HD texture");
+
+            std::vector<uint32_t> scaledPixels;
+            const bool readOk = vk->ReadScaledForTests(GS_PSM_CT32, 70u * 32u, 10u, 64u, 64u, scaledPixels) &&
+                                scaledPixels.size() > (33u * 128u + 33u);
+            t.IsTrue(readOk, "ReadScaledForTests must succeed");
+            if (readOk)
+            {
+                const uint32_t sub11 = scaledPixels[(33u * 128u) + 33u];
+                t.IsTrue((sub11 & 0xFFu) < 8u && ((sub11 >> 8u) & 0xFFu) > 240u && ((sub11 >> 16u) & 0xFFu) < 8u,
+                         "2x scaled subsample must also contain HD green");
+            }
+
+            gs.setHdTextures(false, "", "");
+            gs.setRasterBackend(nullptr);
+        };
+
+        tc.Run("Real Vulkan HD PNG replacement end-to-end", [&](TestCase &t) { runGpuHdReplacementTest(t, false, 1u); });
+
+        tc.Run("Real Vulkan HD DDS BC7 replacement end-to-end", [&](TestCase &t) { runGpuHdReplacementTest(t, true, 5u); });
+
+        tc.Run("All 7 GSTexFilter modes and anisotropy smoke on real Vulkan GPU", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+
+            // Diagonal step texture (upper-left blue, lower-right red) so Bilinear/Bicubic/Jinc2/xBR visibly differ from Nearest.
+            constexpr uint32_t kTexW = 16u, kTexH = 16u;
+            std::vector<uint8_t> diagTex(kTexW * kTexH * 4u, 0u);
+            for (uint32_t y = 0u; y < kTexH; ++y)
+            {
+                for (uint32_t x = 0u; x < kTexW; ++x)
+                {
+                    const size_t off = (static_cast<size_t>(y) * kTexW + x) * 4u;
+                    const bool upperLeft = (x + y) < kTexW;
+                    diagTex[off + 0u] = upperLeft ? 20u : 230u;
+                    diagTex[off + 1u] = 20u;
+                    diagTex[off + 2u] = upperLeft ? 230u : 20u;
+                    diagTex[off + 3u] = 128u;
+                }
+            }
+            const uint64_t bitblt = (0x1900ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56);
+            gs.uploadImageNative(bitblt, 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 diagTex.data(), static_cast<uint32_t>(diagTex.size()));
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8); // EN2=1, CRTMD=1, ALP=0x80
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+
+            std::array<PresentationFrame, 7> frames{};
+            for (int f = 0; f <= 6; ++f)
+            {
+                const auto filter = static_cast<GSTexFilter>(f);
+                gs.setTextureFilter(filter, 16u);
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, (1ull << 5) | (1ull << 6)); // LINEAR
+                const uint64_t tex0 = 0x1900ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                      (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35);
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+
+                frames[static_cast<size_t>(f)] = vk->Present(req);
+                const PresentationFrame &frame = frames[static_cast<size_t>(f)];
+                const size_t pxOff = (size_t(4u) * frame.width + 4u) * 4u;
+                const bool frameOk = static_cast<bool>(frame) && frame.width > 64u && frame.height > 64u &&
+                                     frame.pixels.size() > pxOff + 3u;
+                t.IsTrue(frameOk, std::string("Present failed for filter ") + gsTexFilterName(filter));
+                if (frameOk)
+                {
+                    const uint8_t *px = frame.pixels.data() + pxOff;
+                    t.IsTrue(px[2] > 200u, std::string("Top-left filtered output must be blue for ") + gsTexFilterName(filter));
+                }
+            }
+
+            auto countDiffVsNearest = [&](int filterIdx) -> size_t {
+                const PresentationFrame &nearFrame = frames[1];
+                const PresentationFrame &otherFrame = frames[static_cast<size_t>(filterIdx)];
+                if (!nearFrame || !otherFrame || nearFrame.width != otherFrame.width ||
+                    nearFrame.pixels.size() != otherFrame.pixels.size())
+                    return 0u;
+                size_t diffs = 0u;
+                const uint32_t limW = std::min<uint32_t>(128u, nearFrame.width);
+                const uint32_t limH = std::min<uint32_t>(128u, nearFrame.height);
+                for (uint32_t y = 0u; y < limH; ++y)
+                {
+                    for (uint32_t x = 0u; x < limW; ++x)
+                    {
+                        const size_t off = (static_cast<size_t>(y) * nearFrame.width + x) * 4u;
+                        const int dr = std::abs(int(nearFrame.pixels[off + 0u]) - int(otherFrame.pixels[off + 0u]));
+                        const int db = std::abs(int(nearFrame.pixels[off + 2u]) - int(otherFrame.pixels[off + 2u]));
+                        if (dr > 10 || db > 10)
+                            ++diffs;
+                    }
+                }
+                return diffs;
+            };
+            t.IsTrue(countDiffVsNearest(static_cast<int>(GSTexFilter::Bilinear)) > 0u,
+                     "Bilinear must visibly interpolate diagonal step vs Nearest");
+            t.IsTrue(countDiffVsNearest(static_cast<int>(GSTexFilter::Bicubic)) > 0u,
+                     "Bicubic must visibly interpolate diagonal step vs Nearest");
+            t.IsTrue(countDiffVsNearest(static_cast<int>(GSTexFilter::Jinc2)) > 0u,
+                     "Jinc2 must visibly interpolate diagonal step vs Nearest");
+            t.IsTrue(countDiffVsNearest(static_cast<int>(GSTexFilter::Xbr)) > 0u,
+                     "xBR must visibly blend diagonal corners vs Nearest");
+
+            gs.setTextureFilter(GSTexFilter::Ps2, 1u);
+            gs.setRasterBackend(nullptr);
+        });
+
+        tc.Run("GsHdTextureManager requeueCompleted, evictLayer and shutdown lifecycle", [](TestCase &t)
+        {
+            TempDirGuard tmp("mgr_life");
+            const uint64_t key1 = ps2gs::computeCanonicalTextureKey(2u, 2u, std::vector<uint8_t>(16u, 0x80u).data());
+            const uint64_t key2 = ps2gs::computeCanonicalTextureKey(2u, 2u, std::vector<uint8_t>(16u, 0x40u).data());
+            const auto png1 = makeTestPng(4u, 4u, std::vector<uint8_t>(4u * 4u * 4u, 200u));
+            const auto png2 = makeTestPng(4u, 4u, std::vector<uint8_t>(4u * 4u * 4u, 100u));
+            writeBinaryFile(tmp.dir / "a.png", png1);
+            writeBinaryFile(tmp.dir / "b.png", png2);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(key1) + "\t2\t2\t2\tpng\tct32\tfull_255\t" + hex64(ps2gs::xxh3_64(png1.data(), png1.size())) + "\ta.png\n" +
+                              hex64(key2) + "\t2\t2\t2\tpng\tct32\tfull_255\t" + hex64(ps2gs::xxh3_64(png2.data(), png2.size())) + "\tb.png\n");
+
+            ps2gs::GsHdTextureManager mgr;
+            t.IsTrue(mgr.configure(true, tmp.dir.string(), "SLUS-20347"), "manager configure must succeed");
+            t.Equals(mgr.lookupOrRequest(key1), int32_t{0}, "first request must be pending");
+            t.Equals(mgr.lookupOrRequest(key2), int32_t{0}, "second request must be pending");
+
+            std::vector<ps2gs::CompletedHdImage> done;
+            for (int i = 0; i < 100 && done.size() < 2u; ++i)
+            {
+                std::vector<ps2gs::CompletedHdImage> chunk;
+                mgr.drainCompleted(chunk, 8u, 1024u * 1024u);
+                for (auto &c : chunk)
+                    done.push_back(std::move(c));
+                if (done.size() < 2u)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.Equals(done.size(), size_t{2}, "worker must decode both queued items");
+
+            std::vector<ps2gs::CompletedHdImage> retry;
+            if (done.size() == 2u)
+            {
+                mgr.markResident(done[0].key, 10u, 0u, false);
+                retry.push_back(std::move(done[1]));
+                mgr.requeueCompleted(retry);
+                t.Equals(mgr.lookupResident(done[0].key), int32_t{10}, "marked item must be resident");
+                t.Equals(mgr.lookupOrRequest(done[1].key), int32_t{0}, "requeued item must remain pending");
+
+                std::vector<ps2gs::CompletedHdImage> redrained;
+                mgr.drainCompleted(redrained, 8u, 1024u * 1024u);
+                t.Equals(redrained.size(), size_t{1}, "requeueCompleted must return unconsumed item to queue front");
+                mgr.markResident(redrained[0].key, 11u, 1u, false);
+                t.Equals(mgr.lookupResident(redrained[0].key), int32_t{11}, "requeued item marked resident");
+
+                mgr.evictLayer(0u, true);
+                t.Equals(mgr.lookupResident(done[0].key), int32_t{10}, "evictLayer must ignore wrong format pool");
+                mgr.evictLayer(0u, false);
+                t.Equals(mgr.lookupResident(done[0].key), int32_t{0}, "evictLayer must evict matching layer+pool");
+                t.Equals(mgr.lookupResident(redrained[0].key), int32_t{11}, "evictLayer must keep other layer resident");
+            }
+            mgr.shutdown();
+            t.IsFalse(mgr.active(), "shutdown must deactivate manager");
+        });
+
+        tc.Run("Decode rejects tampered PNG IHDR before decode and load rejects overlong TSV line", [](TestCase &t)
+        {
+            TempDirGuard tmp("sec_ihdr");
+            // Spoofed 33-byte PNG header claiming 20000x20000 (> kHdPackMaxDim = 8192).
+            std::vector<uint8_t> spoofPng = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
+            pushU32Be(spoofPng, 13u);
+            spoofPng.insert(spoofPng.end(), {'I', 'H', 'D', 'R'});
+            pushU32Be(spoofPng, 20000u);
+            pushU32Be(spoofPng, 20000u);
+            spoofPng.insert(spoofPng.end(), {8u, 6u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+            writeBinaryFile(tmp.dir / "spoof.png", spoofPng);
+
+            const std::string keyHex = hex64(0xCAFEBABEDEADBEEFull);
+            const std::string hashHex = hex64(ps2gs::xxh3_64(spoofPng.data(), spoofPng.size()));
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              keyHex + "\t4\t4\t2\tpng\tct32\tfull_255\t" + hashHex + "\tspoof.png\n");
+
+            ps2gs::HdTexturePack pack;
+            const auto res = pack.load(tmp.dir, {"SLUS-20347", false});
+            t.IsTrue(res.ok, "verifyFiles=false load must open valid manifest");
+            const auto *entry = pack.find(0xCAFEBABEDEADBEEFull);
+            t.IsNotNull(entry, "entry must exist before decodeEntry");
+            if (entry)
+            {
+                ps2gs::HdDecodedImage img{};
+                std::string err;
+                t.IsFalse(pack.decodeEntry(*entry, img, &err),
+                          "decodeEntry must reject tampered IHDR > MAX_DIM before full PNG decode");
+            }
+
+            // Overlong TSV line (> 8192 bytes without newline) must fail bounded line read.
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              std::string(9000u, 'a'));
+            const auto longRes = pack.load(tmp.dir, {"SLUS-20347", false});
+            t.IsFalse(longRes.ok, "overlong TSV line must be rejected cleanly");
+        });
+    });
+}

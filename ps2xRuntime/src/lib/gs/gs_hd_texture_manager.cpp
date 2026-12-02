@@ -1,0 +1,282 @@
+#include "runtime/gs/gs_hd_texture_manager.h"
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
+
+#include <cstdio>
+#include <filesystem>
+#include <system_error>
+
+namespace ps2gs
+{
+    namespace
+    {
+        namespace fs = std::filesystem;
+
+        fs::path resolveExecutableDir()
+        {
+#if defined(_WIN32)
+            wchar_t buf[MAX_PATH]{};
+            const DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
+            if (n > 0u && n < MAX_PATH)
+                return fs::path(buf).parent_path();
+#elif defined(__linux__)
+            char buf[4096]{};
+            const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+            if (n > 0)
+                return fs::path(std::string(buf, static_cast<size_t>(n))).parent_path();
+#endif
+            return fs::current_path();
+        }
+
+        fs::path utf8ToPath(const std::string &s)
+        {
+#if defined(__cpp_char8_t)
+            return fs::path(reinterpret_cast<const char8_t *>(s.data()),
+                            reinterpret_cast<const char8_t *>(s.data() + s.size()));
+#else
+            return fs::u8path(s);
+#endif
+        }
+
+        fs::path resolvePackDirectory(const std::string &packDir, const std::string &gameId)
+        {
+            if (!packDir.empty())
+                return utf8ToPath(packDir);
+            const fs::path base = resolveExecutableDir();
+            if (!gameId.empty())
+            {
+                const fs::path byId = base / "textures" / gameId;
+                std::error_code ec;
+                if (fs::is_directory(byId, ec))
+                    return byId;
+            }
+            return base / "textures";
+        }
+    } // namespace
+
+    GsHdTextureManager::~GsHdTextureManager()
+    {
+        shutdown();
+    }
+
+    void GsHdTextureManager::shutdown()
+    {
+        m_active.store(false, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = true;
+        }
+        m_cv.notify_all();
+        if (m_worker.joinable())
+            m_worker.join();
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_stop = false;
+        m_queue.clear();
+        m_completed.clear();
+        m_pending.clear();
+        m_failed.clear();
+        m_resident.clear();
+        m_pack.clear();
+    }
+
+    bool GsHdTextureManager::configure(bool enabled, const std::string &packDir, const std::string &gameId)
+    {
+        shutdown();
+        if (!enabled)
+            return false;
+
+        const fs::path resolvedDir = resolvePackDirectory(packDir, gameId);
+        const HdPackVerifyResult res = m_pack.load(resolvedDir, {gameId, false});
+        if (!res.ok)
+        {
+            std::fprintf(stderr, "[gs:hd] disabled (%s): %s\n",
+                         resolvedDir.string().c_str(), res.error.c_str());
+            m_pack.clear();
+            return false;
+        }
+        if (m_pack.empty())
+        {
+            std::fprintf(stderr, "[gs:hd] disabled (%s): pack contains 0 entries\n",
+                         resolvedDir.string().c_str());
+            m_pack.clear();
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_stop = false;
+            m_worker = std::thread(&GsHdTextureManager::workerLoop, this);
+        }
+        m_active.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[gs:hd] loaded %zu entries from %s\n",
+                     m_pack.size(), resolvedDir.string().c_str());
+        return true;
+    }
+
+    int32_t GsHdTextureManager::lookupResident(uint64_t canonicalKey) const
+    {
+        if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
+            return 0;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_resident.find(canonicalKey);
+        return (it != m_resident.end() && it->second.hdId > 0u) ? static_cast<int32_t>(it->second.hdId) : 0;
+    }
+
+    int32_t GsHdTextureManager::lookupOrRequest(uint64_t canonicalKey)
+    {
+        if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
+            return -1;
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            const auto it = m_resident.find(canonicalKey);
+            if (it != m_resident.end() && it->second.hdId > 0u)
+                return static_cast<int32_t>(it->second.hdId);
+            if (m_failed.find(canonicalKey) != m_failed.end())
+                return -1;
+            if (m_pending.find(canonicalKey) != m_pending.end())
+                return 0;
+        }
+
+        const HdTextureEntry *entry = m_pack.find(canonicalKey);
+        if (!entry)
+            return -1;
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stop)
+                return -1;
+            if (const auto it = m_resident.find(canonicalKey); it != m_resident.end() && it->second.hdId > 0u)
+                return static_cast<int32_t>(it->second.hdId);
+            if (m_failed.find(canonicalKey) != m_failed.end())
+                return -1;
+            if (!m_pending.emplace(canonicalKey).second)
+                return 0;
+            m_queue.push_back(*entry);
+        }
+        m_cv.notify_one();
+        return 0;
+    }
+
+    void GsHdTextureManager::drainCompleted(std::vector<CompletedHdImage> &out, size_t maxCount, size_t maxBytes)
+    {
+        out.clear();
+        if (!m_active.load(std::memory_order_acquire))
+            return;
+
+        std::lock_guard<std::mutex> lock(m_mutex);
+        size_t totalBytes = 0u;
+        while (!m_completed.empty() && out.size() < maxCount)
+        {
+            const size_t itemBytes = m_completed.front().image.data.size();
+            if (!out.empty() && totalBytes + itemBytes > maxBytes)
+                break;
+            totalBytes += itemBytes;
+            out.push_back(std::move(m_completed.front()));
+            m_completed.pop_front();
+        }
+    }
+
+    void GsHdTextureManager::requeueCompleted(std::vector<CompletedHdImage> &items)
+    {
+        if (items.empty() || !m_active.load(std::memory_order_acquire))
+        {
+            items.clear();
+            return;
+        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_stop)
+        {
+            items.clear();
+            return;
+        }
+        for (size_t i = items.size(); i > 0u; --i)
+        {
+            CompletedHdImage &item = items[i - 1u];
+            if (item.key != 0u && m_pending.find(item.key) != m_pending.end())
+                m_completed.push_front(std::move(item));
+        }
+        items.clear();
+    }
+
+    void GsHdTextureManager::markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_pending.erase(key);
+        if (hdId > 0u)
+            m_resident[key] = ResidentInfo{hdId, layer, isBc7};
+    }
+
+    void GsHdTextureManager::markFailed(uint64_t key)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_pending.erase(key);
+        m_failed.insert(key);
+    }
+
+    void GsHdTextureManager::evictLayer(uint32_t layer, bool isBc7)
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (auto it = m_resident.begin(); it != m_resident.end();)
+        {
+            if (it->second.layer == layer && it->second.isBc7 == isBc7)
+                it = m_resident.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    void GsHdTextureManager::resetResident()
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_resident.clear();
+        m_completed.clear();
+        m_pending.clear();
+        m_failed.clear();
+        m_queue.clear();
+    }
+
+    void GsHdTextureManager::workerLoop()
+    {
+        for (;;)
+        {
+            HdTextureEntry entry{};
+            {
+                std::unique_lock<std::mutex> lock(m_mutex);
+                m_cv.wait(lock, [&] { return m_stop || !m_queue.empty(); });
+                if (m_stop)
+                    return;
+                entry = m_queue.front();
+                m_queue.pop_front();
+            }
+
+            HdDecodedImage decoded{};
+            std::string err;
+            const bool ok = m_pack.decodeEntry(entry, decoded, &err);
+
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stop)
+                return;
+            if (ok)
+            {
+                m_completed.push_back(CompletedHdImage{entry.key, entry.origW, entry.origH, std::move(decoded)});
+            }
+            else
+            {
+                std::fprintf(stderr, "[gs:hd] decode failed for %016llx (%s): %s\n",
+                             static_cast<unsigned long long>(entry.key),
+                             entry.relPath.c_str(),
+                             err.c_str());
+                m_pending.erase(entry.key);
+                m_failed.insert(entry.key);
+            }
+        }
+    }
+} // namespace ps2gs

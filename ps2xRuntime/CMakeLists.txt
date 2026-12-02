@@ -442,6 +442,7 @@ add_library(ps2_runtime STATIC
     src/lib/ps2_audio_turbo.cpp
     src/lib/ps2_audio_vag.cpp
     src/lib/gs/ps2_gs_memory.cpp
+    src/lib/gs/gs_texture_key.cpp
     src/lib/gs/gs_frontend.cpp
     src/lib/gs/gs_cpu_backend.cpp
     src/lib/gs/gs_vulkan_backend.cpp
@@ -571,6 +572,9 @@ target_include_directories(ps2_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/Kernel
 )
+target_include_directories(ps2_runtime PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
 if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
@@ -580,6 +584,8 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/host/ps2_input.cpp
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp
+        src/lib/gs/gs_hd_texture_pack.cpp
+        src/lib/gs/gs_hd_texture_manager.cpp
         src/lib/gs/gs_vulkan_hw.cpp # ficha gs-hibrido-b: the GPU raster path (Khronos headers)
     )
     target_compile_definitions(ps2_runtime PRIVATE PS2X_GS_HW=1)

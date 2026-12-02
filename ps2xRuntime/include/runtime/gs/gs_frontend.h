@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "runtime/gs/gs_backend.h"
@@ -110,6 +111,14 @@ public:
     void setRenderScale(uint32_t scale, GSScaleMode mode);
     uint32_t renderScale() const;
     bool hardwareRasterAvailable() const;
+    void setTextureFilter(GSTexFilter filter, uint32_t anisotropy);
+    GSTexFilter textureFilter() const;
+    uint32_t textureAnisotropy() const;
+    void setHdGameId(const std::string &gameId);
+    const std::string &hdGameId() const;
+    void setHdTextures(bool enabled, const std::string &packDir, const std::string &gameId);
+    bool hdTexturesEnabled() const;
+    size_t hdTextureCount() const;
     // Game option, see GSDrawState::spriteFieldBlend. Set it before the game starts drawing.
     void setSpriteFieldBlend(bool on) { m_spriteFieldBlend = on; }
 
@@ -276,6 +285,12 @@ private:
     uint32_t m_debugFrameIndex = 0;
     uint64_t m_debugLastVsyncTick = UINT64_MAX;
     bool m_debugHistoryPaused = true;
+
+    GSTexFilter m_texFilter = GSTexFilter::Ps2;
+    uint32_t m_texAnisotropy = 1u;
+    bool m_hdEnabled = false;
+    std::string m_hdPackDir;
+    std::string m_hdGameId;
 
     std::unique_ptr<GSRasterBackend> m_backend;
 };

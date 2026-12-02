@@ -14,7 +14,13 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
+
+namespace ps2gs
+{
+    class GsHdTextureManager;
+}
 
 // PS2X_GS_GPU: elements timed apart (11 sources x 6 state classes, gs_vulkan_backend.cpp).
 inline constexpr int kGsElemCells = 66;
@@ -72,6 +78,12 @@ public:
     void SetRenderScale(uint32_t scale, GSScaleMode mode) override;
     uint32_t RenderScale() const override { return m_scale.load(std::memory_order_relaxed); }
     bool HardwareRasterAvailable() const override;
+    void SetTextureFilter(GSTexFilter filter, uint32_t anisotropy) override;
+    GSTexFilter TextureFilter() const override { return m_texFilter; }
+    uint32_t TextureAnisotropy() const override { return m_texAnisotropy; }
+    void SetHdTextures(bool enabled, const std::string &packDir, const std::string &gameId) override;
+    bool HdTexturesEnabled() const override { return m_hdEnabled; }
+    size_t HdTextureCount() const override;
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
     uint32_t ScaledPagesForTests() const;
     // Ficha imagem-autoridade: above 1x the C hybrid has no 1x pass (decision hers, 2026-11-30); the 1x pages are
@@ -353,7 +365,8 @@ private:
     // GSScaleMode::Hardware: the open batch's class for this draw (raster or compute), closing it on a flip, a new
     // target or a full atlas. Returns the pipeline key (gs_hw_key.h + gshw bits) and sets slot, or -1 (compute).
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
-                            uint32_t stagingTexRect, uint64_t stagingHash, uint32_t &slot) const;
+                            uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
+                            uint32_t &slot) const;
     void hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0, int x1,
                            int y1, const HwShape &shape) const;
     void hwDropOpenUnlocked() const;
@@ -389,6 +402,17 @@ private:
     void hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why) const; // the texture cache's page versions
     void hwTexFlushUnlocked() const;                          // the texture cache forgets every entry
     uint64_t hwClutReadSigUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csa) const;
+
+    bool hdActiveUnlocked() const;
+    void hdSyncShadowStateOnLoadUnlocked(const uint8_t *clut1024) const;
+    void hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uint32_t dbw,
+                                    uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                    uint32_t startPixel, uint32_t pixelCount, const uint8_t *bytes) const;
+    void hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) const;
+    void hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut) const;
+    void hdInvalidateUploadRectsUnlocked(const PageMask &pages) const;
+    void hdInvalidateUploadRectsRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
+    void hdClearGpuWrittenRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
 
     void recordSpriteUnlocked(const GSPrimitiveBatch &batch);
     void recordTriangleUnlocked(const GSPrimitiveBatch &batch);
@@ -571,6 +595,26 @@ private:
     // Ficha gs-hibrido-b, decision C hybrid: batches whose draws are all eligible (gs_hw_key.h) on one target run on
     // the GPU raster in place of the subsample pass; the 1x pass and the planes stay as in mode B.
     bool m_hwCapable = false;                 // dualSrcBlend and a graphics queue
+    bool m_anisotropyCapable = false;
+    bool m_bcCapable = false;
+    GSTexFilter m_texFilter = GSTexFilter::Ps2;
+    uint32_t m_texAnisotropy = 1u;
+    bool m_hdEnabled = false;
+    std::string m_hdPackDir;
+    std::string m_hdGameId;
+    mutable std::unique_ptr<ps2gs::GsHdTextureManager> m_hdMgr;
+    mutable std::vector<uint8_t> m_hdShadowVram;
+    mutable std::array<uint8_t, 1024> m_hdShadowClut{};
+    struct HdUploadRect
+    {
+        uint16_t w = 0u, h = 0u;
+        uint16_t firstPage = 0u, lastPage = 0u;
+        uint8_t psm = 0u;
+    };
+    mutable std::unordered_map<uint32_t, HdUploadRect> m_hdUploadRects;
+    mutable PageMask m_hdGpuWrittenPages{};
+    mutable std::vector<uint8_t> m_hdScratchRgba;
+    mutable uint32_t m_hdStageParity = 0u;
     std::unique_ptr<gshw::Raster> m_hwRaster; // set while GSScaleMode::Hardware is on
     mutable int m_batchHw = -1;               // open batch: -1 no draws, 0 compute, 1 raster
     mutable gshw::Batch m_hwOpen{};
@@ -591,7 +635,9 @@ private:
     // CLUT groups it reads. m_hwTexNew: the open batch's entries, gone with it when it closes empty.
     struct HwTex
     {
-        uint32_t slot, first, last, stamp; // atlas origin, pages read (first..last, wrapping), m_hwGenTick at decode
+        uint32_t slot, first, last, stamp; // atlas origin (or bit 31 = HD), pages read, m_hwGenTick at decode
+        int32_t hdId = -1;                 // -1 none, 0 pending async decode, >0 resident hdId
+        uint64_t canonicalKey = 0u;
     };
     using HwTexKey = std::array<uint32_t, 8>;
     mutable std::map<HwTexKey, HwTex> m_hwTexCache;

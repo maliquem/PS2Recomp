@@ -686,6 +686,69 @@ bool GS::hardwareRasterAvailable() const
     return m_backend && m_backend->HardwareRasterAvailable();
 }
 
+void GS::setTextureFilter(GSTexFilter filter, uint32_t anisotropy)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_texFilter = filter;
+    m_texAnisotropy = gsClampAnisotropy(static_cast<int>(anisotropy));
+    if (m_backend)
+        m_backend->SetTextureFilter(m_texFilter, m_texAnisotropy);
+}
+
+GSTexFilter GS::textureFilter() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_texFilter;
+}
+
+uint32_t GS::textureAnisotropy() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_texAnisotropy;
+}
+
+void GS::setHdGameId(const std::string &gameId)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (!gameId.empty())
+        m_hdGameId = gameId;
+}
+
+const std::string &GS::hdGameId() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_hdGameId;
+}
+
+void GS::setHdTextures(bool enabled, const std::string &packDir, const std::string &gameId)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (!gameId.empty())
+        m_hdGameId = gameId;
+    m_hdPackDir = packDir;
+    if (m_backend)
+    {
+        m_backend->SetHdTextures(enabled, m_hdPackDir, m_hdGameId);
+        m_hdEnabled = m_backend->HdTexturesEnabled();
+    }
+    else
+    {
+        m_hdEnabled = enabled;
+    }
+}
+
+bool GS::hdTexturesEnabled() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_backend ? m_backend->HdTexturesEnabled() : m_hdEnabled;
+}
+
+size_t GS::hdTextureCount() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_backend ? m_backend->HdTextureCount() : 0u;
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -1803,6 +1866,8 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
 
     m_backend = std::move(backend);
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
+    m_backend->SetTextureFilter(m_texFilter, m_texAnisotropy);
+    m_backend->SetHdTextures(m_hdEnabled, m_hdPackDir, m_hdGameId);
 }
 
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const

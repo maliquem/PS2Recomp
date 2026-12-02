@@ -183,6 +183,15 @@ namespace ps2host
             const int scale = ps2cfg::envInt("PS2X_GS_SCALE", "video.gs_scale", 1);
             gs.setRenderScale(static_cast<uint32_t>(std::clamp(scale, 1, 8)),
                               gsScaleModeByName(ps2cfg::envString("PS2X_GS_SCALE_MODE", "video.gs_scale_mode", "sample").c_str()));
+            const GSTexFilter texFilter =
+                gsTexFilterByName(ps2cfg::envString("PS2X_TEX_FILTER", "video.tex_filter", "ps2").c_str());
+            const uint32_t texAniso =
+                gsClampAnisotropy(ps2cfg::envInt("PS2X_TEX_ANISOTROPY", "video.tex_anisotropy", 1));
+            gs.setTextureFilter(texFilter, texAniso);
+            const bool hdTex = ps2cfg::envBool("PS2X_HD_TEXTURES", "video.hd_textures", false);
+            const std::string hdPath = ps2cfg::envString("PS2X_HD_TEXTURES_PATH", "video.hd_textures_path", "");
+            if (hdTex && (!hdPath.empty() || !gs.hdGameId().empty()))
+                gs.setHdTextures(true, hdPath, gs.hdGameId());
         }
         g_baseTitle = title;
         const GSHostGpuContext *ctx = gs.hostGpuContext();

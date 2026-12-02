@@ -525,6 +525,352 @@ void gsTexture(inout GsShade s)
     s.color = combineTex(tfx, tcc, s.color, texColor);
 }
 
+#ifdef GS_HW_FRAG_FILTERS
+vec4 gsFetchAtlasTexelF(GsShade s, int texW, int texH, int u, int v)
+{
+    return vec4(unpackRgba(gsCachedTexel(s, texW, texH, u, v)));
+}
+
+ivec4 gsAlphaWeighted2x2(vec4 c00, vec4 c10, vec4 c01, vec4 c11, vec2 f, bool useAlpha)
+{
+    float ifx = 1.0 - f.x, ify = 1.0 - f.y;
+    float w00 = ifx * ify, w10 = f.x * ify, w01 = ifx * f.y, w11 = f.x * f.y;
+    float a = c00.a * w00 + c10.a * w10 + c01.a * w01 + c11.a * w11;
+    vec3 rgb;
+    if (useAlpha)
+    {
+        float wa00 = w00 * c00.a, wa10 = w10 * c10.a, wa01 = w01 * c01.a, wa11 = w11 * c11.a;
+        float swa = wa00 + wa10 + wa01 + wa11;
+        rgb = swa > 1.0e-4 ? (c00.rgb * wa00 + c10.rgb * wa10 + c01.rgb * wa01 + c11.rgb * wa11) / swa
+                           : (c00.rgb * w00 + c10.rgb * w10 + c01.rgb * w01 + c11.rgb * w11);
+    }
+    else
+    {
+        rgb = c00.rgb * w00 + c10.rgb * w10 + c01.rgb * w01 + c11.rgb * w11;
+    }
+    return clamp(ivec4(vec4(rgb, a) + 0.5), 0, 255);
+}
+
+ivec4 gsFilterBilinear(GsShade s, int texW, int texH, vec2 uv, vec2 gradX, vec2 gradY, bool useAlpha)
+{
+    uint wrapU = s.clampLo & 3u, wrapV = (s.clampLo >> 2u) & 3u;
+    vec2 footprint = abs(gradX) + abs(gradY);
+    vec2 margin = max(vec2(1.0), footprint * 0.5 + 0.5);
+    // Hardware aniso samples straight RGBA; keep tcc alpha-weighted path on 2x2 fetch to avoid transparent-edge dark fringes.
+    if (!useAlpha && wrapU <= 1u && wrapV <= 1u &&
+        uv.x >= margin.x && uv.x <= float(texW) - margin.x &&
+        uv.y >= margin.y && uv.y <= float(texH) - margin.y)
+    {
+        vec2 sz = vec2(textureSize(gsTexSmp, 0));
+        vec2 normUv = (vec2(gsTexOrigin) + uv) / sz;
+        return clamp(ivec4(textureGrad(gsTexSmp, normUv, gradX / sz, gradY / sz) * 255.0 + 0.5), 0, 255);
+    }
+    vec2 su = uv - 0.5;
+    ivec2 i0 = ivec2(floor(su));
+    vec2 f = su - vec2(i0);
+    vec4 c00 = gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y);
+    vec4 c10 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y);
+    vec4 c01 = gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1);
+    vec4 c11 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1);
+    return gsAlphaWeighted2x2(c00, c10, c01, c11, f, useAlpha);
+}
+
+ivec4 gsFilterSharpBilinear(GsShade s, int texW, int texH, vec2 uv, vec2 uvDeriv, bool useAlpha)
+{
+    vec2 scale = max(vec2(1.0) / max(uvDeriv, vec2(1.0e-4)), vec2(1.0));
+    vec2 su = uv - 0.5;
+    ivec2 i0 = ivec2(floor(su));
+    vec2 f = su - vec2(i0);
+    vec2 sf = clamp((f - 0.5) * scale + 0.5, 0.0, 1.0);
+    vec4 c00 = gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y);
+    vec4 c10 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y);
+    vec4 c01 = gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1);
+    vec4 c11 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1);
+    return gsAlphaWeighted2x2(c00, c10, c01, c11, sf, useAlpha);
+}
+
+vec4 gsCatmullRomWeights(float t)
+{
+    float t2 = t * t, t3 = t2 * t;
+    return vec4(
+        -0.5 * t + t2 - 0.5 * t3,
+        1.0 - 2.5 * t2 + 1.5 * t3,
+        0.5 * t + 2.0 * t2 - 1.5 * t3,
+        -0.5 * t2 + 0.5 * t3);
+}
+
+ivec4 gsFilterBicubic(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
+{
+    vec2 su = uv - 0.5;
+    ivec2 i0 = ivec2(floor(su));
+    vec2 f = su - vec2(i0);
+    vec4 wx = gsCatmullRomWeights(f.x);
+    vec4 wy = gsCatmullRomWeights(f.y);
+    vec3 rgbAcc = vec3(0.0);
+    float aAcc = 0.0;
+    vec3 minRgb = vec3(255.0), maxRgb = vec3(0.0);
+    float minA = 255.0, maxA = 0.0;
+    for (int dy = -1; dy <= 2; ++dy)
+    {
+        float wyi = (dy == -1) ? wy.x : (dy == 0 ? wy.y : (dy == 1 ? wy.z : wy.w));
+        for (int dx = -1; dx <= 2; ++dx)
+        {
+            float wxi = (dx == -1) ? wx.x : (dx == 0 ? wx.y : (dx == 1 ? wx.z : wx.w));
+            float w = wxi * wyi;
+            vec4 c = gsFetchAtlasTexelF(s, texW, texH, i0.x + dx, i0.y + dy);
+            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1)
+            {
+                minRgb = min(minRgb, c.rgb);
+                maxRgb = max(maxRgb, c.rgb);
+                minA = min(minA, c.a);
+                maxA = max(maxA, c.a);
+            }
+            aAcc += w * c.a;
+            rgbAcc += w * (useAlpha ? c.rgb * c.a : c.rgb);
+        }
+    }
+    float a = clamp(aAcc, minA, maxA);
+    vec3 rgb;
+    if (useAlpha)
+    {
+        if (aAcc > 1.0e-3)
+            rgb = rgbAcc / aAcc;
+        else
+            rgb = gsAlphaWeighted2x2(
+                gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y),
+                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y),
+                gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1),
+                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1), f, false).rgb;
+    }
+    else
+    {
+        rgb = rgbAcc;
+    }
+    rgb = clamp(rgb, minRgb, maxRgb);
+    return clamp(ivec4(vec4(rgb, a) + 0.5), 0, 255);
+}
+
+float gsJincWeight(float r)
+{
+    if (r >= 2.0)
+        return 0.0;
+    if (r < 1.0e-4)
+        return 1.0;
+    float p = 3.14159265 * r;
+    float hp = 0.5 * p;
+    return (sin(p) / p) * (sin(hp) / hp);
+}
+
+ivec4 gsFilterJinc2(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
+{
+    vec2 su = uv - 0.5;
+    ivec2 i0 = ivec2(floor(su));
+    vec2 f = su - vec2(i0);
+    vec3 rgbAcc = vec3(0.0);
+    float aAcc = 0.0, sw = 0.0;
+    vec3 minRgb = vec3(255.0), maxRgb = vec3(0.0);
+    float minA = 255.0, maxA = 0.0;
+    for (int dy = -1; dy <= 2; ++dy)
+    {
+        for (int dx = -1; dx <= 2; ++dx)
+        {
+            float w = gsJincWeight(length(vec2(float(dx), float(dy)) - f));
+            vec4 c = gsFetchAtlasTexelF(s, texW, texH, i0.x + dx, i0.y + dy);
+            if (dx >= 0 && dx <= 1 && dy >= 0 && dy <= 1)
+            {
+                minRgb = min(minRgb, c.rgb);
+                maxRgb = max(maxRgb, c.rgb);
+                minA = min(minA, c.a);
+                maxA = max(maxA, c.a);
+            }
+            sw += w;
+            aAcc += w * c.a;
+            rgbAcc += w * (useAlpha ? c.rgb * c.a : c.rgb);
+        }
+    }
+    float a = abs(sw) > 1.0e-5 ? (aAcc / sw) : 0.0;
+    vec3 rgb;
+    if (useAlpha)
+    {
+        if (aAcc > 1.0e-3)
+            rgb = rgbAcc / aAcc;
+        else
+            rgb = gsAlphaWeighted2x2(
+                gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y),
+                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y),
+                gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1),
+                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1), f, false).rgb;
+    }
+    else
+    {
+        rgb = abs(sw) > 1.0e-5 ? (rgbAcc / sw) : vec3(0.0);
+    }
+    return clamp(ivec4(vec4(clamp(rgb, minRgb, maxRgb), clamp(a, minA, maxA)) + 0.5), 0, 255);
+}
+
+float gsXbrDist(vec4 a, vec4 b, bool useAlpha)
+{
+    vec3 d = abs(a.rgb - b.rgb);
+    float yuv = dot(d, vec3(0.299, 0.587, 0.114));
+    return useAlpha ? (yuv + 2.0 * abs(a.a - b.a)) : yuv;
+}
+
+ivec4 gsFilterXbr(GsShade s, int texW, int texH, vec2 uv, vec2 uvDeriv, bool useAlpha)
+{
+    ivec2 p = ivec2(floor(uv));
+    vec2 f = uv - vec2(p) - 0.5;
+    int sx = f.x >= 0.0 ? 1 : -1;
+    int sy = f.y >= 0.0 ? 1 : -1;
+    vec2 qf = abs(f);
+
+    vec4 E  = gsFetchAtlasTexelF(s, texW, texH, p.x, p.y);
+    vec4 F  = gsFetchAtlasTexelF(s, texW, texH, p.x + sx, p.y);
+    vec4 H  = gsFetchAtlasTexelF(s, texW, texH, p.x, p.y + sy);
+    vec4 B  = gsFetchAtlasTexelF(s, texW, texH, p.x, p.y - sy);
+    vec4 D  = gsFetchAtlasTexelF(s, texW, texH, p.x - sx, p.y);
+    vec4 C  = gsFetchAtlasTexelF(s, texW, texH, p.x + sx, p.y - sy);
+    vec4 G  = gsFetchAtlasTexelF(s, texW, texH, p.x - sx, p.y + sy);
+    vec4 I  = gsFetchAtlasTexelF(s, texW, texH, p.x + sx, p.y + sy);
+    vec4 F1 = gsFetchAtlasTexelF(s, texW, texH, p.x + 2 * sx, p.y);
+    vec4 H1 = gsFetchAtlasTexelF(s, texW, texH, p.x, p.y + 2 * sy);
+    vec4 I4 = gsFetchAtlasTexelF(s, texW, texH, p.x + sx, p.y + 2 * sy);
+    vec4 I5 = gsFetchAtlasTexelF(s, texW, texH, p.x + 2 * sx, p.y + sy);
+
+    // Evaluate F-H diagonal strength across the reflected quadrant corner.
+    float e_fh = gsXbrDist(E, C, useAlpha) + gsXbrDist(E, G, useAlpha) +
+                 gsXbrDist(I, I4, useAlpha) + gsXbrDist(I, I5, useAlpha) + 4.0 * gsXbrDist(F, H, useAlpha);
+    float e_ei = gsXbrDist(F, D, useAlpha) + gsXbrDist(F, F1, useAlpha) +
+                 gsXbrDist(H, B, useAlpha) + gsXbrDist(H, H1, useAlpha) + 4.0 * gsXbrDist(E, I, useAlpha);
+
+    vec4 outC = E;
+    if (e_fh < e_ei && (qf.x + qf.y) > 0.5)
+    {
+        vec4 target = gsXbrDist(E, F, useAlpha) <= gsXbrDist(E, H, useAlpha) ? F : H;
+        float slope = clamp(1.0 / max(max(uvDeriv.x, uvDeriv.y), 1.0e-3), 1.0, 16.0);
+        float fw = clamp(0.5 / slope, 0.02, 0.25);
+        float blend = smoothstep(0.0, fw, (qf.x + qf.y) - 0.5);
+        outC = mix(E, target, blend * 0.5);
+    }
+    return clamp(ivec4(outC + 0.5), 0, 255);
+}
+
+void gsTextureFiltered(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint filterMode)
+{
+    if (((s.frameInfo >> 26u) & 1u) == 0u)
+        return;
+    uint tfx = (s.texMeta >> 12u) & 3u;
+    uint tcc = (s.texMeta >> 14u) & 1u;
+    int texW = max(int(s.texDim & 0xFFFFu), 1);
+    int texH = max(int(s.texDim >> 16u), 1);
+    bool useAlpha = (tcc != 0u);
+    vec2 uvDeriv = max(abs(gradX) + abs(gradY), vec2(1.0e-4));
+
+    ivec4 texColor;
+    if (filterMode == 1u)
+    {
+        ivec2 p = ivec2(floor(uv));
+        texColor = unpackRgba(gsCachedTexel(s, texW, texH, p.x, p.y));
+    }
+    else if (filterMode == 2u)
+        texColor = gsFilterBilinear(s, texW, texH, uv, gradX, gradY, useAlpha);
+    else if (filterMode == 3u)
+        texColor = gsFilterSharpBilinear(s, texW, texH, uv, uvDeriv, useAlpha);
+    else if (filterMode == 4u)
+        texColor = gsFilterBicubic(s, texW, texH, uv, useAlpha);
+    else if (filterMode == 5u)
+        texColor = gsFilterJinc2(s, texW, texH, uv, useAlpha);
+    else
+        texColor = gsFilterXbr(s, texW, texH, uv, uvDeriv, useAlpha);
+    s.color = combineTex(tfx, tcc, s.color, texColor);
+}
+
+float gsWrapFloat(float coord, float size, uint mode, uint rMin, uint rMax)
+{
+    uint m = mode & 3u;
+    if (m == 0u)
+        return mod(coord, max(size, 1.0));
+    if (m == 1u)
+        return clamp(coord, 0.0, size);
+    if (m == 2u)
+        return clamp(coord, float(rMin), float(rMax) + 1.0);
+    return float((uint(int(floor(coord))) & rMin) | rMax) + fract(coord);
+}
+
+void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, uint filterMode)
+{
+    if (((s.frameInfo >> 26u) & 1u) == 0u || hdId == 0u)
+        return;
+    uint tfx = (s.texMeta >> 12u) & 3u;
+    uint tcc = (s.texMeta >> 14u) & 1u;
+
+    uvec4 m = hdMeta[hdId];
+    vec2 hdOrigin = vec2(float(m.x & 0xFFFFu), float(m.x >> 16u));
+    vec2 hdSize = max(vec2(float(m.y & 0xFFFFu), float(m.y >> 16u)), vec2(1.0));
+    vec2 origSize = max(vec2(float(m.z & 0xFFFFu), float(m.z >> 16u)), vec2(1.0));
+    float layer = float(m.w & 0xFFu);
+    bool isBc7 = ((m.w >> 8u) & 1u) != 0u;
+    bool alphaFull255 = ((m.w >> 9u) & 1u) != 0u;
+    float maxLod = float((m.w >> 16u) & 0xFFu);
+    float poolDim = float(max(isBc7 ? hdMeta[0].y : hdMeta[0].x, 4096u));
+
+    uint wrapU = s.clampLo & 3u;
+    uint wrapV = (s.clampLo >> 2u) & 3u;
+    uint minU = (s.clampLo >> 4u) & 0x3FFu;
+    uint maxU = (s.clampLo >> 14u) & 0x3FFu;
+    uint minV = ((s.clampLo >> 24u) & 0xFFu) | ((s.clampHi & 3u) << 8u);
+    uint maxV = (s.clampHi >> 2u) & 0x3FFu;
+    vec2 wrapped = vec2(gsWrapFloat(uv.x, origSize.x, wrapU, minU, maxU),
+                        gsWrapFloat(uv.y, origSize.y, wrapV, minV, maxV));
+
+    vec2 scale2 = hdSize / origSize;
+    vec2 hdCoord = wrapped * scale2;
+    vec4 smp;
+    if (filterMode == 1u)
+    {
+        hdCoord = clamp(floor(hdCoord) + 0.5, vec2(0.5), max(hdSize - 0.5, vec2(0.5)));
+        vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
+        smp = isBc7 ? textureLod(gsHdBc7Smp, uvw, 0.0) : textureLod(gsHdRgbaSmp, uvw, 0.0);
+    }
+    else
+    {
+        vec2 gX = gradX * scale2 / poolDim;
+        vec2 gY = gradY * scale2 / poolDim;
+        float maxG = max(length(gX), length(gY));
+        float maxAllowed = exp2(maxLod) / poolDim;
+        if (maxG > maxAllowed && maxG > 1.0e-9)
+        {
+            float shrink = maxAllowed / maxG;
+            gX *= shrink;
+            gY *= shrink;
+        }
+        float lod = clamp(log2(max(max(length(gradX * scale2), length(gradY * scale2)), 1.0)), 0.0, maxLod);
+        float halfTex = 0.5 * exp2(lod);
+        vec2 loClamp = vec2(halfTex);
+        vec2 hiClamp = hdSize - halfTex;
+        if (wrapU == 2u)
+        {
+            loClamp.x = max(loClamp.x, float(minU) * scale2.x + halfTex);
+            hiClamp.x = min(hiClamp.x, float(maxU + 1u) * scale2.x - halfTex);
+        }
+        if (wrapV == 2u)
+        {
+            loClamp.y = max(loClamp.y, float(minV) * scale2.y + halfTex);
+            hiClamp.y = min(hiClamp.y, float(maxV + 1u) * scale2.y - halfTex);
+        }
+        loClamp = min(loClamp, hdSize * 0.5);
+        hiClamp = max(hiClamp, loClamp);
+        // shortcut: atlas sub-rect clamps at REPEAT/REGION borders; upgrade to 2-tap wrap if tile seams appear
+        hdCoord = clamp(hdCoord, loClamp, hiClamp);
+        vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
+        smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
+    }
+
+    ivec3 rgb = clamp(ivec3(smp.rgb * 255.0 + 0.5), 0, 255);
+    int a = alphaFull255 ? clamp(int(smp.a * 255.0 + 0.5), 0, 255) : clamp(int(smp.a * 128.0 + 0.5), 0, 128);
+    s.color = combineTex(tfx, tcc, s.color, ivec4(rgb, a));
+}
+#endif
+
 GsShade gsShadeZero()
 {
     GsShade s;

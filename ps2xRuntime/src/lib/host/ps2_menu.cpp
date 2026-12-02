@@ -365,8 +365,10 @@ namespace
                 ps2cfg::setInt("video.gs_scale", scale);
                 ps2cfg::save();
             };
-            // Ficha gs-hibrido-b: mode B (compute) or C (eligible draws on the GPU raster), switched live to compare.
-            // Mode A (replicate) stays a test-only setting; without the raster (no dual-source blend) C would run as B.
+            // After the scale's GPU hint, which belongs to the resolution row.
+            const auto at = std::find_if(items.begin(), items.end(),
+                                         [](const Item &it) { return it.label.en == "High scales need a strong GPU"; });
+            auto insertAt = (at == items.end()) ? items.end() : (at + 1);
             if (mode != GSScaleMode::Replicate && gs.hardwareRasterAvailable() &&
                 std::none_of(items.begin(), items.end(), [](const Item &it) { return it.label.en == "Rasterizer"; }))
             {
@@ -382,10 +384,62 @@ namespace
                     ps2cfg::setString("video.gs_scale_mode", i == 1 ? "hw" : "sample");
                     ps2cfg::save();
                 };
-                // After the scale's GPU hint, which belongs to the resolution row.
-                const auto at = std::find_if(items.begin(), items.end(),
-                                             [](const Item &it) { return it.label.en == "High scales need a strong GPU"; });
-                items.insert(at == items.end() ? at : at + 1, std::move(raster));
+                insertAt = items.insert(insertAt, std::move(raster)) + 1;
+            }
+            if (std::none_of(items.begin(), items.end(), [](const Item &it) { return it.label.en == "Texture filtering"; }))
+            {
+                static int texFilter = 0;
+                static int texAnisoIdx = 0;
+                static bool hdTex = false;
+                static std::string hdPackPath;
+                static constexpr uint32_t kAnisoValues[5] = {1u, 2u, 4u, 8u, 16u};
+
+                texFilter = static_cast<int>(gs.textureFilter());
+                const uint32_t curAniso = gs.textureAnisotropy();
+                texAnisoIdx = curAniso >= 16u ? 4 : curAniso >= 8u ? 3 : curAniso >= 4u ? 2 : curAniso >= 2u ? 1 : 0;
+                hdTex = gs.hdTexturesEnabled();
+                hdPackPath = ps2cfg::envString("PS2X_HD_TEXTURES_PATH", "video.hd_textures_path", "");
+
+                Item tf{};
+                tf.kind = Kind::Choice;
+                tf.label = {"Texture filtering", "Filtro de textura"};
+                tf.choices = {{"PS2 (original)", "PS2 (original)"},
+                              {"Nearest", "Sem filtro"},
+                              {"Bilinear", "Bilinear"},
+                              {"Sharp Bilinear", "Bilinear nítido"},
+                              {"Bicubic", "Bicúbico"},
+                              {"Jinc2", "Jinc2"},
+                              {"xBR", "xBR"}};
+                tf.getIndex = [] { return texFilter; };
+                tf.setIndex = [&gs](int i) {
+                    texFilter = std::clamp(i, 0, 6);
+                    const auto f = static_cast<GSTexFilter>(texFilter);
+                    gs.setTextureFilter(f, kAnisoValues[texAnisoIdx]);
+                    ps2cfg::setString("video.tex_filter", gsTexFilterName(f));
+                    ps2cfg::save();
+                };
+                insertAt = items.insert(insertAt, std::move(tf)) + 1;
+
+                Item af{};
+                af.kind = Kind::Choice;
+                af.label = {"Anisotropic filtering", "Filtro anisotrópico"};
+                af.choices = {{"Off", "Desligado"}, {"2x", "2x"}, {"4x", "4x"}, {"8x", "8x"}, {"16x", "16x"}};
+                af.getIndex = [] { return texAnisoIdx; };
+                af.setIndex = [&gs](int i) {
+                    texAnisoIdx = std::clamp(i, 0, 4);
+                    gs.setTextureFilter(static_cast<GSTexFilter>(texFilter), kAnisoValues[texAnisoIdx]);
+                    ps2cfg::setInt("video.tex_anisotropy", static_cast<int>(kAnisoValues[texAnisoIdx]));
+                    ps2cfg::save();
+                };
+                insertAt = items.insert(insertAt, std::move(af)) + 1;
+
+                insertAt = items.insert(insertAt, toggle({"HD textures", "Texturas HD"}, [] { return hdTex; }, [&gs](bool on) {
+                    gs.setHdTextures(on, hdPackPath, gs.hdGameId());
+                    hdTex = gs.hdTexturesEnabled();
+                    ps2cfg::setBool("video.hd_textures", hdTex);
+                    ps2cfg::save();
+                })) + 1;
+                items.insert(insertAt, info({"Filters & HD need 2x+ and Hardware (C)", "Filtros e HD exigem 2x+ e Hardware (C)"}, {}));
             }
             return;
         }
@@ -542,6 +596,7 @@ div { display: block; }
 .row.sel { background-color: #343b66; }
 .label { display: inline-block; width: 340dp; }
 .val { display: inline-block; width: 180dp; padding: 0 8dp; color: #b9c4ff; }
+.val.wide { width: 340dp; }
 .val.cur { background-color: #5562b0; color: #ffffff; }
 .dim { color: #7d849e; }
 #hint { margin-top: 12dp; font-size: 14dp; color: #8a90aa; }
@@ -613,7 +668,8 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
             {
                 const bool capturing = sel && g_capture != Capture::None && (it.kind != Kind::KeyBind || c == g_col);
                 const bool cur = sel && (it.kind == Kind::KeyBind ? c == g_col : it.kind == Kind::PadBind);
-                rows += "<span class=\"val" + std::string(cur ? " cur" : "") + std::string(it.kind == Kind::Info ? " dim" : "") +
+                rows += "<span class=\"val" + std::string(cells == 1 ? " wide" : "") +
+                        std::string(cur ? " cur" : "") + std::string(it.kind == Kind::Info ? " dim" : "") +
                         "\" id=\"cell-" + id + "-" + std::to_string(c) + "\">" + (capturing ? "..." : valueText(it, c)) + "</span>";
             }
             rows += "</div>";

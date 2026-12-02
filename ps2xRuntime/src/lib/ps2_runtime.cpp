@@ -880,6 +880,22 @@ bool PS2Runtime::initialize(const char *title)
 bool PS2Runtime::loadELF(const std::string &elfPath)
 {
     configureIoPathsFromElf(elfPath);
+    {
+        std::string gameId = std::filesystem::path(elfPath).filename().string();
+        if (const size_t us = gameId.find('_'); us != std::string::npos)
+            gameId[us] = '-';
+        if (const size_t dot = gameId.find('.'); dot != std::string::npos)
+            gameId.erase(dot, 1u);
+        for (char &ch : gameId)
+            ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+        m_gs.setHdGameId(gameId);
+#if !PS2X_HOST_RAYLIB
+        const bool hdTex = ps2cfg::envBool("PS2X_HD_TEXTURES", "video.hd_textures", false);
+        const std::string hdPath = ps2cfg::envString("PS2X_HD_TEXTURES_PATH", "video.hd_textures_path", "");
+        if (hdTex)
+            m_gs.setHdTextures(true, hdPath, gameId);
+#endif
+    }
 
     std::ifstream file(elfPath, std::ios::binary);
     if (!file)

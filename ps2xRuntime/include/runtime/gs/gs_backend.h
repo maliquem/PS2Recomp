@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace ps2x::state
@@ -28,6 +29,64 @@ inline GSScaleMode gsScaleModeByName(const char *name)
                                                : GSScaleMode::Sample;
 }
 
+// Configurable texture filtering in GS hardware raster (PS2X_TEX_FILTER / video.tex_filter).
+enum class GSTexFilter : uint8_t
+{
+    Ps2 = 0,
+    Nearest = 1,
+    Bilinear = 2,
+    SharpBilinear = 3,
+    Bicubic = 4,
+    Jinc2 = 5,
+    Xbr = 6,
+};
+
+inline constexpr const char *kGsTexFilterNames[] = {
+    "ps2", "nearest", "bilinear", "sharp_bilinear", "bicubic", "jinc2", "xbr",
+};
+
+inline const char *gsTexFilterName(GSTexFilter filter)
+{
+    const uint32_t idx = static_cast<uint32_t>(filter);
+    return idx < 7u ? kGsTexFilterNames[idx] : "ps2";
+}
+
+inline GSTexFilter gsTexFilterByName(const char *name)
+{
+    if (!name || !*name)
+        return GSTexFilter::Ps2;
+    auto eq = [&](const char *target) {
+        const char *a = name;
+        const char *b = target;
+        while (*a && *b)
+        {
+            char ca = *a >= 'A' && *a <= 'Z' ? static_cast<char>(*a + ('a' - 'A')) : *a;
+            if (ca != *b)
+                return false;
+            ++a;
+            ++b;
+        }
+        return *a == '\0' && *b == '\0';
+    };
+    for (uint32_t i = 0u; i < 7u; ++i)
+        if (eq(kGsTexFilterNames[i]))
+            return static_cast<GSTexFilter>(i);
+    return GSTexFilter::Ps2;
+}
+
+inline uint32_t gsClampAnisotropy(int value)
+{
+    if (value >= 16)
+        return 16u;
+    if (value >= 8)
+        return 8u;
+    if (value >= 4)
+        return 4u;
+    if (value >= 2)
+        return 2u;
+    return 1u;
+}
+
 class GSRasterBackend
 {
 public:
@@ -36,6 +95,18 @@ public:
     virtual uint32_t RenderScale() const { return 1u; }
     // GSScaleMode::Hardware runs (else it falls back to Sample).
     virtual bool HardwareRasterAvailable() const { return false; }
+
+    virtual void SetTextureFilter(GSTexFilter filter, uint32_t anisotropy) { (void)filter; (void)anisotropy; }
+    virtual GSTexFilter TextureFilter() const { return GSTexFilter::Ps2; }
+    virtual uint32_t TextureAnisotropy() const { return 1u; }
+    virtual void SetHdTextures(bool enabled, const std::string &packDir, const std::string &gameId)
+    {
+        (void)enabled;
+        (void)packDir;
+        (void)gameId;
+    }
+    virtual bool HdTexturesEnabled() const { return false; }
+    virtual size_t HdTextureCount() const { return 0u; }
 
     virtual ~GSRasterBackend() = default;
 

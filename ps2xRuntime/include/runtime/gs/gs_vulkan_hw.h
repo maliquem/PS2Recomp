@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace gshw
 {
@@ -61,13 +63,67 @@ struct Buffers
 enum : int { kPartDecode = 1, kPartLoad = 2, kPartRuns = 3 };
 inline void (*g_partHook)(void *cmd, int part) = nullptr;
 
+struct HdMip
+{
+    uint32_t width = 0u, height = 0u;
+    size_t offset = 0u, size = 0u;
+};
+
+struct HdUpload
+{
+    uint64_t key = 0u;
+    uint32_t origW = 0u, origH = 0u, hdW = 0u, hdH = 0u, mipCount = 1u;
+    bool isBc7 = false;
+    bool alphaFull255 = false;
+    const uint8_t *data = nullptr;
+    size_t dataBytes = 0u;
+    const HdMip *mips = nullptr;
+};
+
+struct HdUploaded
+{
+    uint64_t key = 0u;
+    uint32_t hdId = 0u;
+    uint32_t layer = 0u;
+    bool isBc7 = false;
+};
+
+enum class HdUploadStatus : uint8_t
+{
+    Retry = 0,
+    Uploaded = 1,
+    Failed = 2,
+};
+
+struct HdUploadBatchResult
+{
+    std::vector<HdUploadStatus> statuses;
+    std::vector<HdUploaded> uploaded;
+    bool needsEvict = false;
+    bool evictBc7 = false;
+    bool needsGrow8k = false;
+    bool growBc7 = false;
+};
+
 class Raster
 {
 public:
     // imageW1x x imageH1x: the 1x area a target image covers (draws past it stay in the compute).
     static std::unique_ptr<Raster> Create(void *getInstanceProcAddr, void *instance, void *physicalDevice, void *device,
-                                          uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why);
+                                          uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why,
+                                          bool anisoCapable = false, bool bcCapable = false);
     virtual ~Raster() = default;
+    virtual void setTextureFilter(uint32_t filter, uint32_t anisotropy) = 0;
+    virtual bool bcCompressionAvailable() const = 0;
+    virtual uint32_t maxHdTextureDim() const = 0;
+    virtual void uploadHdTextures(void *cmd,
+                                  uint32_t frameSlotIdx,
+                                  const HdUpload *uploads,
+                                  uint32_t count,
+                                  HdUploadBatchResult &outResult) = 0;
+    virtual bool evictNextHdLayer(bool isBc7, uint32_t &outEvictedLayer) = 0;
+    virtual bool growHdPoolTo8k(bool isBc7) = 0;
+    virtual void resetHdCache() = 0;
     // Color image slot (or depth image slot, z) exists (made on first use); false: no memory. Slot 0 always exists.
     virtual bool target(int slot, bool z) = 0;
     // The pipeline of a draw key builds; false: the draw stays in the compute.

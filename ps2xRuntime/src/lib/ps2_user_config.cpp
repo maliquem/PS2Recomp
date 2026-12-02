@@ -18,7 +18,7 @@ namespace
     using Value = toml::ordered_value;
 
     constexpr const char *kTemplate = R"(# PS2Recomp player settings. Delete this file to get the defaults back.
-# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
+# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
 # The pause menu (Esc, or Guide / Back+Start on a controller) changes most of these and saves them here.
 
 [display]
@@ -40,6 +40,16 @@ fmv_deband = false
 fmv_sharpen = "off"
 # Internal resolution of the game's render, 1 (original) to 8 times.
 gs_scale = 1
+# GPU rasterizer mode for scaled renders: "sample" (Compute B, default) or "hw" (Hardware C, needed for texture filters & HD packs).
+# gs_scale_mode = "sample"
+# Texture filtering in Hardware (C) GPU raster (scale >= 2): "ps2" (original), "nearest", "bilinear", "sharp_bilinear", "bicubic", "jinc2", "xbr".
+tex_filter = "ps2"
+# Anisotropic filtering: 1 (off), 2, 4, 8 or 16.
+tex_anisotropy = 1
+# HD texture pack replacement (reads pack.toml + textures.tsv; off by default).
+hd_textures = false
+# Optional override path to the HD texture pack folder; empty uses default textures/<GAME_ID>.
+hd_textures_path = ""
 
 [gs]
 # "vulkan" (default) or "cpu".
