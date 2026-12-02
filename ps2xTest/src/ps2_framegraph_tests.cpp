@@ -521,6 +521,32 @@ void register_ps2_framegraph_tests()
             t.IsTrue(ps2post::crt.load(), "video.crt must load from TOML");
             t.Equals(ps2post::lut.load(), static_cast<int>(ps2post::LutPreset::Cool),
                      "video.lut must load from TOML");
+
+            // Standalone PS2X_CAS_STRENGTH and PS2X_LUT_PATH must auto-enable CAS and Custom LUT.
+            TempFileGuard emptyCfg("empty", ".toml");
+            {
+                std::ofstream out(emptyCfg.path, std::ios::binary);
+                out << "[video]\n";
+            }
+            const std::string emptyStr = emptyCfg.path.string();
+            TempFileGuard customCube("env_lut", ".cube");
+            {
+                std::ofstream f(customCube.path, std::ios::binary);
+                f << "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
+            }
+            const std::string cubeStr = customCube.path.string();
+            EnvVarGuard eCfg2("PS2X_CONFIG", emptyStr.c_str());
+            EnvVarGuard eDeint2("PS2X_DEINTERLACE", "");
+            EnvVarGuard eCasS2("PS2X_CAS_STRENGTH", "0.75");
+            EnvVarGuard eLut2("PS2X_LUT", "");
+            EnvVarGuard eLutP2("PS2X_LUT_PATH", cubeStr.c_str());
+            ps2post::loadFromUserConfig();
+            t.IsTrue(ps2post::cas.load(), "standalone PS2X_CAS_STRENGTH must auto-enable CAS");
+            t.Equals(ps2post::lut.load(), static_cast<int>(ps2post::LutPreset::Custom),
+                     "standalone PS2X_LUT_PATH must auto-select Custom LUT");
+            std::string lutErr;
+            t.IsTrue(ps2post::resolveActiveLut(nullptr, lutErr),
+                     "resolveActiveLut(nullptr) must validate active LUT without allocating output buffer");
         });
 
         tc.Run("FrameGraph Regra 1 bypass, pluggable passes, and GPU shaders", [](TestCase &t)
@@ -579,19 +605,25 @@ void register_ps2_framegraph_tests()
             if (!vk.init())
                 return;
 
-            // Sharp horizontal bar in rows 6..15 of a 16x16 progressive pattern (at 1x and 2x).
+            // Check centered smooth vertical pulse (odd fractional center 7.3*scale) and linear ramp f(y)=y at 1x and 2x.
             for (uint32_t scale : {1u, 2u})
             {
                 const uint32_t nw = 16u, nh = 16u;
                 const uint32_t w = nw * scale, h = nh * scale;
+                const double centerY = 7.3 * static_cast<double>(scale);
+                const double sigma = 2.0 * static_cast<double>(scale);
                 std::vector<uint8_t> prog(static_cast<size_t>(w) * h * 4u, 0u);
-                for (uint32_t y = 6u * scale; y < h; ++y)
+                for (uint32_t y = 0u; y < h; ++y)
+                {
+                    const double d = (static_cast<double>(y) - centerY) / sigma;
+                    const uint8_t v = static_cast<uint8_t>(std::lround(240.0 * std::exp(-d * d)));
                     for (uint32_t x = 0u; x < w; ++x)
                     {
                         const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
-                        prog[idx + 0] = prog[idx + 1] = prog[idx + 2] = 255u;
+                        prog[idx + 0] = prog[idx + 1] = prog[idx + 2] = v;
                         prog[idx + 3] = 255u;
                     }
+                }
 
                 const auto evenIn = makeInterlacedFieldImage(nw, nh, scale, 0u, prog);
                 const auto oddIn = makeInterlacedFieldImage(nw, nh, scale, 1u, prog);
@@ -619,8 +651,37 @@ void register_ps2_framegraph_tests()
                 const double cEven = verticalCentroid(evenOut, w, h, w / 2u);
                 const double cOdd = verticalCentroid(oddOut, w, h, w / 2u);
                 t.IsTrue(std::fabs(cEven - cOdd) < 0.05,
-                         "Half-pixel compensated Bob must align even and odd fields (" +
+                         "Half-pixel compensated Bob must align even and odd fields on odd-row edge (" +
                              std::to_string(cEven) + " vs " + std::to_string(cOdd) + ", scale=" + std::to_string(scale) + ")");
+
+                // Linear vertical ramp check: Bob must preserve exact interior positions without 0.5-field shift or blur.
+                const uint8_t step = static_cast<uint8_t>(scale == 1u ? 16u : 6u);
+                std::vector<uint8_t> ramp(static_cast<size_t>(w) * h * 4u, 255u);
+                for (uint32_t y = 0u; y < h; ++y)
+                {
+                    const uint8_t val = static_cast<uint8_t>(y * step);
+                    for (uint32_t x = 0u; x < w; ++x)
+                    {
+                        const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                        ramp[idx + 0] = ramp[idx + 1] = ramp[idx + 2] = val;
+                    }
+                }
+                const auto rampEvenIn = makeInterlacedFieldImage(nw, nh, scale, 0u, ramp);
+                const auto rampOddIn = makeInterlacedFieldImage(nw, nh, scale, 1u, ramp);
+                pkt.oddField = false;
+                t.IsTrue(vk.runPass(w, h, w, h, rampEvenIn, pkt, true, evenOut, ow, oh, proc) && proc,
+                         "Bob even ramp runPass must succeed");
+                pkt.oddField = true;
+                t.IsTrue(vk.runPass(w, h, w, h, rampOddIn, pkt, true, oddOut, ow, oh, proc) && proc,
+                         "Bob odd ramp runPass must succeed");
+                for (uint32_t y = scale; y < h - 2u * scale; ++y)
+                {
+                    const uint8_t ref = static_cast<uint8_t>(y * step);
+                    const uint8_t ev = evenOut[(static_cast<size_t>(y) * w + w / 2u) * 4u];
+                    const uint8_t od = oddOut[(static_cast<size_t>(y) * w + w / 2u) * 4u];
+                    t.IsTrue(std::abs(int(ev) - int(ref)) <= 1 && std::abs(int(od) - int(ref)) <= 1,
+                             "Bob must preserve linear vertical ramp across both fields at scale=" + std::to_string(scale));
+                }
 
                 pkt.movie = true;
                 t.IsTrue(vk.runPass(w, h, w, h, oddIn, pkt, true, movieOut, ow, oh, proc) && !proc,
@@ -636,59 +697,82 @@ void register_ps2_framegraph_tests()
                 return;
 
             ps2post::deinterlace = static_cast<int>(ps2post::DeinterlaceMode::Adaptive);
-            const uint32_t w = 32u, h = 16u;
+            const uint32_t nw = 32u, nh = 16u;
 
-            // Left half (x < 16): static alternating 1-pixel horizontal lines (even=240, odd=20).
-            // Right half (x >= 16): moving horizontal bar shifting each field.
-            auto makeFull = [&](int barY) {
-                std::vector<uint8_t> img(w * h * 4u, 255u);
-                for (uint32_t y = 0u; y < h; ++y)
-                {
-                    for (uint32_t x = 0u; x < w; ++x)
-                    {
-                        uint8_t v = 0u;
-                        if (x < 16u)
-                            v = (y & 1u) == 0u ? 240u : 20u;
-                        else
-                            v = (static_cast<int>(y) >= barY && static_cast<int>(y) < barY + 4) ? 255u : 0u;
-                        const size_t idx = (y * w + x) * 4u;
-                        img[idx + 0] = img[idx + 1] = img[idx + 2] = v;
-                        img[idx + 3] = 255u;
-                    }
-                }
-                return img;
-            };
-
-            FramePacket pkt{};
-            pkt.nativeWidth = w;
-            pkt.nativeHeight = h;
-            pkt.scale = 1u;
-            pkt.smode2 = 1ull;
-            pkt.fieldMode = true;
-
-            std::vector<uint8_t> out;
-            uint32_t ow = 0u, oh = 0u;
-            bool proc = false;
-            const int barYs[4] = {2, 6, 10, 4};
-            for (int f = 0; f < 4; ++f)
+            for (uint32_t scale : {1u, 2u})
             {
-                const uint32_t parity = static_cast<uint32_t>(f & 1);
-                pkt.oddField = parity != 0u;
-                const auto in = makeInterlacedFieldImage(w, h, 1u, parity, makeFull(barYs[f]));
-                t.IsTrue(vk.runPass(w, h, w, h, in, pkt, true, out, ow, oh, proc) && proc,
-                         "Adaptive pass must execute");
+                const uint32_t w = nw * scale, h = nh * scale;
+                auto makeFull = [&](int barY, uint8_t oddVal) {
+                    std::vector<uint8_t> img(static_cast<size_t>(w) * h * 4u, 255u);
+                    for (uint32_t y = 0u; y < h; ++y)
+                    {
+                        const uint32_t r1x = y / scale;
+                        for (uint32_t x = 0u; x < w; ++x)
+                        {
+                            uint8_t v = 0u;
+                            if (x < 16u * scale)
+                                v = (r1x & 1u) == 0u ? 240u : oddVal;
+                            else
+                                v = (static_cast<int>(r1x) >= barY && static_cast<int>(r1x) < barY + 4) ? 255u : 0u;
+                            const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                            img[idx + 0] = img[idx + 1] = img[idx + 2] = v;
+                            img[idx + 3] = 255u;
+                        }
+                    }
+                    return img;
+                };
+
+                FramePacket pkt{};
+                pkt.nativeWidth = nw;
+                pkt.nativeHeight = nh;
+                pkt.scale = scale;
+                pkt.smode2 = 1ull;
+                pkt.fieldMode = true;
+
+                std::vector<uint8_t> out;
+                uint32_t ow = 0u, oh = 0u;
+                bool proc = false;
+                const int barYs[4] = {2, 6, 10, 4};
+                for (int f = 0; f < 4; ++f)
+                {
+                    const uint32_t parity = static_cast<uint32_t>(f & 1);
+                    pkt.oddField = parity != 0u;
+                    pkt.vsyncTick = static_cast<uint64_t>(f + 1);
+                    const auto in = makeInterlacedFieldImage(nw, nh, scale, parity, makeFull(barYs[f], 20u));
+                    t.IsTrue(vk.runPass(w, h, w, h, in, pkt, true, out, ow, oh, proc) && proc,
+                             "Adaptive pass must execute");
+                }
+
+                // Static left half on frame 3 (odd parity): must restore exact even=240, odd=20 1px stripe!
+                const uint8_t staticEven = out[(static_cast<size_t>(4u * scale) * w + 4u * scale) * 4u];
+                const uint8_t staticOdd = out[(static_cast<size_t>(5u * scale) * w + 4u * scale) * 4u];
+                t.Equals(staticEven, static_cast<uint8_t>(240u),
+                         "Adaptive must weave static even row cleanly at scale=" + std::to_string(scale));
+                t.Equals(staticOdd, static_cast<uint8_t>(20u),
+                         "Adaptive must weave static odd row cleanly at scale=" + std::to_string(scale));
+
+                // Moving right half at row 4..5: previous bar at y=10..13 (0 at y=4..5) must Bob (128 at 1x, 85/170 at 2x) instead of weaving stale t-1 0.
+                const uint8_t movingRow4 = out[(static_cast<size_t>(4u * scale) * w + 24u * scale) * 4u];
+                const uint8_t movingRow4End = out[(static_cast<size_t>(5u * scale - 1u) * w + 24u * scale) * 4u];
+                t.IsTrue(movingRow4 >= 75u && movingRow4End >= 115u,
+                         "Adaptive must Bob moving region instead of weaving stale t-1 black row");
+
+                // Interrupt with a movie frame: Adaptive history must invalidate so next even field Bobs (240) instead of weaving stale odd=20.
+                pkt.movie = true;
+                pkt.vsyncTick = 5u;
+                t.IsTrue(vk.runPass(w, h, w, h, makeFull(4, 240u), pkt, true, out, ow, oh, proc) && !proc,
+                         "Movie frame must bypass Adaptive");
+
+                pkt.movie = false;
+                pkt.oddField = false;
+                pkt.vsyncTick = 6u;
+                const auto postMovieIn = makeInterlacedFieldImage(nw, nh, scale, 0u, makeFull(4, 240u));
+                t.IsTrue(vk.runPass(w, h, w, h, postMovieIn, pkt, true, out, ow, oh, proc) && proc,
+                         "Post-movie field must run Adaptive");
+                const uint8_t afterMovieRow5 = out[(static_cast<size_t>(5u * scale) * w + 4u * scale) * 4u];
+                t.IsTrue(afterMovieRow5 >= 230u,
+                         "Adaptive must invalidate pre-movie history instead of weaving stale odd=20");
             }
-
-            // Static left half on frame 3 (odd parity): must restore exact even=240, odd=20 1px stripe!
-            const uint8_t staticEven = out[(4u * w + 4u) * 4u];
-            const uint8_t staticOdd = out[(5u * w + 4u) * 4u];
-            t.Equals(staticEven, static_cast<uint8_t>(240u), "Adaptive must weave static even row cleanly");
-            t.Equals(staticOdd, static_cast<uint8_t>(20u), "Adaptive must weave static odd row cleanly");
-
-            // Moving right half at row 4..5: previous bar at y=10..13 (0 at y=4..5) must NOT leak 255 from t-1 or weave stale lines;
-            // wait: at f=3 (barY=4, oddField), odd rows 5, 7 are 255 in current field while y=4 (bobbed) is > 0!
-            const uint8_t movingRow4 = out[(4u * w + 24u) * 4u];
-            t.IsTrue(movingRow4 > 100u, "Adaptive must Bob moving region instead of weaving stale t-1 black row");
         });
 
         tc.Run("Post-processing shaders: Tonemap, FXAA, CAS, CRT, LUT, and chained execution", [](TestCase &t)

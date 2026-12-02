@@ -10,7 +10,6 @@ layout(binding = 1, rgba8) uniform writeonly image2D dst;
 layout(push_constant, std430) uniform Params
 {
     ivec2 size;
-    vec2 rcpFrame;
 } pc;
 
 float fxaaLuma(vec3 rgb)

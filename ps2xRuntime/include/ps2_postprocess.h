@@ -77,5 +77,6 @@ namespace ps2post
     bool parseCubeLutString(const std::string &text, Lut3D &out, std::string &error);
     bool parseCubeLutFile(const std::string &path, Lut3D &out, std::string &error);
     Lut3D generatePresetLut(LutPreset preset, uint32_t size = 32u);
-    bool resolveActiveLut(Lut3D &out, std::string &error);
+    bool resolveActiveLut(Lut3D *out, std::string &error);
+    inline bool resolveActiveLut(Lut3D &out, std::string &error) { return resolveActiveLut(&out, error); }
 } // namespace ps2post

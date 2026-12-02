@@ -37,7 +37,7 @@ vec3 bobDeinterlace(int x, int y)
         return loadImg(x, y);
 
     float fS = float(S);
-    float u = float(y) - 0.5 * fS;
+    float u = float(y) - float(pc.parity) * fS;
     if (u <= 0.0)
         return loadImg(x, int(pc.parity) * S);
 
@@ -56,10 +56,9 @@ vec3 bobDeinterlace(int x, int y)
         return mix(loadImg(x, baseY + s0), loadImg(x, baseY + s1), t);
     }
 
-    int mNext = min(m + 1, maxFieldM);
     float t = (loc - (fS - 1.0)) / (fS + 1.0);
     int y0 = (2 * m + int(pc.parity)) * S + (S - 1);
-    int y1 = (2 * mNext + int(pc.parity)) * S;
+    int y1 = (m < maxFieldM) ? (2 * (m + 1) + int(pc.parity)) * S : y0;
     return mix(loadImg(x, y0), loadImg(x, y1), clamp(t, 0.0, 1.0));
 }
 

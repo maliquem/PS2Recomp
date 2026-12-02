@@ -419,7 +419,7 @@ namespace ps2post
         return out;
     }
 
-    bool resolveActiveLut(Lut3D &out, std::string &error)
+    bool resolveActiveLut(Lut3D *out, std::string &error)
     {
         const int presetInt = lut.load(std::memory_order_acquire);
         const LutPreset preset = (presetInt >= 0 && presetInt < static_cast<int>(LutPreset::Count))
@@ -427,7 +427,8 @@ namespace ps2post
                                      : LutPreset::Off;
         if (preset == LutPreset::Off)
         {
-            out = Lut3D{};
+            if (out)
+                *out = Lut3D{};
             error.clear();
             return false;
         }
@@ -436,8 +437,8 @@ namespace ps2post
         std::lock_guard<std::mutex> lock(g_lutMutex);
         if (g_cachedGen == gen && g_cachedPreset == static_cast<int>(preset))
         {
-            if (g_cachedOk)
-                out = g_cachedLut;
+            if (g_cachedOk && out)
+                *out = g_cachedLut;
             error = g_cachedErr;
             return g_cachedOk;
         }
@@ -456,8 +457,8 @@ namespace ps2post
             g_cachedLut = generatePresetLut(preset, 32u);
             g_cachedOk = g_cachedLut.valid();
         }
-        if (g_cachedOk)
-            out = g_cachedLut;
+        if (g_cachedOk && out)
+            *out = g_cachedLut;
         error = g_cachedErr;
         return g_cachedOk;
     }

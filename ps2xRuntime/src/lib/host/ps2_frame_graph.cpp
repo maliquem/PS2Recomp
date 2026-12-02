@@ -93,7 +93,6 @@ namespace
     struct FxaaPush
     {
         int32_t w, h;
-        float rcpX, rcpY;
     };
 
     struct CasPush
@@ -166,6 +165,7 @@ namespace ps2vk
         uint32_t histScale[2]{0u, 0u};
         bool histValid[2]{false, false};
         uint32_t histNextWrite = 0u;
+        uint64_t histLastTick = 0u;
 
         // 3D LUT storage buffer, allocated on demand when color grading is active.
         VkBuffer lutBuf = VK_NULL_HANDLE;
@@ -505,6 +505,7 @@ namespace ps2vk
                 histScale[i] = 0u;
             }
             histNextWrite = 0u;
+            histLastTick = 0u;
         }
 
         void registerBuiltins()
@@ -533,6 +534,13 @@ namespace ps2vk
                     const bool wantAdaptive = (mode == ps2post::DeinterlaceMode::Adaptive);
                     const uint32_t parity = ctx.packet.oddField ? 1u : 0u;
                     const uint32_t scale = std::max(ctx.packet.scale, 1u);
+
+                    if (ctx.fresh && ctx.packet.vsyncTick != 0u && histLastTick != 0u &&
+                        ctx.packet.vsyncTick < histLastTick)
+                    {
+                        histValid[0] = histValid[1] = false;
+                        histLastTick = 0u;
+                    }
 
                     const uint32_t prev1Idx = histNextWrite ^ 1u;
                     const uint32_t prev2Idx = histNextWrite;
@@ -617,6 +625,7 @@ namespace ps2vk
                             histParity[histNextWrite] = parity;
                             histScale[histNextWrite] = scale;
                             histNextWrite ^= 1u;
+                            histLastTick = ctx.packet.vsyncTick;
                         }
                     }
                     return true;
@@ -675,8 +684,6 @@ namespace ps2vk
                     const FxaaPush push{
                         static_cast<int32_t>(src.width),
                         static_cast<int32_t>(src.height),
-                        1.0f / static_cast<float>(std::max(src.width, 1u)),
-                        1.0f / static_cast<float>(std::max(src.height, 1u)),
                     };
                     vk.vkCmdPushConstants(ctx.cmd, fxaaPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0, sizeof(push), &push);
@@ -764,9 +771,8 @@ namespace ps2vk
                     if (static_cast<ps2post::LutPreset>(ps2post::lut.load(std::memory_order_relaxed)) ==
                         ps2post::LutPreset::Off)
                         return false;
-                    ps2post::Lut3D tmp;
                     std::string err;
-                    return ps2post::resolveActiveLut(tmp, err);
+                    return ps2post::resolveActiveLut(nullptr, err);
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
@@ -952,9 +958,20 @@ namespace ps2vk
 
         std::vector<const FramePass *> active;
         active.reserve(m->passes.size());
+        bool deinterlacing = false;
         for (const FramePass &p : m->passes)
             if (p.isEnabled && p.isEnabled(packet))
+            {
+                if (p.name == "deinterlace")
+                    deinterlacing = true;
                 active.push_back(&p);
+            }
+
+        if (!deinterlacing)
+        {
+            m->histValid[0] = m->histValid[1] = false;
+            m->histLastTick = 0u;
+        }
 
         ++m->epoch;
         if (!m->scratch.empty())
