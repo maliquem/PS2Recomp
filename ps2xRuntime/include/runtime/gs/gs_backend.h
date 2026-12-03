@@ -119,6 +119,7 @@ public:
         (void)tag;
     }
     virtual void ClearDrawTagTextureHashes() {}
+    virtual void NotifyDisplayFbp(uint32_t fbpBlock) { (void)fbpBlock; }
 
     virtual ~GSRasterBackend() = default;
 

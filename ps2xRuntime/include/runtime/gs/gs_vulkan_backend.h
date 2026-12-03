@@ -91,6 +91,7 @@ public:
     bool UiFallbackHeuristic() const override { return m_uiFallbackHeuristic; }
     void RegisterDrawTagTextureHash(uint64_t hash, GSDrawTag tag) override;
     void ClearDrawTagTextureHashes() override;
+    void NotifyDisplayFbp(uint32_t fbpBlock) override;
     uint32_t LastDrawTagMaskForTests() const { return m_lastDrawTagMask; }
     bool LastUiValidForTests() const { return m_lastUiValid; }
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
@@ -400,6 +401,9 @@ private:
                               int x1, int y1, const HwShape &shape, bool usesVramTex,
                               uint32_t texFirst, uint32_t texLast) const;
     void closeUiBatchUnlocked() const;
+    void recordDisplayFbpUnlocked(uint32_t fbpBlock) const;
+    bool isKnownDisplayFbpUnlocked(uint32_t fbpBlock) const;
+    bool canRouteToUiPlaneUnlocked(const GSDrawState &st, uint32_t fbpBlock) const;
     int uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) const;
     void onSceneDrawToFbpUnlocked(uint32_t fbpBlock) const;
     void resetUiTargetsUnlocked() const;
@@ -715,12 +719,18 @@ private:
         uint32_t fbp = 0u;
         bool hasDraws = false;
         bool sceneHasDraws = false;
-        bool clearedThisFrame = false;
+        bool hadScene = false;
+        bool needsClear = true;
         bool presented = false;
         bool valid = false;
         uint32_t stamp = 0u;
     };
     mutable std::array<UiTarget, gshw::kUiTargets> m_uiTargets{};
+    mutable std::array<uint32_t, 4> m_displayFbpBlocks{};
+    mutable uint32_t m_displayFbpCount = 0u;
+    mutable std::array<uint32_t, 8> m_sceneSeenFbpBlocks{};
+    mutable uint32_t m_sceneSeenFbpCount = 0u;
+    mutable uint32_t m_lastUiFbpBlock = UINT32_MAX;
     mutable int m_activeUiTarget = -1;
     mutable uint32_t m_uiLruTick = 0u;
     mutable bool m_sceneFrameHasDraws = false;

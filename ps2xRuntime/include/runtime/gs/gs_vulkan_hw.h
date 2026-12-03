@@ -36,7 +36,7 @@ struct Decode
 static_assert(sizeof(Decode) == 40, "std430 stride of HwDecode");
 constexpr int kTargets = 4;  // color images alive at once (LRU in the backend), 1024x512 x S^2 RGBA8 each
 constexpr int kZTargets = 2; // depth images (D32), shared by the color images that use the same Z buffer
-constexpr int kUiTargets = 2;
+constexpr int kUiTargets = 4;
 constexpr int kUiColorSlot = kTargets;
 constexpr int kUiDepthSlot = kZTargets;
 constexpr int kTotalTargets = kTargets + kUiTargets;

@@ -2432,7 +2432,7 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
     mergeMasks(m_gpuWritePages, pages);
     mergeMasks(m_cmdWritePages, pages);
     invalidateScaledPagesUnlocked(invPages);
-    if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
+    if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty() || m_uiFallbackHeuristic)
         hwPagesWrittenUnlocked(pages, 0u);
 }
 
@@ -2755,7 +2755,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
                 }
             }
     }
-    if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
+    if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty() || m_uiFallbackHeuristic)
         hwPagesWrittenUnlocked(m_batchWritePages, 1u);
     mergeMasks(m_gpuReadPages, m_batchReadPages);
 
@@ -5520,15 +5520,36 @@ GSDrawTag GSVulkanBackend::classifyBatchDrawTagUnlocked(const GSPrimitiveBatch &
     }
 
     // Signal 3: Conservative generic GS heuristic for untagged 2D textured HUD sprites when active.
+    const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
     if (m_uiFallbackHeuristic && st.prim.type == GS_PRIM_SPRITE && st.prim.tme && !st.prim.iip && st.prim.fst &&
-        batch.vertexCount >= 2u)
+        batch.vertexCount >= 2u && canRouteToUiPlaneUnlocked(st, fbpBlock))
     {
         const uint64_t t = ctx.test;
         const bool zte = ((t >> 16u) & 1u) != 0u;
         const uint32_t ztst = zte ? static_cast<uint32_t>((t >> 17u) & 3u) : 1u;
         const bool nonDepth = ctx.zbuf.zmask || !zte || ztst == 1u;
-        const bool selfSampleFb = st.prim.tme && (ctx.tex0.tbp0 == ctx.frame.fbp * 32u);
-        if (nonDepth && !selfSampleFb)
+        bool samplesRenderTarget = isKnownDisplayFbpUnlocked(ctx.tex0.tbp0);
+        if (!samplesRenderTarget && m_hwRaster)
+        {
+            for (int i = 0; i < gshw::kTargets; ++i)
+            {
+                if (m_hwTargets[i].used && m_hwTargets[i].bp == ctx.tex0.tbp0)
+                {
+                    samplesRenderTarget = true;
+                    break;
+                }
+            }
+        }
+        if (!samplesRenderTarget)
+        {
+            uint32_t t0 = 0u, t1 = 0u;
+            computePsmPageRange(ctx.tex0.psm, ctx.tex0.tbp0, std::max<uint32_t>(ctx.tex0.tbw, 1u), 0u, 0u,
+                                std::max<uint32_t>(st.textureWidth, 1u) - 1u,
+                                std::max<uint32_t>(st.textureHeight, 1u) - 1u, t0, t1);
+            if (maskOverlapsRange(m_drawTagGpuWrittenPages, t0, t1) || maskOverlapsRange(m_batchWritePages, t0, t1))
+                samplesRenderTarget = true;
+        }
+        if (nonDepth && !samplesRenderTarget)
         {
             const int x0 = GSInternal::spriteEdge(batch.vertices[0].x, ctx.xyoffset.ofx);
             const int y0 = GSInternal::spriteEdge(batch.vertices[0].y, ctx.xyoffset.ofy);
@@ -5639,6 +5660,55 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
     return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot);
 }
 
+void GSVulkanBackend::NotifyDisplayFbp(uint32_t fbpBlock)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    recordDisplayFbpUnlocked(fbpBlock);
+}
+
+void GSVulkanBackend::recordDisplayFbpUnlocked(uint32_t fbpBlock) const
+{
+    for (uint32_t i = 0u; i < m_displayFbpCount; ++i)
+    {
+        if (m_displayFbpBlocks[i] == fbpBlock)
+            return;
+    }
+    if (m_displayFbpCount < m_displayFbpBlocks.size())
+    {
+        m_displayFbpBlocks[m_displayFbpCount++] = fbpBlock;
+        return;
+    }
+    for (size_t i = 1u; i < m_displayFbpBlocks.size(); ++i)
+        m_displayFbpBlocks[i - 1u] = m_displayFbpBlocks[i];
+    m_displayFbpBlocks.back() = fbpBlock;
+}
+
+bool GSVulkanBackend::isKnownDisplayFbpUnlocked(uint32_t fbpBlock) const
+{
+    for (uint32_t i = 0u; i < m_displayFbpCount; ++i)
+    {
+        if (m_displayFbpBlocks[i] == fbpBlock)
+            return true;
+    }
+    return false;
+}
+
+bool GSVulkanBackend::canRouteToUiPlaneUnlocked(const GSDrawState &st, uint32_t fbpBlock) const
+{
+    const GSContext &c = st.context;
+    const uint32_t fpsm = c.frame.psm & 0x3Fu;
+    if (fpsm != GS_PSM_CT32 && fpsm != GS_PSM_CT24)
+        return false;
+    if (c.frame.fbw == 0u || c.frame.fbmsk == 0xFFFFFFFFu)
+        return false;
+    if (st.prim.tme && c.tex0.tbp0 == fbpBlock)
+        return false;
+    const uint32_t minAllowlist = st.drawTagExplicit ? 2u : 1u;
+    if (m_displayFbpCount >= minAllowlist && !isKnownDisplayFbpUnlocked(fbpBlock))
+        return false;
+    return true;
+}
+
 int GSVulkanBackend::uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) const
 {
     int best = -1;
@@ -5671,30 +5741,69 @@ int GSVulkanBackend::uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) co
     m_uiTargets[best].used = true;
     m_uiTargets[best].fbp = fbpBlock;
     m_uiTargets[best].stamp = ++m_uiLruTick;
+    for (uint32_t i = 0u; i < m_sceneSeenFbpCount; ++i)
+    {
+        if (m_sceneSeenFbpBlocks[i] == fbpBlock)
+        {
+            m_uiTargets[best].hadScene = true;
+            break;
+        }
+    }
     return best;
 }
 
 void GSVulkanBackend::onSceneDrawToFbpUnlocked(uint32_t fbpBlock) const
 {
     m_sceneFrameHasDraws = true;
+    bool seen = false;
+    for (uint32_t i = 0u; i < m_sceneSeenFbpCount; ++i)
+    {
+        if (m_sceneSeenFbpBlocks[i] == fbpBlock)
+        {
+            seen = true;
+            break;
+        }
+    }
+    if (!seen)
+    {
+        if (m_sceneSeenFbpCount < m_sceneSeenFbpBlocks.size())
+            m_sceneSeenFbpBlocks[m_sceneSeenFbpCount++] = fbpBlock;
+        else
+        {
+            for (size_t i = 1u; i < m_sceneSeenFbpBlocks.size(); ++i)
+                m_sceneSeenFbpBlocks[i - 1u] = m_sceneSeenFbpBlocks[i];
+            m_sceneSeenFbpBlocks.back() = fbpBlock;
+        }
+    }
     const int idx = uiTargetForFbpUnlocked(fbpBlock, false);
     if (idx < 0)
         return;
     UiTarget &t = m_uiTargets[idx];
-    if (t.presented)
+    if (t.presented || (t.hasDraws && m_lastUiFbpBlock != fbpBlock))
     {
+        if (m_batchHw == 2 && m_activeUiTarget == idx)
+        {
+            statClose(kCloseHw);
+            closeTileBatchUnlocked();
+        }
         t.hasDraws = false;
         t.sceneHasDraws = false;
-        t.clearedThisFrame = false;
+        t.needsClear = true;
         t.presented = false;
         t.valid = false;
     }
     t.sceneHasDraws = true;
+    t.hadScene = true;
 }
 
 void GSVulkanBackend::resetUiTargetsUnlocked() const
 {
     m_uiTargets.fill({});
+    m_displayFbpBlocks.fill(0u);
+    m_displayFbpCount = 0u;
+    m_sceneSeenFbpBlocks.fill(0u);
+    m_sceneSeenFbpCount = 0u;
+    m_lastUiFbpBlock = UINT32_MAX;
     m_activeUiTarget = -1;
     m_uiLruTick = 0u;
     m_sceneFrameHasDraws = false;
@@ -5714,7 +5823,6 @@ void GSVulkanBackend::commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiD
         uiTgt.valid = curUiValid;
         uiTgt.hasDraws = false;
         uiTgt.sceneHasDraws = false;
-        uiTgt.clearedThisFrame = false;
         uiTgt.presented = true;
     }
     m_lastDrawTagMask = m_frameDrawTagMask;
@@ -5760,12 +5868,15 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
         return -1;
 
     const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(c.frame.fbp);
+    if (!canRouteToUiPlaneUnlocked(st, fbpBlock))
+        return -1;
     const int uiIdx = uiTargetForFbpUnlocked(fbpBlock, true);
     if (uiIdx < 0)
         return -1;
     UiTarget &uiTgt = m_uiTargets[uiIdx];
     uiTgt.stamp = ++m_uiLruTick;
-    if (uiTgt.presented)
+    // Scene+UI targets clear on their next Scene/clear transition so mid-frame async presents never wipe late UI draws.
+    if (uiTgt.presented && !uiTgt.hadScene)
     {
         if (m_batchHw == 2 && m_activeUiTarget == uiIdx)
         {
@@ -5774,7 +5885,7 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
         }
         uiTgt.hasDraws = false;
         uiTgt.sceneHasDraws = false;
-        uiTgt.clearedThisFrame = false;
+        uiTgt.needsClear = true;
         uiTgt.presented = false;
         uiTgt.valid = false;
     }
@@ -5870,10 +5981,10 @@ void GSVulkanBackend::hwEmitUiDrawUnlocked(uint32_t encodedIdx, int key, uint32_
     if (m_activeUiTarget < 0 || m_activeUiTarget >= gshw::kUiTargets)
         return;
     UiTarget &uiTgt = m_uiTargets[m_activeUiTarget];
-    if (!uiTgt.clearedThisFrame)
+    if (uiTgt.needsClear)
     {
         m_hwOpen.clearUi = true;
-        uiTgt.clearedThisFrame = true;
+        uiTgt.needsClear = false;
     }
     hwAddDrawUnlocked(encodedIdx, key, slot, st, x0, y0, x1, y1, shape);
     if (usesVramTex)
@@ -5883,6 +5994,8 @@ void GSVulkanBackend::hwEmitUiDrawUnlocked(uint32_t encodedIdx, int key, uint32_
             m_batchReadsClut = true;
     }
     uiTgt.hasDraws = true;
+    uiTgt.valid = true;
+    m_lastUiFbpBlock = uiTgt.fbp;
     m_uiPendingSubmit = true;
 }
 
@@ -6747,7 +6860,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     bool usesVramTex = false;
     uint32_t texFirst = 0u, texLast = 0u;
     const bool uiSepActive = uiSeparationActiveUnlocked();
-    const bool wantsUiOnly = uiSepActive && state.drawTag == GSDrawTag::Ui;
+    const bool wantsUiOnly =
+        uiSepActive && state.drawTag == GSDrawTag::Ui && canRouteToUiPlaneUnlocked(state, fbpBlock);
 
     if (!wantsUiOnly)
     {
@@ -6940,7 +7054,15 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                              usesVramTex, texFirst, texLast);
         return;
     }
-    onSceneDrawToFbpUnlocked(fbpBlock);
+    if (state.drawTag != GSDrawTag::Transition)
+        onSceneDrawToFbpUnlocked(fbpBlock);
+    else
+    {
+        m_sceneFrameHasDraws = true;
+        const int tidx = uiTargetForFbpUnlocked(fbpBlock, false);
+        if (tidx >= 0)
+            m_uiTargets[tidx].sceneHasDraws = true;
+    }
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
         hwAddDrawUnlocked(idx, hwKey, hwSlot, state, binX0, binY0, drawX1, drawY1,
@@ -7091,7 +7213,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                                static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), zPages))
         setPageRange(zPages, zFirst, zLast);
     const bool uiSepActive = uiSeparationActiveUnlocked();
-    const bool wantsUiOnly = uiSepActive && state.drawTag == GSDrawTag::Ui;
+    const bool wantsUiOnly =
+        uiSepActive && state.drawTag == GSDrawTag::Ui && canRouteToUiPlaneUnlocked(state, fbpBlock);
 
     if (!wantsUiOnly)
     {
@@ -7267,7 +7390,15 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                              state.prim.tme, texFirst, texLast);
         return;
     }
-    onSceneDrawToFbpUnlocked(fbpBlock);
+    if (state.drawTag != GSDrawTag::Transition)
+        onSceneDrawToFbpUnlocked(fbpBlock);
+    else
+    {
+        m_sceneFrameHasDraws = true;
+        const int tidx = uiTargetForFbpUnlocked(fbpBlock, false);
+        if (tidx >= 0)
+            m_uiTargets[tidx].sceneHasDraws = true;
+    }
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
         hwAddDrawUnlocked(idx | 0x80000000u, hwKey, hwSlot, state, binX0, binY0, maxX, maxY,
@@ -7366,6 +7497,21 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     batch.vertices[1].a = static_cast<uint8_t>(rgba >> 24u);
     g_hw.clears += g_stats.on;
     captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
+    const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(context.frame.fbp);
+    if (const int uidx = uiTargetForFbpUnlocked(fbpBlock, false); uidx >= 0)
+    {
+        if (m_batchHw == 2 && m_activeUiTarget == uidx)
+        {
+            statClose(kCloseHw);
+            closeTileBatchUnlocked();
+        }
+        UiTarget &ut = m_uiTargets[uidx];
+        ut.hasDraws = false;
+        ut.sceneHasDraws = true;
+        ut.needsClear = true;
+        ut.presented = false;
+        ut.valid = false;
+    }
     recordSpriteUnlocked(batch);
     return true;
 }
@@ -7838,6 +7984,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         return result;
     }
 
+    if (valid1 && isPresentablePsm(displayFrame1.psm))
+        recordDisplayFbpUnlocked(GSInternal::framePageBaseToBlock(displayFrame1.fbp));
+    if (valid2 && isPresentablePsm(displayFrame2.psm))
+        recordDisplayFbpUnlocked(GSInternal::framePageBaseToBlock(displayFrame2.fbp));
+
     if (fallbackToCpu)
         return presentCpuFallbackUnlocked(request, gpuOut);
 
@@ -8228,7 +8379,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 }
             }
         }
-        anyNonBlack = anyNonBlack && fallbackCheck == 0;
+        anyNonBlack = (anyNonBlack || uiCopied) && fallbackCheck == 0;
         if (!anyNonBlack)
             ps2x::prof::count(ps2x::prof::CntFallbackTaken);
         if (!hold)

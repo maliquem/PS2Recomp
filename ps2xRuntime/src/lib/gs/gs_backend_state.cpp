@@ -4,6 +4,7 @@
 
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/ps2_gs_common.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "ps2x/state_archive.h"
 #include "runtime/ps2_memory.h"
@@ -65,6 +66,22 @@ void GS::stateIo(ps2x::state::Archive &ar)
         m_image24 = m_trxdir == 0u && (m_bitbltbuf.dpsm == GS_PSM_CT24 || m_bitbltbuf.dpsm == GS_PSM_Z24);
         m_imageCarryLen = 0u;
         snapshotVRAM();
+        if (m_backend && m_privRegs)
+        {
+            uint64_t pmode = 0u, dispfb1 = 0u, dispfb2 = 0u;
+            {
+                std::unique_lock<std::mutex> regLock;
+                if (m_privRegsMutex)
+                    regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
+                pmode = m_privRegs->pmode;
+                dispfb1 = m_privRegs->dispfb1;
+                dispfb2 = m_privRegs->dispfb2;
+            }
+            if ((pmode & 1ull) != 0ull)
+                m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(dispfb1 & 0x1FFu)));
+            if ((pmode & 2ull) != 0ull)
+                m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(dispfb2 & 0x1FFu)));
+        }
     }
 }
 

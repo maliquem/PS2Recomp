@@ -795,7 +795,7 @@ void GS::setUiFallbackHeuristic(bool enabled)
 bool GS::uiFallbackHeuristic() const
 {
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-    return m_backend ? m_backend->UiFallbackHeuristic() : m_uiFallbackHeuristic;
+    return m_uiFallbackHeuristic;
 }
 
 void GS::registerDrawTagTextureHash(uint64_t hash, GSDrawTag tag)
@@ -1753,11 +1753,19 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             if (m_privRegsMutex)
                 regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
             if (regAddr == 0x59)
+            {
                 m_privRegs->dispfb1 = value;
+                if (m_backend)
+                    m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu)));
+            }
             else if (regAddr == 0x5a)
                 m_privRegs->display1 = value;
             else if (regAddr == 0x5b)
+            {
                 m_privRegs->dispfb2 = value;
+                if (m_backend)
+                    m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu)));
+            }
             else if (regAddr == 0x5c)
                 m_privRegs->display2 = value;
             else

@@ -906,6 +906,171 @@ void register_ps2_ui_separation_tests()
                 gs.clearDrawTagTextureHashes();
                 rawVk->SetUiFallbackHeuristic(true);
             }
+
+            // 11. Offscreen FBP / CT16 guard: does not route offscreen targets to UI and never evicts display UI slots.
+            gs.setRenderScale(1u, GSScaleMode::Replicate);
+            rawVk->Reset();
+            {
+                const GSHostGpuContext *hctx = gs.hostGpuContext();
+                t.IsTrue(hctx != nullptr, "hostGpuContext valid for test 11");
+                rawVk->NotifyDisplayFbp(0u);
+                rawVk->NotifyDisplayFbp(70u * 32u);
+
+                auto bg0 = makeQuadBatch(0u, 0u, 64u, 64u, 200u, 0u, 0u, 128u);
+                auto ui0 = makeQuadBatch(8u, 8u, 24u, 24u, 0u, 255u, 0u, 128u);
+                ui0.state.drawTag = GSDrawTag::Ui;
+                ui0.state.drawTagExplicit = true;
+                rawVk->Submit(bg0);
+                rawVk->Submit(ui0);
+
+                auto bg70 = makeQuadBatch(0u, 0u, 64u, 64u, 0u, 0u, 200u, 128u);
+                bg70.state.context.frame.fbp = 70u;
+                auto ui70 = makeQuadBatch(8u, 8u, 24u, 24u, 0u, 255u, 255u, 128u);
+                ui70.state.context.frame.fbp = 70u;
+                ui70.state.drawTag = GSDrawTag::Ui;
+                ui70.state.drawTagExplicit = true;
+                rawVk->Submit(bg70);
+                rawVk->Submit(ui70);
+
+                // Offscreen CT16 and non-display CT32 tagged Ui must stay on VRAM (Scene) and not evict 0 or 70.
+                auto offCt16 = makeQuadBatch(0u, 0u, 32u, 32u, 255u, 255u, 255u, 128u);
+                offCt16.state.context.frame.fbp = 120u;
+                offCt16.state.context.frame.psm = GS_PSM_CT16;
+                offCt16.state.drawTag = GSDrawTag::Ui;
+                offCt16.state.drawTagExplicit = true;
+                rawVk->Submit(offCt16);
+
+                auto offCt32 = makeQuadBatch(0u, 0u, 32u, 32u, 120u, 210u, 45u, 128u);
+                offCt32.state.context.frame.fbp = 140u;
+                offCt32.state.drawTag = GSDrawTag::Ui;
+                offCt32.state.drawTagExplicit = true;
+                rawVk->Submit(offCt32);
+
+                rawVk->SyncVramForTests();
+                const uint32_t offPx = rawVk->ReadVram(GS_PSM_CT32, 140u * 32u, 1u, 4u, 4u);
+                t.Equals(offPx & 0xFFu, 120u, "offscreen CT32 tagged Ui rendered to VRAM R");
+                t.Equals((offPx >> 8u) & 0xFFu, 210u, "offscreen CT32 tagged Ui rendered to VRAM G");
+
+                FramePacket pktKeep0{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktKeep0, false, 17ull), "present 0 after offscreen draws");
+                t.IsTrue(pktKeep0.ui.valid, "offscreen draws did not evict display FBP 0 UI slot");
+            }
+
+            // 12. Hardened Signal 3 ignores sprites sampling GPU-written render targets or known display FBPs.
+            gs.setRenderScale(1u, GSScaleMode::Replicate);
+            rawVk->Reset();
+            {
+                rawVk->NotifyDisplayFbp(0u);
+                rawVk->SetUiFallbackHeuristic(true);
+
+                // Render into offscreen RT 150 (explicit Scene).
+                auto rtScene = makeQuadBatch(0u, 0u, 32u, 32u, 80u, 160u, 240u, 128u);
+                rtScene.state.context.frame.fbp = 150u;
+                rtScene.state.drawTag = GSDrawTag::Scene;
+                rtScene.state.drawTagExplicit = true;
+                rawVk->Submit(rtScene);
+
+                // Untagged sprite on display 0 sampling offscreen RT 150 must stay on Scene.
+                auto blurBlit = makeQuadBatch(4u, 4u, 20u, 20u, 128u, 128u, 128u, 128u);
+                blurBlit.state.prim.tme = true;
+                blurBlit.state.context.tex0.tbp0 = 150u * 32u;
+                blurBlit.state.context.tex0.tbw = 1u;
+                blurBlit.state.context.tex0.psm = GS_PSM_CT32;
+                blurBlit.state.textureWidth = 32u;
+                blurBlit.state.textureHeight = 32u;
+                blurBlit.vertices[1].u = 16u * 16u;
+                blurBlit.vertices[1].v = 16u * 16u;
+                rawVk->Submit(blurBlit);
+
+                FramePacket pBlur{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pBlur, false, 18ull), "present after GPU-RT Signal 3 check");
+                t.IsFalse((pBlur.drawTagMask & kDrawTagUiMask) != 0u || pBlur.ui.valid,
+                          "hardened Signal 3 ignores sprites sampling GPU-written render targets");
+            }
+
+            // 13. Async mid-frame PresentGpu on Scene+UI target preserves earlier UI draws until next Scene draw.
+            gs.setRenderScale(1u, GSScaleMode::Replicate);
+            rawVk->Reset();
+            {
+                const GSHostGpuContext *hctx = gs.hostGpuContext();
+                t.IsTrue(hctx != nullptr, "hostGpuContext valid for test 13");
+                rawVk->NotifyDisplayFbp(0u);
+
+                auto bg = makeQuadBatch(0u, 0u, 64u, 64u, 255u, 0u, 0u, 128u);
+                auto ui1 = makeQuadBatch(8u, 8u, 24u, 24u, 0u, 255u, 0u, 128u);
+                ui1.state.drawTag = GSDrawTag::Ui;
+                ui1.state.drawTagExplicit = true;
+                rawVk->Submit(bg);
+                rawVk->Submit(ui1);
+
+                FramePacket midPkt{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, midPkt, false, 19ull), "mid-frame present succeeds");
+                t.IsTrue(midPkt.ui.valid, "mid-frame present copies UI batch 1");
+
+                // Late UI draw in the same frame (e.g. You get!! after CBtlEnd) without intervening Scene draw.
+                auto ui2 = makeQuadBatch(32u, 8u, 48u, 24u, 255u, 255u, 0u, 128u);
+                ui2.state.drawTag = GSDrawTag::Ui;
+                ui2.state.drawTagExplicit = true;
+                rawVk->Submit(ui2);
+
+                FramePacket endPkt{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, endPkt, false, 20ull), "frame-end present succeeds");
+                t.IsTrue(endPkt.ui.valid, "frame-end present keeps ui.valid");
+                std::vector<uint8_t> uiBytes;
+                t.IsTrue(readVulkanBufferBytes(*hctx, endPkt.ui.buffer, 64u * 64u * 4u, uiBytes),
+                         "read back mid-frame + late UI buffer");
+                const size_t px1 = (16u * 64u + 16u) * 4u;
+                const size_t px2 = (16u * 64u + 40u) * 4u;
+                t.Equals(uiBytes[px1 + 1u], static_cast<uint8_t>(255u), "mid-frame UI_1 G survives late UI draw");
+                t.Equals(uiBytes[px1 + 3u], static_cast<uint8_t>(255u), "mid-frame UI_1 A survives late UI draw");
+                t.Equals(uiBytes[px2 + 0u], static_cast<uint8_t>(255u), "late UI_2 R drawn onto same frame");
+                t.Equals(uiBytes[px2 + 1u], static_cast<uint8_t>(255u), "late UI_2 G drawn onto same frame");
+
+                // Next frame starts with Scene draw: prior UI draws clear cleanly.
+                rawVk->Submit(makeQuadBatch(0u, 0u, 64u, 64u, 0u, 0u, 255u, 128u));
+                auto ui3 = makeQuadBatch(8u, 32u, 24u, 48u, 0u, 255u, 255u, 128u);
+                ui3.state.drawTag = GSDrawTag::Ui;
+                ui3.state.drawTagExplicit = true;
+                rawVk->Submit(ui3);
+                FramePacket nextPkt{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, nextPkt, false, 21ull), "next-frame present succeeds");
+                t.IsTrue(readVulkanBufferBytes(*hctx, nextPkt.ui.buffer, 64u * 64u * 4u, uiBytes),
+                         "read back next-frame UI buffer");
+                t.Equals(uiBytes[px1 + 3u], static_cast<uint8_t>(0u), "previous frame UI_1 cleared on new Scene frame");
+                const size_t px3 = (40u * 64u + 16u) * 4u;
+                t.Equals(uiBytes[px3 + 1u], static_cast<uint8_t>(255u), "new frame UI_3 G present");
+                t.Equals(uiBytes[px3 + 2u], static_cast<uint8_t>(255u), "new frame UI_3 B present");
+            }
+
+            // 14. mayFallback with displayFbp==0 preserves uiValid when UI is visible over a black Scene.
+            gs.setRenderScale(1u, GSScaleMode::Replicate);
+            rawVk->Reset();
+            {
+                rawVk->NotifyDisplayFbp(0u);
+                auto blackScene = makeQuadBatch(0u, 0u, 64u, 64u, 0u, 0u, 0u, 128u);
+                auto uiOnly = makeQuadBatch(8u, 8u, 24u, 24u, 0u, 255u, 0u, 128u);
+                uiOnly.state.drawTag = GSDrawTag::Ui;
+                uiOnly.state.drawTagExplicit = true;
+                rawVk->Submit(blackScene);
+                rawVk->Submit(uiOnly);
+
+                // Alternate non-black context frame at fbp=70 so mayFallback activates.
+                auto altScene = makeQuadBatch(0u, 0u, 64u, 64u, 255u, 0u, 0u, 128u);
+                altScene.state.context.frame.fbp = 70u;
+                rawVk->Submit(altScene);
+
+                GSPresentationRequest req{};
+                req.pmode = 0x1ull;
+                req.dispfb1 = 0ull | (1ull << 9u);
+                req.display1 = (uint64_t{64u - 1u} << 32u) | (uint64_t{64u - 1u} << 44u);
+                req.smode2 = 0x3ull;
+                req.contextFrames[0] = GSFrameReg{70u, 1u, GS_PSM_CT32, 0u};
+                req.contextFrames[1] = GSFrameReg{0u, 1u, GS_PSM_CT32, 0u};
+                GSGpuFrame out{};
+                t.IsTrue(rawVk->PresentGpu(req, out), "mayFallback PresentGpu succeeds");
+                t.Equals(out.sourceFbp, 0u, "mayFallback keeps displayFbp==0 when UI is valid over black Scene");
+                t.IsTrue(out.uiValid, "mayFallback preserves out.uiValid over black Scene");
+            }
         });
     });
 }
