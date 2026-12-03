@@ -1,0 +1,36 @@
+#version 450
+// Etapa E: Compose premultiplied RGBA8 UI over the post-processed scene at target resolution.
+// Exposes anchorRect (Etapa I widescreen HUD anchoring) and uiGain (Etapa N HDR paper-white scaling).
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0, rgba8) uniform readonly image2D uSrc;
+layout(binding = 1, rgba8) uniform writeonly image2D uDst;
+layout(binding = 2) uniform sampler2D uUi;
+
+layout(push_constant, std430) uniform Params
+{
+    ivec2 size;
+    float uiGain;
+    uint flags;
+    vec4 anchorRect; // normalized (x0, y0, width, height); default (0, 0, 1, 1)
+} pc;
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, pc.size)))
+        return;
+
+    vec4 scene = imageLoad(uSrc, q);
+    vec2 rectPos = pc.anchorRect.xy;
+    vec2 rectSize = max(pc.anchorRect.zw, vec2(1e-5));
+    vec2 uv = ((vec2(q) + 0.5) / vec2(pc.size) - rectPos) / rectSize;
+
+    vec4 ui = vec4(0.0);
+    if (all(greaterThanEqual(uv, vec2(0.0))) && all(lessThanEqual(uv, vec2(1.0))))
+        ui = texture(uUi, uv);
+
+    vec3 outRgb = clamp(ui.rgb * pc.uiGain + scene.rgb * clamp(1.0 - ui.a, 0.0, 1.0), 0.0, 1.0);
+    imageStore(uDst, q, vec4(outRgb, scene.a));
+}

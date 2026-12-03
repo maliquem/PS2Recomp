@@ -231,6 +231,31 @@ struct GSTrxReg
     uint16_t rrh = 0;
 };
 
+enum class GSDrawTag : uint8_t
+{
+    Scene = 0,      // CENA: 3D world, characters, effects
+    Background = 1, // FUNDO: pre-rendered backdrops, sky, battle backgrounds
+    Ui = 2,         // UI: HUD, dialog, fonts, menus, title/logo
+    Transition = 3, // TRANSICAO: full-screen fades / wipes
+};
+
+enum class GSSeparateUiMode : uint8_t
+{
+    Auto = 0,
+    Off = 1,
+    On = 2,
+};
+
+inline constexpr uint32_t kDrawTagSceneMask = 1u << static_cast<uint32_t>(GSDrawTag::Scene);
+inline constexpr uint32_t kDrawTagBackgroundMask = 1u << static_cast<uint32_t>(GSDrawTag::Background);
+inline constexpr uint32_t kDrawTagUiMask = 1u << static_cast<uint32_t>(GSDrawTag::Ui);
+inline constexpr uint32_t kDrawTagTransitionMask = 1u << static_cast<uint32_t>(GSDrawTag::Transition);
+
+constexpr uint32_t drawTagBit(GSDrawTag tag)
+{
+    return 1u << static_cast<uint32_t>(tag);
+}
+
 struct GSDrawState
 {
     GSContext context{};
@@ -251,6 +276,8 @@ struct GSDrawState
     // Game option (GS::setSpriteFieldBlend): a nearest sprite that squeezes texture rows also reads the row the
     // other interlace field would show, and the two are averaged.
     bool spriteFieldBlend = false;
+    GSDrawTag drawTag = GSDrawTag::Scene;
+    bool drawTagExplicit = false;
 };
 
 struct GSPrimitiveBatch
@@ -331,6 +358,14 @@ struct GSGpuFrame
     bool fieldMode = false; // SMODE2 INT=1, FFMD=0
     bool oddField = false;  // vsyncTick parity
 
+    // Separated premultiplied RGBA8 UI plane (populated when UI separation is active and UI draws occur).
+    uint64_t uiBuffer = 0;
+    uint32_t uiWidth = 0;
+    uint32_t uiHeight = 0;
+    uint32_t uiFormat = 0;
+    bool uiValid = false;
+    uint32_t drawTagMask = 0u;
+
     explicit operator bool() const { return buffer != 0u && width != 0u && height != 0u; }
 };
 
@@ -371,6 +406,7 @@ struct FramePacket
     // Extensible hooks for future stages (UI tags, VU1 matrices, Z buffer, motion vectors):
     // unused planes keep valid=false and dependent passes remain off.
     OptionalPlane depth{};
+    OptionalPlane ui{};
     OptionalPlane uiMask{};
     OptionalPlane motionVectors{};
     CameraData camera{};
@@ -390,6 +426,15 @@ struct FramePacket
         pkt.fieldMode = gpu.fieldMode;
         pkt.oddField = gpu.oddField;
         pkt.movie = gpu.movie;
+        pkt.drawTagMask = gpu.drawTagMask;
+        if (gpu.uiValid && gpu.uiBuffer != 0u && gpu.uiWidth != 0u && gpu.uiHeight != 0u)
+        {
+            pkt.ui.buffer = gpu.uiBuffer;
+            pkt.ui.width = gpu.uiWidth;
+            pkt.ui.height = gpu.uiHeight;
+            pkt.ui.format = gpu.uiFormat;
+            pkt.ui.valid = true;
+        }
         return pkt;
     }
 };

@@ -108,6 +108,18 @@ public:
     virtual bool HdTexturesEnabled() const { return false; }
     virtual size_t HdTextureCount() const { return 0u; }
 
+    virtual void SetSeparateUiMode(GSSeparateUiMode mode) { (void)mode; }
+    virtual GSSeparateUiMode SeparateUiMode() const { return GSSeparateUiMode::Auto; }
+    virtual void SetSeparateUiChecker(bool (*fn)()) { (void)fn; }
+    virtual void SetUiFallbackHeuristic(bool enabled) { (void)enabled; }
+    virtual bool UiFallbackHeuristic() const { return true; }
+    virtual void RegisterDrawTagTextureHash(uint64_t hash, GSDrawTag tag)
+    {
+        (void)hash;
+        (void)tag;
+    }
+    virtual void ClearDrawTagTextureHashes() {}
+
     virtual ~GSRasterBackend() = default;
 
     virtual void Initialize(uint8_t *vram, uint32_t vramSize) = 0;

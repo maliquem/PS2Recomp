@@ -34,7 +34,9 @@
 #include <atomic>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <sstream>
+#include <utility>
 
 namespace ps2_stubs
 {
@@ -1237,6 +1239,163 @@ bool PS2Runtime::replaceFunction(uint32_t address, RecompiledFunction func)
 
     g_ps2RecompiledFunctionTable[slot] = func;
     return true;
+}
+
+size_t PS2Runtime::replaceFunctionAllSlots(uint32_t address, RecompiledFunction func, RecompiledFunction *outOriginal)
+{
+    const FunctionHookEntry entry{address, func, outOriginal};
+    return replaceFunctionsAllSlots(&entry, 1u);
+}
+
+size_t PS2Runtime::replaceFunctionsAllSlots(const FunctionHookEntry *entries, size_t count)
+{
+    if (!entries || count == 0u || g_ps2RecompiledFunctionTableSlotCount == 0u)
+        return 0u;
+
+    std::unordered_map<RecompiledFunction, std::pair<uint32_t, RecompiledFunction>> targets;
+    std::unordered_set<RecompiledFunction> ambiguous;
+    std::vector<std::pair<uint32_t, RecompiledFunction>> directSlots;
+    targets.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        const FunctionHookEntry &e = entries[i];
+        if (!e.wrapper)
+            continue;
+        uint32_t slot = 0u;
+        if (!generatedFunctionTableSlot(e.address, slot))
+        {
+            std::cerr << "[function-table] cannot hook guest PC 0x" << std::hex << e.address
+                      << ": outside generated dense table [0x" << g_ps2RecompiledFunctionTableBase
+                      << ", 0x" << g_ps2RecompiledFunctionTableEnd << ")"
+                      << std::dec << std::endl;
+            continue;
+        }
+        const RecompiledFunction original = g_ps2RecompiledFunctionTable[slot];
+        if (!original || original == e.wrapper)
+            continue;
+        if (e.outOriginal)
+            *e.outOriginal = original;
+        if (ambiguous.count(original) != 0u)
+        {
+            directSlots.emplace_back(slot, e.wrapper);
+        }
+        else if (const auto it = targets.find(original); it != targets.end())
+        {
+            if (it->second.second != e.wrapper)
+            {
+                // /OPT:ICF can fold identical guest functions onto one host address; fall back to per-slot patching.
+                directSlots.push_back(it->second);
+                directSlots.emplace_back(slot, e.wrapper);
+                targets.erase(it);
+                ambiguous.insert(original);
+            }
+        }
+        else
+        {
+            targets.emplace(original, std::make_pair(slot, e.wrapper));
+        }
+    }
+
+    if (targets.empty() && directSlots.empty())
+        return 0u;
+
+    size_t replaced = 0u;
+    if (!targets.empty())
+    {
+        for (uint32_t i = 0u; i < g_ps2RecompiledFunctionTableSlotCount; ++i)
+        {
+            const RecompiledFunction fn = g_ps2RecompiledFunctionTable[i];
+            if (!fn)
+                continue;
+            const auto it = targets.find(fn);
+            if (it != targets.end())
+            {
+                g_ps2RecompiledFunctionTable[i] = it->second.second;
+                ++replaced;
+            }
+        }
+    }
+    for (const auto &[slot, wrapper] : directSlots)
+    {
+        if (g_ps2RecompiledFunctionTable[slot] != wrapper)
+        {
+            g_ps2RecompiledFunctionTable[slot] = wrapper;
+            ++replaced;
+        }
+    }
+    return replaced;
+}
+
+namespace
+{
+    std::vector<GuestThread::DrawTagFrame> &fallbackDrawTagStack()
+    {
+        thread_local std::vector<GuestThread::DrawTagFrame> s_stack;
+        return s_stack;
+    }
+} // namespace
+
+bool PS2Runtime::enterGuestDrawTag(uint32_t entryPc,
+                                   uint32_t currentPc,
+                                   uint32_t returnPc,
+                                   uint32_t stackPointer,
+                                   GSDrawTag tag)
+{
+    if (currentPc != entryPc)
+        return false;
+
+    GuestThread *thread = m_eeScheduler ? m_eeScheduler->currentThread() : nullptr;
+    auto &stack = thread ? thread->drawTagStack : fallbackDrawTagStack();
+    const uint32_t invDepth = thread ? static_cast<uint32_t>(thread->invocations.size()) : 0u;
+
+    if (!stack.empty())
+    {
+        const auto &top = stack.back();
+        if (top.entryPc == entryPc && top.returnPc == returnPc &&
+            top.stackPointer == stackPointer && top.invocationDepth == invDepth)
+        {
+            return false;
+        }
+    }
+
+    const GsDrawTagState prev = g_gsDrawTag;
+    stack.push_back(GuestThread::DrawTagFrame{
+        entryPc,
+        returnPc,
+        stackPointer,
+        invDepth,
+        prev.tag,
+        prev.explicitTag,
+        static_cast<uint8_t>(tag),
+    });
+    g_gsDrawTag = GsDrawTagState{static_cast<uint8_t>(tag), true};
+    return true;
+}
+
+void PS2Runtime::leaveGuestDrawTag(uint32_t entryPc,
+                                   uint32_t currentPc,
+                                   uint32_t stackPointer,
+                                   bool pushed)
+{
+    if (m_guestUnwinding)
+        return;
+
+    GuestThread *thread = m_eeScheduler ? m_eeScheduler->currentThread() : nullptr;
+    auto &stack = thread ? thread->drawTagStack : fallbackDrawTagStack();
+    const uint32_t invDepth = thread ? static_cast<uint32_t>(thread->invocations.size()) : 0u;
+
+    while (!stack.empty())
+    {
+        const auto &top = stack.back();
+        if (top.invocationDepth != invDepth || top.entryPc != entryPc)
+            break;
+        if (!pushed && currentPc != top.returnPc && stackPointer < top.stackPointer)
+            break;
+        g_gsDrawTag = GsDrawTagState{top.prevTag, top.prevExplicit};
+        stack.pop_back();
+        if (pushed)
+            break;
+    }
 }
 
 bool PS2Runtime::registerFunction(uint32_t address, RecompiledFunction func)

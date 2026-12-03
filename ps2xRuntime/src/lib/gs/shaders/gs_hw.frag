@@ -86,6 +86,8 @@ layout(constant_id = 3) const bool kAlphaFail = false;
 // Partial FBMSK (gs_hw_key.h kHwKeyMsk), blending off: 1 the logic-op AND pass writes the mask, 2 the OR pass the color
 // outside it, so the target keeps (Cd & FBMSK) | (Cs & ~FBMSK) as writeGsPixel does.
 layout(constant_id = 4) const uint kMskPass = 0u;
+// Etapa E separated premultiplied UI target: 0 normal GS scene, 1 UI opaque/alpha-over/fade, 2 UI additive/sub.
+layout(constant_id = 5) const uint kUiMode = 0u;
 #ifdef GS_HW_EARLY // bench only (ficha gpu-modo-c passo 6): the raster's Z tested before the shader, every pass
 layout(early_fragment_tests) in;
 #endif
@@ -529,6 +531,22 @@ void main()
     bool abe = ((s.frameInfo >> 27u) & 1u) != 0u;
     bool pabe = ((s.frameInfo >> 28u) & 1u) != 0u;
     bool fba = ((s.frameInfo >> 29u) & 1u) != 0u;
+    if (kUiMode != 0u)
+    {
+        const bool uiBlend = abe && !(pabe && (color.a & 0x80) == 0);
+        float uiA = 1.0;
+        if (uiBlend)
+        {
+            const uint csel = (s.alphaLo >> 4u) & 3u;
+            const int uiC = (csel == 0u) ? color.a : int(s.alphaFix);
+            uiA = clamp(float(uiC) / 128.0, 0.0, 1.0);
+        }
+        o0 = vec4((vec3(color.rgb) / 255.0) * uiA, kUiMode == 2u ? 0.0 : uiA);
+#ifndef GS_HW_SINGLE
+        o1 = vec4(uiA);
+#endif
+        return;
+    }
     int outA = fba ? (color.a | 0x80) : color.a;
     vec3 rgb = vec3(color.rgb);
     float factor = 1.0;

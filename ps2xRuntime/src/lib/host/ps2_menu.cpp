@@ -384,6 +384,20 @@ namespace
                 };
                 display.items.push_back(std::move(it));
             }
+            {
+                Item it{Kind::Choice, {"Separate UI", "UI Separada"}};
+                it.choices = {{"Auto", "Auto"}, {"Off", "Desligado"}, {"On", "Ligado"}};
+                it.getIndex = [maxIdx = static_cast<int>(it.choices.size()) - 1] {
+                    return std::clamp(ps2post::separateUi.load(std::memory_order_relaxed), 0, maxIdx);
+                };
+                it.setIndex = [maxIdx = static_cast<int>(it.choices.size()) - 1](int i) {
+                    const int clamped = std::clamp(i, 0, maxIdx);
+                    ps2post::separateUi.store(clamped, std::memory_order_relaxed);
+                    ps2cfg::setString("video.separate_ui", ps2post::kSeparateUiNames[clamped]);
+                    ps2cfg::save();
+                };
+                display.items.push_back(std::move(it));
+            }
         }
         else
         {

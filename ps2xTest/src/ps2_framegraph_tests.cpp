@@ -258,18 +258,30 @@ namespace
                      std::vector<uint8_t> &outRgba,
                      uint32_t &outW,
                      uint32_t &outH,
-                     bool &outProcessed)
+                     bool &outProcessed,
+                     const std::vector<uint8_t> *uiRgba = nullptr,
+                     uint32_t uiW = 0u,
+                     uint32_t uiH = 0u)
         {
             const VkDeviceSize inBytes = VkDeviceSize(inW) * inH * 4u;
-            const VkDeviceSize maxBytes = std::max(inBytes, VkDeviceSize(targetW) * targetH * 4u);
+            const bool hasUi = uiRgba && uiW > 0u && uiH > 0u &&
+                               uiRgba->size() >= size_t(uiW) * uiH * 4u;
+            const VkDeviceSize uiBytes = hasUi ? VkDeviceSize(uiW) * uiH * 4u : 0u;
+            const VkDeviceSize maxBytes = std::max(inBytes + uiBytes, VkDeviceSize(targetW) * targetH * 4u);
 
             VkBuffer stg = VK_NULL_HANDLE;
             VkDeviceMemory stgMem = VK_NULL_HANDLE;
             VkImage img = VK_NULL_HANDLE;
             VkDeviceMemory imgMem = VK_NULL_HANDLE;
             VkImageView view = VK_NULL_HANDLE;
+            VkImage uiImg = VK_NULL_HANDLE;
+            VkDeviceMemory uiMem = VK_NULL_HANDLE;
+            VkImageView uiView = VK_NULL_HANDLE;
 
             auto cleanup = [&]() {
+                if (uiView) vkDestroyImgView(dev, uiView, nullptr);
+                if (uiImg) vkDestroyImage(dev, uiImg, nullptr);
+                if (uiMem) vkFreeMem(dev, uiMem, nullptr);
                 if (view) vkDestroyImgView(dev, view, nullptr);
                 if (img) vkDestroyImage(dev, img, nullptr);
                 if (imgMem) vkFreeMem(dev, imgMem, nullptr);
@@ -304,6 +316,8 @@ namespace
                 return false;
             }
             std::memcpy(mapped, inputRgba.data(), static_cast<size_t>(inBytes));
+            if (hasUi)
+                std::memcpy(static_cast<uint8_t *>(mapped) + inBytes, uiRgba->data(), static_cast<size_t>(uiBytes));
 
             VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ii.imageType = VK_IMAGE_TYPE_2D;
@@ -343,6 +357,39 @@ namespace
                 return false;
             }
 
+            if (hasUi)
+            {
+                VkImageCreateInfo uii = ii;
+                uii.extent = {uiW, uiH, 1};
+                uii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                if (vkCreateImage(dev, &uii, nullptr, &uiImg) != VK_SUCCESS)
+                {
+                    cleanup();
+                    return false;
+                }
+                VkMemoryRequirements ureq{};
+                vkGetImgReq(dev, uiImg, &ureq);
+                VkMemoryAllocateInfo uai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                uai.allocationSize = ureq.size;
+                uai.memoryTypeIndex = findMem(ureq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+                if (uai.memoryTypeIndex == UINT32_MAX || vkAllocMem(dev, &uai, nullptr, &uiMem) != VK_SUCCESS)
+                {
+                    cleanup();
+                    return false;
+                }
+                vkBindImgMem(dev, uiImg, uiMem, 0);
+                VkImageViewCreateInfo uvi = vi;
+                uvi.image = uiImg;
+                if (vkCreateImgView(dev, &uvi, nullptr, &uiView) != VK_SUCCESS)
+                {
+                    cleanup();
+                    return false;
+                }
+                packet.ui.valid = true;
+                packet.ui.width = uiW;
+                packet.ui.height = uiH;
+            }
+
             packet.color.width = inW;
             packet.color.height = inH;
             packet.color.rowPixels = inW;
@@ -373,8 +420,31 @@ namespace
             b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
             vkBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 
+            if (hasUi)
+            {
+                VkImageMemoryBarrier ub = b;
+                ub.image = uiImg;
+                ub.srcAccessMask = 0;
+                ub.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                ub.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                ub.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                vkBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ub);
+
+                VkBufferImageCopy ureg{};
+                ureg.bufferOffset = inBytes;
+                ureg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                ureg.imageExtent = {uiW, uiH, 1};
+                vkCopyBufToImg(cmd, stg, uiImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &ureg);
+
+                ub.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                ub.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                ub.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                ub.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                vkBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &ub);
+            }
+
             fg.notifyInputRecreated();
-            const ps2vk::FrameGraphOutput fgOut = fg.execute(cmd, img, view, inW, inH, targetW, targetH, packet, fresh);
+            const ps2vk::FrameGraphOutput fgOut = fg.execute(cmd, img, view, inW, inH, targetW, targetH, packet, fresh, uiView);
             outW = fgOut.width;
             outH = fgOut.height;
             outProcessed = fgOut.processed;
@@ -596,6 +666,13 @@ void register_ps2_framegraph_tests()
             const auto names = vk.fg.activePassNames(fieldPkt);
             const std::vector<std::string> expected{"deinterlace", "tonemap", "fxaa", "cas", "crt", "custom_hook", "color_grade"};
             t.Equals(names == expected, true, "activePassNames must preserve modular frame graph order");
+
+            fieldPkt.ui.valid = true;
+            fieldPkt.ui.width = 32u;
+            fieldPkt.ui.height = 32u;
+            const auto namesWithUi = vk.fg.activePassNames(fieldPkt);
+            const std::vector<std::string> expectedUi{"deinterlace", "tonemap", "fxaa", "cas", "crt", "custom_hook", "color_grade", "ui_compose"};
+            t.Equals(namesWithUi == expectedUi, true, "ui_compose must run after color_grade when packet.ui is valid");
         });
 
         tc.Run("Deinterlacing Bob (half-pixel compensated) aligns even/odd fields at 1x and 2x", [](TestCase &t)
@@ -939,6 +1016,85 @@ void register_ps2_framegraph_tests()
             t.IsTrue(vk.runPass(w, h, 96u, 72u, diag, pkt, true, out, ow, oh, proc) && !proc,
                      "Resetting passes off after chained execution must bypass cleanly");
             t.IsTrue(out == diag, "Bypass after chained execution must preserve exact input bytes");
+        });
+
+        tc.Run("ui_compose preserves opaque, translucent, and additive UI untouched by scene LUT/CRT", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            const uint32_t w = 16u, h = 16u;
+            std::vector<uint8_t> scene(w * h * 4u, 0u);
+            std::vector<uint8_t> ui(w * h * 4u, 0u);
+            for (size_t i = 0; i < scene.size(); i += 4u)
+            {
+                scene[i + 0] = 128u;
+                scene[i + 1] = 128u;
+                scene[i + 2] = 128u;
+                scene[i + 3] = 255u;
+            }
+            // Quadrant (0..3, 0..3): opaque white UI (must stay 255,255,255 despite Warm LUT).
+            for (uint32_t y = 0; y < 4u; ++y)
+                for (uint32_t x = 0; x < 4u; ++x)
+                {
+                    const size_t i = (y * w + x) * 4u;
+                    ui[i + 0] = ui[i + 1] = ui[i + 2] = ui[i + 3] = 255u;
+                }
+            // Quadrant (4..7, 0..3): translucent green (0, 128, 0, 128).
+            for (uint32_t y = 0; y < 4u; ++y)
+                for (uint32_t x = 4u; x < 8u; ++x)
+                {
+                    const size_t i = (y * w + x) * 4u;
+                    ui[i + 1] = 128u;
+                    ui[i + 3] = 128u;
+                }
+            // Quadrant (8..11, 0..3): additive cyan glow (0, 64, 64, 0) (outA == 0).
+            for (uint32_t y = 0; y < 4u; ++y)
+                for (uint32_t x = 8u; x < 12u; ++x)
+                {
+                    const size_t i = (y * w + x) * 4u;
+                    ui[i + 1] = 64u;
+                    ui[i + 2] = 64u;
+                    ui[i + 3] = 0u;
+                }
+
+            ps2post::resetDefaults();
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Warm);
+
+            FramePacket pkt{};
+            pkt.nativeWidth = w;
+            pkt.nativeHeight = h;
+            pkt.scale = 1u;
+
+            std::vector<uint8_t> out;
+            uint32_t ow = 0u, oh = 0u;
+            bool proc = false;
+            t.IsTrue(vk.runPass(w, h, w, h, scene, pkt, true, out, ow, oh, proc, &ui, w, h) && proc,
+                     "Warm LUT + ui_compose must execute");
+
+            // Background pixel (14, 14) with transparent UI receives Warm LUT (R > B).
+            const size_t bgIdx = (14u * w + 14u) * 4u;
+            t.IsTrue(out[bgIdx + 0] > out[bgIdx + 2], "Background scene must receive Warm LUT grading");
+
+            // Opaque white UI at (1, 1) stays exact neutral white (R == B == 255).
+            const size_t opIdx = (1u * w + 1u) * 4u;
+            t.Equals(out[opIdx + 0], static_cast<uint8_t>(255u), "Opaque UI R stays untouched by Warm LUT");
+            t.Equals(out[opIdx + 1], static_cast<uint8_t>(255u), "Opaque UI G stays untouched by Warm LUT");
+            t.Equals(out[opIdx + 2], static_cast<uint8_t>(255u), "Opaque UI B stays untouched by Warm LUT");
+
+            // Translucent UI at (5, 1) mixes green with attenuated Warm scene.
+            const size_t trIdx = (1u * w + 5u) * 4u;
+            t.IsTrue(out[trIdx + 1] > out[bgIdx + 1] + 40u, "Translucent green UI must visibly tint over scene");
+            t.IsTrue(out[trIdx + 0] < out[bgIdx + 0] - 30u, "Translucent UI must attenuate scene R");
+
+            // Additive UI glow at (9, 1) raises G and B while keeping R unchanged from bg.
+            const size_t addIdx = (1u * w + 9u) * 4u;
+            t.IsTrue(std::abs(static_cast<int>(out[addIdx + 0]) - static_cast<int>(out[bgIdx + 0])) <= 2,
+                     "Additive UI without alpha must preserve filtered scene R");
+            t.IsTrue(out[addIdx + 1] >= static_cast<uint8_t>(std::min(255, static_cast<int>(out[bgIdx + 1]) + 60)),
+                     "Additive UI must add G glow on top of scene");
         });
     });
 }

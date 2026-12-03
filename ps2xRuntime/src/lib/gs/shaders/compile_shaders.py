@@ -38,6 +38,7 @@ SHADERS = (
     ('kPpCasSpv', 'pp_cas.comp'),
     ('kPpCrtSpv', 'pp_crt.comp'),
     ('kPpLutSpv', 'pp_lut.comp'),
+    ('kPpUiComposeSpv', 'pp_ui_compose.comp'),
 )
 
 

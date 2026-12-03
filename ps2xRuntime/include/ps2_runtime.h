@@ -344,11 +344,30 @@ public:
         SkipCallDebug = 3,
     };
 
+    struct FunctionHookEntry
+    {
+        uint32_t address = 0u;
+        RecompiledFunction wrapper = nullptr;
+        RecompiledFunction *outOriginal = nullptr;
+    };
+
     bool replaceFunction(uint32_t address, RecompiledFunction func);
+    size_t replaceFunctionAllSlots(uint32_t address, RecompiledFunction func, RecompiledFunction *outOriginal = nullptr);
+    size_t replaceFunctionsAllSlots(const FunctionHookEntry *entries, size_t count);
     // TODO remove this later need to update all tests
     bool registerFunction(uint32_t address, RecompiledFunction func);
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
+    bool isGuestUnwinding() const { return m_guestUnwinding; }
+    bool enterGuestDrawTag(uint32_t entryPc,
+                           uint32_t currentPc,
+                           uint32_t returnPc,
+                           uint32_t stackPointer,
+                           GSDrawTag tag);
+    void leaveGuestDrawTag(uint32_t entryPc,
+                           uint32_t currentPc,
+                           uint32_t stackPointer,
+                           bool pushed);
     bool dispatchGuestBranch(uint8_t *rdram,
                              R5900Context *ctx,
                              uint32_t targetPc,

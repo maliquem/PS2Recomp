@@ -84,6 +84,15 @@ public:
     void SetHdTextures(bool enabled, const std::string &packDir, const std::string &gameId) override;
     bool HdTexturesEnabled() const override { return m_hdEnabled; }
     size_t HdTextureCount() const override;
+    void SetSeparateUiMode(GSSeparateUiMode mode) override;
+    GSSeparateUiMode SeparateUiMode() const override { return m_separateUiMode.load(std::memory_order_relaxed); }
+    void SetSeparateUiChecker(bool (*fn)()) override;
+    void SetUiFallbackHeuristic(bool enabled) override;
+    bool UiFallbackHeuristic() const override { return m_uiFallbackHeuristic; }
+    void RegisterDrawTagTextureHash(uint64_t hash, GSDrawTag tag) override;
+    void ClearDrawTagTextureHashes() override;
+    uint32_t LastDrawTagMaskForTests() const { return m_lastDrawTagMask; }
+    bool LastUiValidForTests() const { return m_lastUiValid; }
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
     uint32_t ScaledPagesForTests() const;
     // Ficha imagem-autoridade: above 1x the C hybrid has no 1x pass (decision hers, 2026-11-30); the 1x pages are
@@ -212,6 +221,7 @@ private:
         HwDecode,    // GSScaleMode::Hardware: m_hwDecodes[firstTile, firstTile + tileCount) into the atlas (ficha gpu-modo-c 3b)
         Reduce,      // without the 1x pass: m_reduceCopies[firstTile, firstTile + tileCount) (page | slot << 16), each
                      // plane's subsample 0 into its 1x page (ficha imagem-autoridade passo 2)
+        UiBatch,     // Etapa E: separated premultiplied RGBA8 UI raster batch into kUiColorSlot/kUiDepthSlot
     };
 
     // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
@@ -305,9 +315,20 @@ private:
     void waitForInFlightUnlocked() const;
     bool beginCmdUnlocked(ps2vk::VkCommandBuffer cmd) const;
     void submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst, ps2vk::VkDeviceSize size) const;
+    struct UiCopyRequest
+    {
+        gshw::Raster *raster = nullptr;
+        ps2vk::VkBuffer buffer = nullptr;
+        uint32_t srcX = 0u;
+        uint32_t srcY = 0u;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        int slot = 0;
+    };
     void submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const;
     bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height, uint32_t scale,
-                               bool also1x, bool readbackScaled, bool countFrame = true) const;
+                               bool also1x, bool readbackScaled, bool countFrame = true,
+                               const UiCopyRequest *uiCopy = nullptr) const;
     void syncGpuToCpuUnlocked() const;
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
@@ -364,9 +385,28 @@ private:
 
     // GSScaleMode::Hardware: the open batch's class for this draw (raster or compute), closing it on a flip, a new
     // target or a full atlas. Returns the pipeline key (gs_hw_key.h + gshw bits) and sets slot, or -1 (compute).
+    void hwOpenBatchUnlocked(const GSDrawState &st, bool ui, int uiIdx = -1) const;
+    int hwResolveTextureUnlocked(const GSDrawState &st, uint32_t stagingTexOff, uint32_t stagingTexRect,
+                                 uint64_t stagingHash, uint32_t stagingRrh, int key,
+                                 bool uiBatch, uint32_t &slot) const;
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
                             uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                             uint32_t &slot) const;
+    int hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
+                              uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
+                              bool &outUsesVramTex, uint32_t &outTexFirst, uint32_t &outTexLast,
+                              uint32_t &slot) const;
+    void hwEmitUiDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0,
+                              int x1, int y1, const HwShape &shape, bool usesVramTex,
+                              uint32_t texFirst, uint32_t texLast) const;
+    void closeUiBatchUnlocked() const;
+    int uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) const;
+    void onSceneDrawToFbpUnlocked(uint32_t fbpBlock) const;
+    void resetUiTargetsUnlocked() const;
+    bool uiSeparationActiveUnlocked() const;
+    gshw::Raster *uiRasterUnlocked() const { return m_hwRaster ? m_hwRaster.get() : m_uiRaster.get(); }
+    gshw::Raster *ensureUiRasterUnlocked() const;
+    GSDrawTag classifyBatchDrawTagUnlocked(const GSPrimitiveBatch &batch) const;
     void hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0, int x1,
                            int y1, const HwShape &shape) const;
     void hwDropOpenUnlocked() const;
@@ -656,4 +696,32 @@ private:
     mutable uint64_t m_hwUse = 0u;
     mutable uint32_t m_hwEntryCount = 0u;
     mutable uint64_t m_hwBatchesTotal = 0u, m_hwDrawsTotal = 0u, m_hwTexHitsTotal = 0u;
+
+    // Etapa E: 3-signal DrawTag classification & separated UI plane state.
+    std::atomic<GSSeparateUiMode> m_separateUiMode{GSSeparateUiMode::Auto};
+    std::atomic<bool (*)()> m_separateUiChecker{nullptr};
+    bool m_uiFallbackHeuristic = true;
+    std::unordered_map<uint64_t, GSDrawTag> m_drawTagHashes;
+    mutable std::map<HwTexKey, std::pair<uint32_t, uint64_t>> m_drawTagHashCache;
+    mutable std::unique_ptr<gshw::Raster> m_uiRaster;
+    GpuBuffer m_presentUi{};
+    struct UiTarget
+    {
+        bool used = false;
+        uint32_t fbp = 0u;
+        bool hasDraws = false;
+        bool sceneHasDraws = false;
+        bool clearedThisFrame = false;
+        bool presented = false;
+        bool valid = false;
+        uint32_t stamp = 0u;
+    };
+    mutable std::array<UiTarget, gshw::kUiTargets> m_uiTargets{};
+    mutable int m_activeUiTarget = -1;
+    mutable uint32_t m_uiLruTick = 0u;
+    mutable bool m_sceneFrameHasDraws = false;
+    mutable bool m_lastUiValid = false;
+    mutable bool m_uiPendingSubmit = false;
+    mutable uint32_t m_frameDrawTagMask = 0u;
+    mutable uint32_t m_lastDrawTagMask = 0u;
 };

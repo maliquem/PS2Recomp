@@ -34,6 +34,7 @@ void GifArbiter::submit(GifPathId pathId, const uint8_t *data, uint32_t sizeByte
     pkt.path3Image = (pathId == GifPathId::Path3) && isImagePacket(data, sizeBytes);
     pkt.offset = static_cast<uint32_t>(offset);
     pkt.size = sizeBytes;
+    pkt.drawTag = g_gsDrawTag;
     m_queue.push_back(pkt);
 }
 
@@ -67,6 +68,7 @@ void GifArbiter::drain()
         {
             // PATH1 is drained right after its XGKICK (drainImmediately): the program that kicked it is the last MSCAL's.
             const GsSourceScope gsSrc{{static_cast<uint8_t>(pkt.pathId), pkt.pathId == GifPathId::Path1 ? g_vu1ProgPc : ~0u}};
+            const GsDrawTagScope gsTag{pkt.drawTag};
             m_processFn(base + pkt.offset, pkt.size);
         }
     }

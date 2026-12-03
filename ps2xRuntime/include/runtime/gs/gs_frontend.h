@@ -122,6 +122,14 @@ public:
     // Game option, see GSDrawState::spriteFieldBlend. Set it before the game starts drawing.
     void setSpriteFieldBlend(bool on) { m_spriteFieldBlend = on; }
 
+    void setSeparateUiMode(GSSeparateUiMode mode);
+    GSSeparateUiMode separateUiMode() const;
+    void setSeparateUiChecker(bool (*fn)());
+    void setUiFallbackHeuristic(bool enabled);
+    bool uiFallbackHeuristic() const;
+    void registerDrawTagTextureHash(uint64_t hash, GSDrawTag tag);
+    void clearDrawTagTextureHashes();
+
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     void uploadImageNative(uint64_t bitbltbuf,
@@ -241,6 +249,10 @@ private:
     bool m_prmodecont = true;
     bool m_pabe = false;
     bool m_spriteFieldBlend = false;
+    GSSeparateUiMode m_separateUiMode = GSSeparateUiMode::Auto;
+    bool (*m_separateUiChecker)() = nullptr;
+    bool m_uiFallbackHeuristic = true;
+    std::vector<std::pair<uint64_t, GSDrawTag>> m_drawTagTextureHashes;
     uint64_t m_scanmsk = 0;
     uint64_t m_dimx = 0;
     uint64_t m_dthe = 0;

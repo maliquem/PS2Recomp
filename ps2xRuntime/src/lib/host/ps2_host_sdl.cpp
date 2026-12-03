@@ -195,6 +195,7 @@ namespace ps2host
                 gs.setHdTextures(true, hdPath, gs.hdGameId());
         }
         ps2post::loadFromUserConfig();
+        gs.setSeparateUiChecker(&ps2post::isUiSeparationActive);
         g_baseTitle = title;
         const GSHostGpuContext *ctx = gs.hostGpuContext();
         const bool tryVulkan = ctx && ctx->swapchainEnabled;

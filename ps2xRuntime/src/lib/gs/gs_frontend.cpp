@@ -762,6 +762,60 @@ size_t GS::hdTextureCount() const
     return m_backend ? m_backend->HdTextureCount() : 0u;
 }
 
+void GS::setSeparateUiMode(GSSeparateUiMode mode)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_separateUiMode = mode;
+    if (m_backend)
+        m_backend->SetSeparateUiMode(mode);
+}
+
+GSSeparateUiMode GS::separateUiMode() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_backend ? m_backend->SeparateUiMode() : m_separateUiMode;
+}
+
+void GS::setSeparateUiChecker(bool (*fn)())
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_separateUiChecker = fn;
+    if (m_backend)
+        m_backend->SetSeparateUiChecker(fn);
+}
+
+void GS::setUiFallbackHeuristic(bool enabled)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_uiFallbackHeuristic = enabled;
+    if (m_backend)
+        m_backend->SetUiFallbackHeuristic(enabled);
+}
+
+bool GS::uiFallbackHeuristic() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    return m_backend ? m_backend->UiFallbackHeuristic() : m_uiFallbackHeuristic;
+}
+
+void GS::registerDrawTagTextureHash(uint64_t hash, GSDrawTag tag)
+{
+    if (hash == 0u)
+        return;
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_drawTagTextureHashes.emplace_back(hash, tag);
+    if (m_backend)
+        m_backend->RegisterDrawTagTextureHash(hash, tag);
+}
+
+void GS::clearDrawTagTextureHashes()
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    m_drawTagTextureHashes.clear();
+    if (m_backend)
+        m_backend->ClearDrawTagTextureHashes();
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -1881,6 +1935,12 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
     m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
     m_backend->SetTextureFilter(m_texFilter, m_texAnisotropy);
     m_backend->SetHdTextures(m_hdEnabled, m_hdPackDir, m_hdGameId);
+    m_backend->SetSeparateUiMode(m_separateUiMode);
+    m_backend->SetSeparateUiChecker(m_separateUiChecker);
+    m_backend->SetUiFallbackHeuristic(m_uiFallbackHeuristic);
+    m_backend->ClearDrawTagTextureHashes();
+    for (const auto &[hash, tag] : m_drawTagTextureHashes)
+        m_backend->RegisterDrawTagTextureHash(hash, tag);
 }
 
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
@@ -1924,6 +1984,8 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     const uint8_t mmin = static_cast<uint8_t>((tex1 >> 6u) & 0x7u);
     batch.state.linearFilter = mmag != 0u || mmin == 1u || (mmin & 0x4u) != 0u;
     batch.state.spriteFieldBlend = m_spriteFieldBlend;
+    batch.state.drawTag = static_cast<GSDrawTag>(g_gsDrawTag.tag);
+    batch.state.drawTagExplicit = g_gsDrawTag.explicitTag;
     return batch;
 }
 

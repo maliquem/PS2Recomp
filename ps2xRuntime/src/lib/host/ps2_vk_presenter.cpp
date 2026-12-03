@@ -147,6 +147,12 @@ struct VkPresenter::Impl
     bool sceneValid = false;
     bool sceneInitialized = false;
     bool sceneMovie = false; // the scene holds an MPEG movie frame (kept for redraws of the same scene)
+    VkImage uiImg = VK_NULL_HANDLE;
+    VkDeviceMemory uiMemory = VK_NULL_HANDLE;
+    VkImageView uiView = VK_NULL_HANDLE;
+    uint32_t uiCapW = 0, uiCapH = 0;
+    bool uiValid = false;
+    bool uiInitialized = false;
     FramePacket lastPacket{};
     ps2vk::FrameGraph frameGraph;
     VkImage dumpSceneImage = VK_NULL_HANDLE;
@@ -395,6 +401,24 @@ struct VkPresenter::Impl
         return false;
     }
 
+    bool ensureUi(uint32_t w, uint32_t h)
+    {
+        if (uiImg && w == uiCapW && h == uiCapH)
+            return true;
+        destroyImage(uiImg, uiMemory, uiView);
+        uiCapW = w;
+        uiCapH = h;
+        uiInitialized = false;
+        if (createImage(uiCapW, uiCapH,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        uiImg, uiMemory, uiView))
+            return true;
+        destroyImage(uiImg, uiMemory, uiView);
+        uiCapW = 0;
+        uiCapH = 0;
+        return false;
+    }
+
     // Pipeline, set layout, pool and set of fmv_scale.comp, built once; on error never retried (nearest blit).
     bool ensureFmvPipeline()
     {
@@ -574,6 +598,27 @@ struct VkPresenter::Impl
         sceneW = frame.width;
         sceneH = frame.height;
         sceneValid = true;
+
+        uiValid = false;
+        if (packet.ui.valid && packet.ui.buffer != 0u && packet.ui.width > 0u && packet.ui.height > 0u &&
+            ensureUi(packet.ui.width, packet.ui.height))
+        {
+            const VkImageLayout uiFrom = uiInitialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            imageBarrier(vk, cmd, uiImg, uiFrom, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy uiRegion{};
+            uiRegion.bufferRowLength = packet.ui.width;
+            uiRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            uiRegion.imageExtent = {packet.ui.width, packet.ui.height, 1};
+            vk.vkCmdCopyBufferToImage(cmd, (VkBuffer)packet.ui.buffer, uiImg,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &uiRegion);
+            imageBarrier(vk, cmd, uiImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            uiInitialized = true;
+            uiValid = true;
+        }
     }
 
     // Records the readback copies after the ImGui pass (image in PRESENT_SRC); false if no host buffer.
@@ -685,7 +730,8 @@ struct VkPresenter::Impl
         const uint32_t inH = fmvImg ? fmvOutH : sceneH;
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h)));
-        return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh);
+        return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
+                                  uiValid ? uiView : VK_NULL_HANDLE);
     }
 
     // FMV steps 2/3/5: scales the movie scene into fmvOut (rect size), then optionally sharpens it into fmvSharp.
@@ -964,6 +1010,7 @@ void VkPresenter::shutdown()
     p.destroyFmv();
     p.frameGraph.shutdown();
     p.destroyImage(p.scene, p.sceneMemory, p.sceneView);
+    p.destroyImage(p.uiImg, p.uiMemory, p.uiView);
     if (p.renderPass)
         p.vk.vkDestroyRenderPass(p.device, p.renderPass, nullptr);
     if (p.fence)

@@ -131,6 +131,18 @@ struct GuestThread
     std::function<void(R5900Context &)> resumeCompletion;
     std::vector<GuestInvocation> invocations;
 
+    struct DrawTagFrame
+    {
+        uint32_t entryPc = 0u;
+        uint32_t returnPc = 0u;
+        uint32_t stackPointer = 0u;
+        uint32_t invocationDepth = 0u;
+        uint8_t prevTag = 0u;
+        bool prevExplicit = false;
+        uint8_t tag = 0u;
+    };
+    std::vector<DrawTagFrame> drawTagStack;
+
     [[nodiscard]] R5900Context &activeContext()
     {
         return invocations.empty() ? context : invocations.back().context;

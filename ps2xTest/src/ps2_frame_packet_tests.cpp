@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include "ps2_postprocess.h"
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_types.h"
@@ -49,9 +50,44 @@ void register_ps2_frame_packet_tests()
             t.IsTrue(pkt.oddField, "odd vsyncTick must flag oddField=true");
             t.IsFalse(pkt.movie, "non-movie frame must set movie=false");
             t.IsFalse(pkt.depth.valid, "depth hook starts empty");
+            t.IsFalse(pkt.ui.valid, "ui hook starts empty");
             t.IsFalse(pkt.uiMask.valid, "uiMask hook starts empty");
             t.IsFalse(pkt.motionVectors.valid, "motionVectors hook starts empty");
             t.IsFalse(pkt.camera.valid, "camera matrices hook starts empty");
+            t.Equals(pkt.drawTagMask, 0u, "drawTagMask starts empty");
+
+            // GSGpuFrame -> FramePacket::fromGpuFrame UI and DrawTag propagation
+            GSGpuFrame gpuWithUi{};
+            gpuWithUi.buffer = 0x1111ull;
+            gpuWithUi.width = 640u;
+            gpuWithUi.height = 448u;
+            gpuWithUi.uiBuffer = 0x2222ull;
+            gpuWithUi.uiWidth = 640u;
+            gpuWithUi.uiHeight = 448u;
+            gpuWithUi.uiFormat = 37u;
+            gpuWithUi.uiValid = true;
+            gpuWithUi.drawTagMask = kDrawTagSceneMask | kDrawTagUiMask;
+            const FramePacket uiPkt = FramePacket::fromGpuFrame(gpuWithUi);
+            t.IsTrue(uiPkt.ui.valid, "FramePacket::fromGpuFrame must propagate uiValid");
+            t.Equals(uiPkt.ui.buffer, 0x2222ull, "FramePacket must copy uiBuffer");
+            t.Equals(uiPkt.ui.width, 640u, "FramePacket must copy uiWidth");
+            t.Equals(uiPkt.ui.height, 448u, "FramePacket must copy uiHeight");
+            t.Equals(uiPkt.drawTagMask, kDrawTagSceneMask | kDrawTagUiMask, "FramePacket must copy drawTagMask");
+
+            // SeparateUiMode and isUiSeparationActive() defaults and transitions
+            ps2post::resetDefaults();
+            t.IsFalse(ps2post::isUiSeparationActive(), "SeparateUI Auto is inactive with all Etapa D passes off");
+            t.IsTrue(ps2post::separateUiByName("auto") == ps2post::SeparateUiMode::Auto, "parse auto");
+            t.IsTrue(ps2post::separateUiByName("off") == ps2post::SeparateUiMode::Off, "parse off");
+            t.IsTrue(ps2post::separateUiByName("on") == ps2post::SeparateUiMode::On, "parse on");
+            ps2post::crt.store(true, std::memory_order_relaxed);
+            t.IsTrue(ps2post::isUiSeparationActive(), "SeparateUI Auto activates when CRT is enabled");
+            ps2post::separateUi.store(static_cast<int>(ps2post::SeparateUiMode::Off), std::memory_order_relaxed);
+            t.IsFalse(ps2post::isUiSeparationActive(), "SeparateUI Off stays disabled even with CRT active");
+            ps2post::resetDefaults();
+            ps2post::separateUi.store(static_cast<int>(ps2post::SeparateUiMode::On), std::memory_order_relaxed);
+            t.IsTrue(ps2post::isUiSeparationActive(), "SeparateUI On activates even when all post passes are off");
+            ps2post::resetDefaults();
 
             // SMODE2 = 0x3 (INT=1, FFMD=1 progressive frame mode, as used by Shadow Hearts) -> fieldMode=false.
             regs.smode2 = 0x3ull;

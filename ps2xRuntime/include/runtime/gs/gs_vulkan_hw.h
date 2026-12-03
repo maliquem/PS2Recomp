@@ -14,6 +14,10 @@ constexpr int kKeyTex = 1 << 10;    // gs_hw_key.h key + TME: the FS's kTex
 constexpr int kKeySingle = 1 << 11; // the dual blend as one source: the FS's kSingle
 constexpr int kKeyFail = 1 << 14;   // second pass of a two-pass key (bits 12-13 AFAIL): the failing samples, AFAIL's writes
 constexpr int kKeyMsk = 1 << 15;    // gs_hw_key.h kHwKeyMsk: partial FBMSK, pass AND (the key) then OR (| kKeyFail)
+constexpr int kKeyUi = 1 << 16;     // premultiplied RGBA8 UI plane (gs_hw.frag kUiMode > 0)
+constexpr int kKeyUiAdd = 1 << 17;  // additive UI blend (Cs * A + Cd, outA = 0)
+constexpr int kKeyUiFade = 1 << 18; // Transition fade over drawn UI (DST_ALPHA / ONE_MINUS_SRC_ALPHA)
+constexpr int kKeyUiSub = 1 << 19;  // subtractive UI blend (Cd - Cs * A, alpha preserved)
 constexpr int32_t kAtlasSize = 4096; // the decoded textures: the backend's cache and one batch's staging textures
 
 // A run of draw entries with one pipeline and scissor; entries index the frame's hw entry list.
@@ -32,6 +36,11 @@ struct Decode
 static_assert(sizeof(Decode) == 40, "std430 stride of HwDecode");
 constexpr int kTargets = 4;  // color images alive at once (LRU in the backend), 1024x512 x S^2 RGBA8 each
 constexpr int kZTargets = 2; // depth images (D32), shared by the color images that use the same Z buffer
+constexpr int kUiTargets = 2;
+constexpr int kUiColorSlot = kTargets;
+constexpr int kUiDepthSlot = kZTargets;
+constexpr int kTotalTargets = kTargets + kUiTargets;
+constexpr int kTotalZTargets = kZTargets + kUiTargets;
 
 // A rect of a target image and the planes it goes from or to (ficha gs-hibrido-c passo 1): whole pages of the target.
 struct Sync
@@ -49,6 +58,7 @@ struct Batch
 {
     uint32_t fbp, fbw, fpsm, zbp, zpsm; // fbp / zbp in blocks, as frameInfo / depthInfo
     bool z;                             // the batch tests or writes Z
+    bool clearUi = false;               // clear UI color/depth slots before recording draws
     int32_t x0, y0, x1, y1;             // 1x pixels, end exclusive
     uint32_t firstRun, runCount, firstDecode, decodeCount;
     int32_t slot, zslot;                // the color image and the depth image (-1: the batch has no Z)
@@ -148,5 +158,13 @@ public:
     virtual void *colorSet(int slot) = 0;
     // Transitions color image slot into SHADER_READ_ONLY_OPTIMAL before gs_present.comp samples it.
     virtual void prepareColorRead(void *cmd, int slot) = 0;
+    virtual bool colorReady(int slot) const = 0;
+    virtual void copyColorToBuffer(void *cmd,
+                                   int slot,
+                                   uint64_t dstBuffer,
+                                   uint32_t srcX,
+                                   uint32_t srcY,
+                                   uint32_t width,
+                                   uint32_t height) = 0;
 };
 } // namespace gshw

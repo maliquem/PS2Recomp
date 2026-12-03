@@ -26,6 +26,27 @@ struct GsSource
 };
 inline GsSource g_gsSource{};
 inline uint32_t g_vu1ProgPc = ~0u;
+enum class GSDrawTag : uint8_t;
+
+struct GsDrawTagState
+{
+    uint8_t tag = 0; // GSDrawTag::Scene
+    bool explicitTag = false;
+};
+
+inline thread_local GsDrawTagState g_gsDrawTag{};
+
+struct GsDrawTagScope
+{
+    GsDrawTagState prev = g_gsDrawTag;
+    explicit GsDrawTagScope(uint8_t tag, bool explicitTag = true)
+    {
+        g_gsDrawTag = GsDrawTagState{tag, explicitTag};
+    }
+    explicit GsDrawTagScope(GsDrawTagState state) { g_gsDrawTag = state; }
+    ~GsDrawTagScope() { g_gsDrawTag = prev; }
+};
+
 struct GsSourceScope
 {
     GsSource prev = g_gsSource;
@@ -40,6 +61,7 @@ struct GifArbiterPacket
     bool path3Image = false;
     uint32_t offset = 0u;
     uint32_t size = 0u;
+    GsDrawTagState drawTag{};
 };
 
 class GifArbiter

@@ -115,6 +115,25 @@ namespace ps2post
         return enumByName(name, kLutNames, LutPreset::Off);
     }
 
+    SeparateUiMode separateUiByName(const char *name)
+    {
+        return enumByName(name, kSeparateUiNames, SeparateUiMode::Auto);
+    }
+
+    bool isUiSeparationActive()
+    {
+        const auto mode = static_cast<SeparateUiMode>(separateUi.load(std::memory_order_relaxed));
+        if (mode == SeparateUiMode::Off)
+            return false;
+        if (mode == SeparateUiMode::On)
+            return true;
+        return tonemap.load(std::memory_order_relaxed) != static_cast<int>(TonemapMode::Off) ||
+               fxaa.load(std::memory_order_relaxed) ||
+               cas.load(std::memory_order_relaxed) ||
+               crt.load(std::memory_order_relaxed) ||
+               lut.load(std::memory_order_relaxed) != static_cast<int>(LutPreset::Off);
+    }
+
     void setLutPath(const std::string &path)
     {
         std::lock_guard<std::mutex> lock(g_lutMutex);
@@ -150,6 +169,7 @@ namespace ps2post
         casStrength.store(0.5f, std::memory_order_relaxed);
         crt.store(false, std::memory_order_relaxed);
         lut.store(static_cast<int>(LutPreset::Off), std::memory_order_relaxed);
+        separateUi.store(static_cast<int>(SeparateUiMode::Auto), std::memory_order_relaxed);
         setLutPath("");
         bumpLutGeneration();
     }
@@ -193,6 +213,9 @@ namespace ps2post
             const std::string lutStr = ps2cfg::getString("video.lut", "off");
             lut.store(static_cast<int>(lutByName(lutStr.c_str())), std::memory_order_relaxed);
         }
+
+        const std::string sepUiStr = ps2cfg::envString("PS2X_GS_SEPARATE_UI", "video.separate_ui", "auto");
+        separateUi.store(static_cast<int>(separateUiByName(sepUiStr.c_str())), std::memory_order_relaxed);
         bumpLutGeneration();
     }
 

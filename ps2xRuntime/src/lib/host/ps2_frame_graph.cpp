@@ -114,6 +114,14 @@ namespace
         float dMax[4];
     };
 
+    struct UiComposePush
+    {
+        int32_t w, h;
+        float uiGain;
+        uint32_t flags;
+        float anchorRect[4];
+    };
+
     uint32_t findMemoryType(const FgVk &vk, VkPhysicalDevice phys, uint32_t typeBits, VkMemoryPropertyFlags want)
     {
         VkPhysicalDeviceMemoryProperties props{};
@@ -184,6 +192,7 @@ namespace ps2vk
         ComputePassRes casPass{};
         ComputePassRes crtPass{};
         ComputePassRes lutPass{};
+        ComputePassRes uiComposePass{};
 
         std::vector<FramePass> passes;
 
@@ -831,6 +840,67 @@ namespace ps2vk
                     return true;
                 },
             });
+
+            // 7. Separated premultiplied UI composition (runs cleanly after CRT/Tonemap/FXAA/CAS/LUT).
+            passes.push_back(FramePass{
+                "ui_compose",
+                false,
+                [](const FramePacket &pkt) {
+                    return pkt.ui.valid && pkt.ui.width > 0u && pkt.ui.height > 0u;
+                },
+                nullptr,
+                [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
+                    if (ctx.uiView == VK_NULL_HANDLE || !ensureSampler() ||
+                        !ensureComputePass(uiComposePass, ps2vk_shaders::kPpUiComposeSpv,
+                                           sizeof(ps2vk_shaders::kPpUiComposeSpv),
+                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
+                                           sizeof(UiComposePush)))
+                        return false;
+                    if (uiComposePass.boundGen != resourceGen ||
+                        uiComposePass.boundViews[0] != src.view ||
+                        uiComposePass.boundViews[1] != dst.view ||
+                        uiComposePass.boundViews[2] != ctx.uiView ||
+                        uiComposePass.boundSampler != linearSampler)
+                    {
+                        const VkDescriptorImageInfo imgs[3] = {
+                            {VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_GENERAL},
+                            {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL},
+                            {linearSampler, ctx.uiView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                        };
+                        VkWriteDescriptorSet wr[3]{};
+                        for (uint32_t i = 0; i < 3u; ++i)
+                        {
+                            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                            wr[i].dstSet = uiComposePass.set;
+                            wr[i].dstBinding = i;
+                            wr[i].descriptorCount = 1;
+                            wr[i].descriptorType = (i < 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                            : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                            wr[i].pImageInfo = &imgs[i];
+                        }
+                        vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
+                        uiComposePass.boundViews = {src.view, dst.view, ctx.uiView, VK_NULL_HANDLE};
+                        uiComposePass.boundSampler = linearSampler;
+                        uiComposePass.boundGen = resourceGen;
+                    }
+
+                    vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, uiComposePass.pipeline);
+                    vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, uiComposePass.pipeLayout,
+                                               0, 1, &uiComposePass.set, 0, nullptr);
+                    const UiComposePush push{
+                        static_cast<int32_t>(dst.width),
+                        static_cast<int32_t>(dst.height),
+                        1.0f,
+                        0u,
+                        {0.0f, 0.0f, 1.0f, 1.0f},
+                    };
+                    vk.vkCmdPushConstants(ctx.cmd, uiComposePass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                          0, sizeof(push), &push);
+                    vk.vkCmdDispatch(ctx.cmd, (dst.width + 15u) / 16u, (dst.height + 7u) / 8u, 1u);
+                    return true;
+                },
+            });
         }
 
         void updateTwoImages(ComputePassRes &r,
@@ -895,6 +965,7 @@ namespace ps2vk
         m->destroyPassRes(m->casPass);
         m->destroyPassRes(m->crtPass);
         m->destroyPassRes(m->lutPass);
+        m->destroyPassRes(m->uiComposePass);
         if (m->linearSampler)
             m->vk.vkDestroySampler(m->device, m->linearSampler, nullptr);
         m->linearSampler = VK_NULL_HANDLE;
@@ -942,7 +1013,8 @@ namespace ps2vk
                                          uint32_t targetWidth,
                                          uint32_t targetHeight,
                                          const FramePacket &packet,
-                                         bool fresh)
+                                         bool fresh,
+                                         VkImageView uiView)
     {
         FrameGraphOutput out{inputImage, inputView, inWidth, inHeight, false};
         if (!m->device || !cmd || !inputImage || !inputView || inWidth == 0u || inHeight == 0u)
@@ -986,7 +1058,7 @@ namespace ps2vk
         VkImageLayout curLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         size_t curIdx = SIZE_MAX;
 
-        const FramePassContext ctx{cmd, inWidth, inHeight, targetWidth, targetHeight, packet, fresh};
+        const FramePassContext ctx{cmd, inWidth, inHeight, targetWidth, targetHeight, packet, fresh, uiView};
         for (const FramePass *pass : active)
         {
             uint32_t dstW = cur.width;

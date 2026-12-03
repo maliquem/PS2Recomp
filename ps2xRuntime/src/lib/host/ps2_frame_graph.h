@@ -39,6 +39,7 @@ namespace ps2vk
         uint32_t targetHeight = 0u;
         const FramePacket &packet;
         bool fresh = false;
+        VkImageView uiView = VK_NULL_HANDLE;
     };
 
     struct FramePass
@@ -51,7 +52,7 @@ namespace ps2vk
     };
 
     // Modular Vulkan compute frame graph with lazy per-pass allocation and ping-pong targets.
-    // Built-in order: deinterlace -> tonemap -> fxaa -> cas -> crt -> color_grade.
+    // Built-in order: deinterlace -> tonemap -> fxaa -> cas -> crt -> color_grade -> ui_compose.
     // When no pass is active, execute() returns the untouched input immediately with zero GPU cost.
     class FrameGraph
     {
@@ -83,7 +84,8 @@ namespace ps2vk
                                  uint32_t targetWidth,
                                  uint32_t targetHeight,
                                  const FramePacket &packet,
-                                 bool fresh);
+                                 bool fresh,
+                                 VkImageView uiView = VK_NULL_HANDLE);
 
     private:
         struct Impl;

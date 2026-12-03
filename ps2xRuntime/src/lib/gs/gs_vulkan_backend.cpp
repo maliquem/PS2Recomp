@@ -5,9 +5,9 @@
 #include "ps2_prof.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/gs/gs_hw_key.h"
+#include "runtime/gs/gs_texture_key.h"
 #if PS2X_GS_HW
 #include "runtime/gs/gs_hd_texture_manager.h"
-#include "runtime/gs/gs_texture_key.h"
 #endif
 
 #include <algorithm>
@@ -1850,6 +1850,7 @@ void GSVulkanBackend::destroyVulkan()
 #endif
     FrameSlot *const slots[2] = {&m_cur, &m_spare};
     m_hwRaster.reset();
+    m_uiRaster.reset();
     if (m_device)
     {
         if (m_vk.vkDeviceWaitIdle)
@@ -1893,6 +1894,7 @@ void GSVulkanBackend::destroyVulkan()
         destroyBuffer(m_vramReadback);
         destroyBuffer(m_fallbackVram);
         destroyBuffer(m_presentOut);
+        destroyBuffer(m_presentUi);
         for (FrameSlot *slot : slots)
         {
             destroyBuffer(slot->hwDecodeBuf);
@@ -2349,7 +2351,7 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
         }
     }
     const bool batchReadOverlap = masksOverlap(m_batchReadPages, pages);
-    if ((!m_batchDraws.empty() || m_hwSplit) && (batchWriteOverlap || batchReadOverlap))
+    if ((!m_batchDraws.empty() || m_hwSplit || m_batchHw == 2) && (batchWriteOverlap || batchReadOverlap))
     {
         statClose(kCloseUpload);
         if (batchWriteOverlap || masksOverlap(m_batchZReadPages, pages) || !hwSplitUnlocked())
@@ -2430,7 +2432,7 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
     mergeMasks(m_gpuWritePages, pages);
     mergeMasks(m_cmdWritePages, pages);
     invalidateScaledPagesUnlocked(invPages);
-    if (m_hwRaster)
+    if (m_hwRaster || m_uiRaster)
         hwPagesWrittenUnlocked(pages, 0u);
 }
 
@@ -2506,6 +2508,11 @@ void GSVulkanBackend::flushPartialContiguousTransferUnlocked() const
 
 void GSVulkanBackend::closeTileBatchUnlocked() const
 {
+    if (m_batchHw == 2)
+    {
+        closeUiBatchUnlocked();
+        return;
+    }
     const int closeReason = g_stats.closeReason;
     g_stats.closeReason = kCloseSubmit;
     if (m_batchDraws.empty() && !m_hwSplit)
@@ -2748,7 +2755,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
                 }
             }
     }
-    if (m_hwRaster)
+    if (m_hwRaster || m_uiRaster)
         hwPagesWrittenUnlocked(m_batchWritePages, 1u);
     mergeMasks(m_gpuReadPages, m_batchReadPages);
 
@@ -2852,7 +2859,8 @@ bool usePresentImage()
 }
 
 bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height,
-                                            uint32_t scale, bool also1x, bool readbackScaled, bool countFrame) const
+                                            uint32_t scale, bool also1x, bool readbackScaled, bool countFrame,
+                                            const UiCopyRequest *uiCopy) const
 {
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
@@ -2969,6 +2977,9 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         }
     }
     // Extension point: post-processing passes over the scaled output go here, on this present-only command buffer.
+    if (uiCopy && uiCopy->raster && uiCopy->buffer)
+        uiCopy->raster->copyColorToBuffer(m_presentCmdBuf, uiCopy->slot, reinterpret_cast<uint64_t>(uiCopy->buffer),
+                                          uiCopy->srcX, uiCopy->srcY, uiCopy->width, uiCopy->height);
     partEndUnlocked(m_presentCmdBuf, m_presentParts);
 
     if (m_vk.vkEndCommandBuffer(m_presentCmdBuf) != ps2vk::VK_SUCCESS)
@@ -3163,12 +3174,14 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
 
     if (!m_hwDecodes.empty())
         std::memcpy(m_cur.hwDecodeBuf.mapped, m_hwDecodes.data(), m_hwDecodes.size() * sizeof(gshw::Decode));
+    const ps2vk::VkBuffer safeTable = m_scaleTable.buffer ? m_scaleTable.buffer : m_vramGpu.buffer;
+    const ps2vk::VkBuffer safePool = m_scalePool.buffer ? m_scalePool.buffer : m_vramGpu.buffer;
     const gshw::Buffers hwBufs{
         reinterpret_cast<uint64_t>(m_vramGpu.buffer), reinterpret_cast<uint64_t>(m_clutGpu.buffer),
         reinterpret_cast<uint64_t>(m_cur.uploadStaging.buffer), reinterpret_cast<uint64_t>(m_cur.spriteBuf.buffer),
         reinterpret_cast<uint64_t>(m_cur.triangleBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwEntryBuf.buffer),
         reinterpret_cast<uint64_t>(m_cur.hwSlotBuf.buffer), reinterpret_cast<uint64_t>(m_cur.hwDecodeBuf.buffer),
-        reinterpret_cast<uint64_t>(m_scaleTable.buffer), reinterpret_cast<uint64_t>(m_scalePool.buffer)};
+        reinterpret_cast<uint64_t>(safeTable), reinterpret_cast<uint64_t>(safePool)};
 
     ps2vk::VkPipeline boundPipeline = nullptr;
     for (const PendingCmd &cmd : m_cmds)
@@ -3176,14 +3189,17 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         part(cmd.kind == CmdKind::HwStore || cmd.kind == CmdKind::Reduce ? kPStore
              : cmd.kind == CmdKind::ScaleExpand ? kPExpand
              : cmd.kind == CmdKind::HwDecode    ? kPDecode
+             : cmd.kind == CmdKind::UiBatch     ? kPOther
              : cmd.kind == CmdKind::TileBatch && !scaled ? kP1x
              : cmd.kind == CmdKind::TileBatch   ? (cmd.hwBatch >= 0 && m_hwRaster && m_sampleMode ? kPDecode : kPSamples)
                                                 : kPOther,
              cmd.kind == CmdKind::TileBatch ? cmd.cellIdx : -1);
         // A raster batch's closing barrier waits to here, past its 1x pass; a raster batch opens with its own.
         const bool hwBatch = cmd.kind == CmdKind::TileBatch && scaled && m_sampleMode && cmd.hwBatch >= 0;
-        if (m_hwRaster && !hwBatch)
+        if (m_hwRaster && !hwBatch && cmd.kind != CmdKind::UiBatch)
             m_hwRaster->settle(cb);
+        if (m_uiRaster && cmd.kind != CmdKind::UiBatch)
+            m_uiRaster->settle(cb);
         if (cmd.barrierBefore)
             emitComputeBarrier();
 
@@ -3330,9 +3346,23 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             m_vk.vkCmdPushConstants(cb, m_tileLayout, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(uint32_t), &cmd.firstTile);
             m_vk.vkCmdDispatch(cb, cmd.tileCount, 1u, 1u);
         }
+        else if (cmd.kind == CmdKind::UiBatch)
+        {
+#if PS2X_GS_HW
+            if (gshw::Raster *uiR = uiRasterUnlocked(); uiR && cmd.hwBatch >= 0)
+            {
+                if (uiR->record(cb, hwBufs, m_hwBatches[cmd.hwBatch], m_hwRuns.data(), m_hwDecodes.data(), m_hwSyncs.data()))
+                    boundPipeline = nullptr;
+                else
+                    uiR->settle(cb);
+            }
+#endif
+        }
     }
     if (m_hwRaster) // the present and the next submission read the images
         m_hwRaster->settle(cb);
+    if (m_uiRaster)
+        m_uiRaster->settle(cb);
 
     if (!m_cmds.empty())
         m_gpuVramDirtyForCpu = true;
@@ -3441,8 +3471,8 @@ void GSVulkanBackend::syncGpuToCpuUnlocked() const
 {
     if (!m_vram)
         return;
-    if (!m_gpuVramDirtyForCpu && m_cmds.empty() && m_batchDraws.empty() && m_deferredUploads.empty() &&
-        !m_activeTransferContiguous && !m_gpuInFlight &&
+    if (!m_gpuVramDirtyForCpu && m_cmds.empty() && m_batchDraws.empty() && m_batchHw != 2 &&
+        m_deferredUploads.empty() && !m_activeTransferContiguous && !m_gpuInFlight &&
         std::all_of(m_dirty1x.begin(), m_dirty1x.end(), [](uint64_t w) { return w == 0ull; }))
         return;
     submitPendingUnlocked(true, true);
@@ -3456,7 +3486,8 @@ void GSVulkanBackend::syncCpuToGpuUnlocked()
 {
     if (!m_vram || !m_cpuVramDirtyForGpu)
         return;
-    if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous)
+    if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() ||
+        m_activeTransferContiguous)
         submitPendingUnlocked(false, true);
     std::memcpy(m_cur.uploadStaging.mapped, m_vram, kVramBytes);
     submitBufferCopyUnlocked(m_cur.uploadStaging.buffer, m_vramGpu.buffer, kVramBytes);
@@ -3683,6 +3714,8 @@ bool GSVulkanBackend::createScaleResourcesUnlocked(uint32_t scale)
 void GSVulkanBackend::releaseScaleResourcesUnlocked()
 {
     m_hwRaster.reset(); // its images are sized by the scale
+    m_uiRaster.reset();
+    resetUiTargetsUnlocked();
     if (m_presentImagePipeline)
         m_vk.vkDestroyPipeline(m_device, m_presentImagePipeline, nullptr);
     if (m_presentImageLayout)
@@ -3699,11 +3732,12 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     destroyBuffer(m_scaleCpuCopy);
     destroyBuffer(m_presentImagePages);
     // The host may still be copying the last scaled frame; the outputs go after the next present (presentImpl).
-    for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback})
+    for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback, &m_presentUi})
         if (b->buffer)
             m_presentGarbage.push_back(*b);
     m_presentScaled = {};
     m_presentScaledReadback = {};
+    m_presentUi = {};
     m_scalePages.fill(ScalePage{});
     m_batchScaleExpand.fill(0ull);
     m_dirty1x.fill(0ull); // the caller reduced them (SetRenderScale)
@@ -4168,6 +4202,8 @@ void GSVulkanBackend::SetTextureFilter(GSTexFilter filter, uint32_t anisotropy)
 #if PS2X_GS_HW
     if (m_hwRaster)
         m_hwRaster->setTextureFilter(static_cast<uint32_t>(m_texFilter), m_texAnisotropy);
+    if (m_uiRaster)
+        m_uiRaster->setTextureFilter(static_cast<uint32_t>(m_texFilter), m_texAnisotropy);
 #endif
 }
 
@@ -4646,8 +4682,12 @@ void GSVulkanBackend::Reset()
     std::lock_guard<std::mutex> presentLock(m_presentMutex);
     std::lock_guard<std::mutex> lock(m_mutex);
     ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
-    if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_gpuInFlight)
+    if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() ||
+        m_activeTransferContiguous || m_gpuInFlight)
         submitPendingUnlocked(false, true);
+    resetUiTargetsUnlocked();
+    m_frameDrawTagMask = 0u;
+    m_lastDrawTagMask = 0u;
     m_cpuFallback.Reset();
     m_clutCbp.fill(0u);
     m_transfer = {};
@@ -4771,7 +4811,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
             (void)filterPagesByBlockRect(m_batchWritePages, m_batchWriteBlocks, tex0.cpsm, tex0.cbp, clutBw,
                                          clutX0, clutY0, clutX1, clutY1, clutWriteOverlap);
     }
-    if ((!m_batchDraws.empty() || m_hwSplit) && (m_batchReadsClut || clutWriteOverlap))
+    if ((!m_batchDraws.empty() || m_hwSplit || m_batchHw == 2) && (m_batchReadsClut || clutWriteOverlap))
     {
         statClose(kCloseClut);
         if (clutWriteOverlap || !hwSplitUnlocked())
@@ -4793,7 +4833,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         m_gpuReadPages.fill(0ull);
     }
 
-    if (m_hwRaster)
+    if (m_hwRaster || m_uiRaster)
     {
         // The texture cache's CLUT identity: per group of 16 u16 entries written (gs_upload.comp's dstIdx), the load's
         // fields and its source pages' versions, so a reload of the same palette keeps the textures that use it.
@@ -4942,7 +4982,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
 
         materializeDeferredUploadsUnlocked(srcFirst, srcLast, false);
         materializeDeferredUploadsUnlocked(dstFirst, dstLast, false);
-        if ((!m_batchDraws.empty() || m_hwSplit) &&
+        if ((!m_batchDraws.empty() || m_hwSplit || m_batchHw == 2) &&
             (maskOverlapsRange(m_batchWritePages, srcFirst, srcLast) ||
              maskOverlapsRange(m_batchWritePages, dstFirst, dstLast) ||
              maskOverlapsRange(m_batchReadPages, dstFirst, dstLast)))
@@ -5027,7 +5067,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         mergeMasks(m_gpuWritePages, dst);
         mergeMasks(m_cmdWritePages, dst);
         invalidateScaledPagesUnlocked(dst);
-        if (m_hwRaster)
+        if (m_hwRaster || m_uiRaster)
             hwPagesWrittenUnlocked(dst, 2u);
         hdMirrorLocalCopyUnlocked(command);
 
@@ -5291,6 +5331,162 @@ void GSVulkanBackend::captureEventUnlocked(char tag, const void *data, uint32_t 
     g_cap.record(tag, data, size);
 }
 
+void GSVulkanBackend::SetSeparateUiMode(GSSeparateUiMode mode)
+{
+    m_separateUiMode.store(mode, std::memory_order_relaxed);
+}
+
+void GSVulkanBackend::SetSeparateUiChecker(bool (*fn)())
+{
+    m_separateUiChecker.store(fn, std::memory_order_relaxed);
+}
+
+void GSVulkanBackend::SetUiFallbackHeuristic(bool enabled)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_uiFallbackHeuristic = enabled;
+}
+
+void GSVulkanBackend::RegisterDrawTagTextureHash(uint64_t hash, GSDrawTag tag)
+{
+    if (hash == 0u)
+        return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_drawTagHashes[hash] = tag;
+}
+
+void GSVulkanBackend::ClearDrawTagTextureHashes()
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_drawTagHashes.clear();
+    m_drawTagHashCache.clear();
+}
+
+bool GSVulkanBackend::uiSeparationActiveUnlocked() const
+{
+#if PS2X_GS_HW
+    if (!m_device || !m_hwCapable)
+        return false;
+    const GSSeparateUiMode mode = m_separateUiMode.load(std::memory_order_relaxed);
+    if (mode == GSSeparateUiMode::Off)
+        return false;
+    if (mode == GSSeparateUiMode::On)
+        return true;
+    bool (*const checker)() = m_separateUiChecker.load(std::memory_order_relaxed);
+    return checker ? checker() : false;
+#else
+    return false;
+#endif
+}
+
+gshw::Raster *GSVulkanBackend::ensureUiRasterUnlocked() const
+{
+#if PS2X_GS_HW
+    if (m_hwRaster)
+        return m_hwRaster.get();
+    if (!m_hwCapable || !m_device)
+        return nullptr;
+    if (!m_uiRaster)
+    {
+        std::string why;
+        const uint32_t scale = std::clamp(m_scale.load(std::memory_order_relaxed), 1u, 8u);
+        m_uiRaster = gshw::Raster::Create(reinterpret_cast<void *>(m_vk.vkGetInstanceProcAddr), m_instance,
+                                          m_physicalDevice, m_device, scale, kHwImageW, kHwImageH, why,
+                                          m_anisotropyCapable, m_bcCapable);
+        if (!m_uiRaster)
+        {
+            static bool warned = false;
+            if (!warned)
+            {
+                warned = true;
+                std::cerr << "[gs:ui] UI rasterizer unavailable: " << why << std::endl;
+            }
+            return nullptr;
+        }
+        m_uiRaster->setTextureFilter(static_cast<uint32_t>(m_texFilter), m_texAnisotropy);
+    }
+    return m_uiRaster.get();
+#else
+    return nullptr;
+#endif
+}
+
+GSDrawTag GSVulkanBackend::classifyBatchDrawTagUnlocked(const GSPrimitiveBatch &batch) const
+{
+    const GSDrawState &st = batch.state;
+    // Signal 1: Game profile explicit hook.
+    if (st.drawTagExplicit)
+        return st.drawTag;
+
+    const GSContext &ctx = st.context;
+    // Signal 2: Registered font/UI atlas texture hash.
+    if (st.prim.tme && !m_drawTagHashes.empty() && m_vram)
+    {
+        const uint32_t origW = std::max<uint32_t>(st.textureWidth, 1u);
+        const uint32_t origH = std::max<uint32_t>(st.textureHeight, 1u);
+        const uint64_t clutSig = hwClutReadSigUnlocked(ctx.tex0.psm, ctx.tex0.cpsm, ctx.tex0.csa);
+        const HwTexKey ck{ctx.tex0.tbp0, packTexMeta(ctx.tex0) & 0x07FF8FFFu,
+                          origW | (origH << 16u), packTexa(st.texa),
+                          origW, origH, static_cast<uint32_t>(clutSig), static_cast<uint32_t>(clutSig >> 32u)};
+        uint32_t first = 0u, last = 0u;
+        computePsmPageRange(ctx.tex0.psm, ctx.tex0.tbp0, std::max<uint32_t>(ctx.tex0.tbw, 1u), 0u, 0u,
+                            origW - 1u, origH - 1u, first, last);
+        uint64_t texHash = 0u;
+        bool cacheHit = false;
+        if (auto it = m_drawTagHashCache.find(ck); it != m_drawTagHashCache.end())
+        {
+            bool fresh = true;
+            for (uint32_t p = first; fresh && p <= last && p - first < 512u; ++p)
+                fresh = m_hwPageGen[p & 511u] <= it->second.first;
+            if (fresh)
+            {
+                texHash = it->second.second;
+                cacheHit = true;
+            }
+        }
+        if (!cacheHit)
+        {
+            if (m_gpuVramDirtyForCpu)
+                syncGpuToCpuUnlocked();
+            std::array<uint8_t, 1024> clut{};
+            readClutUnlocked(clut.data());
+            texHash = ps2gs::computeCanonicalTextureKeyFromVram(
+                m_vram, clut.data(), ctx.tex0.tbp0, std::max<uint32_t>(ctx.tex0.tbw, 1u), ctx.tex0.psm,
+                origW, origH, ctx.tex0.cpsm, ctx.tex0.csm, ctx.tex0.csa, m_hdScratchRgba);
+            m_drawTagHashCache[ck] = {m_hwGenTick, texHash};
+        }
+        if (texHash != 0u)
+        {
+            if (const auto tagIt = m_drawTagHashes.find(texHash); tagIt != m_drawTagHashes.end())
+                return tagIt->second;
+        }
+    }
+
+    // Signal 3: Conservative generic GS heuristic for untagged 2D textured HUD sprites when active.
+    if (m_uiFallbackHeuristic && st.prim.type == GS_PRIM_SPRITE && st.prim.tme && !st.prim.iip && st.prim.fst &&
+        batch.vertexCount >= 2u)
+    {
+        const uint64_t t = ctx.test;
+        const bool zte = ((t >> 16u) & 1u) != 0u;
+        const uint32_t ztst = zte ? static_cast<uint32_t>((t >> 17u) & 3u) : 1u;
+        const bool nonDepth = ctx.zbuf.zmask || !zte || ztst == 1u;
+        const bool selfSampleFb = st.prim.tme && (ctx.tex0.tbp0 == ctx.frame.fbp * 32u);
+        if (nonDepth && !selfSampleFb)
+        {
+            const int x0 = GSInternal::spriteEdge(batch.vertices[0].x, ctx.xyoffset.ofx);
+            const int y0 = GSInternal::spriteEdge(batch.vertices[0].y, ctx.xyoffset.ofy);
+            const int x1 = GSInternal::spriteEdge(batch.vertices[1].x, ctx.xyoffset.ofx);
+            const int y1 = GSInternal::spriteEdge(batch.vertices[1].y, ctx.xyoffset.ofy);
+            const int spanX = std::abs(x1 - x0);
+            const int spanY = std::abs(y1 - y0);
+            // Exclude full-screen quads (FMV video plates, fades, backdrop layers) from heuristic UI tagging.
+            if (spanX > 0 && spanY > 0 && (spanX < 320 || spanY < 180))
+                return GSDrawTag::Ui;
+        }
+    }
+    return GSDrawTag::Scene;
+}
+
 void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 {
     const TimeIn timed{kTSubmit};
@@ -5299,27 +5495,40 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (!m_vram || batch.vertexCount == 0u)
         return;
-    captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
 
-    switch (batch.state.prim.type)
+    GSPrimitiveBatch localBatch;
+    const GSPrimitiveBatch *submitBatch = &batch;
+    const GSDrawTag resolvedTag = classifyBatchDrawTagUnlocked(batch);
+    m_frameDrawTagMask |= drawTagBit(resolvedTag);
+    if (resolvedTag != batch.state.drawTag)
+    {
+        localBatch = batch;
+        localBatch.state.drawTag = resolvedTag;
+        submitBatch = &localBatch;
+    }
+
+    captureEventUnlocked('B', submitBatch, static_cast<uint32_t>(sizeof(*submitBatch)));
+
+    switch (submitBatch->state.prim.type)
     {
     case GS_PRIM_SPRITE:
-        recordSpriteUnlocked(batch);
+        recordSpriteUnlocked(*submitBatch);
         break;
     case GS_PRIM_TRIANGLE:
     case GS_PRIM_TRISTRIP:
     case GS_PRIM_TRIFAN:
-        recordTriangleUnlocked(batch);
+        recordTriangleUnlocked(*submitBatch);
         break;
     case GS_PRIM_POINT:
     case GS_PRIM_LINE:
     case GS_PRIM_LINESTRIP:
-        recordLineUnlocked(batch);
+        recordLineUnlocked(*submitBatch);
         break;
     default:
+        onSceneDrawToFbpUnlocked(GSInternal::framePageBaseToBlock(submitBatch->state.context.frame.fbp));
         syncGpuToCpuUnlocked();
         g_hw.cpu += g_stats.on;
-        m_cpuFallback.Submit(batch);
+        m_cpuFallback.Submit(*submitBatch);
         markCpuVramDirtyUnlocked();
         break;
     }
@@ -5353,6 +5562,8 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
     const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
     const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
                             m_hwOpen.zbp == zbp && m_hwOpen.zpsm == zpsm;
+    if (m_batchHw == 2)
+        closeTileBatchUnlocked();
     if (m_batchDraws.empty() && !m_hwSplit)
         hwDropOpenUnlocked();
     else if (key >= 0 ? !sameTarget : m_batchHw == 1)
@@ -5366,16 +5577,288 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
         return -1;
     }
 
-    auto open = [&] {
-        m_batchHw = 1;
-        m_hwOpen = {fbp, fbw, fpsm, zbp, zpsm, false, INT32_MAX, INT32_MAX, 0, 0,
-                    static_cast<uint32_t>(m_hwRuns.size()), 0u, static_cast<uint32_t>(m_hwDecodes.size()), 0u, -1, -1, 0u, 0u};
+    if (m_batchHw != 1)
+        hwOpenBatchUnlocked(st, false);
+    return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot);
+}
+
+int GSVulkanBackend::uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) const
+{
+    int best = -1;
+    uint32_t oldest = UINT32_MAX;
+    for (int i = 0; i < gshw::kUiTargets; ++i)
+    {
+        if (m_uiTargets[i].used && m_uiTargets[i].fbp == fbpBlock)
+            return i;
+        if (!allocate)
+            continue;
+        if (!m_uiTargets[i].used)
+        {
+            best = i;
+            oldest = 0u;
+        }
+        else if (oldest != 0u && m_uiTargets[i].stamp < oldest)
+        {
+            oldest = m_uiTargets[i].stamp;
+            best = i;
+        }
+    }
+    if (!allocate || best < 0)
+        return -1;
+    if (m_uiTargets[best].used && m_batchHw == 2 && m_activeUiTarget == best)
+    {
+        statClose(kCloseHw);
+        closeTileBatchUnlocked();
+    }
+    m_uiTargets[best] = {};
+    m_uiTargets[best].used = true;
+    m_uiTargets[best].fbp = fbpBlock;
+    m_uiTargets[best].stamp = ++m_uiLruTick;
+    return best;
+}
+
+void GSVulkanBackend::onSceneDrawToFbpUnlocked(uint32_t fbpBlock) const
+{
+    m_sceneFrameHasDraws = true;
+    const int idx = uiTargetForFbpUnlocked(fbpBlock, false);
+    if (idx < 0)
+        return;
+    UiTarget &t = m_uiTargets[idx];
+    if (t.presented)
+    {
+        t.hasDraws = false;
+        t.sceneHasDraws = false;
+        t.clearedThisFrame = false;
+        t.presented = false;
+        t.valid = false;
+    }
+    t.sceneHasDraws = true;
+}
+
+void GSVulkanBackend::resetUiTargetsUnlocked() const
+{
+    m_uiTargets.fill({});
+    m_activeUiTarget = -1;
+    m_uiLruTick = 0u;
+    m_sceneFrameHasDraws = false;
+    m_lastUiValid = false;
+    m_uiPendingSubmit = false;
+}
+
+void GSVulkanBackend::hwOpenBatchUnlocked(const GSDrawState &st, bool ui, int uiIdx) const
+{
+    const GSContext &c = st.context;
+    const uint32_t fbp = GSInternal::framePageBaseToBlock(c.frame.fbp);
+    const uint32_t fbw = std::max<uint32_t>(c.frame.fbw, 1u);
+    const uint32_t fpsm = c.frame.psm & 0x3Fu;
+    const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
+    const uint32_t zpsm = c.zbuf.psm & 0x3Fu;
+    if (ui && uiIdx < 0)
+        uiIdx = uiTargetForFbpUnlocked(fbp, true);
+    m_batchHw = ui ? 2 : 1;
+    m_activeUiTarget = ui ? uiIdx : -1;
+    m_hwOpen = {fbp, fbw, fpsm, zbp, zpsm, false, false, INT32_MAX, INT32_MAX, 0, 0,
+                static_cast<uint32_t>(m_hwRuns.size()), 0u,
+                static_cast<uint32_t>(m_hwDecodes.size()), 0u,
+                (ui && uiIdx >= 0) ? (gshw::kUiColorSlot + uiIdx) : -1,
+                (ui && uiIdx >= 0) ? (gshw::kUiDepthSlot + uiIdx) : -1, 0u, 0u};
+    m_hwTexSeen.clear();
+    m_hwTexNew.clear();
+    m_hwShelf[1] = {};
+}
+
+int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
+                                           uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
+                                           bool &outUsesVramTex, uint32_t &outTexFirst, uint32_t &outTexLast,
+                                           uint32_t &slot) const
+{
+    slot = 0u;
+    outUsesVramTex = false;
+    outTexFirst = 0u;
+    outTexLast = 0u;
+#if PS2X_GS_HW
+    const GSContext &c = st.context;
+    if (x1 >= static_cast<int>(kHwImageW) || y1 >= static_cast<int>(kHwImageH))
+        return -1;
+
+    const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(c.frame.fbp);
+    const int uiIdx = uiTargetForFbpUnlocked(fbpBlock, true);
+    if (uiIdx < 0)
+        return -1;
+    UiTarget &uiTgt = m_uiTargets[uiIdx];
+    uiTgt.stamp = ++m_uiLruTick;
+    if (uiTgt.presented)
+    {
+        if (m_batchHw == 2 && m_activeUiTarget == uiIdx)
+        {
+            statClose(kCloseHw);
+            closeTileBatchUnlocked();
+        }
+        uiTgt.hasDraws = false;
+        uiTgt.sceneHasDraws = false;
+        uiTgt.clearedThisFrame = false;
+        uiTgt.presented = false;
+        uiTgt.valid = false;
+    }
+
+    gshw::Raster *const uiR = ensureUiRasterUnlocked();
+    if (!uiR || !uiR->target(gshw::kUiColorSlot + uiIdx, false) || !uiR->target(gshw::kUiDepthSlot + uiIdx, true))
+        return -1;
+
+    int key = gsHwKey(st, true);
+    if (key < 0)
+    {
+        // UI draws outside gsHwKey (e.g. partial fbmsk / colclamp=0 / Ad) still route to the UI layer.
+        const uint64_t t = c.test;
+        const bool zte = ((t >> 16u) & 1u) != 0u;
+        const uint32_t ztst = zte ? static_cast<uint32_t>((t >> 17u) & 3u) : 1u;
+        const bool zwrt = !c.zbuf.zmask && ztst != 0u;
+        const bool ate = (t & 1u) != 0u && ((t >> 1u) & 7u) != 1u;
+        const uint32_t afail = ate ? static_cast<uint32_t>((t >> 12u) & 3u) : 0u;
+        const uint32_t a = c.alpha & 3u, b = (c.alpha >> 2u) & 3u, d = (c.alpha >> 6u) & 3u;
+        const int blend = st.prim.abe ? ((b == 2u && d == 1u) ? 2 : (a == 2u && b == 0u && d == 1u) ? 3 : 1) : 0;
+        key = blend | (0xFu << 2) | (static_cast<int>(ztst) << 6) | ((zwrt ? 1 : 0) << 8) |
+              ((ate ? 1 : 0) << 9) | (static_cast<int>(afail) << 12);
+    }
+    key &= ~(gshw::kKeyMsk | gshw::kKeyFail);
+    key |= gshw::kKeyUi;
+    if (isFade)
+    {
+        key |= gshw::kKeyUiFade;
+    }
+    else if ((key & 3) == 2 && ((c.alpha >> 2u) & 3u) == 2u && ((c.alpha >> 6u) & 3u) == 1u)
+    {
+        key |= gshw::kKeyUiAdd;
+    }
+    else if ((key & 3) == 3 && (c.alpha & 3u) == 2u && ((c.alpha >> 6u) & 3u) == 1u)
+    {
+        key |= gshw::kKeyUiSub;
+    }
+    else if ((key & 3) >= 2)
+    {
+        key = (key & ~3) | 1;
+    }
+    if (st.prim.tme)
+        key |= gshw::kKeyTex;
+    if (!uiR->pipeline(key))
+        return -1;
+
+    if (m_batchHw != 2 || m_activeUiTarget != uiIdx)
+    {
+        if (!m_batchDraws.empty() || m_hwSplit || m_batchHw >= 1)
+        {
+            statClose(kCloseHw);
+            closeTileBatchUnlocked();
+        }
+    }
+
+    if (st.prim.tme && (stagingTexOff & 0x80000000u) == 0u)
+    {
+        outUsesVramTex = true;
+        const uint32_t maxU = static_cast<uint32_t>(std::max<int>(st.textureWidth - 1, 0));
+        const uint32_t maxV = static_cast<uint32_t>(std::max<int>(st.textureHeight - 1, 0));
+        computePsmPageRange(c.tex0.psm, c.tex0.tbp0, std::max<uint32_t>(c.tex0.tbw, 1u), 0u, 0u,
+                            maxU, maxV, outTexFirst, outTexLast);
+        materializeDeferredUploadsUnlocked(outTexFirst, outTexLast, false);
+        if (noPass1xUnlocked() && maskOverlapsRange(m_dirty1x, outTexFirst, outTexLast))
+        {
+            int32_t texExtW = 0, texExtH = 0;
+            texBlockExtent(st, texExtW, texExtH);
+            bool any = false;
+            const PageMask tex = filterPagesByBlockRect(m_dirty1x, m_dirty1xBlocks, c.tex0.psm, c.tex0.tbp0,
+                                                        std::max<uint32_t>(c.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, any);
+            if (any)
+            {
+                if (m_batchHw == 2)
+                    closeTileBatchUnlocked();
+                reduceUnlocked(tex, kRTex);
+            }
+        }
+    }
+
+    if (m_batchHw != 2)
+        hwOpenBatchUnlocked(st, true, uiIdx);
+
+    return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, true, slot);
+#else
+    (void)st; (void)isFade; (void)x1; (void)y1; (void)stagingTexOff;
+    (void)stagingTexRect; (void)stagingHash; (void)stagingRrh;
+    return -1;
+#endif
+}
+
+void GSVulkanBackend::hwEmitUiDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st,
+                                           int x0, int y0, int x1, int y1, const HwShape &shape,
+                                           bool usesVramTex, uint32_t texFirst, uint32_t texLast) const
+{
+    if (m_activeUiTarget < 0 || m_activeUiTarget >= gshw::kUiTargets)
+        return;
+    UiTarget &uiTgt = m_uiTargets[m_activeUiTarget];
+    if (!uiTgt.clearedThisFrame)
+    {
+        m_hwOpen.clearUi = true;
+        uiTgt.clearedThisFrame = true;
+    }
+    hwAddDrawUnlocked(encodedIdx, key, slot, st, x0, y0, x1, y1, shape);
+    if (usesVramTex)
+    {
+        setPageRange(m_batchReadPages, texFirst, texLast);
+        if (isIndexedPsm(st.context.tex0.psm))
+            m_batchReadsClut = true;
+    }
+    uiTgt.hasDraws = true;
+    m_uiPendingSubmit = true;
+}
+
+void GSVulkanBackend::closeUiBatchUnlocked() const
+{
+    if (m_hwRuns.size() <= m_hwOpen.firstRun)
+    {
+        m_batchHw = -1;
+        m_activeUiTarget = -1;
+        m_hwOpen = {};
         m_hwTexSeen.clear();
         m_hwTexNew.clear();
-        m_hwShelf[1] = {};
-    };
-    if (m_batchHw != 1)
-        open();
+        m_hwGroup.clear();
+        m_batchReadPages.fill(0ull);
+        m_batchReadsClut = false;
+        return;
+    }
+
+    m_hwOpen.runCount = static_cast<uint32_t>(m_hwRuns.size()) - m_hwOpen.firstRun;
+    m_hwOpen.decodeCount = static_cast<uint32_t>(m_hwDecodes.size()) - m_hwOpen.firstDecode;
+
+    const bool needBarrier = (m_batchReadsClut && m_gpuClutDirty) || masksOverlap(m_batchReadPages, m_gpuWritePages);
+    if (needBarrier)
+    {
+        m_gpuWritePages.fill(0ull);
+        m_gpuReadPages.fill(0ull);
+        m_gpuClutDirty = false;
+    }
+
+    PendingCmd cmd{};
+    cmd.kind = CmdKind::UiBatch;
+    cmd.barrierBefore = needBarrier;
+    cmd.hwBatch = static_cast<int32_t>(m_hwBatches.size());
+    m_hwBatches.push_back(m_hwOpen);
+    m_cmds.push_back(cmd);
+
+    mergeMasks(m_gpuReadPages, m_batchReadPages);
+    m_batchHw = -1;
+    m_activeUiTarget = -1;
+    m_hwOpen = {};
+    m_hwTexSeen.clear();
+    m_hwTexNew.clear();
+    m_hwGroup.clear();
+    m_batchReadPages.fill(0ull);
+    m_batchReadsClut = false;
+}
+
+int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t stagingTexOff, uint32_t stagingTexRect,
+                                              uint64_t stagingHash, uint32_t stagingRrh, int key,
+                                              bool uiBatch, uint32_t &slot) const
+{
+    const GSContext &c = st.context;
     if (!st.prim.tme)
         return key;
 
@@ -5503,6 +5986,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
     };
     if (!fits()) // full: the batch closes first, the batches before it still read the old texels
     {
+        const int prevUiTarget = m_activeUiTarget;
         statClose(kCloseAtlas);
         closeTileBatchUnlocked();
         if (cacheable)
@@ -5510,7 +5994,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
             hwTexFlushUnlocked(); // shortcut: no LRU, the whole cache goes; upgrade if kCloseAtlas shows up per field
             shelf = {};
         }
-        open(); // the scratch half starts over
+        hwOpenBatchUnlocked(st, uiBatch, uiBatch ? prevUiTarget : -1); // the scratch half starts over
     }
     const int32_t ax = shelf.x, ay = shelf.y + (cacheable ? 0 : kHalf);
     slot = static_cast<uint32_t>(ax) | (static_cast<uint32_t>(ay) << 16u);
@@ -5972,6 +6456,7 @@ void GSVulkanBackend::hwTexFlushUnlocked() const
     g_stats.hwTexFlush += g_stats.on && !m_hwTexCache.empty();
     m_hwTexCache.clear();
     m_hwTexNew.clear();
+    m_drawTagHashCache.clear();
     // The CLUT may have changed without a LoadClut (a state load, a CPU draw): new textures go under a fresh signature.
     m_hwClutSig.fill(mix64(++m_hwClutResets));
 }
@@ -6118,7 +6603,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(drawY1 >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_spriteCount >= kMaxSprites || m_hwDecodes.size() >= kMaxHwDecodes ||
+    if (m_spriteCount >= kMaxSprites || m_hwEntryCount + 2u >= kMaxSprites + kMaxTriangles ||
+        m_hwDecodes.size() >= kMaxHwDecodes ||
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
     {
@@ -6176,17 +6662,22 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                                static_cast<uint32_t>(drawX1), static_cast<uint32_t>(drawY1), zPages))
         setPageRange(zPages, zFirst, zLast);
 
-    // If a framebuffer/Z write touches any deferred upload page, materialize it first.
-    materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
-    if (!ctx.zbuf.zmask)
-        materializeDeferredUploadsUnlocked(zFirst, zLast, false);
-
     uint32_t stagingTexOff = 0u;
     uint32_t stagingTexRect = 0u;
     uint32_t stagingRrh = 0u;
     uint64_t stagingHash = 0u;
     bool usesVramTex = false;
     uint32_t texFirst = 0u, texLast = 0u;
+    const bool uiSepActive = uiSeparationActiveUnlocked();
+    const bool wantsUiOnly = uiSepActive && state.drawTag == GSDrawTag::Ui;
+
+    if (!wantsUiOnly)
+    {
+        // If a framebuffer/Z write touches any deferred upload page, materialize it first.
+        materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
+        if (!ctx.zbuf.zmask)
+            materializeDeferredUploadsUnlocked(zFirst, zLast, false);
+    }
 
     if (state.prim.tme)
     {
@@ -6237,45 +6728,69 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         }
     }
 
+    uint32_t hwSlot = 0u;
+    int hwKey = -1;
+    bool routedUi = false;
+    if (wantsUiOnly)
+    {
+        bool uiUsesVram = false;
+        uint32_t uiT0 = 0u, uiT1 = 0u;
+        hwKey = hwBeginUiDrawUnlocked(state, false, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
+                                      uiUsesVram, uiT0, uiT1, hwSlot);
+        if (hwKey >= 0)
+            routedUi = true;
+    }
+
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
     // Without the 1x pass the split draws' pages are not in 1x either (ficha imagem-autoridade): the texture waits for
     // the whole batch, then for the reduction of its pages.
     const bool noPass1x = noPass1xUnlocked();
-    int32_t texExtW = 0, texExtH = 0;
-    if (noPass1x && usesVramTex)
-        texBlockExtent(state, texExtW, texExtH);
-    bool texHazard =
-        usesVramTex && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
-    if (texHazard && noPass1x && m_batchHw == 1)
+
+    if (!routedUi)
     {
-        flushBatchBoxesUnlocked();
-        if (m_batchWriteBlocksUsed)
-            (void)filterPagesByBlockRect(m_batchWritePages, m_batchWriteBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
-                                         std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, texHazard);
+        if (m_batchHw == 2)
+            closeTileBatchUnlocked();
+        if (wantsUiOnly)
+        {
+            materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
+            if (!ctx.zbuf.zmask)
+                materializeDeferredUploadsUnlocked(zFirst, zLast, false);
+        }
+        int32_t texExtW = 0, texExtH = 0;
+        if (noPass1x && usesVramTex)
+            texBlockExtent(state, texExtW, texExtH);
+        bool texHazard =
+            usesVramTex && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
+        if (texHazard && noPass1x && m_batchHw == 1)
+        {
+            flushBatchBoxesUnlocked();
+            if (m_batchWriteBlocksUsed)
+                (void)filterPagesByBlockRect(m_batchWritePages, m_batchWriteBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
+                                             std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, texHazard);
+        }
+        const bool batchHazard =
+            (!m_batchDraws.empty() || m_hwSplit) &&
+            (texHazard ||
+             (m_batchFrameKey != frameKey &&
+              (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
+               maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
+               maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
+               (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
+        if (batchHazard)
+        {
+            statClose(texHazard ? kCloseTex : kCloseFrame);
+            closeTileBatchUnlocked();
+        }
+        if (noPass1x && usesVramTex && maskOverlapsRange(m_dirty1x, texFirst, texLast))
+        {
+            bool any = false;
+            const PageMask tex = filterPagesByBlockRect(m_dirty1x, m_dirty1xBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
+                                                        std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, any);
+            if (any)
+                reduceUnlocked(tex, kRTex);
+        }
+        hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, hwSlot);
     }
-    const bool batchHazard =
-        (!m_batchDraws.empty() || m_hwSplit) &&
-        (texHazard ||
-         (m_batchFrameKey != frameKey &&
-          (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
-           maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
-           maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
-           (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
-    if (batchHazard)
-    {
-        statClose(texHazard ? kCloseTex : kCloseFrame);
-        closeTileBatchUnlocked();
-    }
-    if (noPass1x && usesVramTex && maskOverlapsRange(m_dirty1x, texFirst, texLast))
-    {
-        bool any = false;
-        const PageMask tex = filterPagesByBlockRect(m_dirty1x, m_dirty1xBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
-                                                    std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, any);
-        if (any)
-            reduceUnlocked(tex, kRTex);
-    }
-    uint32_t hwSlot = 0u;
-    const int hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, hwSlot);
 
     GpuSpriteDraw d{};
     d.drawX0 = drawX0;
@@ -6340,6 +6855,14 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             return;
         m_batchCells[src * kElemState + st] += float(area * s * s);
     }
+    if (routedUi)
+    {
+        hwEmitUiDrawUnlocked(idx, hwKey, hwSlot, state, binX0, binY0, drawX1, drawY1,
+                             HwShape{{ex0, ex1, ex1, ex0}, {ey0, ey0, ey1, ey1}, 4},
+                             usesVramTex, texFirst, texLast);
+        return;
+    }
+    onSceneDrawToFbpUnlocked(fbpBlock);
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
         hwAddDrawUnlocked(idx, hwKey, hwSlot, state, binX0, binY0, drawX1, drawY1,
@@ -6390,6 +6913,20 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         setPageRange(m_batchReadPages, texFirst, texLast);
         if (isIndexedPsm(ctx.tex0.psm))
             m_batchReadsClut = true;
+    }
+    const int uiFadeIdx = uiSepActive ? uiTargetForFbpUnlocked(fbpBlock, false) : -1;
+    if (state.drawTag == GSDrawTag::Transition && uiFadeIdx >= 0 && m_uiTargets[uiFadeIdx].hasDraws)
+    {
+        bool uiUsesVram = false;
+        uint32_t uiT0 = 0u, uiT1 = 0u, uiFadeSlot = 0u;
+        const int uiFadeKey = hwBeginUiDrawUnlocked(state, true, drawX1, drawY1, stagingTexOff, stagingTexRect,
+                                                    stagingHash, stagingRrh, uiUsesVram, uiT0, uiT1, uiFadeSlot);
+        if (uiFadeKey >= 0)
+        {
+            hwEmitUiDrawUnlocked(idx, uiFadeKey, uiFadeSlot, state, binX0, binY0, drawX1, drawY1,
+                                 HwShape{{ex0, ex1, ex1, ex0}, {ey0, ey0, ey1, ey1}, 4},
+                                 uiUsesVram, uiT0, uiT1);
+        }
     }
 }
 
@@ -6446,7 +6983,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(maxY >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_triangleCount >= kMaxTriangles || m_hwDecodes.size() >= kMaxHwDecodes ||
+    if (m_triangleCount >= kMaxTriangles || m_hwEntryCount + 2u >= kMaxSprites + kMaxTriangles ||
+        m_hwDecodes.size() >= kMaxHwDecodes ||
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
     {
@@ -6472,9 +7010,15 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     if (!computeTargetPageMask(ctx.zbuf.psm, zbpBlock, fbw, static_cast<uint32_t>(binX0), static_cast<uint32_t>(binY0),
                                static_cast<uint32_t>(maxX), static_cast<uint32_t>(maxY), zPages))
         setPageRange(zPages, zFirst, zLast);
-    materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
-    if (!ctx.zbuf.zmask)
-        materializeDeferredUploadsUnlocked(zFirst, zLast, false);
+    const bool uiSepActive = uiSeparationActiveUnlocked();
+    const bool wantsUiOnly = uiSepActive && state.drawTag == GSDrawTag::Ui;
+
+    if (!wantsUiOnly)
+    {
+        materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
+        if (!ctx.zbuf.zmask)
+            materializeDeferredUploadsUnlocked(zFirst, zLast, false);
+    }
 
     uint32_t texFirst = 0u, texLast = 0u;
     if (state.prim.tme)
@@ -6485,43 +7029,67 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         materializeDeferredUploadsUnlocked(texFirst, texLast, false);
     }
 
+    uint32_t hwSlot = 0u;
+    int hwKey = -1;
+    bool routedUi = false;
+    if (wantsUiOnly)
+    {
+        bool uiUsesVram = false;
+        uint32_t uiT0 = 0u, uiT1 = 0u;
+        hwKey = hwBeginUiDrawUnlocked(state, false, maxX, maxY, 0u, 0u, 0u, 0u,
+                                      uiUsesVram, uiT0, uiT1, hwSlot);
+        if (hwKey >= 0)
+            routedUi = true;
+    }
+
     const uint32_t frameKey = (ctx.frame.fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9u) | ((ctx.zbuf.zbp & 0x1FFu) << 15u);
     // As recordSpriteUnlocked (ficha imagem-autoridade): without the 1x pass, the whole batch's pages, split or not.
     const bool noPass1x = noPass1xUnlocked();
-    int32_t texExtW = 0, texExtH = 0;
-    if (noPass1x && state.prim.tme)
-        texBlockExtent(state, texExtW, texExtH);
-    bool texHazard =
-        state.prim.tme && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
-    if (texHazard && noPass1x && m_batchHw == 1)
+
+    if (!routedUi)
     {
-        flushBatchBoxesUnlocked();
-        if (m_batchWriteBlocksUsed)
-            (void)filterPagesByBlockRect(m_batchWritePages, m_batchWriteBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
-                                         std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, texHazard);
+        if (m_batchHw == 2)
+            closeTileBatchUnlocked();
+        if (wantsUiOnly)
+        {
+            materializeDeferredUploadsUnlocked(fbFirst, fbLast, false);
+            if (!ctx.zbuf.zmask)
+                materializeDeferredUploadsUnlocked(zFirst, zLast, false);
+        }
+        int32_t texExtW = 0, texExtH = 0;
+        if (noPass1x && state.prim.tme)
+            texBlockExtent(state, texExtW, texExtH);
+        bool texHazard =
+            state.prim.tme && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
+        if (texHazard && noPass1x && m_batchHw == 1)
+        {
+            flushBatchBoxesUnlocked();
+            if (m_batchWriteBlocksUsed)
+                (void)filterPagesByBlockRect(m_batchWritePages, m_batchWriteBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
+                                             std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, texHazard);
+        }
+        const bool batchHazard =
+            ((!m_batchDraws.empty() || (noPass1x && m_hwSplit)) && texHazard) ||
+            (!m_batchDraws.empty() && m_batchFrameKey != frameKey &&
+             (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
+              maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
+              maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
+              (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast))));
+        if (batchHazard)
+        {
+            statClose(texHazard ? kCloseTex : kCloseFrame);
+            closeTileBatchUnlocked();
+        }
+        if (noPass1x && state.prim.tme && maskOverlapsRange(m_dirty1x, texFirst, texLast))
+        {
+            bool any = false;
+            const PageMask tex = filterPagesByBlockRect(m_dirty1x, m_dirty1xBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
+                                                        std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, any);
+            if (any)
+                reduceUnlocked(tex, kRTex);
+        }
+        hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, 0u, hwSlot);
     }
-    const bool batchHazard =
-        ((!m_batchDraws.empty() || (noPass1x && m_hwSplit)) && texHazard) ||
-        (!m_batchDraws.empty() && m_batchFrameKey != frameKey &&
-         (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
-          maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
-          maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
-          (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast))));
-    if (batchHazard)
-    {
-        statClose(texHazard ? kCloseTex : kCloseFrame);
-        closeTileBatchUnlocked();
-    }
-    if (noPass1x && state.prim.tme && maskOverlapsRange(m_dirty1x, texFirst, texLast))
-    {
-        bool any = false;
-        const PageMask tex = filterPagesByBlockRect(m_dirty1x, m_dirty1xBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
-                                                    std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, any);
-        if (any)
-            reduceUnlocked(tex, kRTex);
-    }
-    uint32_t hwSlot = 0u;
-    const int hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, 0u, hwSlot);
 
     auto packVtxColor = [](const GSVertex &v) -> uint32_t
     {
@@ -6612,6 +7180,14 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
             return;
         m_batchCells[src * kElemState + st] += float(area * s * s);
     }
+    if (routedUi)
+    {
+        hwEmitUiDrawUnlocked(idx | 0x80000000u, hwKey, hwSlot, state, binX0, binY0, maxX, maxY,
+                             HwShape{{x0, x1, x2, 0}, {y0, y1, y2, 0}, 3},
+                             state.prim.tme, texFirst, texLast);
+        return;
+    }
+    onSceneDrawToFbpUnlocked(fbpBlock);
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
         hwAddDrawUnlocked(idx | 0x80000000u, hwKey, hwSlot, state, binX0, binY0, maxX, maxY,
@@ -6664,6 +7240,20 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         if (isIndexedPsm(ctx.tex0.psm))
             m_batchReadsClut = true;
     }
+    const int triUiFadeIdx = uiSepActive ? uiTargetForFbpUnlocked(fbpBlock, false) : -1;
+    if (state.drawTag == GSDrawTag::Transition && triUiFadeIdx >= 0 && m_uiTargets[triUiFadeIdx].hasDraws)
+    {
+        bool uiUsesVram = false;
+        uint32_t uiT0 = 0u, uiT1 = 0u, uiFadeSlot = 0u;
+        const int uiFadeKey = hwBeginUiDrawUnlocked(state, true, maxX, maxY, 0u, 0u, 0u, 0u,
+                                                    uiUsesVram, uiT0, uiT1, uiFadeSlot);
+        if (uiFadeKey >= 0)
+        {
+            hwEmitUiDrawUnlocked(idx | 0x80000000u, uiFadeKey, uiFadeSlot, state, binX0, binY0, maxX, maxY,
+                                 HwShape{{x0, x1, x2, 0}, {y0, y1, y2, 0}, 3},
+                                 uiUsesVram, uiT0, uiT1);
+        }
+    }
 }
 
 bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
@@ -6702,7 +7292,8 @@ void GSVulkanBackend::Flush()
 {
     std::lock_guard<std::mutex> lock(m_mutex);
     ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
-    if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
+    if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() ||
+        m_activeTransferContiguous || m_cpuVramDirtyForGpu)
     {
         statClose(kCloseFlush);
         submitPendingUnlocked(false, false);
@@ -6720,7 +7311,7 @@ void GSVulkanBackend::Sync(GSSyncReason reason)
     ps2x::prof::Scope profLock(ps2x::prof::PhaseGsLocked);
     if (reason == GSSyncReason::DebugReadback || reason == GSSyncReason::Reset)
         submitPendingUnlocked(false, true);
-    else if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
+    else if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu)
     {
         statClose(kCloseSync);
         submitPendingUnlocked(false, false);
@@ -7300,7 +7891,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         reduceUnlocked(displayPages, kRPresent);
     }
 
-    bool displayDirtyInPending = hwStored || m_cpuVramDirtyForGpu ||
+    if (m_batchHw == 2)
+        closeTileBatchUnlocked();
+
+    bool displayDirtyInPending = hwStored || m_uiPendingSubmit || m_cpuVramDirtyForGpu ||
                                  m_activeTransferContiguous ||
                                  masksOverlap(displayPages, m_batchWritePages) ||
                                  masksOverlap(displayPages, m_gpuWritePages) ||
@@ -7366,8 +7960,27 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             m_presentImagePagesSet = m_presentImagePages.buffer;
         }
     }
+    const bool uiSepActive = uiSeparationActiveUnlocked();
+    const uint32_t displayFbpBlock = GSInternal::framePageBaseToBlock(activeDf.fbp);
+    const int uiIdx = uiTargetForFbpUnlocked(displayFbpBlock, false);
+    UiTarget *const uiTgt = (uiIdx >= 0) ? &m_uiTargets[uiIdx] : nullptr;
+    const int uiSlot = (uiIdx >= 0) ? (gshw::kUiColorSlot + uiIdx) : -1;
+    const bool hasUiDraws = uiTgt && (uiTgt->hasDraws || (!uiTgt->sceneHasDraws && uiTgt->valid));
+    gshw::Raster *const uiR = uiRasterUnlocked();
+    const bool wantUiCopy = uiSepActive && gpuOut && hasUiDraws && uiSlot >= 0 && uiR && uiR->colorReady(uiSlot);
+    UiCopyRequest uiCopy{};
+    if (outputsReady && wantUiCopy &&
+        ensureHostBuffer(m_presentUi, bytesScaled,
+                         ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                             ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         false))
+    {
+        uiCopy = {uiR, m_presentUi.buffer, push.crt1.originX * scale, push.crt1.originY * scale,
+                  presentWidth * scale, presentHeight * scale, uiSlot};
+    }
     const bool submitted = outputsReady &&
-                           submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled);
+                           submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
+                                                 true, uiCopy.buffer ? &uiCopy : nullptr);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
     const bool hold = holdable && submitted;
@@ -7665,6 +8278,40 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         gpuOut->scale = scale;
         gpuOut->fieldMode = fieldMode;
         gpuOut->oddField = oddField;
+        gpuOut->drawTagMask = m_frameDrawTagMask;
+        gpuOut->uiValid = (uiCopy.buffer != nullptr);
+        if (gpuOut->uiValid)
+        {
+            gpuOut->uiBuffer = handleBits(m_presentUi.buffer);
+            gpuOut->uiWidth = uiCopy.width;
+            gpuOut->uiHeight = uiCopy.height;
+            gpuOut->uiFormat = 37u; // VK_FORMAT_R8G8B8A8_UNORM
+        }
+        else
+        {
+            gpuOut->uiBuffer = 0u;
+            gpuOut->uiWidth = 0u;
+            gpuOut->uiHeight = 0u;
+            gpuOut->uiFormat = 0u;
+        }
+    }
+    if (submitted)
+    {
+        const bool curUiValid = uiCopy.buffer != nullptr ||
+                                (uiSepActive && hasUiDraws && uiSlot >= 0 && uiR && uiR->colorReady(uiSlot));
+        m_lastUiValid = curUiValid;
+        if (uiTgt)
+        {
+            uiTgt->valid = curUiValid;
+            uiTgt->hasDraws = false;
+            uiTgt->sceneHasDraws = false;
+            uiTgt->clearedThisFrame = false;
+            uiTgt->presented = true;
+        }
+        m_lastDrawTagMask = m_frameDrawTagMask;
+        m_sceneFrameHasDraws = false;
+        m_uiPendingSubmit = false;
+        m_frameDrawTagMask = 0u;
     }
     return result;
 }

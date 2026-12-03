@@ -65,6 +65,8 @@ crt = false
 # Color grading 3D LUT preset ("off", "warm", "cool", "vivid", "vintage", "custom") and optional .cube file path.
 lut = "off"
 lut_path = ""
+# Keep UI outside Etapa D post-processing ("auto", "off", "on"). "auto" activates when a post effect is enabled.
+separate_ui = "auto"
 
 [gs]
 # "vulkan" (default) or "cpu".

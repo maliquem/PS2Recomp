@@ -3,6 +3,7 @@
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 #include "ps2x/state_archive.h"
+#include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ps2_pacing.h"
 
 #include <algorithm>
@@ -302,6 +303,32 @@ void EeScheduler::run()
             }
             continue;
         }
+        const uint32_t sp = getRegU32(&context, 29);
+        const uint32_t invDepth = static_cast<uint32_t>(running->invocations.size());
+        while (!running->drawTagStack.empty())
+        {
+            const auto &top = running->drawTagStack.back();
+            if (top.invocationDepth > invDepth ||
+                (top.invocationDepth == invDepth &&
+                 ((context.pc == top.returnPc && sp >= top.stackPointer) || sp > top.stackPointer)))
+            {
+                running->drawTagStack.pop_back();
+            }
+            else
+            {
+                break;
+            }
+        }
+        GsDrawTagState activeDrawTag{};
+        for (auto it = running->drawTagStack.rbegin(); it != running->drawTagStack.rend(); ++it)
+        {
+            if (it->invocationDepth == invDepth)
+            {
+                activeDrawTag = GsDrawTagState{it->tag, true};
+                break;
+            }
+        }
+
         PS2Runtime::RecompiledFunction function = m_runtime.lookupFunction(context.pc);
 
         if (checkpointDue(kGuestDispatchCycles))
@@ -309,6 +336,7 @@ void EeScheduler::run()
             continue;
         }
 
+        const GsDrawTagScope gsDrawTagScope{activeDrawTag};
         try
         {
             m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
@@ -1869,6 +1897,7 @@ void EeScheduler::makeDormant(GuestThread &item)
     item.resumeCompletion = {};
     item.suspendCount = 0;
     item.wakeupCount = 0;
+    item.drawTagStack.clear();
     int lostGsCb = 0;
     for (const GuestInvocation &inv : item.invocations)
         if (inv.kind == GuestInvocationKind::GsCallback)
