@@ -240,6 +240,12 @@ void main()
                     float invQ = 1.0 / (abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0);
                     texUV = vec2(vTex.x, vTex.y) * invQ * vec2(texW, texH);
                 }
+                uint triSub = tris[idx].hdSubRect;
+                if ((triSub & 0x40000000u) != 0u)
+                {
+                    texUV.x -= float(triSub & 0x7FFu);
+                    texUV.y -= float((triSub >> 11u) & 0x7FFu);
+                }
             }
             else
             {

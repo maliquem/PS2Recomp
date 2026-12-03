@@ -620,19 +620,31 @@ public:
     static std::vector<int32_t> defaultWarmKeys()
     {
         std::vector<int32_t> keys;
-        const int uiBase = kKeyUi | (0xFu << 2) | (1 << 6);
-        for (int blend : {0, 1})
+        for (int ztst : {1, 2})
+        {
+            const int uiBase = kKeyUi | (0xFu << 2) | (ztst << 6);
+            for (int blend : {0, 1})
+            {
+                for (int ate : {0, 1})
+                    keys.push_back(uiBase | kKeyTex | blend | (ate << 9));
+                keys.push_back(uiBase | kKeyTex | blend | kKeyUiFade);
+            }
             for (int ate : {0, 1})
-                keys.push_back(uiBase | kKeyTex | blend | (ate << 9));
-        for (int blend : {0, 1})
-            keys.push_back(uiBase | kKeyTex | blend | (1 << 8));
-        keys.push_back(uiBase | kKeyTex | 2 | kKeyUiAdd);
-        keys.push_back(uiBase | kKeyTex | 3 | kKeyUiSub);
-        keys.push_back(uiBase | 0);
-        keys.push_back(uiBase | 1);
-        keys.push_back(uiBase | 1 | kKeyUiFade);
-        keys.push_back(uiBase | 2 | kKeyUiAdd);
-        keys.push_back(uiBase | 2 | kKeyUiAdd | kKeyUiFade);
+            {
+                keys.push_back(uiBase | kKeyTex | 2 | kKeyUiAdd | (ate << 9));
+                keys.push_back(uiBase | kKeyTex | 3 | kKeyUiSub | (ate << 9));
+            }
+            if (ztst == 1)
+            {
+                for (int blend : {0, 1})
+                    keys.push_back(uiBase | kKeyTex | blend | (1 << 8));
+                keys.push_back(uiBase | 0);
+                keys.push_back(uiBase | 1);
+                keys.push_back(uiBase | 1 | kKeyUiFade);
+                keys.push_back(uiBase | 2 | kKeyUiAdd);
+                keys.push_back(uiBase | 2 | kKeyUiAdd | kKeyUiFade);
+            }
+        }
 
         const int sceneMask = 0xFu << 2;
         for (int ztst : {1, 2})
@@ -645,7 +657,7 @@ public:
                         keys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | k);
                     continue;
                 }
-                for (int blend : {0, 1, 2})
+                for (int blend : {0, 1, 2, 3})
                 {
                     if (ztst == 2 && zwrt == 0 && blend == 0)
                         continue;
@@ -656,6 +668,12 @@ public:
         }
         keys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | kKeySingle);
         keys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | (1 << 9) | kKeySingle);
+        for (int afail : {1, 2, 3})
+        {
+            const int fBase = sceneMask | (2 << 6) | (1 << 8) | kKeyTex | (1 << 9) | (afail << 12);
+            keys.push_back(fBase);
+            keys.push_back(fBase | kKeyFail);
+        }
         for (int blend : {0, 1, 3})
             keys.push_back(sceneMask | (1 << 6) | blend);
         keys.push_back(sceneMask | (1 << 6) | 1 | kKeySingle);

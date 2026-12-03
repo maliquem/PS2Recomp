@@ -189,7 +189,7 @@ private:
         uint32_t clampLo;
         uint32_t clampHi;
         uint32_t texaPacked;
-        uint32_t pad0, pad1, pad2;
+        uint32_t pad0, pad1, hdSubRect;
         double invAreaSample; // mode B: invArea / S^2 for subsamples k > 0 (edge values grow by S^2)
     };
 

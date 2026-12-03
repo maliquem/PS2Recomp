@@ -1442,6 +1442,47 @@ void register_ps2_hd_texture_tests()
                              std::to_string(topPx[2]) + " bot=" + std::to_string(botPx[0]) + "," +
                              std::to_string(botPx[1]) + "," + std::to_string(botPx[2]) + ")");
 
+            // Linear sprite and FST triangle sampling bottom dsay=8 sub-rect must also resolve HD red.
+            gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+            gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+            gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+            gs.clearFramebufferContext(0u, 0x80000000u);
+            gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+            gs.writeRegister(GS_REG_TEX1_1, (1ull << 5) | (1ull << 2)); // linear
+            gs.writeRegister(GS_REG_TEX0_1, tex0);
+            gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+            gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+            gs.writeRegister(GS_REG_UV, (8ull << 4) << 16);
+            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+            gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((32ull << 4) << 16));
+
+            gs.writeRegister(GS_REG_TEX1_1, 0ull);
+            gs.writeRegister(GS_REG_PRIM, 3ull | (1ull << 4) | (1ull << 8)); // triangle + TME + FST
+            gs.writeRegister(GS_REG_UV, (8ull << 4) << 16);
+            gs.writeRegister(GS_REG_XYZ2, (32ull << 4) << 16);
+            gs.writeRegister(GS_REG_UV, (16ull << 4) | ((8ull << 4) << 16));
+            gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((32ull << 4) << 16));
+            gs.writeRegister(GS_REG_UV, (16ull << 4) << 16);
+            gs.writeRegister(GS_REG_XYZ2, (64ull << 4) << 16);
+
+            const PresentationFrame fLinTri = vk->Present(req);
+            t.IsTrue(fLinTri && fLinTri.width >= 64u && fLinTri.height >= 100u,
+                     "Linear/triangle sub-rect frame must present cleanly");
+            if (fLinTri && fLinTri.width >= 64u && fLinTri.height >= 100u)
+            {
+                const uint8_t *pLin = fLinTri.pixels.data() + (size_t(32u) * fLinTri.width + 64u) * 4u;
+                const uint8_t *pTri = fLinTri.pixels.data() + (size_t(80u) * fLinTri.width + 16u) * 4u;
+                const std::array<uint8_t, 3> linPx{pLin[0], pLin[1], pLin[2]};
+                const std::array<uint8_t, 3> triPx{pTri[0], pTri[1], pTri[2]};
+                t.IsTrue(isRed(linPx), "Linear sprite sub-rect must resolve HD red (got " +
+                                           std::to_string(linPx[0]) + "," + std::to_string(linPx[1]) + "," +
+                                           std::to_string(linPx[2]) + ")");
+                t.IsTrue(isRed(triPx), "Triangle sub-rect must resolve HD red (got " +
+                                           std::to_string(triPx[0]) + "," + std::to_string(triPx[1]) + "," +
+                                           std::to_string(triPx[2]) + ")");
+            }
+
             gs.setHdTextures(false, "", "");
             gs.setRasterBackend(nullptr);
         });
@@ -1594,6 +1635,82 @@ void register_ps2_hd_texture_tests()
                          std::to_string(step1Near) + " jumpNear=" + std::to_string(jumpNear) +
                          " step1Ps2=" + std::to_string(step1Ps2) + ")");
 
+            // Low-alpha (!linear, alpha=64/255 < 0.5) edge at lod < 1.0 and minification lod >= 1.0 must survive.
+            gs.setTextureFilter(GSTexFilter::Ps2, 16u);
+            std::vector<uint8_t> srcLow(kTexW * kTexH * 4u, 0u);
+            std::vector<uint8_t> hdLow(64u * 32u * 4u, 0u);
+            for (size_t i = 0u; i < srcLow.size(); i += 4u)
+            {
+                if ((i / 4u) % kTexW < 8u)
+                {
+                    srcLow[i + 0u] = 255u;
+                    srcLow[i + 3u] = 32u;
+                }
+            }
+            for (size_t i = 0u; i < hdLow.size(); i += 4u)
+            {
+                if ((i / 4u) % 64u < 32u)
+                {
+                    hdLow[i + 1u] = 255u;
+                    hdLow[i + 3u] = 64u;
+                }
+            }
+            const uint64_t keyLow = ps2gs::computeCanonicalTextureKey(kTexW, kTexH, srcLow.data());
+            const auto lowPng = makeTestPng(64u, 32u, hdLow);
+            writeBinaryFile(tmp.dir / "low.png", lowPng);
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(key) + "\t16\t8\t4\tpng\tct32\tps2_128\t" +
+                              hex64(ps2gs::xxh3_64(hdPng.data(), hdPng.size())) + "\tdiag.png\n" +
+                              hex64(keyLow) + "\t16\t8\t4\tpng\tct32\tps2_128\t" +
+                              hex64(ps2gs::xxh3_64(lowPng.data(), lowPng.size())) + "\tlow.png\n");
+            gs.setHdTextures(false, "", "");
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            gs.uploadImageNative((0x1A00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 srcLow.data(), static_cast<uint32_t>(srcLow.size()));
+            const uint64_t tex0Low = 0x1A00ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                     (4ull << 26) | (3ull << 30) | (1ull << 34) | (1ull << 35);
+            bool sawLowEdge = false, sawLowLod = false;
+            for (int i = 0; i < 25 && !(sawLowEdge && sawLowLod); ++i)
+            {
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80FF0000u);
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, 1ull | (6ull << 1) | (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_COLCLAMP, 1ull);
+                gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                gs.writeRegister(GS_REG_TEX0_1, tex0Low);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 6) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                // Magnified draw (lod < 1.0) at x=0..128 + minified draw (lod >= 1.0) at x=160..168.
+                gs.writeRegister(GS_REG_UV, (2ull) | (0ull << 16));
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, ((16ull << 4) - 2ull) | ((8ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (128ull << 4) | ((64ull << 4) << 16));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, (160ull << 4) | (0ull << 16));
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((8ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (168ull << 4) | ((4ull << 4) << 16));
+                const PresentationFrame f = vk->Present(req);
+                if (f && f.width >= 340u && f.height >= 40u)
+                {
+                    const uint8_t *pEdge = f.pixels.data() + (size_t(32u) * f.width + 127u) * 4u;
+                    const uint8_t *pLod = f.pixels.data() + (size_t(4u) * f.width + 322u) * 4u;
+                    if (pEdge[0] < 16u && pEdge[1] > 40u && pEdge[2] < 220u)
+                        sawLowEdge = true;
+                    if (pLod[0] < 16u && pLod[1] > 40u && pLod[2] < 220u)
+                        sawLowLod = true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(sawLowEdge, "Low-alpha !linear edge (maxA < 0.5) must not erode at lod < 1.0");
+            t.IsTrue(sawLowLod, "Low-alpha !linear texture minified to lod >= 1.0 must preserve blended HD green");
+
             gs.setHdTextures(false, "", "");
             gs.setRasterBackend(nullptr);
         });
@@ -1726,7 +1843,24 @@ void register_ps2_hd_texture_tests()
                                            std::to_string(pxSmall[0]) + "," + std::to_string(pxSmall[1]) + "," +
                                            std::to_string(pxSmall[2]) + ")");
 
+            // Non-RMW small upload without prior readback (consumed above) must fall back to SD magenta.
+            std::vector<uint8_t> idxNonRmw = idxSmall;
+            idxNonRmw[6u] = 2u;
+            gs.uploadImageNative((0x1A00ull << 32) | (2ull << 48) | (uint64_t(GS_PSM_T8) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 idxNonRmw.data(), static_cast<uint32_t>(idxNonRmw.size()));
+            const std::array<uint8_t, 3> pxNonRmw = presentSample();
+            t.IsTrue(isMagenta(pxNonRmw), "Non-RMW upload after consumed readback must fall back to SD magenta (got " +
+                                              std::to_string(pxNonRmw[0]) + "," + std::to_string(pxNonRmw[1]) + "," +
+                                              std::to_string(pxNonRmw[2]) + ")");
+
             // Large CPU patch (64 / 256 = 25% > 14%): RMW exceeds drift threshold and falls back to SD magenta.
+            gs.uploadImageNative((0x1A00ull << 32) | (2ull << 48) | (uint64_t(GS_PSM_T8) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 idxBase.data(), static_cast<uint32_t>(idxBase.size()));
+            const std::array<uint8_t, 3> pxRestored = presentSample();
+            t.IsTrue(isGreen(pxRestored), "Restored base upload must hit HD cache green");
+
             vk->BeginTransfer(rb);
             std::vector<uint8_t> idxLarge = idxBase;
             for (size_t i = 0u; i < 64u; ++i)
