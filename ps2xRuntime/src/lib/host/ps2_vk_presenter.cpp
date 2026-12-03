@@ -406,6 +406,7 @@ struct VkPresenter::Impl
         if (uiImg && w == uiCapW && h == uiCapH)
             return true;
         destroyImage(uiImg, uiMemory, uiView);
+        frameGraph.notifyInputRecreated();
         uiCapW = w;
         uiCapH = h;
         uiInitialized = false;

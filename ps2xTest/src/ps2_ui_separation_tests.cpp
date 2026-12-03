@@ -9,6 +9,7 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/ps2_memory.h"
+#include "ps2x/state_archive.h"
 
 #include <cmath>
 #include <cstdint>
@@ -235,6 +236,19 @@ namespace
     bool g_resumeTagOk = false;
     bool g_stackEmptyAfterResume = false;
     bool g_tagRestoredAfterResume = false;
+    bool g_realYielded = false;
+    bool g_peerSawDefault = false;
+    bool g_realResumedTagOk = false;
+    bool g_realStackEmptyAfter = false;
+    bool g_realTagRestoredAfter = false;
+
+    constexpr uint32_t kRealYieldEntry = 0x00180200u;
+    constexpr uint32_t kRealYieldResume = 0x00180220u;
+    constexpr uint32_t kRealYieldRet = 0x00181200u;
+    constexpr uint32_t kRealYieldDriver = 0x00182200u;
+    constexpr uint32_t kRealYieldWorker = 0x00182280u;
+    constexpr uint32_t kRealYieldPeer = 0x00182300u;
+    PS2Runtime::RecompiledFunction g_origRealYieldUiFn = nullptr;
 
     void dummyUiBody(uint8_t *, R5900Context *ctx, PS2Runtime *)
     {
@@ -280,6 +294,71 @@ namespace
         g_tagRestoredAfterResume = !g_gsDrawTag.explicitTag;
         g_driverRan = true;
         runtime->requestStop();
+        runtime->eeScheduler().exitCurrent(false);
+    }
+
+    void realYieldBody(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kRealYieldEntry && !g_realYielded)
+        {
+            while (!runtime->eeCheckpointDue(4096u))
+            {
+            }
+            g_realYielded = true;
+            ctx->pc = kRealYieldResume;
+            return;
+        }
+        g_realResumedTagOk = g_gsDrawTag.explicitTag && g_gsDrawTag.tag == static_cast<uint8_t>(GSDrawTag::Ui);
+        ctx->pc = GPR_U32(ctx, 31);
+    }
+
+    void wrappedRealYieldFn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        const bool pushed = runtime->enterGuestDrawTag(
+            kRealYieldEntry, ctx->pc, GPR_U32(ctx, 31), GPR_U32(ctx, 29), GSDrawTag::Ui);
+        g_origRealYieldUiFn(rdram, ctx, runtime);
+        runtime->leaveGuestDrawTag(kRealYieldEntry, ctx->pc, GPR_U32(ctx, 29), pushed);
+    }
+
+    void realYieldPeerFn(uint8_t *, R5900Context *, PS2Runtime *runtime)
+    {
+        g_peerSawDefault = !g_gsDrawTag.explicitTag && g_gsDrawTag.tag == static_cast<uint8_t>(GSDrawTag::Scene);
+        runtime->eeScheduler().exitCurrent(false);
+    }
+
+    void realYieldWorkerFn(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        if (ctx->pc == kRealYieldRet)
+        {
+            GuestThread *th = runtime->eeScheduler().currentThread();
+            g_realStackEmptyAfter = th && th->drawTagStack.empty();
+            g_realTagRestoredAfter = !g_gsDrawTag.explicitTag;
+            runtime->requestStop();
+            runtime->eeScheduler().exitCurrent(false);
+            return;
+        }
+        SET_GPR_U32(ctx, 29, 0x01FFF400u);
+        SET_GPR_U32(ctx, 31, kRealYieldRet);
+        ctx->pc = kRealYieldEntry;
+        runtime->lookupFunction(kRealYieldEntry)(rdram, ctx, runtime);
+    }
+
+    void realYieldDriverFn(uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+    {
+        EeThreadCreateParams worker{};
+        worker.entry = kRealYieldWorker;
+        worker.stack = 0x00186000u;
+        worker.stackSize = 0x1000u;
+        worker.priority = 10;
+        const int workerTid = runtime->eeScheduler().createThread(worker);
+        runtime->eeScheduler().startThread(workerTid, 0u, *ctx, false);
+        EeThreadCreateParams peer{};
+        peer.entry = kRealYieldPeer;
+        peer.stack = 0x00188000u;
+        peer.stackSize = 0x1000u;
+        peer.priority = 10;
+        const int peerTid = runtime->eeScheduler().createThread(peer);
+        runtime->eeScheduler().startThread(peerTid, 0u, *ctx, false);
         runtime->eeScheduler().exitCurrent(false);
     }
 } // namespace
@@ -354,6 +433,26 @@ void register_ps2_ui_separation_tests()
             t.IsTrue(g_resumeTagOk, "resume slot ran with Ui tag still active");
             t.IsTrue(g_stackEmptyAfterResume, "leaving resumed invocation at returnPc pops stacked DrawTagFrame");
             t.IsTrue(g_tagRestoredAfterResume, "g_gsDrawTag restored to default after resume return");
+
+            // Real eeCheckpointDue() yield across EeScheduler::run() + peer thread + resume slot.
+            g_origRealYieldUiFn = nullptr;
+            g_realYielded = g_peerSawDefault = g_realResumedTagOk = g_realStackEmptyAfter = g_realTagRestoredAfter = false;
+            runtime.registerFunction(kRealYieldEntry, &realYieldBody);
+            runtime.registerFunction(kRealYieldResume, &realYieldBody);
+            runtime.registerFunction(kRealYieldDriver, &realYieldDriverFn);
+            runtime.registerFunction(kRealYieldWorker, &realYieldWorkerFn);
+            runtime.registerFunction(kRealYieldPeer, &realYieldPeerFn);
+            runtime.registerFunction(kRealYieldRet, &realYieldWorkerFn);
+            const size_t nRealSlots = runtime.replaceFunctionAllSlots(kRealYieldEntry, &wrappedRealYieldFn, &g_origRealYieldUiFn);
+            t.IsTrue(nRealSlots >= 2u, "real yield target wrapped across entry/resume slots");
+            R5900Context yieldCtx{};
+            yieldCtx.pc = kRealYieldDriver;
+            runtime.eeScheduler().reset(rdram.data(), yieldCtx);
+            runtime.eeScheduler().run();
+            t.IsTrue(g_realYielded, "real eeCheckpointDue triggered yield");
+            t.IsTrue(g_peerSawDefault, "peer thread ran with default Scene tag while hooked thread yielded");
+            t.IsTrue(g_realResumedTagOk, "resumed hooked thread kept Ui tag across real yield");
+            t.IsTrue(g_realStackEmptyAfter && g_realTagRestoredAfter, "DrawTagStack cleaned after resumed return");
         });
 
         tc.Run("GSVulkanBackend 3-signal classification, 1x and 2x UI separation, and Transition fade", [](TestCase &t)
@@ -669,6 +768,143 @@ void register_ps2_ui_separation_tests()
                 t.Equals(db1Bytes[q2Px + 1u], static_cast<uint8_t>(255u), "DB1 kept prior green UI across DB0 present");
                 t.Equals(db1Bytes[q3Px + 2u], static_cast<uint8_t>(255u), "DB1 composited additional blue UI without wipe");
                 regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+
+                // 7. movie=true at gs_scale=2 must copy full uiScale UI (128x128), not cropped 1x (64x64).
+                drawTaggedUi(0u, 32u, 32u, 0u, 255u, 0u);
+                FramePacket pktMovie{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktMovie, true, 12ull), "movie=true present at 2x");
+                t.IsTrue(pktMovie.ui.valid, "movie=true keeps UI valid when SeparateUiMode::On");
+                t.Equals(pktMovie.ui.width, 128u, "movie=true copies full 2x UI width (128)");
+                t.Equals(pktMovie.ui.height, 128u, "movie=true copies full 2x UI height (128)");
+
+                // 8. Subtractive Transition fade + textured Transition in 2x Mode C.
+                // Subtractive fade: A=2 (0), B=0 (Cs=255), D=1 (Cd), C=FIX=64 -> darkens UI RGB by ~50%.
+                std::vector<uint8_t> whiteTex(16u * 16u * 4u, 0xFFu);
+                GSTransferCommand trFade{};
+                trFade.bitbltbuf.dbp = 250u * 32u;
+                trFade.bitbltbuf.dbw = 1u;
+                trFade.bitbltbuf.dpsm = GS_PSM_CT32;
+                trFade.trxreg.rrw = 16u;
+                trFade.trxreg.rrh = 16u;
+                trFade.direction = 0u;
+                rawVk->BeginTransfer(trFade);
+                rawVk->UploadImage(whiteTex.data(), static_cast<uint32_t>(whiteTex.size()));
+
+                drawTaggedUi(0u, 0u, 0u, 255u, 255u, 255u);
+                auto subFade = makeQuadBatch(0u, 0u, 64u, 64u, 255u, 255u, 255u, 64u, true, 0x42ull | (0x40ull << 32u));
+                subFade.state.drawTag = GSDrawTag::Transition;
+                subFade.state.drawTagExplicit = true;
+                subFade.state.prim.tme = true;
+                subFade.state.context.tex0.tbp0 = 250u * 32u;
+                subFade.state.context.tex0.tbw = 1u;
+                subFade.state.context.tex0.psm = GS_PSM_CT32;
+                subFade.state.textureWidth = 16u;
+                subFade.state.textureHeight = 16u;
+                subFade.vertices[1].u = 16u * 16u;
+                subFade.vertices[1].v = 16u * 16u;
+                rawVk->Submit(subFade);
+
+                FramePacket pktSub{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktSub, false, 13ull), "subtractive textured Transition present");
+                t.IsTrue(pktSub.ui.valid, "subtractive Transition preserves UI valid");
+                std::vector<uint8_t> subUi;
+                t.IsTrue(readVulkanBufferBytes(*hctx, pktSub.ui.buffer, 128u * 128u * 4u, subUi), "read subtractive UI");
+                t.IsTrue(subUi[q1Px + 0u] < 160u && subUi[q1Px + 3u] == 255u,
+                         "subtractive Transition fade darkens white UI without whitening or clearing alpha");
+                t.Equals(subUi[q2Px + 0u], static_cast<uint8_t>(0u), "subtractive Transition keeps empty UI pixels at 0");
+
+                // 9. stateIo save/load clears open m_batchHw==2 and m_uiTargets cleanly.
+                std::vector<uint8_t> ssBytes;
+                {
+                    ps2x::state::Archive saveAr(ssBytes);
+                    rawVk->stateIo(saveAr);
+                }
+                auto danglingUi = makeQuadBatch(0u, 0u, 16u, 16u, 255u, 0u, 0u, 128u);
+                danglingUi.state.drawTag = GSDrawTag::Ui;
+                danglingUi.state.drawTagExplicit = true;
+                rawVk->Submit(danglingUi); // leaves open m_batchHw == 2 & active UI target
+                {
+                    ps2x::state::Archive loadAr(ssBytes.data(), ssBytes.size());
+                    rawVk->stateIo(loadAr);
+                }
+                t.IsFalse(rawVk->LastUiValidForTests(), "stateIo load resets LastUiValid");
+                rawVk->Submit(makeQuadBatch(0u, 0u, 64u, 64u, 0u, 64u, 0u, 128u)); // Scene only after load
+                FramePacket pktPostLoad{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktPostLoad, false, 14ull), "present after stateIo load");
+                t.IsFalse(pktPostLoad.ui.valid, "loaded state does not leak dangling UI from before load");
+            }
+
+            // 10. Signal 2 on 1x (no raster) after Reset() (m_gpuVramDirtyForCpu==false) with T8 CLUT + cache invalidation.
+            gs.setRenderScale(1u, GSScaleMode::Replicate);
+            rawVk->Reset();
+            {
+                std::vector<uint8_t> idxPx(16u * 16u, 0u);
+                GSTransferCommand trTex{};
+                trTex.bitbltbuf.dbp = 260u * 32u;
+                trTex.bitbltbuf.dbw = 1u;
+                trTex.bitbltbuf.dpsm = GS_PSM_T8;
+                trTex.trxreg.rrw = 16u;
+                trTex.trxreg.rrh = 16u;
+                trTex.direction = 0u;
+                rawVk->BeginTransfer(trTex);
+                rawVk->UploadImage(idxPx.data(), static_cast<uint32_t>(idxPx.size()));
+
+                auto uploadT8Clut = [&](uint8_t r, uint8_t g, uint8_t b, std::array<uint8_t, 16u * 16u * 4u> &expanded) {
+                    std::vector<uint8_t> pal(16u * 16u * 4u, 0u);
+                    pal[0u] = r; pal[1u] = g; pal[2u] = b; pal[3u] = 0x80u;
+                    for (size_t i = 0u; i < 256u; ++i)
+                    {
+                        expanded[i * 4u + 0u] = r;
+                        expanded[i * 4u + 1u] = g;
+                        expanded[i * 4u + 2u] = b;
+                        expanded[i * 4u + 3u] = 0x80u;
+                    }
+                    GSTransferCommand trPal{};
+                    trPal.bitbltbuf.dbp = 265u * 32u;
+                    trPal.bitbltbuf.dbw = 1u;
+                    trPal.bitbltbuf.dpsm = GS_PSM_CT32;
+                    trPal.trxreg.rrw = 16u;
+                    trPal.trxreg.rrh = 16u;
+                    trPal.direction = 0u;
+                    rawVk->BeginTransfer(trPal);
+                    rawVk->UploadImage(pal.data(), static_cast<uint32_t>(pal.size()));
+                    GSTex0Reg tx{};
+                    tx.tbp0 = 260u * 32u; tx.tbw = 1u; tx.psm = GS_PSM_T8;
+                    tx.tw = 4u; tx.th = 4u; tx.cbp = 265u * 32u; tx.cpsm = GS_PSM_CT32; tx.cld = 1u;
+                    rawVk->LoadClut(tx, GSTexClutReg{});
+                    return tx;
+                };
+
+                std::array<uint8_t, 16u * 16u * 4u> exp1{};
+                const GSTex0Reg tx1 = uploadT8Clut(10u, 220u, 30u, exp1);
+                const uint64_t hash1 = ps2gs::computeCanonicalTextureKey(16u, 16u, exp1.data());
+                gs.registerDrawTagTextureHash(hash1, GSDrawTag::Background);
+                rawVk->SetUiFallbackHeuristic(false);
+
+                auto qSig2 = makeQuadBatch(0u, 0u, 16u, 16u, 128u, 128u, 128u, 128u);
+                qSig2.state.prim.tme = true;
+                qSig2.state.context.tex0 = tx1;
+                qSig2.state.textureWidth = 16u;
+                qSig2.state.textureHeight = 16u;
+                qSig2.vertices[1].u = 16u * 16u;
+                qSig2.vertices[1].v = 16u * 16u;
+                rawVk->Submit(qSig2);
+                FramePacket pS2a{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pS2a, false, 15ull), "1x Signal 2 initial match present");
+                t.IsTrue((pS2a.drawTagMask & kDrawTagBackgroundMask) != 0u,
+                         "1x Signal 2 matches T8+CLUT via shadow VRAM/CLUT even after Reset");
+
+                // Re-upload different CLUT at same tbp0/cbp on 1x (no hwRaster): cache must invalidate!
+                std::array<uint8_t, 16u * 16u * 4u> exp2{};
+                const GSTex0Reg tx2 = uploadT8Clut(90u, 40u, 200u, exp2);
+                qSig2.state.context.tex0 = tx2;
+                rawVk->Submit(qSig2);
+                FramePacket pS2b{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pS2b, false, 16ull), "1x Signal 2 invalidated present");
+                t.IsFalse((pS2b.drawTagMask & kDrawTagBackgroundMask) != 0u,
+                          "1x Signal 2 cache invalidates after LoadClut without hwRaster");
+                gs.clearDrawTagTextureHashes();
+                rawVk->SetUiFallbackHeuristic(true);
             }
         });
     });

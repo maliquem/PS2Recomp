@@ -503,7 +503,17 @@ public:
                                 : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
             if (isUi)
             {
-                if (uiFade && blend != 0)
+                if (uiFade && (uiAdd || uiSub))
+                {
+                    cba.blendEnable = VK_TRUE;
+                    cba.srcColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
+                    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+                    cba.colorBlendOp = uiSub ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
+                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                    cba.alphaBlendOp = VK_BLEND_OP_ADD;
+                }
+                else if (uiFade && blend != 0)
                 {
                     cba.blendEnable = VK_TRUE;
                     cba.srcColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;

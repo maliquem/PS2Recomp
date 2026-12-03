@@ -69,7 +69,8 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
 
     if (ar.loading())
     {
-        if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous)
+        if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() ||
+            m_activeTransferContiguous)
             submitPendingUnlocked(false, true);
         waitForInFlightUnlocked();
         m_cmds.clear();
@@ -85,6 +86,12 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_batchFrameKey = 0xFFFFFFFFu;
         m_batchReadsClut = false;
         m_batchEstimatedIndices = 0u;
+        hwClearSubmissionUnlocked();
+        resetUiTargetsUnlocked();
+        m_frameDrawTagMask = 0u;
+        m_lastDrawTagMask = 0u;
+        m_drawTagHashCache.clear();
+        m_drawTagGpuWrittenPages.fill(0ull);
         m_gpuVramDirtyForCpu = false;
         m_batchScaleExpand.fill(0ull);
         markCpuVramDirtyUnlocked(); // the scaled planes are rebuilt from the loaded 1x VRAM
@@ -98,12 +105,14 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
 void GSVulkanBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint32_t cbp1)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous)
+    if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() ||
+        m_activeTransferContiguous)
         submitPendingUnlocked(false, true);
     waitForInFlightUnlocked();
     m_clutCbp = {cbp0, cbp1};
     std::memcpy(m_cur.uploadStaging.mapped, clut, kClutBytes);
     submitBufferCopyUnlocked(m_cur.uploadStaging.buffer, m_clutGpu.buffer, kClutBytes);
+    hwTexFlushUnlocked();
     hdSyncShadowStateOnLoadUnlocked(clut);
 }
 

@@ -2432,7 +2432,7 @@ void GSVulkanBackend::emitUploadCmdUnlocked(const TransferPush &tr, uint32_t gro
     mergeMasks(m_gpuWritePages, pages);
     mergeMasks(m_cmdWritePages, pages);
     invalidateScaledPagesUnlocked(invPages);
-    if (m_hwRaster || m_uiRaster)
+    if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
         hwPagesWrittenUnlocked(pages, 0u);
 }
 
@@ -2755,7 +2755,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
                 }
             }
     }
-    if (m_hwRaster || m_uiRaster)
+    if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
         hwPagesWrittenUnlocked(m_batchWritePages, 1u);
     mergeMasks(m_gpuReadPages, m_batchReadPages);
 
@@ -4307,15 +4307,23 @@ void GSVulkanBackend::hdInvalidateUploadRectsUnlocked(const PageMask &pages) con
     }
 }
 
+bool GSVulkanBackend::shadowMirrorActiveUnlocked() const
+{
+    return (hdActiveUnlocked() || !m_drawTagHashes.empty()) && m_hdShadowVram.size() == kVramBytes;
+}
+
 void GSVulkanBackend::hdClearGpuWrittenRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const
 {
     for (uint32_t p = firstPage; p <= lastPage; ++p)
+    {
         m_hdGpuWrittenPages[(p & 511u) >> 6u] &= ~(1ull << (p & 63u));
+        m_drawTagGpuWrittenPages[(p & 511u) >> 6u] &= ~(1ull << (p & 63u));
+    }
 }
 
 void GSVulkanBackend::hdSyncShadowStateOnLoadUnlocked(const uint8_t *clut1024) const
 {
-    if (!hdActiveUnlocked())
+    if (!shadowMirrorActiveUnlocked())
         return;
     if (m_vram)
         std::memcpy(m_hdShadowVram.data(), m_vram, kVramBytes);
@@ -4331,7 +4339,7 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
                                                  uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
                                                  uint32_t startPixel, uint32_t pixelCount, const uint8_t *bytes) const
 {
-    if (!hdActiveUnlocked() || !bytes || rrw == 0u || rrh == 0u || pixelCount == 0u)
+    if (!shadowMirrorActiveUnlocked() || !bytes || rrw == 0u || rrh == 0u || pixelCount == 0u)
         return;
 
     const uint32_t strideBw = std::max(dbw, 1u);
@@ -4418,14 +4426,14 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
     hdInvalidateUploadRectsRangeUnlocked(firstPage, lastPage);
     hdClearGpuWrittenRangeUnlocked(firstPage, lastPage);
 
-    if (dsax == 0u && dsay == 0u && startPixel + pixelCount >= rrw * rrh && rrw <= 1024u && rrh <= 1024u)
+    if (hdActiveUnlocked() && dsax == 0u && dsay == 0u && startPixel + pixelCount >= rrw * rrh && rrw <= 1024u && rrh <= 1024u)
         m_hdUploadRects[dbp] = HdUploadRect{static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh),
                                             static_cast<uint16_t>(firstPage), static_cast<uint16_t>(lastPage), dpsm};
 }
 
 void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) const
 {
-    if (!hdActiveUnlocked() || cmd.trxreg.rrw == 0u || cmd.trxreg.rrh == 0u)
+    if (!shadowMirrorActiveUnlocked() || cmd.trxreg.rrw == 0u || cmd.trxreg.rrh == 0u)
         return;
 
     GSMem::TexturePageCache cache;
@@ -4474,14 +4482,14 @@ void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) co
     hdInvalidateUploadRectsRangeUnlocked(firstPage, lastPage);
     hdClearGpuWrittenRangeUnlocked(firstPage, lastPage);
 
-    if (cmd.trxpos.dsax == 0u && cmd.trxpos.dsay == 0u && rrw <= 1024u && rrh <= 1024u)
+    if (hdActiveUnlocked() && cmd.trxpos.dsax == 0u && cmd.trxpos.dsay == 0u && rrw <= 1024u && rrh <= 1024u)
         m_hdUploadRects[dbp] = HdUploadRect{static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh),
                                             static_cast<uint16_t>(firstPage), static_cast<uint16_t>(lastPage), dpsm};
 }
 
 void GSVulkanBackend::hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut) const
 {
-    if (!hdActiveUnlocked())
+    if (!shadowMirrorActiveUnlocked())
         return;
 
     const bool fourBit = (tex0.psm == GS_PSM_T4 || tex0.psm == GS_PSM_T4HL || tex0.psm == GS_PSM_T4HH);
@@ -4673,7 +4681,11 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_hdShadowClut.fill(0u);
     m_hdUploadRects.clear();
     m_hdGpuWrittenPages.fill(0ull);
-    if (hdActiveUnlocked() && m_vram)
+    m_drawTagHashCache.clear();
+    m_drawTagGpuWrittenPages.fill(0ull);
+    if (!m_drawTagHashes.empty() && m_hdShadowVram.size() != kVramBytes)
+        m_hdShadowVram.assign(kVramBytes, 0u);
+    if (shadowMirrorActiveUnlocked() && m_vram)
         std::memcpy(m_hdShadowVram.data(), m_vram, kVramBytes);
 }
 
@@ -4704,7 +4716,9 @@ void GSVulkanBackend::Reset()
     m_hdShadowClut.fill(0u);
     m_hdUploadRects.clear();
     m_hdGpuWrittenPages.fill(0ull);
-    if (hdActiveUnlocked() && m_vram)
+    m_drawTagHashCache.clear();
+    m_drawTagGpuWrittenPages.fill(0ull);
+    if (shadowMirrorActiveUnlocked() && m_vram)
         std::memcpy(m_hdShadowVram.data(), m_vram, kVramBytes);
 }
 
@@ -4833,7 +4847,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         m_gpuReadPages.fill(0ull);
     }
 
-    if (m_hwRaster || m_uiRaster)
+    if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
     {
         // The texture cache's CLUT identity: per group of 16 u16 entries written (gs_upload.comp's dstIdx), the load's
         // fields and its source pages' versions, so a reload of the same palette keeps the textures that use it.
@@ -4868,6 +4882,12 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
     m_cmds.push_back(cmd);
     setPageRange(m_gpuReadPages, clutFirst, clutLast);
     m_gpuClutDirty = true;
+    if (shadowMirrorActiveUnlocked() && maskOverlapsRange(m_drawTagGpuWrittenPages, clutFirst, clutLast) && m_vram)
+    {
+        syncGpuToCpuUnlocked();
+        std::memcpy(m_hdShadowVram.data(), m_vram, kVramBytes);
+        m_drawTagGpuWrittenPages.fill(0ull);
+    }
     hdMirrorLoadClutUnlocked(tex0, texclut);
 }
 
@@ -5067,7 +5087,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         mergeMasks(m_gpuWritePages, dst);
         mergeMasks(m_cmdWritePages, dst);
         invalidateScaledPagesUnlocked(dst);
-        if (m_hwRaster || m_uiRaster)
+        if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
             hwPagesWrittenUnlocked(dst, 2u);
         hdMirrorLocalCopyUnlocked(command);
 
@@ -5352,6 +5372,22 @@ void GSVulkanBackend::RegisterDrawTagTextureHash(uint64_t hash, GSDrawTag tag)
     if (hash == 0u)
         return;
     std::lock_guard<std::mutex> lock(m_mutex);
+    if (m_hdShadowVram.size() != kVramBytes)
+    {
+        m_hdShadowVram.assign(kVramBytes, 0u);
+        if (m_vram)
+        {
+            if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() ||
+                m_activeTransferContiguous)
+                submitPendingUnlocked(false, true);
+            waitForInFlightUnlocked();
+            syncGpuToCpuUnlocked();
+            std::memcpy(m_hdShadowVram.data(), m_vram, kVramBytes);
+            if (m_clutGpu.buffer)
+                readClutUnlocked(m_hdShadowClut.data());
+        }
+        m_drawTagGpuWrittenPages.fill(0ull);
+    }
     m_drawTagHashes[hash] = tag;
 }
 
@@ -5366,7 +5402,19 @@ bool GSVulkanBackend::uiSeparationActiveUnlocked() const
 {
 #if PS2X_GS_HW
     if (!m_device || !m_hwCapable)
+    {
+        if (m_device && m_separateUiMode.load(std::memory_order_relaxed) == GSSeparateUiMode::On)
+        {
+            static bool warned = false;
+            if (!warned)
+            {
+                warned = true;
+                std::cerr << "[gs:ui] Separate UI = On unavailable: device lacks dual-source blend / HW raster capability"
+                          << std::endl;
+            }
+        }
         return false;
+    }
     const GSSeparateUiMode mode = m_separateUiMode.load(std::memory_order_relaxed);
     if (mode == GSSeparateUiMode::Off)
         return false;
@@ -5446,12 +5494,21 @@ GSDrawTag GSVulkanBackend::classifyBatchDrawTagUnlocked(const GSPrimitiveBatch &
         }
         if (!cacheHit)
         {
-            if (m_gpuVramDirtyForCpu)
+            const uint8_t *vramSrc = shadowMirrorActiveUnlocked() ? m_hdShadowVram.data() : m_vram;
+            if (maskOverlapsRange(m_drawTagGpuWrittenPages, first, last))
+            {
                 syncGpuToCpuUnlocked();
+                vramSrc = m_vram;
+            }
+            const uint8_t *clutSrc = shadowMirrorActiveUnlocked() ? m_hdShadowClut.data() : nullptr;
             std::array<uint8_t, 1024> clut{};
-            readClutUnlocked(clut.data());
+            if (!clutSrc)
+            {
+                readClutUnlocked(clut.data());
+                clutSrc = clut.data();
+            }
             texHash = ps2gs::computeCanonicalTextureKeyFromVram(
-                m_vram, clut.data(), ctx.tex0.tbp0, std::max<uint32_t>(ctx.tex0.tbw, 1u), ctx.tex0.psm,
+                vramSrc, clutSrc, ctx.tex0.tbp0, std::max<uint32_t>(ctx.tex0.tbw, 1u), ctx.tex0.psm,
                 origW, origH, ctx.tex0.cpsm, ctx.tex0.csm, ctx.tex0.csa, m_hdScratchRgba);
             m_drawTagHashCache[ck] = {m_hwGenTick, texHash};
         }
@@ -5645,6 +5702,27 @@ void GSVulkanBackend::resetUiTargetsUnlocked() const
     m_uiPendingSubmit = false;
 }
 
+void GSVulkanBackend::commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiDraws, int uiSlot, int uiIdx,
+                                                   bool uiCopied) const
+{
+    gshw::Raster *const uiR = uiRasterUnlocked();
+    const bool curUiValid = uiCopied || (uiSepActive && hasUiDraws && uiSlot >= 0 && uiR && uiR->colorReady(uiSlot));
+    m_lastUiValid = curUiValid;
+    if (uiIdx >= 0 && uiIdx < gshw::kUiTargets)
+    {
+        UiTarget &uiTgt = m_uiTargets[uiIdx];
+        uiTgt.valid = curUiValid;
+        uiTgt.hasDraws = false;
+        uiTgt.sceneHasDraws = false;
+        uiTgt.clearedThisFrame = false;
+        uiTgt.presented = true;
+    }
+    m_lastDrawTagMask = m_frameDrawTagMask;
+    m_sceneFrameHasDraws = false;
+    m_uiPendingSubmit = false;
+    m_frameDrawTagMask = 0u;
+}
+
 void GSVulkanBackend::hwOpenBatchUnlocked(const GSDrawState &st, bool ui, int uiIdx) const
 {
     const GSContext &c = st.context;
@@ -5722,11 +5800,7 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
     }
     key &= ~(gshw::kKeyMsk | gshw::kKeyFail);
     key |= gshw::kKeyUi;
-    if (isFade)
-    {
-        key |= gshw::kKeyUiFade;
-    }
-    else if ((key & 3) == 2 && ((c.alpha >> 2u) & 3u) == 2u && ((c.alpha >> 6u) & 3u) == 1u)
+    if ((key & 3) == 2 && ((c.alpha >> 2u) & 3u) == 2u && ((c.alpha >> 6u) & 3u) == 1u)
     {
         key |= gshw::kKeyUiAdd;
     }
@@ -5738,6 +5812,8 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
     {
         key = (key & ~3) | 1;
     }
+    if (isFade)
+        key |= gshw::kKeyUiFade;
     if (st.prim.tme)
         key |= gshw::kKeyTex;
     if (!uiR->pipeline(key))
@@ -6445,6 +6521,8 @@ void GSVulkanBackend::hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why)
             m_hwPageWhy[w * 64u + static_cast<uint32_t>(std::countr_zero(bits))] = why;
         }
     hdInvalidateUploadRectsUnlocked(pages);
+    if (why == 1u)
+        mergeMasks(m_drawTagGpuWrittenPages, pages);
     if (why != 2u)
         mergeMasks(m_hdGpuWrittenPages, pages);
 }
@@ -6603,7 +6681,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(drawY1 >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_spriteCount >= kMaxSprites || m_hwEntryCount + 2u >= kMaxSprites + kMaxTriangles ||
+    if (m_spriteCount + 1u >= kMaxSprites || m_hwEntryCount + 2u >= kMaxSprites + kMaxTriangles ||
         m_hwDecodes.size() >= kMaxHwDecodes ||
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
@@ -6921,9 +6999,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         uint32_t uiT0 = 0u, uiT1 = 0u, uiFadeSlot = 0u;
         const int uiFadeKey = hwBeginUiDrawUnlocked(state, true, drawX1, drawY1, stagingTexOff, stagingTexRect,
                                                     stagingHash, stagingRrh, uiUsesVram, uiT0, uiT1, uiFadeSlot);
-        if (uiFadeKey >= 0)
+        if (uiFadeKey >= 0 && m_spriteCount < kMaxSprites && m_hwEntryCount < kMaxSprites + kMaxTriangles)
         {
-            hwEmitUiDrawUnlocked(idx, uiFadeKey, uiFadeSlot, state, binX0, binY0, drawX1, drawY1,
+            const uint32_t uiFadeIdxGpu = m_spriteCount++;
+            static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[uiFadeIdxGpu] = d;
+            hwEmitUiDrawUnlocked(uiFadeIdxGpu, uiFadeKey, uiFadeSlot, state, binX0, binY0, drawX1, drawY1,
                                  HwShape{{ex0, ex1, ex1, ex0}, {ey0, ey0, ey1, ey1}, 4},
                                  uiUsesVram, uiT0, uiT1);
         }
@@ -6983,7 +7063,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     const uint16_t ty1 = static_cast<uint16_t>(maxY >> kTileShift);
     const uint32_t tileSpan = static_cast<uint32_t>(tx1 - tx0 + 1u) * static_cast<uint32_t>(ty1 - ty0 + 1u);
 
-    if (m_triangleCount >= kMaxTriangles || m_hwEntryCount + 2u >= kMaxSprites + kMaxTriangles ||
+    if (m_triangleCount + 1u >= kMaxTriangles || m_hwEntryCount + 2u >= kMaxSprites + kMaxTriangles ||
         m_hwDecodes.size() >= kMaxHwDecodes ||
         m_tileHeaderCount + kTileGridSize > kMaxTileHeaders ||
         m_tileIndexCount + m_batchEstimatedIndices + tileSpan > kMaxTileIndices)
@@ -7247,9 +7327,11 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         uint32_t uiT0 = 0u, uiT1 = 0u, uiFadeSlot = 0u;
         const int uiFadeKey = hwBeginUiDrawUnlocked(state, true, maxX, maxY, 0u, 0u, 0u, 0u,
                                                     uiUsesVram, uiT0, uiT1, uiFadeSlot);
-        if (uiFadeKey >= 0)
+        if (uiFadeKey >= 0 && m_triangleCount < kMaxTriangles && m_hwEntryCount < kMaxSprites + kMaxTriangles)
         {
-            hwEmitUiDrawUnlocked(idx | 0x80000000u, uiFadeKey, uiFadeSlot, state, binX0, binY0, maxX, maxY,
+            const uint32_t uiFadeTriGpu = m_triangleCount++;
+            static_cast<GpuTriangleDraw *>(m_cur.triangleBuf.mapped)[uiFadeTriGpu] = d;
+            hwEmitUiDrawUnlocked(uiFadeTriGpu | 0x80000000u, uiFadeKey, uiFadeSlot, state, binX0, binY0, maxX, maxY,
                                  HwShape{{x0, x1, x2, 0}, {y0, y1, y2, 0}, 3},
                                  uiUsesVram, uiT0, uiT1);
         }
@@ -7963,20 +8045,22 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     const bool uiSepActive = uiSeparationActiveUnlocked();
     const uint32_t displayFbpBlock = GSInternal::framePageBaseToBlock(activeDf.fbp);
     const int uiIdx = uiTargetForFbpUnlocked(displayFbpBlock, false);
-    UiTarget *const uiTgt = (uiIdx >= 0) ? &m_uiTargets[uiIdx] : nullptr;
+    const UiTarget *const uiTgt = (uiIdx >= 0) ? &m_uiTargets[uiIdx] : nullptr;
     const int uiSlot = (uiIdx >= 0) ? (gshw::kUiColorSlot + uiIdx) : -1;
     const bool hasUiDraws = uiTgt && (uiTgt->hasDraws || (!uiTgt->sceneHasDraws && uiTgt->valid));
     gshw::Raster *const uiR = uiRasterUnlocked();
     const bool wantUiCopy = uiSepActive && gpuOut && hasUiDraws && uiSlot >= 0 && uiR && uiR->colorReady(uiSlot);
+    const uint32_t uiScale = std::clamp(m_scale.load(std::memory_order_relaxed), 1u, 8u);
+    const size_t uiBytes = bytes1x * uiScale * uiScale;
     UiCopyRequest uiCopy{};
     if (outputsReady && wantUiCopy &&
-        ensureHostBuffer(m_presentUi, bytesScaled,
+        ensureHostBuffer(m_presentUi, uiBytes,
                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                              ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                          false))
     {
-        uiCopy = {uiR, m_presentUi.buffer, push.crt1.originX * scale, push.crt1.originY * scale,
-                  presentWidth * scale, presentHeight * scale, uiSlot};
+        uiCopy = {uiR, m_presentUi.buffer, push.crt1.originX * uiScale, push.crt1.originY * uiScale,
+                  presentWidth * uiScale, presentHeight * uiScale, uiSlot};
     }
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
@@ -8057,8 +8141,12 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         m_presentHold = true;
         m_presentHoldOwner = std::this_thread::get_id();
     }
+    const uint32_t frameTagMask = m_frameDrawTagMask;
+    const bool uiCopied = (uiCopy.buffer != nullptr);
     if (hold || !mayFallback)
     {
+        if (submitted)
+            commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
         lock.unlock();
         if (onCommitted)
             onCommitted(commitCtx);
@@ -8145,9 +8233,16 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             ps2x::prof::count(ps2x::prof::CntFallbackTaken);
         if (!hold)
         {
+            if (submitted)
+                commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
             // m_mutex was kept through the fence (no copy buffer, or the old path under test).
             if (!anyNonBlack)
-                return presentCpuFallbackUnlocked(request, gpuOut);
+            {
+                PresentationFrame fb = presentCpuFallbackUnlocked(request, gpuOut);
+                if (gpuOut)
+                    gpuOut->drawTagMask = frameTagMask;
+                return fb;
+            }
         }
         else if (anyNonBlack)
         {
@@ -8250,7 +8345,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             lock.lock();
             PresentationFrame fallback;
             if (presentHeldFallbackUnlocked(lock, request, gpuOut, scale, fallbackCheck != 0, fallback))
+            {
+                if (gpuOut)
+                    gpuOut->drawTagMask = frameTagMask;
                 return fallback;
+            }
         }
     }
 
@@ -8278,8 +8377,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         gpuOut->scale = scale;
         gpuOut->fieldMode = fieldMode;
         gpuOut->oddField = oddField;
-        gpuOut->drawTagMask = m_frameDrawTagMask;
-        gpuOut->uiValid = (uiCopy.buffer != nullptr);
+        gpuOut->drawTagMask = frameTagMask;
+        gpuOut->uiValid = uiCopied;
         if (gpuOut->uiValid)
         {
             gpuOut->uiBuffer = handleBits(m_presentUi.buffer);
@@ -8294,24 +8393,6 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             gpuOut->uiHeight = 0u;
             gpuOut->uiFormat = 0u;
         }
-    }
-    if (submitted)
-    {
-        const bool curUiValid = uiCopy.buffer != nullptr ||
-                                (uiSepActive && hasUiDraws && uiSlot >= 0 && uiR && uiR->colorReady(uiSlot));
-        m_lastUiValid = curUiValid;
-        if (uiTgt)
-        {
-            uiTgt->valid = curUiValid;
-            uiTgt->hasDraws = false;
-            uiTgt->sceneHasDraws = false;
-            uiTgt->clearedThisFrame = false;
-            uiTgt->presented = true;
-        }
-        m_lastDrawTagMask = m_frameDrawTagMask;
-        m_sceneFrameHasDraws = false;
-        m_uiPendingSubmit = false;
-        m_frameDrawTagMask = 0u;
     }
     return result;
 }

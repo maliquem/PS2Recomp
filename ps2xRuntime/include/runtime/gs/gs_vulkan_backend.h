@@ -403,6 +403,9 @@ private:
     int uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) const;
     void onSceneDrawToFbpUnlocked(uint32_t fbpBlock) const;
     void resetUiTargetsUnlocked() const;
+    void commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiDraws, int uiSlot, int uiIdx,
+                                      bool uiCopied) const;
+    bool shadowMirrorActiveUnlocked() const;
     bool uiSeparationActiveUnlocked() const;
     gshw::Raster *uiRasterUnlocked() const { return m_hwRaster ? m_hwRaster.get() : m_uiRaster.get(); }
     gshw::Raster *ensureUiRasterUnlocked() const;
@@ -703,6 +706,7 @@ private:
     bool m_uiFallbackHeuristic = true;
     std::unordered_map<uint64_t, GSDrawTag> m_drawTagHashes;
     mutable std::map<HwTexKey, std::pair<uint32_t, uint64_t>> m_drawTagHashCache;
+    mutable PageMask m_drawTagGpuWrittenPages{};
     mutable std::unique_ptr<gshw::Raster> m_uiRaster;
     GpuBuffer m_presentUi{};
     struct UiTarget
