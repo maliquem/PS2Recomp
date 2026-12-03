@@ -645,9 +645,10 @@ namespace ps2vk
             passes.push_back(FramePass{
                 "tonemap",
                 false,
-                [](const FramePacket &) {
-                    return static_cast<ps2post::TonemapMode>(ps2post::tonemap.load(std::memory_order_relaxed)) !=
-                           ps2post::TonemapMode::Off;
+                [](const FramePacket &pkt) {
+                    return !pkt.movie &&
+                           static_cast<ps2post::TonemapMode>(ps2post::tonemap.load(std::memory_order_relaxed)) !=
+                               ps2post::TonemapMode::Off;
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
@@ -677,7 +678,7 @@ namespace ps2vk
             passes.push_back(FramePass{
                 "fxaa",
                 true,
-                [](const FramePacket &) { return ps2post::fxaa.load(std::memory_order_relaxed); },
+                [](const FramePacket &pkt) { return !pkt.movie && ps2post::fxaa.load(std::memory_order_relaxed); },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
                     if (!ensureSampler() ||
@@ -705,8 +706,8 @@ namespace ps2vk
             passes.push_back(FramePass{
                 "cas",
                 false,
-                [](const FramePacket &) {
-                    return ps2post::cas.load(std::memory_order_relaxed) &&
+                [](const FramePacket &pkt) {
+                    return !pkt.movie && ps2post::cas.load(std::memory_order_relaxed) &&
                            ps2post::casStrength.load(std::memory_order_relaxed) > 0.0f;
                 },
                 nullptr,
@@ -736,7 +737,7 @@ namespace ps2vk
             passes.push_back(FramePass{
                 "crt",
                 true,
-                [](const FramePacket &) { return ps2post::crt.load(std::memory_order_relaxed); },
+                [](const FramePacket &pkt) { return !pkt.movie && ps2post::crt.load(std::memory_order_relaxed); },
                 [](const FramePassContext &ctx, uint32_t &outW, uint32_t &outH) {
                     if (ctx.targetWidth > 0u && ctx.targetHeight > 0u)
                     {
@@ -776,9 +777,10 @@ namespace ps2vk
             passes.push_back(FramePass{
                 "color_grade",
                 false,
-                [](const FramePacket &) {
-                    if (static_cast<ps2post::LutPreset>(ps2post::lut.load(std::memory_order_relaxed)) ==
-                        ps2post::LutPreset::Off)
+                [](const FramePacket &pkt) {
+                    if (pkt.movie ||
+                        static_cast<ps2post::LutPreset>(ps2post::lut.load(std::memory_order_relaxed)) ==
+                            ps2post::LutPreset::Off)
                         return false;
                     std::string err;
                     return ps2post::resolveActiveLut(nullptr, err);
@@ -846,7 +848,7 @@ namespace ps2vk
                 "ui_compose",
                 false,
                 [](const FramePacket &pkt) {
-                    return pkt.ui.valid && pkt.ui.width > 0u && pkt.ui.height > 0u;
+                    return !pkt.movie && pkt.ui.valid && pkt.ui.width > 0u && pkt.ui.height > 0u;
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {

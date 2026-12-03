@@ -769,13 +769,38 @@ void register_ps2_ui_separation_tests()
                 t.Equals(db1Bytes[q3Px + 2u], static_cast<uint8_t>(255u), "DB1 composited additional blue UI without wipe");
                 regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
 
-                // 7. movie=true at gs_scale=2 must copy full uiScale UI (128x128), not cropped 1x (64x64).
+                // 7. movie=true resets stale UI separation AND reduces non-zero FBP 1x subtitles at gs_scale=2.
+                static bool g_testMovieActive = false;
+                g_testMovieActive = false;
+                rawVk->SetMovieActiveChecker([]() { return g_testMovieActive; });
                 drawTaggedUi(0u, 32u, 32u, 0u, 255u, 0u);
                 FramePacket pktMovie{};
-                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktMovie, true, 12ull), "movie=true present at 2x");
-                t.IsTrue(pktMovie.ui.valid, "movie=true keeps UI valid when SeparateUiMode::On");
-                t.Equals(pktMovie.ui.width, 128u, "movie=true copies full 2x UI width (128)");
-                t.Equals(pktMovie.ui.height, 128u, "movie=true copies full 2x UI height (128)");
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktMovie, true, 12ull), "movie=true present resets stale UI");
+                t.IsFalse(pktMovie.ui.valid, "movie=true must not expose stale UI plane");
+                t.Equals(pktMovie.ui.buffer, uint64_t(0u), "movie=true clears UI buffer handle");
+
+                g_testMovieActive = true;
+                drawTaggedUi(0x46u, 8u, 8u, 0u, 255u, 0u);
+                regs.dispfb1 = 0x46ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+                FramePacket pktMovieDb1{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktMovieDb1, true, 13ull), "movie=true DB1 1x present at 2x");
+                t.IsFalse(pktMovieDb1.ui.valid, "movie=true routes subtitle draws to main framebuffer, not UI plane");
+                t.Equals(pktMovieDb1.color.width, 64u, "movie=true presents at 1x width (64)");
+                t.Equals(pktMovieDb1.color.height, 64u, "movie=true presents at 1x height (64)");
+                t.IsTrue(pktMovieDb1.color.mapped != nullptr, "movie=true 1x color output is host-mapped");
+                if (pktMovieDb1.color.mapped)
+                {
+                    const size_t subPx = (12u * 64u + 12u) * 4u;
+                    t.Equals(pktMovieDb1.color.mapped[subPx + 0u], static_cast<uint8_t>(0u),
+                             "DB1 movie present reduces HW green subtitle R=0");
+                    t.Equals(pktMovieDb1.color.mapped[subPx + 1u], static_cast<uint8_t>(255u),
+                             "DB1 movie present reduces HW green subtitle G=255");
+                    t.Equals(pktMovieDb1.color.mapped[subPx + 2u], static_cast<uint8_t>(0u),
+                             "DB1 movie present reduces HW green subtitle B=0");
+                }
+                g_testMovieActive = false;
+                rawVk->SetMovieActiveChecker(nullptr);
+                regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
 
                 // 8. Subtractive Transition fade + textured Transition in 2x Mode C.
                 // Subtractive fade: A=2 (0), B=0 (Cs=255), D=1 (Cd), C=FIX=64 -> darkens UI RGB by ~50%.
@@ -805,7 +830,7 @@ void register_ps2_ui_separation_tests()
                 rawVk->Submit(subFade);
 
                 FramePacket pktSub{};
-                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktSub, false, 13ull), "subtractive textured Transition present");
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktSub, false, 14ull), "subtractive textured Transition present");
                 t.IsTrue(pktSub.ui.valid, "subtractive Transition preserves UI valid");
                 std::vector<uint8_t> subUi;
                 t.IsTrue(readVulkanBufferBytes(*hctx, pktSub.ui.buffer, 128u * 128u * 4u, subUi), "read subtractive UI");
@@ -830,7 +855,7 @@ void register_ps2_ui_separation_tests()
                 t.IsFalse(rawVk->LastUiValidForTests(), "stateIo load resets LastUiValid");
                 rawVk->Submit(makeQuadBatch(0u, 0u, 64u, 64u, 0u, 64u, 0u, 128u)); // Scene only after load
                 FramePacket pktPostLoad{};
-                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktPostLoad, false, 14ull), "present after stateIo load");
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktPostLoad, false, 15ull), "present after stateIo load");
                 t.IsFalse(pktPostLoad.ui.valid, "loaded state does not leak dangling UI from before load");
             }
 

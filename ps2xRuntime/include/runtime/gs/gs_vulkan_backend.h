@@ -87,6 +87,7 @@ public:
     void SetSeparateUiMode(GSSeparateUiMode mode) override;
     GSSeparateUiMode SeparateUiMode() const override { return m_separateUiMode.load(std::memory_order_relaxed); }
     void SetSeparateUiChecker(bool (*fn)()) override;
+    void SetMovieActiveChecker(bool (*fn)());
     void SetUiFallbackHeuristic(bool enabled) override;
     bool UiFallbackHeuristic() const override { return m_uiFallbackHeuristic; }
     void RegisterDrawTagTextureHash(uint64_t hash, GSDrawTag tag) override;
@@ -419,6 +420,7 @@ private:
     void commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiDraws, int uiSlot, int uiIdx,
                                       bool uiCopied) const;
     bool shadowMirrorActiveUnlocked() const;
+    bool movieActiveUnlocked() const;
     bool uiSeparationActiveUnlocked() const;
     gshw::Raster *uiRasterUnlocked() const { return m_hwRaster ? m_hwRaster.get() : m_uiRaster.get(); }
     gshw::Raster *ensureUiRasterUnlocked() const;
@@ -779,6 +781,7 @@ private:
     // Etapa E: 3-signal DrawTag classification & separated UI plane state.
     std::atomic<GSSeparateUiMode> m_separateUiMode{GSSeparateUiMode::Auto};
     std::atomic<bool (*)()> m_separateUiChecker{nullptr};
+    std::atomic<bool (*)()> m_movieActiveChecker{nullptr};
     bool m_uiFallbackHeuristic = true;
     std::unordered_map<uint64_t, GSDrawTag> m_drawTagHashes;
     mutable std::map<HwTexKey, std::pair<uint32_t, uint64_t>> m_drawTagHashCache;

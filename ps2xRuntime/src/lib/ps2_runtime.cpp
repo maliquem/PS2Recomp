@@ -747,6 +747,7 @@ bool PS2Runtime::syncCoreSubsystems()
             if (auto vkBackend = GSVulkanBackend::CreateIfAvailable(&vkReason))
             {
                 std::fprintf(stderr, "[GS] backend=vulkan (%s)\n", vkBackend->deviceName().c_str());
+                vkBackend->SetMovieActiveChecker([]() { return ps2_stubs::mpegPresentationHeight() != 0u; });
                 m_gs.setRasterBackend(std::move(vkBackend));
             }
             else

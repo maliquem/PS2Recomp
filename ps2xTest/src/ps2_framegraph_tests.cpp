@@ -1096,5 +1096,50 @@ void register_ps2_framegraph_tests()
             t.IsTrue(out[addIdx + 1] >= static_cast<uint8_t>(std::min(255, static_cast<int>(out[bgIdx + 1]) + 60)),
                      "Additive UI must add G glow on top of scene");
         });
+
+        tc.Run("movie frames bypass all post-processing and ui_compose passes", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            const uint32_t w = 16u, h = 16u;
+            std::vector<uint8_t> scene(w * h * 4u, 0u);
+            std::vector<uint8_t> ui(w * h * 4u, 255u);
+            for (size_t i = 0; i < scene.size(); i += 4u)
+            {
+                scene[i + 0] = 128u;
+                scene[i + 1] = 128u;
+                scene[i + 2] = 128u;
+                scene[i + 3] = 255u;
+            }
+
+            ps2post::resetDefaults();
+            ps2post::deinterlace = static_cast<int>(ps2post::DeinterlaceMode::Auto);
+            ps2post::tonemap = static_cast<int>(ps2post::TonemapMode::Aces);
+            ps2post::fxaa = true;
+            ps2post::cas = true;
+            ps2post::casStrength = 0.8f;
+            ps2post::crt = true;
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Warm);
+
+            FramePacket pkt{};
+            pkt.movie = true;
+            pkt.fieldMode = true;
+            pkt.smode2 = 1ull;
+            pkt.nativeWidth = w;
+            pkt.nativeHeight = h;
+            pkt.scale = 1u;
+
+            std::vector<uint8_t> out;
+            uint32_t ow = 0u, oh = 0u;
+            bool proc = true;
+            t.IsTrue(vk.runPass(w, h, 32u, 32u, scene, pkt, true, out, ow, oh, proc, &ui, w, h) && !proc,
+                     "Movie frame must bypass all post-processing and ui_compose passes");
+            t.Equals(ow, w, "Bypassed movie frame keeps input width");
+            t.Equals(oh, h, "Bypassed movie frame keeps input height");
+            t.IsTrue(out == scene, "Bypassed movie frame preserves exact input pixels");
+        });
     });
 }

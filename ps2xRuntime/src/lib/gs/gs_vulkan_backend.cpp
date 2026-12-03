@@ -5845,6 +5845,11 @@ void GSVulkanBackend::SetSeparateUiChecker(bool (*fn)())
     m_separateUiChecker.store(fn, std::memory_order_relaxed);
 }
 
+void GSVulkanBackend::SetMovieActiveChecker(bool (*fn)())
+{
+    m_movieActiveChecker.store(fn, std::memory_order_relaxed);
+}
+
 void GSVulkanBackend::SetUiFallbackHeuristic(bool enabled)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
@@ -5883,6 +5888,12 @@ void GSVulkanBackend::ClearDrawTagTextureHashes()
     m_drawTagHashCache.clear();
 }
 
+bool GSVulkanBackend::movieActiveUnlocked() const
+{
+    bool (*const checker)() = m_movieActiveChecker.load(std::memory_order_relaxed);
+    return checker ? checker() : false;
+}
+
 bool GSVulkanBackend::uiSeparationActiveUnlocked() const
 {
 #if PS2X_GS_HW
@@ -5900,6 +5911,8 @@ bool GSVulkanBackend::uiSeparationActiveUnlocked() const
         }
         return false;
     }
+    if (movieActiveUnlocked())
+        return false;
     const GSSeparateUiMode mode = m_separateUiMode.load(std::memory_order_relaxed);
     if (mode == GSSeparateUiMode::Off)
         return false;
@@ -8906,8 +8919,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             g_hwb.presPages[1] += static_cast<uint64_t>(std::popcount(storePages[w]));
         }
     const bool hwStored = scale > 1u && hwFlushImagesUnlocked(storePages, false);
-    // Ficha imagem-autoridade: only reduce display pages to 1x when a 1x present actually runs (scaleCheck or CPU fallback check).
-    if (also1x && noPass1xUnlocked())
+    // Ficha imagem-autoridade: reduce display pages to 1x whenever a 1x present actually runs (scale == 1u, scaleCheck, or CPU fallback check).
+    if ((scale == 1u || also1x) && noPass1xUnlocked())
     {
         if ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, displayPages))
             closeTileBatchUnlocked();
@@ -8983,7 +8996,15 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             m_presentImagePagesSet = m_presentImagePages.buffer;
         }
     }
-    const bool uiSepActive = uiSeparationActiveUnlocked();
+    if (request.movie)
+    {
+        bool anyUiTarget = m_lastUiValid;
+        for (int i = 0; !anyUiTarget && i < gshw::kUiTargets; ++i)
+            anyUiTarget = m_uiTargets[i].used;
+        if (anyUiTarget)
+            resetUiTargetsUnlocked();
+    }
+    const bool uiSepActive = !request.movie && uiSeparationActiveUnlocked();
     const uint32_t displayFbpBlock = GSInternal::framePageBaseToBlock(activeDf.fbp);
     const int uiIdx = uiTargetForFbpUnlocked(displayFbpBlock, false);
     const UiTarget *const uiTgt = (uiIdx >= 0) ? &m_uiTargets[uiIdx] : nullptr;
