@@ -1031,6 +1031,23 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
     }
 }
 
+void PS2Memory::notifyDisplayFbpForReg(uint32_t regOff)
+{
+    if (!m_displayFbpCallback || (regOff != 0x0000u && regOff != 0x0070u && regOff != 0x0090u))
+        return;
+    uint64_t pmode = 0u, dispfb1 = 0u, dispfb2 = 0u;
+    {
+        std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
+        pmode = gs_regs.pmode;
+        dispfb1 = gs_regs.dispfb1;
+        dispfb2 = gs_regs.dispfb2;
+    }
+    if ((regOff == 0x0000u || regOff == 0x0070u) && (pmode & 1ull) != 0ull && ((dispfb1 >> 9u) & 0x3Fu) != 0u)
+        m_displayFbpCallback(static_cast<uint32_t>(dispfb1 & 0x1FFu) * 32u);
+    if ((regOff == 0x0000u || regOff == 0x0090u) && (pmode & 2ull) != 0ull && ((dispfb2 >> 9u) & 0x3Fu) != 0u)
+        m_displayFbpCallback(static_cast<uint32_t>(dispfb2 & 0x1FFu) * 32u);
+}
+
 void PS2Memory::write32(uint32_t address, uint32_t value)
 {
     if (address & 3)
@@ -1050,10 +1067,13 @@ void PS2Memory::write32(uint32_t address, uint32_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
-            std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
-            uint64_t mask = 0xFFFFFFFFULL << (off * 8);
-            uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
-            *reg = newVal;
+            {
+                std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
+                uint64_t mask = 0xFFFFFFFFULL << (off * 8);
+                uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
+                *reg = newVal;
+            }
+            notifyDisplayFbpForReg(regOff);
         }
         return;
     }
@@ -1110,8 +1130,11 @@ void PS2Memory::write64(uint32_t address, uint64_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
-            std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
-            *reg = value;
+            {
+                std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
+                *reg = value;
+            }
+            notifyDisplayFbpForReg(regOff);
         }
         return;
     }
@@ -1263,9 +1286,12 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
         }
         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
         {
-            std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
-            const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
-            *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
+            {
+                std::lock_guard<std::mutex> gsLock(m_gsRegMutex);
+                const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
+                *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
+            }
+            notifyDisplayFbpForReg(regOff);
         }
         m_gsWriteCount.fetch_add(1, std::memory_order_relaxed);
         return true;

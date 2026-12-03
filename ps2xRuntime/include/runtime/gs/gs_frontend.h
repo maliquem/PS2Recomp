@@ -129,6 +129,7 @@ public:
     bool uiFallbackHeuristic() const;
     void registerDrawTagTextureHash(uint64_t hash, GSDrawTag tag);
     void clearDrawTagTextureHashes();
+    void notifyDisplayFbp(uint32_t fbpBlock);
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);

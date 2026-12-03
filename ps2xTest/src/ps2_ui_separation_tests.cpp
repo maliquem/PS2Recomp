@@ -982,10 +982,17 @@ void register_ps2_ui_separation_tests()
                 blurBlit.vertices[1].v = 16u * 16u;
                 rawVk->Submit(blurBlit);
 
+                // Untagged sprite sampling known display FBP 0 onto backbuffer 70 must stay on Scene.
+                rawVk->NotifyDisplayFbp(70u * 32u);
+                auto dispBlit = blurBlit;
+                dispBlit.state.context.frame.fbp = 70u;
+                dispBlit.state.context.tex0.tbp0 = 0u;
+                rawVk->Submit(dispBlit);
+
                 FramePacket pBlur{};
                 t.IsTrue(gs.latchHostFramePacketGpu(0u, pBlur, false, 18ull), "present after GPU-RT Signal 3 check");
                 t.IsFalse((pBlur.drawTagMask & kDrawTagUiMask) != 0u || pBlur.ui.valid,
-                          "hardened Signal 3 ignores sprites sampling GPU-written render targets");
+                          "hardened Signal 3 ignores sprites sampling GPU-written render targets or known display FBPs");
             }
 
             // 13. Async mid-frame PresentGpu on Scene+UI target preserves earlier UI draws until next Scene draw.
@@ -1026,6 +1033,19 @@ void register_ps2_ui_separation_tests()
                 t.Equals(uiBytes[px2 + 0u], static_cast<uint8_t>(255u), "late UI_2 R drawn onto same frame");
                 t.Equals(uiBytes[px2 + 1u], static_cast<uint8_t>(255u), "late UI_2 G drawn onto same frame");
 
+                // Transition fade right after an async PresentGpu must fade UI rather than dropping ui.valid.
+                auto transFade = makeQuadBatch(0u, 0u, 64u, 64u, 0u, 0u, 0u, 64u, true, 0x64ull | (0x40ull << 32u));
+                transFade.state.drawTag = GSDrawTag::Transition;
+                transFade.state.drawTagExplicit = true;
+                rawVk->Submit(transFade);
+                FramePacket transPkt{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, transPkt, false, 21ull), "Transition after PresentGpu succeeds");
+                t.IsTrue(transPkt.ui.valid, "Transition after mid-frame PresentGpu preserves ui.valid");
+                t.IsTrue(readVulkanBufferBytes(*hctx, transPkt.ui.buffer, 64u * 64u * 4u, uiBytes),
+                         "read back UI buffer after Transition");
+                t.IsTrue(uiBytes[px2 + 0u] > 100u && uiBytes[px2 + 0u] < 160u,
+                         "Transition after PresentGpu fades preserved UI pixels (~50%)");
+
                 // Next frame starts with Scene draw: prior UI draws clear cleanly.
                 rawVk->Submit(makeQuadBatch(0u, 0u, 64u, 64u, 0u, 0u, 255u, 128u));
                 auto ui3 = makeQuadBatch(8u, 32u, 24u, 48u, 0u, 255u, 255u, 128u);
@@ -1033,13 +1053,41 @@ void register_ps2_ui_separation_tests()
                 ui3.state.drawTagExplicit = true;
                 rawVk->Submit(ui3);
                 FramePacket nextPkt{};
-                t.IsTrue(gs.latchHostFramePacketGpu(0u, nextPkt, false, 21ull), "next-frame present succeeds");
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, nextPkt, false, 22ull), "next-frame present succeeds");
                 t.IsTrue(readVulkanBufferBytes(*hctx, nextPkt.ui.buffer, 64u * 64u * 4u, uiBytes),
                          "read back next-frame UI buffer");
                 t.Equals(uiBytes[px1 + 3u], static_cast<uint8_t>(0u), "previous frame UI_1 cleared on new Scene frame");
                 const size_t px3 = (40u * 64u + 16u) * 4u;
                 t.Equals(uiBytes[px3 + 1u], static_cast<uint8_t>(255u), "new frame UI_3 G present");
                 t.Equals(uiBytes[px3 + 2u], static_cast<uint8_t>(255u), "new frame UI_3 B present");
+
+                // Pure-UI transition (2 UI-only frames without Scene) clears hadScene for subsequent UI frames.
+                auto uiPure1 = makeQuadBatch(8u, 8u, 24u, 24u, 0u, 255u, 0u, 128u);
+                uiPure1.state.drawTag = GSDrawTag::Ui;
+                uiPure1.state.drawTagExplicit = true;
+                rawVk->Submit(uiPure1);
+                FramePacket purePkt1{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, purePkt1, false, 23ull), "pure UI frame 1 present");
+
+                auto uiPure2 = makeQuadBatch(8u, 8u, 24u, 24u, 0u, 255u, 0u, 128u);
+                uiPure2.state.drawTag = GSDrawTag::Ui;
+                uiPure2.state.drawTagExplicit = true;
+                rawVk->Submit(uiPure2);
+                FramePacket purePkt2{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, purePkt2, false, 24ull), "pure UI frame 2 present");
+
+                auto uiPure3 = makeQuadBatch(48u, 48u, 60u, 60u, 255u, 0u, 255u, 128u);
+                uiPure3.state.drawTag = GSDrawTag::Ui;
+                uiPure3.state.drawTagExplicit = true;
+                rawVk->Submit(uiPure3);
+                FramePacket purePkt3{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, purePkt3, false, 25ull), "pure UI frame 3 present");
+                t.IsTrue(readVulkanBufferBytes(*hctx, purePkt3.ui.buffer, 64u * 64u * 4u, uiBytes),
+                         "read back pure UI frame 3 buffer");
+                t.Equals(uiBytes[px1 + 3u], static_cast<uint8_t>(0u), "pure UI frame 3 clears old pure UI pixels");
+                const size_t px4 = (54u * 64u + 54u) * 4u;
+                t.Equals(uiBytes[px4 + 0u], static_cast<uint8_t>(255u), "pure UI frame 3 new R pixel present");
+                t.Equals(uiBytes[px4 + 2u], static_cast<uint8_t>(255u), "pure UI frame 3 new B pixel present");
             }
 
             // 14. mayFallback with displayFbp==0 preserves uiValid when UI is visible over a black Scene.

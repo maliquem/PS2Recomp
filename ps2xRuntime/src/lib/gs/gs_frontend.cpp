@@ -816,6 +816,13 @@ void GS::clearDrawTagTextureHashes()
         m_backend->ClearDrawTagTextureHashes();
 }
 
+void GS::notifyDisplayFbp(uint32_t fbpBlock)
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (m_backend)
+        m_backend->NotifyDisplayFbp(fbpBlock);
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -1749,27 +1756,32 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case 0x5f:
         if (m_privRegs)
         {
-            std::unique_lock<std::mutex> regLock;
-            if (m_privRegsMutex)
-                regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
-            if (regAddr == 0x59)
+            uint32_t notifyFbp = UINT32_MAX;
             {
-                m_privRegs->dispfb1 = value;
-                if (m_backend)
-                    m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu)));
+                std::unique_lock<std::mutex> regLock;
+                if (m_privRegsMutex)
+                    regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
+                if (regAddr == 0x59)
+                {
+                    m_privRegs->dispfb1 = value;
+                    if (((m_privRegs->pmode & 1ull) != 0ull) && ((value >> 9u) & 0x3Fu) != 0u)
+                        notifyFbp = GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu));
+                }
+                else if (regAddr == 0x5a)
+                    m_privRegs->display1 = value;
+                else if (regAddr == 0x5b)
+                {
+                    m_privRegs->dispfb2 = value;
+                    if (((m_privRegs->pmode & 2ull) != 0ull) && ((value >> 9u) & 0x3Fu) != 0u)
+                        notifyFbp = GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu));
+                }
+                else if (regAddr == 0x5c)
+                    m_privRegs->display2 = value;
+                else
+                    m_privRegs->bgcolor = value;
             }
-            else if (regAddr == 0x5a)
-                m_privRegs->display1 = value;
-            else if (regAddr == 0x5b)
-            {
-                m_privRegs->dispfb2 = value;
-                if (m_backend)
-                    m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu)));
-            }
-            else if (regAddr == 0x5c)
-                m_privRegs->display2 = value;
-            else
-                m_privRegs->bgcolor = value;
+            if (notifyFbp != UINT32_MAX && m_backend)
+                m_backend->NotifyDisplayFbp(notifyFbp);
         }
         break;
     default:

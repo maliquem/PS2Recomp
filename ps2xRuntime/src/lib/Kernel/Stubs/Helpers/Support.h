@@ -1882,15 +1882,19 @@ namespace
         if (!runtime || !runtime->syncCoreSubsystems())
             return;
         auto &mem = runtime->memory();
-        std::lock_guard<std::mutex> gsLock(mem.gsRegMutex());
-        auto &regs = mem.gs();
-        regs.pmode = env.pmode;
-        regs.smode2 = env.smode2;
-        regs.dispfb1 = env.dispfb;
-        regs.display1 = env.display;
-        regs.dispfb2 = env.dispfb;
-        regs.display2 = env.display;
-        regs.bgcolor = env.bgcolor;
+        {
+            std::lock_guard<std::mutex> gsLock(mem.gsRegMutex());
+            auto &regs = mem.gs();
+            regs.pmode = env.pmode;
+            regs.smode2 = env.smode2;
+            regs.dispfb1 = env.dispfb;
+            regs.display1 = env.display;
+            regs.dispfb2 = env.dispfb;
+            regs.display2 = env.display;
+            regs.bgcolor = env.bgcolor;
+        }
+        if ((env.pmode & 3ull) != 0ull && ((env.dispfb >> 9u) & 0x3Fu) != 0u)
+            runtime->gs().notifyDisplayFbp(static_cast<uint32_t>(env.dispfb & 0x1FFu) * 32u);
     }
 
     static void applyGsRegPairs(PS2Runtime *runtime, const GsRegPairMem *pairs, size_t pairCount)

@@ -77,9 +77,9 @@ void GS::stateIo(ps2x::state::Archive &ar)
                 dispfb1 = m_privRegs->dispfb1;
                 dispfb2 = m_privRegs->dispfb2;
             }
-            if ((pmode & 1ull) != 0ull)
+            if ((pmode & 1ull) != 0ull && ((dispfb1 >> 9u) & 0x3Fu) != 0u)
                 m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(dispfb1 & 0x1FFu)));
-            if ((pmode & 2ull) != 0ull)
+            if ((pmode & 2ull) != 0ull && ((dispfb2 >> 9u) & 0x3Fu) != 0u)
                 m_backend->NotifyDisplayFbp(GSInternal::framePageBaseToBlock(static_cast<uint32_t>(dispfb2 & 0x1FFu)));
         }
     }

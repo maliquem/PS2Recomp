@@ -406,6 +406,7 @@ private:
     bool canRouteToUiPlaneUnlocked(const GSDrawState &st, uint32_t fbpBlock) const;
     int uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) const;
     void onSceneDrawToFbpUnlocked(uint32_t fbpBlock) const;
+    bool onNonUiDrawToFbpUnlocked(GSDrawTag tag, uint32_t fbpBlock) const;
     void resetUiTargetsUnlocked() const;
     void commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiDraws, int uiSlot, int uiIdx,
                                       bool uiCopied) const;
@@ -723,6 +724,7 @@ private:
         bool needsClear = true;
         bool presented = false;
         bool valid = false;
+        uint8_t uiOnlyPresents = 0u;
         uint32_t stamp = 0u;
     };
     mutable std::array<UiTarget, gshw::kUiTargets> m_uiTargets{};
