@@ -3470,6 +3470,12 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     m_tileIndexCount = 0u;
     hwClearSubmissionUnlocked();
 #if PS2X_GS_HW
+    if (scaled && m_hwRaster && m_hdMgr && (m_hdTouchedBc7Mask | m_hdTouchedRgbaMask) != 0u)
+    {
+        m_hdMgr->touchLayersMask(m_hdTouchedBc7Mask, m_hdTouchedRgbaMask);
+        m_hdTouchedBc7Mask = 0u;
+        m_hdTouchedRgbaMask = 0u;
+    }
     if ((pendingHdEvict || pendingHdGrow8k) && m_hwRaster && m_hdMgr)
     {
         waitForInFlightUnlocked();
@@ -3477,14 +3483,24 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             m_hdMgr->resetResident();
         if (pendingHdEvict)
         {
-            const uint32_t layerCount = m_hwRaster->hdPoolLayerCount(pendingHdEvictBc7);
-            const uint32_t curLayer = m_hwRaster->hdPoolCurLayer(pendingHdEvictBc7);
-            const uint32_t targetLayer = m_hdMgr->pickEvictionLayer(pendingHdEvictBc7, layerCount, curLayer);
-            if (m_hwRaster->evictHdLayer(pendingHdEvictBc7, targetLayer))
+            bool evictBc7 = pendingHdEvictBc7;
+            uint32_t nonEmptyMask = m_hwRaster->hdPoolNonEmptyMask(evictBc7);
+            if (nonEmptyMask == 0u)
             {
-                m_hdMgr->evictLayer(targetLayer, pendingHdEvictBc7);
-                if (g_stats.on)
-                    ++g_stats.hdEvict;
+                evictBc7 = !evictBc7;
+                nonEmptyMask = m_hwRaster->hdPoolNonEmptyMask(evictBc7);
+            }
+            if (nonEmptyMask != 0u)
+            {
+                const uint32_t layerCount = m_hwRaster->hdPoolLayerCount(evictBc7);
+                const uint32_t curLayer = m_hwRaster->hdPoolCurLayer(evictBc7);
+                const uint32_t targetLayer = m_hdMgr->pickEvictionLayer(evictBc7, layerCount, curLayer, nonEmptyMask);
+                if (m_hwRaster->evictHdLayer(evictBc7, targetLayer))
+                {
+                    m_hdMgr->evictLayer(targetLayer, evictBc7);
+                    if (g_stats.on)
+                        ++g_stats.hdEvict;
+                }
             }
         }
         hwTexFlushUnlocked();
@@ -4433,6 +4449,8 @@ void GSVulkanBackend::hdTouchShadowPagesUnlocked(uint32_t firstPage, uint32_t la
 void GSVulkanBackend::hdResetShadowCacheUnlocked() const
 {
     m_hdKeyCache.clear();
+    m_hdTouchedBc7Mask = 0u;
+    m_hdTouchedRgbaMask = 0u;
     const uint64_t gen = ++m_hdShadowVramGen;
     m_hdShadowPageGen.fill(gen);
     hdRefreshShadowClutHashUnlocked(0xFFFFFFFFu);
@@ -4584,9 +4602,14 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
     }
 
     if (hdActiveUnlocked() && dsax == 0u && dsay == 0u && startPixel + pixelCount >= rrw * rrh && rrw <= 1024u && rrh <= 1024u)
+    {
+        uint32_t rectFirst = firstPage, rectLast = lastPage;
+        if (startPixel > 0u)
+            computePsmPageRange(dpsm, dbp, strideBw, 0u, 0u, rrw - 1u, rrh - 1u, rectFirst, rectLast);
         m_hdUploadRects[dbp] = HdUploadRect{static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh),
-                                            static_cast<uint16_t>(firstPage), static_cast<uint16_t>(lastPage),
+                                            static_cast<uint16_t>(rectFirst), static_cast<uint16_t>(rectLast),
                                             static_cast<uint16_t>(strideBw), dpsm};
+    }
 }
 
 void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) const
@@ -6346,12 +6369,20 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 {
                     if (it->second.hdId == 0 && it->second.canonicalKey != 0u)
                     {
-                        const int32_t resId = m_hdMgr->lookupResident(it->second.canonicalKey);
+                        const int32_t resId = m_hdMgr->lookupResident(it->second.canonicalKey, &it->second.hdLayerTag);
                         if (resId > 0)
                         {
                             it->second.hdId = resId;
                             it->second.slot = 0x80000000u | static_cast<uint32_t>(resId);
                         }
+                    }
+                    else if (it->second.hdId > 0 && (it->second.hdLayerTag & 0x80u) != 0u)
+                    {
+                        const uint32_t bit = 1u << (it->second.hdLayerTag & 0x0Fu);
+                        if ((it->second.hdLayerTag & 0x40u) != 0u)
+                            m_hdTouchedBc7Mask |= bit;
+                        else
+                            m_hdTouchedRgbaMask |= bit;
                     }
                     if (it->second.hdId > 0)
                         g_stats.hdHit += g_stats.on;
@@ -6376,6 +6407,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
 
     int32_t hdStatus = -1;
     uint64_t hdCanonicalKey = 0u;
+    uint8_t hdLayerTag = 0u;
 #if PS2X_GS_HW
     uint32_t origW = std::max<uint32_t>(st.textureWidth, 1u);
     uint32_t origH = std::max<uint32_t>(st.textureHeight, 1u);
@@ -6413,7 +6445,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 const uint8_t *words = static_cast<const uint8_t *>(m_cur.uploadStaging.mapped) +
                                        (stagingTexOff & 0x7FFFFFFFu);
                 hdCanonicalKey = ps2gs::computeCanonicalTextureKey(rrw, stagingRrh, words);
-                hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey);
+                hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
             }
             else
             {
@@ -6449,7 +6481,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                     {
                         hit = true;
                         hdCanonicalKey = kIt->second.canonicalKey;
-                        hdStatus = kIt->second.inPack ? m_hdMgr->lookupOrRequest(hdCanonicalKey) : -1;
+                        hdStatus = kIt->second.inPack ? m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag) : -1;
                     }
                 }
                 if (!hit)
@@ -6457,7 +6489,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                     hdCanonicalKey = ps2gs::computeCanonicalTextureKeyFromVram(
                         m_hdShadowVram.data(), m_hdShadowClut.data(), c.tex0.tbp0, tbwSafe,
                         c.tex0.psm, origW, origH, c.tex0.cpsm, c.tex0.csm, c.tex0.csa, m_hdScratchRgba);
-                    hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey);
+                    hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
                     if (m_hdKeyCache.size() >= 4096u)
                         m_hdKeyCache.clear();
                     m_hdKeyCache[hk] = HdKeyCacheEntry{hdCanonicalKey, m_hdShadowVramGen,
@@ -6472,7 +6504,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 m_hwTexSeen.emplace(f, slot);
                 if (cacheable)
                 {
-                    m_hwTexCache[ck] = HwTex{slot, first, last, m_hwGenTick, hdStatus, hdCanonicalKey};
+                    m_hwTexCache[ck] = HwTex{slot, first, last, m_hwGenTick, hdStatus, hdCanonicalKey, hdLayerTag};
                     m_hwTexNew.push_back(ck);
                 }
                 return key;

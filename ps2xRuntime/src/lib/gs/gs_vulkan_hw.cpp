@@ -993,6 +993,18 @@ public:
         return p.valid() ? p.curLayer : 0u;
     }
 
+    uint32_t hdPoolNonEmptyMask(bool isBc7) const override
+    {
+        const HdPool &p = isBc7 ? hdBc7 : hdRgba;
+        if (!p.valid())
+            return 0u;
+        uint32_t mask = 0u;
+        for (uint32_t l = 0u; l < p.layers && l < 32u; ++l)
+            if (!p.layerIds[l].empty())
+                mask |= (1u << l);
+        return mask;
+    }
+
     // Caller must wait for GPU idle on prior frames (waitForInFlightUnlocked) before evicting or growing pools.
     bool evictHdLayer(bool isBc7, uint32_t targetLayer) override
     {

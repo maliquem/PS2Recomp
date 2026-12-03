@@ -828,12 +828,17 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
     vec4 smp;
     if (filterMode == 1u || (filterMode == 0u && !linear))
     {
-        vec2 loNear = vec2(wrapU == 2u ? float(minU) * scale2.x + 0.5 : 0.5,
-                           wrapV == 2u ? float(minV) * scale2.y + 0.5 : 0.5);
-        vec2 hiNear = vec2(wrapU == 2u ? float(maxU + 1u) * scale2.x - 0.5 : hdSize.x - 0.5,
-                           wrapV == 2u ? float(maxV + 1u) * scale2.y - 0.5 : hdSize.y - 0.5);
-        loNear = clamp(loNear, vec2(0.5), max(hdSize - 0.5, vec2(0.5)));
-        hiNear = clamp(hiNear, loNear, max(hdSize - 0.5, vec2(0.5)));
+        vec2 loNear = vec2(0.5);
+        vec2 hiNear = max(hdSize - 0.5, vec2(0.5));
+        if (filterMode == 0u)
+        {
+            loNear = vec2(wrapU == 2u ? float(minU) * scale2.x + 0.5 : 0.5,
+                          wrapV == 2u ? float(minV) * scale2.y + 0.5 : 0.5);
+            hiNear = vec2(wrapU == 2u ? float(maxU + 1u) * scale2.x - 0.5 : hdSize.x - 0.5,
+                          wrapV == 2u ? float(maxV + 1u) * scale2.y - 0.5 : hdSize.y - 0.5);
+            loNear = clamp(loNear, vec2(0.5), max(hdSize - 0.5, vec2(0.5)));
+            hiNear = clamp(hiNear, loNear, max(hdSize - 0.5, vec2(0.5)));
+        }
         hdCoord = clamp(floor(hdCoord) + 0.5, loNear, hiNear);
         vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
         smp = isBc7 ? textureLod(gsHdBc7Smp, uvw, 0.0) : textureLod(gsHdRgbaSmp, uvw, 0.0);
@@ -851,7 +856,8 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
             gY *= shrink;
         }
         float lod = clamp(log2(max(max(length(gradX * scale2), length(gradY * scale2)), 1.0)), 0.0, maxLod);
-        float halfTex = 0.5 * exp2(lod);
+        // Trilinear samples ceil(lod); clamp to that mip's half-texel inset so pad=0 tiles never bleed.
+        float halfTex = 0.5 * exp2(min(ceil(lod), maxLod));
         vec2 loClamp = vec2(halfTex);
         vec2 hiClamp = hdSize - halfTex;
         if (wrapU == 2u)

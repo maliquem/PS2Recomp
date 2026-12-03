@@ -53,10 +53,12 @@ namespace ps2gs
         size_t entryCount() const { return m_pack.size(); }
 
         // Returns resident hdId (> 0), or 0 if not yet resident.
-        int32_t lookupResident(uint64_t canonicalKey) const;
+        int32_t lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr) const;
 
         // Returns: > 0 resident hdId, 0 pending/enqueued, -1 not in pack or failed/inactive.
-        int32_t lookupOrRequest(uint64_t canonicalKey);
+        int32_t lookupOrRequest(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr);
+
+        void touchLayersMask(uint32_t bc7Mask, uint32_t rgbaMask);
 
         void drainCompleted(std::vector<CompletedHdImage> &out,
                             size_t maxCount = 32u,
@@ -65,7 +67,8 @@ namespace ps2gs
 
         void markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7);
         void markFailed(uint64_t key);
-        uint32_t pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer) const;
+        uint32_t pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer,
+                                   uint32_t nonEmptyMask = 0xFFFFFFFFu) const;
         void evictLayer(uint32_t layer, bool isBc7);
         void resetResident();
         HdStatsSnapshot statsSnapshot() const;

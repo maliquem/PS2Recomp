@@ -9,6 +9,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <filesystem>
 #include <system_error>
@@ -144,14 +145,21 @@ namespace ps2gs
         return true;
     }
 
+    static uint8_t packLayerTag(uint32_t layer, bool isBc7)
+    {
+        return (layer < 16u) ? static_cast<uint8_t>(0x80u | (isBc7 ? 0x40u : 0u) | (layer & 0x0Fu)) : 0u;
+    }
+
     void GsHdTextureManager::touchLayerUnlocked(uint32_t layer, bool isBc7) const
     {
         if (layer < kMaxTrackedLayers)
             (isBc7 ? m_layerTouchBc7 : m_layerTouchRgba)[layer] = ++m_touchTick;
     }
 
-    int32_t GsHdTextureManager::lookupResident(uint64_t canonicalKey) const
+    int32_t GsHdTextureManager::lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag) const
     {
+        if (outLayerTag)
+            *outLayerTag = 0u;
         if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
             return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -159,11 +167,15 @@ namespace ps2gs
         if (it == m_resident.end() || it->second.hdId == 0u)
             return 0;
         touchLayerUnlocked(it->second.layer, it->second.isBc7);
+        if (outLayerTag)
+            *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
         return static_cast<int32_t>(it->second.hdId);
     }
 
-    int32_t GsHdTextureManager::lookupOrRequest(uint64_t canonicalKey)
+    int32_t GsHdTextureManager::lookupOrRequest(uint64_t canonicalKey, uint8_t *outLayerTag)
     {
+        if (outLayerTag)
+            *outLayerTag = 0u;
         if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
             return -1;
 
@@ -173,6 +185,8 @@ namespace ps2gs
             if (it != m_resident.end() && it->second.hdId > 0u)
             {
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
+                if (outLayerTag)
+                    *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
                 return static_cast<int32_t>(it->second.hdId);
             }
             if (m_failed.find(canonicalKey) != m_failed.end())
@@ -192,6 +206,8 @@ namespace ps2gs
             if (const auto it = m_resident.find(canonicalKey); it != m_resident.end() && it->second.hdId > 0u)
             {
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
+                if (outLayerTag)
+                    *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
                 return static_cast<int32_t>(it->second.hdId);
             }
             if (m_failed.find(canonicalKey) != m_failed.end())
@@ -202,6 +218,17 @@ namespace ps2gs
         }
         m_cv.notify_one();
         return 0;
+    }
+
+    void GsHdTextureManager::touchLayersMask(uint32_t bc7Mask, uint32_t rgbaMask)
+    {
+        if (bc7Mask == 0u && rgbaMask == 0u)
+            return;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (uint32_t m = bc7Mask & ((1u << kMaxTrackedLayers) - 1u); m; m &= m - 1u)
+            touchLayerUnlocked(static_cast<uint32_t>(std::countr_zero(m)), true);
+        for (uint32_t m = rgbaMask & ((1u << kMaxTrackedLayers) - 1u); m; m &= m - 1u)
+            touchLayerUnlocked(static_cast<uint32_t>(std::countr_zero(m)), false);
     }
 
     void GsHdTextureManager::drainCompleted(std::vector<CompletedHdImage> &out, size_t maxCount, size_t maxBytes)
@@ -263,25 +290,37 @@ namespace ps2gs
         m_failed.insert(key);
     }
 
-    uint32_t GsHdTextureManager::pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer) const
+    uint32_t GsHdTextureManager::pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer, uint32_t nonEmptyMask) const
     {
         if (layerCount <= 1u)
             return 0u;
         std::lock_guard<std::mutex> lock(m_mutex);
         const auto &touches = isBc7 ? m_layerTouchBc7 : m_layerTouchRgba;
         const uint32_t limit = std::min<uint32_t>(layerCount, static_cast<uint32_t>(kMaxTrackedLayers));
-        uint32_t best = (curLayer + 1u) % limit;
-        uint64_t bestTick = UINT64_MAX;
-        for (uint32_t l = 0u; l < limit; ++l)
-        {
-            if (l == curLayer)
-                continue;
-            if (touches[l] < bestTick)
+        auto pickFromMask = [&](uint32_t mask, bool skipCur, uint32_t &outLayer) {
+            uint64_t bestTick = UINT64_MAX;
+            bool found = false;
+            for (uint32_t l = 0u; l < limit; ++l)
             {
-                bestTick = touches[l];
-                best = l;
+                if (skipCur && l == curLayer)
+                    continue;
+                if ((mask & (1u << l)) == 0u)
+                    continue;
+                if (!found || touches[l] < bestTick)
+                {
+                    bestTick = touches[l];
+                    outLayer = l;
+                    found = true;
+                }
             }
-        }
+            return found;
+        };
+        uint32_t best = (curLayer + 1u) % limit;
+        if (pickFromMask(nonEmptyMask, true, best))
+            return best;
+        if (pickFromMask(nonEmptyMask, false, best))
+            return best;
+        (void)pickFromMask(0xFFFFFFFFu, true, best);
         return best;
     }
 

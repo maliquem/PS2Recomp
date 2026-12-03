@@ -695,6 +695,8 @@ private:
     mutable std::array<uint64_t, 512> m_hdShadowPageGen{};
     mutable std::array<uint64_t, 32> m_hdShadowClutGroupHash{};
     mutable std::unordered_map<HdKeyCacheKey, HdKeyCacheEntry, HdKeyCacheKeyHash> m_hdKeyCache;
+    mutable uint32_t m_hdTouchedBc7Mask = 0u;
+    mutable uint32_t m_hdTouchedRgbaMask = 0u;
     mutable std::vector<uint8_t> m_hdScratchRgba;
     mutable uint32_t m_hdStageParity = 0u;
     std::unique_ptr<gshw::Raster> m_hwRaster; // set while GSScaleMode::Hardware is on
@@ -720,6 +722,7 @@ private:
         uint32_t slot, first, last, stamp; // atlas origin (or bit 31 = HD), pages read, m_hwGenTick at decode
         int32_t hdId = -1;                 // -1 none, 0 pending async decode, >0 resident hdId
         uint64_t canonicalKey = 0u;
+        uint8_t hdLayerTag = 0u;           // bit 7: valid, bit 6: isBc7, bits 3..0: layer
     };
     using HwTexKey = std::array<uint32_t, 8>;
     mutable std::map<HwTexKey, HwTex> m_hwTexCache;
