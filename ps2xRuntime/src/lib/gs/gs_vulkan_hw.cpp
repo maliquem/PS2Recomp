@@ -128,7 +128,7 @@ uint32_t currentPid()
 struct DrawPush
 {
     float ndc[2];
-    uint32_t firstEntry, scale, texFilter;
+    uint32_t firstEntry, scale;
 };
 struct SyncPush // gs_hw_load / gs_hw_store
 {
@@ -686,40 +686,74 @@ public:
     std::vector<uint64_t> defaultWarmKeys(uint32_t texFilter) const
     {
         std::vector<int32_t> rawKeys;
-        if (extDynState1 && extDynState3)
+        for (int ztst : {1, 2})
         {
-            const int sceneMask = (0xFu << 2) | (1 << 6);
-            for (int tex : {0, kKeyTex})
-                for (int ate : {0, 1})
-                    for (int out : {0, 1, 1 | kKeySingle})
-                        rawKeys.push_back(sceneMask | tex | (ate << 9) | out);
-            for (int failBit : {0, kKeyFail})
-                for (int out : {0, 1, 1 | kKeySingle})
-                    rawKeys.push_back(sceneMask | kKeyTex | (1 << 9) | (1 << 12) | failBit | out);
-            for (int tex : {0, kKeyTex})
-                for (int ate : {0, 1})
-                    for (int mode : {1, kKeyUiAdd})
-                        rawKeys.push_back(kKeyUi | (0xFu << 2) | (1 << 6) | tex | (ate << 9) | mode);
-        }
-        else
-        {
-            const int uiBase = kKeyUi | (0xFu << 2) | (1 << 6);
+            const int uiBase = kKeyUi | (0xFu << 2) | (ztst << 6);
             for (int blend : {0, 1})
+            {
                 for (int ate : {0, 1})
                     rawKeys.push_back(uiBase | kKeyTex | blend | (ate << 9));
-            rawKeys.push_back(uiBase | kKeyTex | 2 | kKeyUiAdd);
-            rawKeys.push_back(uiBase | 0);
-            rawKeys.push_back(uiBase | 1);
-            const int sceneMask = 0xFu << 2;
-            for (int ztst : {1, 2})
-                for (int zwrt : {0, 1})
-                    for (int blend : {0, 1, 2, 3})
-                        for (int ate : {0, 1})
-                            rawKeys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | blend | (ate << 9));
-            rawKeys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | kKeySingle);
-            for (int blend : {0, 1, 3})
-                rawKeys.push_back(sceneMask | (1 << 6) | blend);
+                rawKeys.push_back(uiBase | kKeyTex | blend | kKeyUiFade);
+            }
+            for (int ate : {0, 1})
+            {
+                rawKeys.push_back(uiBase | kKeyTex | 2 | kKeyUiAdd | (ate << 9));
+                rawKeys.push_back(uiBase | kKeyTex | 3 | kKeyUiSub | (ate << 9));
+            }
+            if (ztst == 1)
+            {
+                for (int blend : {0, 1})
+                    rawKeys.push_back(uiBase | kKeyTex | blend | (1 << 8));
+                for (int ate : {0, 1})
+                {
+                    rawKeys.push_back(uiBase | (ate << 9));
+                    rawKeys.push_back(uiBase | kKeyUiAdd | (ate << 9));
+                }
+                rawKeys.push_back(uiBase | 1);
+                rawKeys.push_back(uiBase | 1 | kKeyUiFade);
+                rawKeys.push_back(uiBase | 2 | kKeyUiAdd);
+                rawKeys.push_back(uiBase | 2 | kKeyUiAdd | kKeyUiFade);
+            }
         }
+        const int sceneMask = 0xFu << 2;
+        for (int ztst : {1, 2})
+        {
+            for (int zwrt : {0, 1})
+            {
+                if (ztst == 1 && zwrt == 1)
+                {
+                    for (int k : {0, 1, 1 | (1 << 9)})
+                        rawKeys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | k);
+                    continue;
+                }
+                for (int blend : {0, 1, 2, 3})
+                {
+                    if (ztst == 2 && zwrt == 0 && blend == 0)
+                        continue;
+                    for (int ate : {0, 1})
+                        rawKeys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | blend | (ate << 9));
+                }
+            }
+        }
+        rawKeys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | kKeySingle);
+        rawKeys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | (1 << 9) | kKeySingle);
+        for (int afail : {1, 2, 3})
+        {
+            const int fBase = sceneMask | (2 << 6) | (1 << 8) | kKeyTex | (1 << 9) | (afail << 12);
+            for (int failBit : {0, kKeyFail})
+            {
+                rawKeys.push_back(fBase | failBit);
+                if (afail == 1)
+                {
+                    rawKeys.push_back(fBase | failBit | 1);
+                    rawKeys.push_back(fBase | failBit | 1 | kKeySingle);
+                }
+            }
+        }
+        for (int blend : {0, 1, 3})
+            rawKeys.push_back(sceneMask | (1 << 6) | blend);
+        rawKeys.push_back(sceneMask | (1 << 6) | 1 | kKeySingle);
+
         std::vector<uint64_t> out;
         out.reserve(rawKeys.size());
         for (int32_t rk : rawKeys)
@@ -1937,7 +1971,7 @@ public:
                 const int32_t x1 = std::min(q.x1, area[2]), y1 = std::min(q.y1, area[3]);
                 if (x1 <= x0 || y1 <= y0)
                     continue;
-                const DrawPush dp{{2.0f / float(VW), 2.0f / float(VH)}, q.first, S, curTexFilter};
+                const DrawPush dp{{2.0f / float(VW), 2.0f / float(VH)}, q.first, S};
                 vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(dp), &dp);
                 const VkRect2D sc{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
                 vkCmdSetScissor(cb, 0, 1, &sc);
@@ -2178,13 +2212,11 @@ DynamicStateSupport queryDynamicStateSupport(void *vkGetInstanceProcAddr, void *
 void buildDynamicStateFeatureChain(bool eds1, bool eds3, DynamicStateFeatureChain &out)
 {
     out = {};
-    static_assert(sizeof(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT) % 8u == 0u);
-    static_assert(sizeof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT) % 8u == 0u);
     static_assert(sizeof(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT) +
-                      sizeof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT) <=
+                      sizeof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT) + 8u <=
                   sizeof(out.storage));
     size_t offset = 0u;
-    void **tail = const_cast<void **>(&out.pNext);
+    void **tail = &out.pNext;
     if (eds1)
     {
         VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f1{
@@ -2194,7 +2226,7 @@ void buildDynamicStateFeatureChain(bool eds1, bool eds3, DynamicStateFeatureChai
         std::memcpy(dst, &f1, sizeof(f1));
         *tail = dst;
         tail = &static_cast<VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *>(dst)->pNext;
-        offset += sizeof(f1);
+        offset = (offset + sizeof(f1) + 7u) & ~size_t(7u);
     }
     if (eds3)
     {
@@ -2207,13 +2239,14 @@ void buildDynamicStateFeatureChain(bool eds1, bool eds3, DynamicStateFeatureChai
         std::memcpy(dst, &f3, sizeof(f3));
         *tail = dst;
         tail = &static_cast<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *>(dst)->pNext;
-        offset += sizeof(f3);
+        offset = (offset + sizeof(f3) + 7u) & ~size_t(7u);
     }
 }
 
 std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance, void *physicalDevice, void *device,
                                        uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why,
-                                       bool anisoCapable, bool bcCapable, bool extDynState1, bool extDynState3)
+                                       bool anisoCapable, bool bcCapable, bool extDynState1, bool extDynState3,
+                                       uint32_t texFilter, uint32_t anisotropy)
 {
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
     const VkInstance inst = static_cast<VkInstance>(instance);
@@ -2276,6 +2309,7 @@ std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance
     r->H = imageH1x * scale;
     r->anisoEnabled = anisoCapable;
     r->bcEnabled = bcCapable;
+    r->setTextureFilter(texFilter, anisotropy);
     if (!r->init())
     {
         why = "could not create the raster's images, pipelines or sets";

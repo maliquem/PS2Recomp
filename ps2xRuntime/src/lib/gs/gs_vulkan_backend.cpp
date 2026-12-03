@@ -4252,7 +4252,8 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
             std::string why;
             m_hwRaster = gshw::Raster::Create(reinterpret_cast<void *>(m_vk.vkGetInstanceProcAddr), m_instance,
                                               m_physicalDevice, m_device, scale, kHwImageW, kHwImageH, why,
-                                              m_anisotropyCapable, m_bcCapable, m_extDynState1, m_extDynState3);
+                                              m_anisotropyCapable, m_bcCapable, m_extDynState1, m_extDynState3,
+                                              static_cast<uint32_t>(m_texFilter), m_texAnisotropy);
             if (!m_hwRaster)
                 std::cerr << "[gs:scale] hardware raster: " << why << "; running as B" << std::endl;
             else
@@ -5924,7 +5925,8 @@ gshw::Raster *GSVulkanBackend::ensureUiRasterUnlocked() const
         const uint32_t scale = std::clamp(m_scale.load(std::memory_order_relaxed), 1u, 8u);
         m_uiRaster = gshw::Raster::Create(reinterpret_cast<void *>(m_vk.vkGetInstanceProcAddr), m_instance,
                                           m_physicalDevice, m_device, scale, kHwImageW, kHwImageH, why,
-                                          m_anisotropyCapable, m_bcCapable, m_extDynState1, m_extDynState3);
+                                          m_anisotropyCapable, m_bcCapable, m_extDynState1, m_extDynState3,
+                                          static_cast<uint32_t>(m_texFilter), m_texAnisotropy);
         if (!m_uiRaster)
         {
             static bool warned = false;

@@ -124,7 +124,7 @@ struct DynamicStateSupport
 struct DynamicStateFeatureChain
 {
     alignas(8) uint8_t storage[256]{};
-    const void *pNext = nullptr;
+    void *pNext = nullptr;
 };
 
 DynamicStateSupport queryDynamicStateSupport(void *vkGetInstanceProcAddr, void *instance, void *physDev);
@@ -137,7 +137,8 @@ public:
     static std::unique_ptr<Raster> Create(void *getInstanceProcAddr, void *instance, void *physicalDevice, void *device,
                                           uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why,
                                           bool anisoCapable = false, bool bcCapable = false,
-                                          bool extDynState1 = false, bool extDynState3 = false);
+                                          bool extDynState1 = false, bool extDynState3 = false,
+                                          uint32_t texFilter = 0u, uint32_t anisotropy = 1u);
     virtual ~Raster() = default;
     virtual void setTextureFilter(uint32_t filter, uint32_t anisotropy) = 0;
     virtual bool bcCompressionAvailable() const = 0;

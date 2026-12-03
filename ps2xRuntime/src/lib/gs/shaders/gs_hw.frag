@@ -72,7 +72,6 @@ layout(push_constant, std430) uniform HwPush
     vec2 ndcScale;
     uint firstEntry;
     uint scale;
-    uint texFilter;
 } pc;
 
 // Pipelines of draws without an alpha test have no discard, so the early depth test stays on.

@@ -34,7 +34,6 @@ layout(push_constant, std430) uniform HwPush
     vec2 ndcScale;   // 2 / target size in samples
     uint firstEntry;
     uint scale;
-    uint texFilter;
 } pc;
 
 #ifdef GS_HW_GAME
