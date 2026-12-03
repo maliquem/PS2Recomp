@@ -386,17 +386,25 @@ private:
 
     // GSScaleMode::Hardware: the open batch's class for this draw (raster or compute), closing it on a flip, a new
     // target or a full atlas. Returns the pipeline key (gs_hw_key.h + gshw bits) and sets slot, or -1 (compute).
+    struct HdUvRect
+    {
+        bool valid = false;
+        int32_t minU = 0, minV = 0, maxU = 0, maxV = 0;
+    };
     void hwOpenBatchUnlocked(const GSDrawState &st, bool ui, int uiIdx = -1) const;
     int hwResolveTextureUnlocked(const GSDrawState &st, uint32_t stagingTexOff, uint32_t stagingTexRect,
                                  uint64_t stagingHash, uint32_t stagingRrh, int key,
-                                 bool uiBatch, uint32_t &slot) const;
+                                 bool uiBatch, uint32_t &slot,
+                                 const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr) const;
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
                             uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
-                            uint32_t &slot) const;
+                            uint32_t &slot,
+                            const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr) const;
     int hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
                               uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                               bool &outUsesVramTex, uint32_t &outTexFirst, uint32_t &outTexLast,
-                              uint32_t &slot) const;
+                              uint32_t &slot,
+                              const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr) const;
     void hwEmitUiDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0,
                               int x1, int y1, const HwShape &shape, bool usesVramTex,
                               uint32_t texFirst, uint32_t texLast) const;
@@ -458,9 +466,13 @@ private:
                                     uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
                                     uint32_t startPixel, uint32_t pixelCount, const uint8_t *bytes) const;
     void hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) const;
-    void hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut) const;
+    void hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut, uint32_t groupMask) const;
+    void hdRecordUploadRectUnlocked(uint32_t dbp, uint8_t dpsm, uint32_t bw,
+                                    uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                    uint32_t firstPage, uint32_t lastPage) const;
     void hdInvalidateUploadRectsUnlocked(const PageMask &pages, const BlockMask *blocks = nullptr) const;
     void hdInvalidateUploadRectsRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
+    void hdInvalidatePatchCacheUnlocked(const PageMask &pages, const BlockMask *blocks = nullptr) const;
     void hdClearGpuWrittenRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
     void hdMarkGpuWrittenBlocksUnlocked(const PageMask &pages, const BlockMask *blocks) const;
     void hdClearGpuWrittenBlocksUnlocked(const BlockMask &clearBlocks) const;
@@ -663,19 +675,38 @@ private:
     mutable std::array<uint8_t, 1024> m_hdShadowClut{};
     struct HdUploadRect
     {
-        uint16_t w = 0u, h = 0u;
+        uint16_t dsax = 0u, dsay = 0u, w = 0u, h = 0u;
         uint16_t firstPage = 0u, lastPage = 0u;
         uint16_t bw = 1u;
         uint8_t psm = 0u;
     };
-    mutable std::unordered_map<uint32_t, HdUploadRect> m_hdUploadRects;
+    mutable std::unordered_map<uint32_t, std::vector<HdUploadRect>> m_hdUploadRects;
+    struct HdReadbackRec
+    {
+        uint32_t sbp = 0u, sbw = 1u, rrw = 0u, rrh = 0u;
+        uint8_t spsm = 0u;
+    };
+    struct HdPatchBase
+    {
+        uint64_t canonicalKey = 0u, clutHash = 0u;
+        uint32_t tbw = 1u, origW = 0u, origH = 0u, accumChanged = 0u;
+        uint16_t firstPage = 0u, lastPage = 0u;
+        uint8_t psm = 0u, cpsm = 0u, csm = 0u, csa = 0u;
+    };
+    mutable std::array<HdReadbackRec, 8> m_hdReadbacks{};
+    mutable uint32_t m_hdReadbackCount = 0u, m_hdReadbackNext = 0u;
+    mutable std::unordered_map<uint32_t, HdPatchBase> m_hdLastMatchedByTbp;
+    mutable std::unordered_map<uint32_t, HdPatchBase> m_hdRmwFallback;
+    mutable bool m_hdTransferRmwActive = false;
+    mutable uint32_t m_hdTransferRmwChangedPx = 0u, m_hdTransferRmwTotalPx = 0u;
+    mutable HdPatchBase m_hdTransferRmwBase{};
     mutable PageMask m_hdGpuWrittenPages{};
     mutable BlockMask m_hdGpuWrittenBlocks{};
     mutable uint32_t m_hdGpuWrittenClutMask = 0u;
     struct HdKeyCacheKey
     {
         uint32_t tbp0 = 0u, tbw = 0u;
-        uint16_t origW = 0u, origH = 0u;
+        uint16_t srcX = 0u, srcY = 0u, origW = 0u, origH = 0u;
         uint8_t psm = 0u, cpsm = 0u, csm = 0u, csa = 0u;
         uint64_t clutHash = 0u;
         bool operator==(const HdKeyCacheKey &) const = default;
@@ -694,6 +725,7 @@ private:
     mutable uint64_t m_hdShadowVramGen = 1u;
     mutable std::array<uint64_t, 512> m_hdShadowPageGen{};
     mutable std::array<uint64_t, 32> m_hdShadowClutGroupHash{};
+    mutable std::array<uint64_t, 32> m_hdShadowClutGroupSrcSig{};
     mutable std::unordered_map<HdKeyCacheKey, HdKeyCacheEntry, HdKeyCacheKeyHash> m_hdKeyCache;
     mutable uint32_t m_hdTouchedBc7Mask = 0u;
     mutable uint32_t m_hdTouchedRgbaMask = 0u;

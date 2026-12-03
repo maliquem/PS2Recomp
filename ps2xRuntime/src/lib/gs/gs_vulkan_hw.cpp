@@ -9,12 +9,14 @@
 #include "runtime/gs/gs_vulkan_shaders.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <thread>
 #include <utility>
 #include <vector>
 #if defined(_WIN32)
@@ -42,6 +44,7 @@ namespace
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout)    \
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines)      \
     X(vkDestroyPipeline) X(vkCreatePipelineCache) X(vkDestroyPipelineCache) X(vkGetPipelineCacheData)                  \
+    X(vkMergePipelineCaches)                                                                                           \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkAllocateDescriptorSets)                                   \
     X(vkUpdateDescriptorSets) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline)                      \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)              \
@@ -221,6 +224,11 @@ public:
     std::filesystem::path pipeCachePath;
     bool pipeCacheDirty = false;
     std::map<int, VkPipeline> pipes;
+    std::thread prewarmThread;
+    std::atomic<bool> prewarmStop{false};
+    std::atomic<bool> prewarmReady{false};
+    VkPipelineCache prewarmCache = VK_NULL_HANDLE;
+    std::vector<std::pair<int32_t, VkPipeline>> prewarmPipes;
     struct SetEntry
     {
         Buffers buffers{};
@@ -282,8 +290,14 @@ public:
 
     ~RasterImpl() override
     {
+        prewarmStop.store(true, std::memory_order_release);
         if (!dev)
+        {
+            if (prewarmThread.joinable())
+                prewarmThread.join();
             return;
+        }
+        drainPrewarm(true);
         vkDeviceWaitIdle(dev);
         savePipeCache();
         for (auto &p : pipes)
@@ -448,7 +462,7 @@ public:
     }
 
     // key -1 / -2: the load pipelines, color only / Z only (planes into the image: no blend, depth ALWAYS written).
-    VkPipeline graphics(int key)
+    VkPipeline graphics(int key, VkPipelineCache cache = VK_NULL_HANDLE)
     {
         const bool load = key < 0;
         const bool isUi = !load && (key & kKeyUi) != 0;
@@ -595,7 +609,7 @@ public:
         pi.layout = layout;
         pi.renderPass = pass;
         VkPipeline p = VK_NULL_HANDLE;
-        if (vkCreateGraphicsPipelines(dev, pipeCache, 1, &pi, nullptr, &p) != VK_SUCCESS)
+        if (vkCreateGraphicsPipelines(dev, cache ? cache : pipeCache, 1, &pi, nullptr, &p) != VK_SUCCESS)
         {
             std::fprintf(stderr, "[gs:hw] pipeline for key 0x%x failed: its batches stay in the compute\n", unsigned(key));
             p = VK_NULL_HANDLE;
@@ -603,8 +617,82 @@ public:
         return p;
     }
 
+    static std::vector<int32_t> defaultWarmKeys()
+    {
+        std::vector<int32_t> keys;
+        const int uiBase = kKeyUi | (0xFu << 2) | (1 << 6);
+        for (int blend : {0, 1})
+            for (int ate : {0, 1})
+                keys.push_back(uiBase | kKeyTex | blend | (ate << 9));
+        for (int blend : {0, 1})
+            keys.push_back(uiBase | kKeyTex | blend | (1 << 8));
+        keys.push_back(uiBase | kKeyTex | 2 | kKeyUiAdd);
+        keys.push_back(uiBase | kKeyTex | 3 | kKeyUiSub);
+        keys.push_back(uiBase | 0);
+        keys.push_back(uiBase | 1);
+        keys.push_back(uiBase | 1 | kKeyUiFade);
+        keys.push_back(uiBase | 2 | kKeyUiAdd);
+        keys.push_back(uiBase | 2 | kKeyUiAdd | kKeyUiFade);
+
+        const int sceneMask = 0xFu << 2;
+        for (int ztst : {1, 2})
+        {
+            for (int zwrt : {0, 1})
+            {
+                if (ztst == 1 && zwrt == 1)
+                {
+                    for (int k : {0, 1, 1 | (1 << 9)})
+                        keys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | k);
+                    continue;
+                }
+                for (int blend : {0, 1, 2})
+                {
+                    if (ztst == 2 && zwrt == 0 && blend == 0)
+                        continue;
+                    for (int ate : {0, 1})
+                        keys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | blend | (ate << 9));
+                }
+            }
+        }
+        keys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | kKeySingle);
+        keys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | (1 << 9) | kKeySingle);
+        for (int blend : {0, 1, 3})
+            keys.push_back(sceneMask | (1 << 6) | blend);
+        keys.push_back(sceneMask | (1 << 6) | 1 | kKeySingle);
+        return keys;
+    }
+
+    void drainPrewarm(bool force = false)
+    {
+        if (!force && !prewarmReady.load(std::memory_order_acquire))
+            return;
+        if (prewarmThread.joinable())
+            prewarmThread.join();
+        for (const auto &kv : prewarmPipes)
+        {
+            if (kv.second == VK_NULL_HANDLE)
+                continue;
+            if (pipes.find(kv.first) == pipes.end())
+                pipes[kv.first] = kv.second;
+            else
+                vkDestroyPipeline(dev, kv.second, nullptr);
+        }
+        if (!prewarmPipes.empty() || prewarmCache)
+            pipeCacheDirty = true;
+        if (prewarmCache)
+        {
+            if (pipeCache)
+                vkMergePipelineCaches(dev, pipeCache, 1, &prewarmCache);
+            vkDestroyPipelineCache(dev, prewarmCache, nullptr);
+            prewarmCache = VK_NULL_HANDLE;
+        }
+        prewarmPipes.clear();
+        prewarmReady.store(false, std::memory_order_release);
+    }
+
     VkPipeline drawPipe(int key)
     {
+        drainPrewarm(false);
         auto it = pipes.find(key);
         if (it != pipes.end())
             return it->second;
@@ -818,13 +906,56 @@ public:
         decodePipe = compute(decodeCs);
         if (!loadColorPipe || !loadZPipe || !storePipe || !store1xPipe || !decodePipe || !target(0, false) || !target(0, true))
             return false;
-        // Pre-warm previously seen raster pipelines from the disk cache so gameplay hits zero driver compiles.
-        for (int32_t k : cachedKeys)
+        // Pre-warm cached keys synchronously when driver blob matches; compile missing/cold keys in background.
+        std::vector<int32_t> warmTodo;
+        if (!cachedBlob.empty())
         {
-            if (k < 0 || (!logicOp && (k & kKeyMsk)))
-                continue;
-            if (pipes.find(k) == pipes.end())
-                pipes[k] = graphics(k);
+            for (int32_t k : cachedKeys)
+            {
+                if (k < 0 || (!logicOp && (k & kKeyMsk)))
+                    continue;
+                if (pipes.find(k) == pipes.end())
+                    pipes[k] = graphics(k);
+            }
+        }
+        else
+        {
+            warmTodo = std::move(cachedKeys);
+        }
+        if (!(skipBits() & 32u))
+        {
+            for (int32_t k : defaultWarmKeys())
+                warmTodo.push_back(k);
+            std::sort(warmTodo.begin(), warmTodo.end());
+            warmTodo.erase(std::unique(warmTodo.begin(), warmTodo.end()), warmTodo.end());
+            warmTodo.erase(std::remove_if(warmTodo.begin(), warmTodo.end(), [&](int32_t k) {
+                               return k < 0 || (!logicOp && (k & kKeyMsk)) || pipes.find(k) != pipes.end();
+                           }),
+                           warmTodo.end());
+            if (!warmTodo.empty())
+            {
+                VkPipelineCacheCreateInfo wci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+                if (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache)
+                {
+                    prewarmStop.store(false, std::memory_order_relaxed);
+                    prewarmReady.store(false, std::memory_order_relaxed);
+                    prewarmThread = std::thread([this, todo = std::move(warmTodo)]() {
+                        prewarmPipes.reserve(todo.size());
+                        for (int32_t k : todo)
+                        {
+                            if (prewarmStop.load(std::memory_order_acquire))
+                                break;
+                            if (VkPipeline p = graphics(k, prewarmCache))
+                                prewarmPipes.emplace_back(k, p);
+                        }
+                        prewarmReady.store(true, std::memory_order_release);
+                    });
+                }
+                else
+                {
+                    prewarmCache = VK_NULL_HANDLE;
+                }
+            }
         }
         return true;
     }

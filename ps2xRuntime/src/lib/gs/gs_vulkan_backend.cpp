@@ -3071,7 +3071,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     if (scaled && m_hwRaster && hdActiveUnlocked())
     {
         std::vector<ps2gs::CompletedHdImage> completed;
-        m_hdMgr->drainCompleted(completed, 128u, 16u * 1024u * 1024u);
+        m_hdMgr->drainCompleted(completed, 128u, 8u * 1024u * 1024u);
         if (!completed.empty())
         {
             const uint32_t maxDim = m_hwRaster->maxHdTextureDim();
@@ -4344,35 +4344,89 @@ bool GSVulkanBackend::hdActiveUnlocked() const
 #endif
 }
 
+void GSVulkanBackend::hdRecordUploadRectUnlocked(uint32_t dbp, uint8_t dpsm, uint32_t bw,
+                                                 uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                                 uint32_t firstPage, uint32_t lastPage) const
+{
+    if (!hdActiveUnlocked() || rrw == 0u || rrh == 0u || dsax + rrw > 1024u || dsay + rrh > 1024u)
+        return;
+    auto &vec = m_hdUploadRects[dbp];
+    const uint32_t rx1 = dsax + rrw;
+    const uint32_t ry1 = dsay + rrh;
+    for (auto it = vec.begin(); it != vec.end();)
+    {
+        const uint32_t ex1 = static_cast<uint32_t>(it->dsax) + it->w;
+        const uint32_t ey1 = static_cast<uint32_t>(it->dsay) + it->h;
+        if (dsax < ex1 && it->dsax < rx1 && dsay < ey1 && it->dsay < ry1)
+            it = vec.erase(it);
+        else
+            ++it;
+    }
+    if (vec.size() >= 8u)
+        vec.erase(vec.begin());
+    vec.push_back(HdUploadRect{static_cast<uint16_t>(dsax), static_cast<uint16_t>(dsay),
+                               static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh),
+                               static_cast<uint16_t>(firstPage), static_cast<uint16_t>(lastPage),
+                               static_cast<uint16_t>(std::max<uint32_t>(bw, 1u)), dpsm});
+}
+
 void GSVulkanBackend::hdInvalidateUploadRectsRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const
 {
-    if (m_hdUploadRects.empty() || lastPage < firstPage)
+    if (lastPage < firstPage)
         return;
     for (auto it = m_hdUploadRects.begin(); it != m_hdUploadRects.end();)
     {
-        if (!(it->second.lastPage < firstPage || it->second.firstPage > lastPage))
-            it = m_hdUploadRects.erase(it);
-        else
-            ++it;
+        auto &vec = it->second;
+        for (auto rit = vec.begin(); rit != vec.end();)
+        {
+            if (!(rit->lastPage < firstPage || rit->firstPage > lastPage))
+                rit = vec.erase(rit);
+            else
+                ++rit;
+        }
+        it = vec.empty() ? m_hdUploadRects.erase(it) : std::next(it);
+    }
+    for (auto *m : {&m_hdRmwFallback, &m_hdLastMatchedByTbp})
+    {
+        for (auto it = m->begin(); it != m->end();)
+            it = !(it->second.lastPage < firstPage || it->second.firstPage > lastPage) ? m->erase(it) : std::next(it);
     }
 }
 
 void GSVulkanBackend::hdInvalidateUploadRectsUnlocked(const PageMask &pages, const BlockMask *blocks) const
 {
-    if (m_hdUploadRects.empty())
-        return;
     for (auto it = m_hdUploadRects.begin(); it != m_hdUploadRects.end();)
     {
-        bool hit = maskOverlapsRange(pages, it->second.firstPage, it->second.lastPage);
-        if (hit && blocks)
-            (void)filterPagesByBlockRect(pages, *blocks, it->second.psm, it->first,
-                                         std::max<uint16_t>(it->second.bw, 1u), 0, 0,
-                                         static_cast<int32_t>(it->second.w) - 1,
-                                         static_cast<int32_t>(it->second.h) - 1, hit);
-        if (hit)
-            it = m_hdUploadRects.erase(it);
-        else
-            ++it;
+        auto &vec = it->second;
+        for (auto rit = vec.begin(); rit != vec.end();)
+        {
+            bool hit = maskOverlapsRange(pages, rit->firstPage, rit->lastPage);
+            if (hit && blocks)
+                (void)filterPagesByBlockRect(pages, *blocks, rit->psm, it->first,
+                                             std::max<uint16_t>(rit->bw, 1u),
+                                             static_cast<int32_t>(rit->dsax), static_cast<int32_t>(rit->dsay),
+                                             static_cast<int32_t>(rit->dsax + rit->w) - 1,
+                                             static_cast<int32_t>(rit->dsay + rit->h) - 1, hit);
+            rit = hit ? vec.erase(rit) : std::next(rit);
+        }
+        it = vec.empty() ? m_hdUploadRects.erase(it) : std::next(it);
+    }
+}
+
+void GSVulkanBackend::hdInvalidatePatchCacheUnlocked(const PageMask &pages, const BlockMask *blocks) const
+{
+    for (auto *m : {&m_hdRmwFallback, &m_hdLastMatchedByTbp})
+    {
+        for (auto it = m->begin(); it != m->end();)
+        {
+            bool hit = maskOverlapsRange(pages, it->second.firstPage, it->second.lastPage);
+            if (hit && blocks && it->second.origW > 0u && it->second.origH > 0u)
+                (void)filterPagesByBlockRect(pages, *blocks, it->second.psm, it->first,
+                                             std::max<uint32_t>(it->second.tbw, 1u), 0, 0,
+                                             static_cast<int32_t>(it->second.origW) - 1,
+                                             static_cast<int32_t>(it->second.origH) - 1, hit);
+            it = hit ? m->erase(it) : std::next(it);
+        }
     }
 }
 
@@ -4434,6 +4488,7 @@ size_t GSVulkanBackend::HdKeyCacheKeyHash::operator()(const HdKeyCacheKey &k) co
 {
     uint64_t h = mix64(static_cast<uint64_t>(k.tbp0) | (static_cast<uint64_t>(k.tbw) << 16u) |
                        (static_cast<uint64_t>(k.origW) << 32u) | (static_cast<uint64_t>(k.origH) << 48u));
+    h = mix64(h ^ (static_cast<uint64_t>(k.srcX) | (static_cast<uint64_t>(k.srcY) << 16u)));
     h = mix64(h ^ (static_cast<uint64_t>(k.psm) | (static_cast<uint64_t>(k.cpsm) << 8u) |
                    (static_cast<uint64_t>(k.csm) << 16u) | (static_cast<uint64_t>(k.csa) << 24u)));
     return static_cast<size_t>(mix64(h ^ k.clutHash));
@@ -4449,8 +4504,14 @@ void GSVulkanBackend::hdTouchShadowPagesUnlocked(uint32_t firstPage, uint32_t la
 void GSVulkanBackend::hdResetShadowCacheUnlocked() const
 {
     m_hdKeyCache.clear();
+    m_hdReadbackCount = 0u;
+    m_hdReadbackNext = 0u;
+    m_hdLastMatchedByTbp.clear();
+    m_hdRmwFallback.clear();
+    m_hdTransferRmwActive = false;
     m_hdTouchedBc7Mask = 0u;
     m_hdTouchedRgbaMask = 0u;
+    m_hdShadowClutGroupSrcSig.fill(0ull);
     const uint64_t gen = ++m_hdShadowVramGen;
     m_hdShadowPageGen.fill(gen);
     hdRefreshShadowClutHashUnlocked(0xFFFFFFFFu);
@@ -4503,6 +4564,8 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
 
     const uint32_t strideBw = std::max(dbw, 1u);
     uint8_t *vram = m_hdShadowVram.data();
+    const bool rmwActive = m_hdTransferRmwActive && hdActiveUnlocked();
+    GSMem::TexturePageCache rmwCache;
     for (uint32_t i = 0u; i < pixelCount; ++i)
     {
         const uint32_t p = startPixel + i;
@@ -4514,6 +4577,8 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
         {
             uint32_t v = 0u;
             std::memcpy(&v, bytes + i * 4u, 4u);
+            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != v)
+                ++m_hdTransferRmwChangedPx;
             GSMem::WriteCT32(vram, dbp, strideBw, x, y, v);
             break;
         }
@@ -4521,6 +4586,8 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
         {
             uint32_t v = 0u;
             std::memcpy(&v, bytes + i * 4u, 4u);
+            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != v)
+                ++m_hdTransferRmwChangedPx;
             GSMem::WriteZ32(vram, dbp, strideBw, x, y, v);
             break;
         }
@@ -4530,6 +4597,8 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
             const uint32_t v = static_cast<uint32_t>(bytes[i * 3u + 0u]) |
                                (static_cast<uint32_t>(bytes[i * 3u + 1u]) << 8u) |
                                (static_cast<uint32_t>(bytes[i * 3u + 2u]) << 16u);
+            if (rmwActive && (GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) & 0x00FFFFFFu) != v)
+                ++m_hdTransferRmwChangedPx;
             if (dpsm == GS_PSM_CT24)
                 GSMem::WriteCT24(vram, dbp, strideBw, x, y, v);
             else
@@ -4543,6 +4612,8 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
         {
             uint16_t v = 0u;
             std::memcpy(&v, bytes + i * 2u, 2u);
+            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != v)
+                ++m_hdTransferRmwChangedPx;
             if (dpsm == GS_PSM_CT16)
                 GSMem::WriteCT16(vram, dbp, strideBw, x, y, v);
             else if (dpsm == GS_PSM_CT16S)
@@ -4554,10 +4625,13 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
             break;
         }
         case GS_PSM_T8:
-            GSMem::WriteP8(vram, dbp, strideBw, x, y, bytes[i]);
-            break;
         case GS_PSM_T8H:
-            GSMem::WriteP8H(vram, dbp, strideBw, x, y, bytes[i]);
+            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != bytes[i])
+                ++m_hdTransferRmwChangedPx;
+            if (dpsm == GS_PSM_T8)
+                GSMem::WriteP8(vram, dbp, strideBw, x, y, bytes[i]);
+            else
+                GSMem::WriteP8H(vram, dbp, strideBw, x, y, bytes[i]);
             break;
         case GS_PSM_T4:
         case GS_PSM_T4HL:
@@ -4565,6 +4639,8 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
         {
             const uint8_t b = bytes[i >> 1u];
             const uint32_t val = ((i & 1u) != 0u) ? ((b >> 4u) & 0x0Fu) : (b & 0x0Fu);
+            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != val)
+                ++m_hdTransferRmwChangedPx;
             if (dpsm == GS_PSM_T4)
                 GSMem::WriteP4(vram, dbp, strideBw, x, y, val);
             else if (dpsm == GS_PSM_T4HL)
@@ -4583,10 +4659,11 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
     const uint32_t yEnd = dsay + ((startPixel + pixelCount - 1u) / rrw);
     computePsmPageRange(dpsm, dbp, strideBw, dsax, yStart, dsax + rrw - 1u, yEnd, firstPage, lastPage);
     hdTouchShadowPagesUnlocked(firstPage, lastPage);
-    if (dsax < 2048u && yStart < 2048u && dsax + rrw - 1u < 2048u && yEnd < 2048u)
+    PageMask upPages{};
+    BlockMask upBlocks{};
+    const bool inRange = dsax < 2048u && yStart < 2048u && dsax + rrw - 1u < 2048u && yEnd < 2048u;
+    if (inRange)
     {
-        PageMask upPages{};
-        BlockMask upBlocks{};
         setPageRange(upPages, firstPage, lastPage);
         stampBlockRect(dpsm, dbp, strideBw, static_cast<int32_t>(dsax), static_cast<int32_t>(yStart),
                        static_cast<int32_t>(dsax + rrw - 1u), static_cast<int32_t>(yEnd), &upBlocks);
@@ -4601,14 +4678,41 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
         hdClearGpuWrittenRangeUnlocked(firstPage, lastPage);
     }
 
-    if (hdActiveUnlocked() && dsax == 0u && dsay == 0u && startPixel + pixelCount >= rrw * rrh && rrw <= 1024u && rrh <= 1024u)
+    const bool finished = startPixel + pixelCount >= rrw * rrh;
+    if (rmwActive && finished)
+    {
+        const uint32_t newAccum = m_hdTransferRmwBase.accumChanged + m_hdTransferRmwChangedPx;
+        if (m_hdTransferRmwTotalPx > 0u &&
+            static_cast<uint64_t>(m_hdTransferRmwChangedPx) * 20ull <= m_hdTransferRmwTotalPx &&
+            static_cast<uint64_t>(newAccum) * 7ull <= m_hdTransferRmwTotalPx)
+        {
+            m_hdTransferRmwBase.accumChanged = newAccum;
+            m_hdRmwFallback[dbp] = m_hdTransferRmwBase;
+        }
+        else
+        {
+            m_hdRmwFallback.erase(dbp);
+            m_hdLastMatchedByTbp.erase(dbp);
+        }
+        m_hdTransferRmwActive = false;
+    }
+    else if (!m_hdTransferRmwActive)
+    {
+        if (inRange)
+            hdInvalidatePatchCacheUnlocked(upPages, &upBlocks);
+        else
+        {
+            setPageRange(upPages, firstPage, lastPage);
+            hdInvalidatePatchCacheUnlocked(upPages, nullptr);
+        }
+    }
+
+    if (finished)
     {
         uint32_t rectFirst = firstPage, rectLast = lastPage;
         if (startPixel > 0u)
-            computePsmPageRange(dpsm, dbp, strideBw, 0u, 0u, rrw - 1u, rrh - 1u, rectFirst, rectLast);
-        m_hdUploadRects[dbp] = HdUploadRect{static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh),
-                                            static_cast<uint16_t>(rectFirst), static_cast<uint16_t>(rectLast),
-                                            static_cast<uint16_t>(strideBw), dpsm};
+            computePsmPageRange(dpsm, dbp, strideBw, dsax, dsay, dsax + rrw - 1u, dsay + rrh - 1u, rectFirst, rectLast);
+        hdRecordUploadRectUnlocked(dbp, dpsm, strideBw, dsax, dsay, rrw, rrh, rectFirst, rectLast);
     }
 }
 
@@ -4641,9 +4745,13 @@ void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) co
                        static_cast<int32_t>(cmd.trxpos.dsax + rrw - 1u), static_cast<int32_t>(cmd.trxpos.dsay + rrh - 1u),
                        &dstBlocks);
         hdInvalidateUploadRectsUnlocked(dstPages, &dstBlocks);
+        hdInvalidatePatchCacheUnlocked(dstPages, &dstBlocks);
     }
     else
+    {
         hdInvalidateUploadRectsRangeUnlocked(firstPage, lastPage);
+        hdInvalidatePatchCacheUnlocked(dstPages, nullptr);
+    }
 
     bool srcFromGpu = false;
     if (maskOverlapsRange(m_hdGpuWrittenPages, srcFirst, srcLast))
@@ -4699,13 +4807,10 @@ void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) co
     else
         hdClearGpuWrittenRangeUnlocked(firstPage, lastPage);
 
-    if (hdActiveUnlocked() && cmd.trxpos.dsax == 0u && cmd.trxpos.dsay == 0u && rrw <= 1024u && rrh <= 1024u)
-        m_hdUploadRects[dbp] = HdUploadRect{static_cast<uint16_t>(rrw), static_cast<uint16_t>(rrh),
-                                            static_cast<uint16_t>(firstPage), static_cast<uint16_t>(lastPage),
-                                            static_cast<uint16_t>(dbw), dpsm};
+    hdRecordUploadRectUnlocked(dbp, dpsm, dbw, cmd.trxpos.dsax, cmd.trxpos.dsay, rrw, rrh, firstPage, lastPage);
 }
 
-void GSVulkanBackend::hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut) const
+void GSVulkanBackend::hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut, uint32_t groupMask) const
 {
     if (!shadowMirrorActiveUnlocked())
         return;
@@ -4756,7 +4861,7 @@ void GSVulkanBackend::hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTe
             writeClutU16(destination + 256u, static_cast<uint16_t>(raw >> 16u));
         }
     }
-    hdRefreshShadowClutHashUnlocked(hwClutGroupMask(tex0.psm, tex0.cpsm, tex0.csa));
+    hdRefreshShadowClutHashUnlocked(groupMask);
 }
 
 // Banco (ficha gs-hibrido-a): the (w*S)x(h*S) words of a buffer (psm, base block, bw) as the scaled planes hold
@@ -5117,13 +5222,41 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
                                      clutBw, clutX0, clutY0, clutX1, clutY1, clutFromGpu);
     if (hdActiveUnlocked())
     {
-        if (clutFromGpu)
-            m_hdGpuWrittenClutMask |= clutWritten;
-        else
-            m_hdGpuWrittenClutMask &= ~clutWritten;
+        for (uint32_t m = clutWritten; m; m &= m - 1u)
+        {
+            const uint32_t g = static_cast<uint32_t>(std::countr_zero(m));
+            if (clutFromGpu)
+            {
+                m_hdGpuWrittenClutMask |= (1u << g);
+                m_hdShadowClutGroupSrcSig[g] = 0ull;
+            }
+            else
+            {
+                m_hdGpuWrittenClutMask &= ~(1u << g);
+            }
+        }
     }
-    if (!clutFromGpu)
-        hdMirrorLoadClutUnlocked(tex0, texclut);
+    if (!clutFromGpu && shadowMirrorActiveUnlocked())
+    {
+        uint64_t sgen = 0u;
+        for (uint32_t p = clutFirst; p <= clutLast && p - clutFirst < 512u; ++p)
+            sgen = std::max(sgen, m_hdShadowPageGen[p & 511u]);
+        const uint64_t srcSig =
+            mix64(uint64_t(tex0.cbp) | (uint64_t(tex0.cpsm) << 14u) | (uint64_t(tex0.csm) << 20u) |
+                  (uint64_t(destinationBase) << 21u) | (uint64_t(fourBit) << 30u) |
+                  (uint64_t(texclut.cbw & 0x3Fu) << 31u) | (uint64_t(texclut.cou & 0x3Fu) << 37u) |
+                  (uint64_t(texclut.cov & 0x3FFu) << 43u)) ^
+            mix64(sgen) | 1ull;
+        bool sameClut = (clutWritten != 0u);
+        for (uint32_t m = clutWritten; sameClut && m; m &= m - 1u)
+            sameClut = m_hdShadowClutGroupSrcSig[static_cast<uint32_t>(std::countr_zero(m))] == srcSig;
+        if (!sameClut)
+        {
+            hdMirrorLoadClutUnlocked(tex0, texclut, clutWritten);
+            for (uint32_t m = clutWritten; m; m &= m - 1u)
+                m_hdShadowClutGroupSrcSig[static_cast<uint32_t>(std::countr_zero(m))] = srcSig;
+        }
+    }
 }
 
 void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
@@ -5142,12 +5275,48 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
     m_transferState.direction = command.direction;
     m_transferState.localToHostPendingBytes = 0u;
     m_activeTransferContiguous = false;
+    m_hdTransferRmwActive = false;
 
     if (!m_vram)
         return;
 
     if (command.direction == 0u)
     {
+        if (hdActiveUnlocked() && command.trxpos.dsax == 0u && command.trxpos.dsay == 0u &&
+            command.trxreg.rrw > 0u && command.trxreg.rrh > 0u &&
+            command.trxreg.rrw <= 1024u && command.trxreg.rrh <= 1024u)
+        {
+            const uint32_t dbp = command.bitbltbuf.dbp;
+            const uint32_t dbw = std::max<uint32_t>(command.bitbltbuf.dbw, 1u);
+            const uint8_t dpsm = command.bitbltbuf.dpsm;
+            bool readbackSeen = false;
+            for (uint32_t ri = 0u; ri < m_hdReadbackCount; ++ri)
+            {
+                const HdReadbackRec &rb = m_hdReadbacks[ri];
+                if (rb.sbp == dbp && rb.sbw == dbw && rb.spsm == dpsm &&
+                    rb.rrw == command.trxreg.rrw && rb.rrh == command.trxreg.rrh)
+                {
+                    readbackSeen = true;
+                    break;
+                }
+            }
+            if (readbackSeen)
+            {
+                const HdPatchBase *base = nullptr;
+                if (auto fbIt = m_hdRmwFallback.find(dbp); fbIt != m_hdRmwFallback.end())
+                    base = &fbIt->second;
+                else if (auto lmIt = m_hdLastMatchedByTbp.find(dbp); lmIt != m_hdLastMatchedByTbp.end())
+                    base = &lmIt->second;
+                if (base && base->tbw == dbw && base->psm == dpsm &&
+                    base->origW == command.trxreg.rrw && base->origH == command.trxreg.rrh)
+                {
+                    m_hdTransferRmwActive = true;
+                    m_hdTransferRmwChangedPx = 0u;
+                    m_hdTransferRmwTotalPx = static_cast<uint32_t>(command.trxreg.rrw) * command.trxreg.rrh;
+                    m_hdTransferRmwBase = *base;
+                }
+            }
+        }
         if (g_stats.on && m_transferState.totalPixels != 0u)
         {
             uint32_t p0 = 0u, p1 = 0u;
@@ -5222,15 +5391,10 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
                 hdTouchShadowPagesUnlocked(dstFirst, dstLast);
                 hdInvalidateUploadRectsRangeUnlocked(dstFirst, dstLast);
                 hdClearGpuWrittenRangeUnlocked(dstFirst, dstLast);
-                if (command.trxpos.dsax == 0u && command.trxpos.dsay == 0u &&
-                    command.trxreg.rrw <= 1024u && command.trxreg.rrh <= 1024u)
-                    m_hdUploadRects[command.bitbltbuf.dbp] = HdUploadRect{
-                        static_cast<uint16_t>(command.trxreg.rrw),
-                        static_cast<uint16_t>(command.trxreg.rrh),
-                        static_cast<uint16_t>(dstFirst),
-                        static_cast<uint16_t>(dstLast),
-                        static_cast<uint16_t>(std::max<uint32_t>(command.bitbltbuf.dbw, 1u)),
-                        command.bitbltbuf.dpsm};
+                hdRecordUploadRectUnlocked(command.bitbltbuf.dbp, command.bitbltbuf.dpsm,
+                                           std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
+                                           command.trxpos.dsax, command.trxpos.dsay,
+                                           command.trxreg.rrw, command.trxreg.rrh, dstFirst, dstLast);
             }
             return;
         }
@@ -5333,6 +5497,31 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
     }
     else if (command.direction == 1u)
     {
+        if (hdActiveUnlocked() && command.trxpos.ssax == 0u && command.trxpos.ssay == 0u &&
+            command.trxreg.rrw > 0u && command.trxreg.rrh > 0u &&
+            command.trxreg.rrw <= 1024u && command.trxreg.rrh <= 1024u)
+        {
+            const HdReadbackRec rec{command.bitbltbuf.sbp, std::max<uint32_t>(command.bitbltbuf.sbw, 1u),
+                                    command.trxreg.rrw, command.trxreg.rrh, command.bitbltbuf.spsm};
+            bool updated = false;
+            for (uint32_t i = 0u; i < m_hdReadbackCount; ++i)
+            {
+                if (m_hdReadbacks[i].sbp == rec.sbp && m_hdReadbacks[i].sbw == rec.sbw &&
+                    m_hdReadbacks[i].spsm == rec.spsm && m_hdReadbacks[i].rrw == rec.rrw &&
+                    m_hdReadbacks[i].rrh == rec.rrh)
+                {
+                    updated = true;
+                    break;
+                }
+            }
+            if (!updated)
+            {
+                m_hdReadbacks[m_hdReadbackNext] = rec;
+                m_hdReadbackNext = (m_hdReadbackNext + 1u) % static_cast<uint32_t>(m_hdReadbacks.size());
+                if (m_hdReadbackCount < static_cast<uint32_t>(m_hdReadbacks.size()))
+                    ++m_hdReadbackCount;
+            }
+        }
         if (g_stats.on)
         {
             uint32_t p0 = 0u, p1 = 0u;
@@ -5855,9 +6044,12 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 // compute reads them too (an upload or CLUT load over them closes the batch first).
 int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1,
                                          uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash,
-                                         uint32_t stagingRrh, uint32_t &slot) const
+                                         uint32_t stagingRrh, uint32_t &slot,
+                                         const HdUvRect *uvRect, uint32_t *outHdSubRect) const
 {
     slot = 0u;
+    if (outHdSubRect)
+        *outHdSubRect = 0u;
     if (!m_hwRaster)
         return -1;
     const GSContext &c = st.context;
@@ -5895,7 +6087,8 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
 
     if (m_batchHw != 1)
         hwOpenBatchUnlocked(st, false);
-    return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot);
+    return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
+                                    uvRect, outHdSubRect);
 }
 
 namespace
@@ -6122,9 +6315,11 @@ void GSVulkanBackend::hwOpenBatchUnlocked(const GSDrawState &st, bool ui, int ui
 int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
                                            uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                                            bool &outUsesVramTex, uint32_t &outTexFirst, uint32_t &outTexLast,
-                                           uint32_t &slot) const
+                                           uint32_t &slot, const HdUvRect *uvRect, uint32_t *outHdSubRect) const
 {
     slot = 0u;
+    if (outHdSubRect)
+        *outHdSubRect = 0u;
     outUsesVramTex = false;
     outTexFirst = 0u;
     outTexLast = 0u;
@@ -6232,10 +6427,11 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
     if (m_batchHw != 2)
         hwOpenBatchUnlocked(st, true, uiIdx);
 
-    return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, true, slot);
+    return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, true, slot,
+                                    uvRect, outHdSubRect);
 #else
     (void)st; (void)isFade; (void)x1; (void)y1; (void)stagingTexOff;
-    (void)stagingTexRect; (void)stagingHash; (void)stagingRrh;
+    (void)stagingTexRect; (void)stagingHash; (void)stagingRrh; (void)uvRect; (void)outHdSubRect;
     return -1;
 #endif
 }
@@ -6311,8 +6507,11 @@ void GSVulkanBackend::closeUiBatchUnlocked() const
 
 int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t stagingTexOff, uint32_t stagingTexRect,
                                               uint64_t stagingHash, uint32_t stagingRrh, int key,
-                                              bool uiBatch, uint32_t &slot) const
+                                              bool uiBatch, uint32_t &slot,
+                                              const HdUvRect *uvRect, uint32_t *outHdSubRect) const
 {
+    if (outHdSubRect)
+        *outHdSubRect = 0u;
     const GSContext &c = st.context;
     if (!st.prim.tme)
         return key;
@@ -6320,19 +6519,64 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     // The decoded rect: the texture, or the region a REGION_CLAMP / REGION_REPEAT reaches (as the bench).
     int32_t w = 0, h = 0;
     texBlockExtent(st, w, h);
+    const bool staging = (stagingTexOff & 0x80000000u) != 0u;
+    uint32_t origW = std::max<uint32_t>(st.textureWidth, 1u);
+    uint32_t origH = std::max<uint32_t>(st.textureHeight, 1u);
+    uint32_t subX = 0u, subY = 0u, subRectPacked = 0u;
+#if PS2X_GS_HW
+    if (!staging && hdActiveUnlocked())
+    {
+        if (const auto rIt = m_hdUploadRects.find(c.tex0.tbp0); rIt != m_hdUploadRects.end())
+        {
+            const auto &vec = rIt->second;
+            if (uvRect && uvRect->valid)
+            {
+                for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit)
+                {
+                    if (rit->psm == c.tex0.psm && rit->w <= origW && rit->h <= origH &&
+                        uvRect->minU >= static_cast<int32_t>(rit->dsax) &&
+                        uvRect->maxU < static_cast<int32_t>(rit->dsax + rit->w) &&
+                        uvRect->minV >= static_cast<int32_t>(rit->dsay) &&
+                        uvRect->maxV < static_cast<int32_t>(rit->dsay + rit->h))
+                    {
+                        subX = rit->dsax;
+                        subY = rit->dsay;
+                        origW = rit->w;
+                        origH = rit->h;
+                        break;
+                    }
+                }
+            }
+            else if (vec.size() == 1u && vec[0].dsax == 0u && vec[0].dsay == 0u &&
+                     vec[0].psm == c.tex0.psm && vec[0].w <= origW && vec[0].h <= origH)
+            {
+                origW = vec[0].w;
+                origH = vec[0].h;
+            }
+        }
+        if ((subX | subY) != 0u)
+            subRectPacked = 0x40000000u | (subX & 0x7FFu) | ((subY & 0x7FFu) << 11u);
+    }
+#endif
     const uint32_t texDim = (static_cast<uint32_t>(st.textureWidth) & 0xFFFFu) | (static_cast<uint32_t>(st.textureHeight) << 16u);
+    const uint32_t f6 = staging ? stagingTexOff : subRectPacked;
+    const uint32_t f7 = staging ? stagingTexRect
+                                : (((subX | subY) != 0u || origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h))
+                                       ? ((origW & 0xFFFFu) | (origH << 16u))
+                                       : 0u);
     const std::array<uint32_t, 8> f{c.tex0.tbp0, packTexMeta(c.tex0) & 0x07FF8FFFu, texDim, packTexa(st.texa),
-                                    static_cast<uint32_t>(w), static_cast<uint32_t>(h), stagingTexOff, stagingTexRect};
+                                    static_cast<uint32_t>(w), static_cast<uint32_t>(h), f6, f7};
     if (auto it = m_hwTexSeen.find(f); it != m_hwTexSeen.end())
     {
         slot = it->second;
+        if (outHdSubRect && (slot & 0x80000000u) != 0u)
+            *outHdSubRect = subRectPacked;
         return key;
     }
     // The texture cache: a VRAM texture by its CLUT and page versions, a staging texture (a deferred upload's words,
     // CT32, at a new offset every submission) by its words' hash and rect, with no pages to go stale.
     // PS2X_GS_HWTEXCACHE=0: every texture decoded again in each batch (the check that the cache changes no image).
     static const bool kCacheOn = [] { const char *v = std::getenv("PS2X_GS_HWTEXCACHE"); return !v || *v != '0'; }();
-    const bool staging = (stagingTexOff & 0x80000000u) != 0u;
     const bool cacheable = kCacheOn && (!staging || stagingHash != 0u);
     HwTexKey ck = f;
     uint32_t first = 0u, last = 0u;
@@ -6345,7 +6589,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     }
     else if (cacheable)
     {
-        const uint64_t clut = hwClutReadSigUnlocked(c.tex0.psm, c.tex0.cpsm, c.tex0.csa);
+        const uint64_t subSig = (f6 != 0u || f7 != 0u) ? mix64(uint64_t(f6) | (uint64_t(f7) << 32u)) : 0ull;
+        const uint64_t clut = hwClutReadSigUnlocked(c.tex0.psm, c.tex0.cpsm, c.tex0.csa) ^ subSig;
         ck[6] = static_cast<uint32_t>(clut);
         ck[7] = static_cast<uint32_t>(clut >> 32u);
         computePsmPageRange(c.tex0.psm, c.tex0.tbp0, c.tex0.tbw, 0u, 0u, static_cast<uint32_t>(w - 1),
@@ -6385,7 +6630,11 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                             m_hdTouchedRgbaMask |= bit;
                     }
                     if (it->second.hdId > 0)
+                    {
                         g_stats.hdHit += g_stats.on;
+                        if (outHdSubRect)
+                            *outHdSubRect = subRectPacked;
+                    }
                     else if (it->second.hdId == 0)
                         g_stats.hdPending += g_stats.on;
                     else
@@ -6409,26 +6658,14 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     uint64_t hdCanonicalKey = 0u;
     uint8_t hdLayerTag = 0u;
 #if PS2X_GS_HW
-    uint32_t origW = std::max<uint32_t>(st.textureWidth, 1u);
-    uint32_t origH = std::max<uint32_t>(st.textureHeight, 1u);
-    if (!staging)
-    {
-        if (const auto rIt = m_hdUploadRects.find(c.tex0.tbp0); rIt != m_hdUploadRects.end())
-        {
-            if (rIt->second.psm == c.tex0.psm && rIt->second.w <= origW && rIt->second.h <= origH)
-            {
-                origW = rIt->second.w;
-                origH = rIt->second.h;
-            }
-        }
-    }
     const bool clutGpuOverwritten =
         (m_hdGpuWrittenClutMask != 0u) && ((m_hdGpuWrittenClutMask & hwClutGroupMask(c.tex0.psm, c.tex0.cpsm, c.tex0.csa)) != 0u);
     bool texGpuOverwritten = false;
     if (!staging && cacheable && maskOverlapsRange(m_hdGpuWrittenPages, first, last))
         (void)filterPagesByBlockRect(m_hdGpuWrittenPages, m_hdGpuWrittenBlocks, c.tex0.psm, c.tex0.tbp0,
-                                     std::max<uint32_t>(c.tex0.tbw, 1u), 0, 0,
-                                     static_cast<int32_t>(origW) - 1, static_cast<int32_t>(origH) - 1,
+                                     std::max<uint32_t>(c.tex0.tbw, 1u),
+                                     static_cast<int32_t>(subX), static_cast<int32_t>(subY),
+                                     static_cast<int32_t>(subX + origW) - 1, static_cast<int32_t>(subY + origH) - 1,
                                      texGpuOverwritten);
     const bool vramGpuOverwritten = !staging && cacheable && (clutGpuOverwritten || texGpuOverwritten);
     if (hdActiveUnlocked())
@@ -6451,12 +6688,16 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             {
                 const uint32_t tbwSafe = std::max<uint32_t>(c.tex0.tbw, 1u);
                 uint32_t hdFirst = first, hdLast = last;
-                if (staging || !cacheable || origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h))
-                    computePsmPageRange(c.tex0.psm, c.tex0.tbp0, tbwSafe, 0u, 0u, origW - 1u, origH - 1u, hdFirst, hdLast);
+                if (staging || !cacheable || subX != 0u || subY != 0u ||
+                    origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h))
+                    computePsmPageRange(c.tex0.psm, c.tex0.tbp0, tbwSafe, subX, subY,
+                                        subX + origW - 1u, subY + origH - 1u, hdFirst, hdLast);
                 const bool indexed = isFourBitIndexedPsm(c.tex0.psm) || isEightBitIndexedPsm(c.tex0.psm);
                 const HdKeyCacheKey hk{
                     c.tex0.tbp0,
                     tbwSafe,
+                    static_cast<uint16_t>(subX),
+                    static_cast<uint16_t>(subY),
                     static_cast<uint16_t>(std::min<uint32_t>(origW, 0xFFFFu)),
                     static_cast<uint16_t>(std::min<uint32_t>(origH, 0xFFFFu)),
                     static_cast<uint8_t>(c.tex0.psm),
@@ -6488,9 +6729,33 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 {
                     hdCanonicalKey = ps2gs::computeCanonicalTextureKeyFromVram(
                         m_hdShadowVram.data(), m_hdShadowClut.data(), c.tex0.tbp0, tbwSafe,
-                        c.tex0.psm, origW, origH, c.tex0.cpsm, c.tex0.csm, c.tex0.csa, m_hdScratchRgba);
+                        c.tex0.psm, origW, origH, c.tex0.cpsm, c.tex0.csm, c.tex0.csa, m_hdScratchRgba,
+                        subX, subY);
                     hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
-                    if (m_hdKeyCache.size() >= 4096u)
+                    if (hdStatus >= 0 && subX == 0u && subY == 0u)
+                    {
+                        m_hdLastMatchedByTbp[c.tex0.tbp0] = HdPatchBase{
+                            hdCanonicalKey, hk.clutHash, tbwSafe, origW, origH, 0u,
+                            static_cast<uint16_t>(hdFirst), static_cast<uint16_t>(hdLast),
+                            static_cast<uint8_t>(c.tex0.psm), hk.cpsm, hk.csm, hk.csa};
+                        m_hdRmwFallback.erase(c.tex0.tbp0);
+                    }
+                    else if (hdStatus < 0 && subX == 0u && subY == 0u)
+                    {
+                        if (const auto fbIt = m_hdRmwFallback.find(c.tex0.tbp0); fbIt != m_hdRmwFallback.end())
+                        {
+                            const HdPatchBase &fb = fbIt->second;
+                            if (fb.tbw == tbwSafe && fb.psm == c.tex0.psm &&
+                                fb.origW == origW && fb.origH == origH &&
+                                fb.cpsm == hk.cpsm && fb.csm == hk.csm && fb.csa == hk.csa &&
+                                fb.clutHash == hk.clutHash)
+                            {
+                                hdCanonicalKey = fb.canonicalKey;
+                                hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
+                            }
+                        }
+                    }
+                    if (m_hdKeyCache.size() >= 16384u)
                         m_hdKeyCache.clear();
                     m_hdKeyCache[hk] = HdKeyCacheEntry{hdCanonicalKey, m_hdShadowVramGen,
                                                        static_cast<uint16_t>(hdFirst),
@@ -6501,6 +6766,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             {
                 g_stats.hdHit += g_stats.on;
                 slot = 0x80000000u | static_cast<uint32_t>(hdStatus);
+                if (outHdSubRect)
+                    *outHdSubRect = subRectPacked;
                 m_hwTexSeen.emplace(f, slot);
                 if (cacheable)
                 {
@@ -6987,6 +7254,7 @@ void GSVulkanBackend::hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why,
     if (why == 1u)
     {
         hdInvalidateUploadRectsUnlocked(pages, blocks);
+        hdInvalidatePatchCacheUnlocked(pages, blocks);
         mergeMasks(m_drawTagGpuWrittenPages, pages);
         hdMarkGpuWrittenBlocksUnlocked(pages, blocks);
     }
@@ -7255,41 +7523,41 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             materializeDeferredUploadsUnlocked(zFirst, zLast, false);
     }
 
+    HdUvRect spriteUv{};
     if (state.prim.tme)
     {
+        const uint8_t wrapU = static_cast<uint8_t>(ctx.clamp & 3u);
+        const uint8_t wrapV = static_cast<uint8_t>((ctx.clamp >> 2u) & 3u);
+        if (!fieldBlend && (wrapU == 0u || wrapU == 1u) && (wrapV == 0u || wrapV == 1u))
+        {
+            const int uA = uBaseFixed >> 16;
+            const int uB = (uBaseFixed + (drawW - 1) * uStepFixed) >> 16;
+            const int vA = static_cast<int>((v0f + (v1f - v0f) * ((static_cast<float>(drawY0 - unclippedY0) + 0.5f) * invH)) * 65536.0f) >> 16;
+            const int vB = static_cast<int>((v0f + (v1f - v0f) * ((static_cast<float>(drawY1 - unclippedY0) + 0.5f) * invH)) * 65536.0f) >> 16;
+            if (uA >= 0 && uA < texW && uB >= 0 && uB < texW && vA >= 0 && vA < texH && vB >= 0 && vB < texH)
+            {
+                spriteUv.valid = true;
+                spriteUv.minU = std::clamp(std::min(uA, uB), 0, std::max(texW - 1, 0));
+                spriteUv.maxU = std::clamp(std::max(uA, uB), 0, std::max(texW - 1, 0));
+                spriteUv.minV = std::clamp(std::min(vA, vB), 0, std::max(texH - 1, 0));
+                spriteUv.maxV = std::clamp(std::max(vA, vB), 0, std::max(texH - 1, 0));
+            }
+        }
         // Check if this sprite can read directly from a deferred linear PSMCT32 upload in staging[].
-        if (ctx.tex0.psm == GS_PSM_CT32 && !linear && !fieldBlend && m_texFilter == GSTexFilter::Ps2 && !m_deferredUploads.empty())
+        if (spriteUv.valid && ctx.tex0.psm == GS_PSM_CT32 && !linear && m_texFilter == GSTexFilter::Ps2 && !m_deferredUploads.empty())
         {
             const uint32_t tbw = std::max<uint32_t>(ctx.tex0.tbw, 1u);
-            const uint8_t wrapU = static_cast<uint8_t>(ctx.clamp & 3u);
-            const uint8_t wrapV = static_cast<uint8_t>((ctx.clamp >> 2u) & 3u);
-            if ((wrapU == 0u || wrapU == 1u) && (wrapV == 0u || wrapV == 1u))
+            for (const DeferredUpload &u : m_deferredUploads)
             {
-                const int uA = uBaseFixed >> 16;
-                const int uB = (uBaseFixed + (drawW - 1) * uStepFixed) >> 16;
-                const int vA = static_cast<int>((v0f + (v1f - v0f) * ((static_cast<float>(drawY0 - unclippedY0) + 0.5f) * invH)) * 65536.0f) >> 16;
-                const int vB = static_cast<int>((v0f + (v1f - v0f) * ((static_cast<float>(drawY1 - unclippedY0) + 0.5f) * invH)) * 65536.0f) >> 16;
-                const int minU = std::clamp(std::min(uA, uB), 0, std::max(texW - 1, 0));
-                const int maxU = std::clamp(std::max(uA, uB), 0, std::max(texW - 1, 0));
-                const int minV = std::clamp(std::min(vA, vB), 0, std::max(texH - 1, 0));
-                const int maxV = std::clamp(std::max(vA, vB), 0, std::max(texH - 1, 0));
-                const bool inBounds = (uA >= 0 && uA < texW && uB >= 0 && uB < texW &&
-                                       vA >= 0 && vA < texH && vB >= 0 && vB < texH);
-                if (inBounds)
+                if (u.dbp == ctx.tex0.tbp0 && u.dbw == tbw && u.dpsm == GS_PSM_CT32 &&
+                    spriteUv.minU >= static_cast<int>(u.dsax) && spriteUv.maxU < static_cast<int>(u.dsax + u.rrw) &&
+                    spriteUv.minV >= static_cast<int>(u.dsay) && spriteUv.maxV < static_cast<int>(u.dsay + u.rrh))
                 {
-                    for (const DeferredUpload &u : m_deferredUploads)
-                    {
-                        if (u.dbp == ctx.tex0.tbp0 && u.dbw == tbw && u.dpsm == GS_PSM_CT32 &&
-                            minU >= static_cast<int>(u.dsax) && maxU < static_cast<int>(u.dsax + u.rrw) &&
-                            minV >= static_cast<int>(u.dsay) && maxV < static_cast<int>(u.dsay + u.rrh))
-                        {
-                            stagingTexOff = u.stagingByteOffset | 0x80000000u;
-                            stagingHash = u.hash;
-                            stagingTexRect = (u.dsax & 0x7FFu) | ((u.dsay & 0x7FFu) << 11u) | ((u.rrw & 0x3FFu) << 22u);
-                            stagingRrh = u.rrh;
-                            break;
-                        }
-                    }
+                    stagingTexOff = u.stagingByteOffset | 0x80000000u;
+                    stagingHash = u.hash;
+                    stagingTexRect = (u.dsax & 0x7FFu) | ((u.dsay & 0x7FFu) << 11u) | ((u.rrw & 0x3FFu) << 22u);
+                    stagingRrh = u.rrh;
+                    break;
                 }
             }
         }
@@ -7305,6 +7573,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     }
 
     uint32_t hwSlot = 0u;
+    uint32_t hdSubRect = 0u;
     int hwKey = -1;
     bool routedUi = false;
     if (wantsUiOnly)
@@ -7312,7 +7581,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         bool uiUsesVram = false;
         uint32_t uiT0 = 0u, uiT1 = 0u;
         hwKey = hwBeginUiDrawUnlocked(state, false, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
-                                      uiUsesVram, uiT0, uiT1, hwSlot);
+                                      uiUsesVram, uiT0, uiT1, hwSlot, &spriteUv, &hdSubRect);
         if (hwKey >= 0)
             routedUi = true;
     }
@@ -7365,7 +7634,16 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             if (any)
                 reduceUnlocked(tex, kRTex);
         }
-        hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, hwSlot);
+        hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
+                                    hwSlot, &spriteUv, &hdSubRect);
+    }
+
+    uint32_t spriteStagingOff = stagingTexOff;
+    uint32_t spriteStagingRect = stagingTexRect;
+    if ((hwSlot & 0x80000000u) != 0u && spriteStagingOff == 0u && (hdSubRect & 0x40000000u) != 0u)
+    {
+        spriteStagingOff = 0x40000000u;
+        spriteStagingRect = hdSubRect & 0x003FFFFFu;
     }
 
     GpuSpriteDraw d{};
@@ -7411,8 +7689,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     d.clampLo = static_cast<uint32_t>(ctx.clamp & 0xFFFFFFFFull);
     d.clampHi = static_cast<uint32_t>(ctx.clamp >> 32u);
     d.texaPacked = packTexa(state.texa);
-    d.stagingTexOff = stagingTexOff;
-    d.stagingTexRect = stagingTexRect;
+    d.stagingTexOff = spriteStagingOff;
+    d.stagingTexRect = spriteStagingRect;
 
     const uint32_t idx = m_spriteCount++;
     static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[idx] = d;
@@ -7493,11 +7771,22 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     if (fadeUiDraws)
     {
         bool uiUsesVram = false;
-        uint32_t uiT0 = 0u, uiT1 = 0u, uiFadeSlot = 0u;
+        uint32_t uiT0 = 0u, uiT1 = 0u, uiFadeSlot = 0u, uiHdSubRect = 0u;
         const int uiFadeKey = hwBeginUiDrawUnlocked(state, true, drawX1, drawY1, stagingTexOff, stagingTexRect,
-                                                    stagingHash, stagingRrh, uiUsesVram, uiT0, uiT1, uiFadeSlot);
+                                                    stagingHash, stagingRrh, uiUsesVram, uiT0, uiT1, uiFadeSlot,
+                                                    &spriteUv, &uiHdSubRect);
         if (uiFadeKey >= 0 && m_spriteCount < kMaxSprites && m_hwEntryCount < kMaxSprites + kMaxTriangles)
         {
+            if ((uiFadeSlot & 0x80000000u) != 0u && stagingTexOff == 0u && (uiHdSubRect & 0x40000000u) != 0u)
+            {
+                d.stagingTexOff = 0x40000000u;
+                d.stagingTexRect = uiHdSubRect & 0x003FFFFFu;
+            }
+            else
+            {
+                d.stagingTexOff = stagingTexOff;
+                d.stagingTexRect = stagingTexRect;
+            }
             const uint32_t uiFadeIdxGpu = m_spriteCount++;
             static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[uiFadeIdxGpu] = d;
             hwEmitUiDrawUnlocked(uiFadeIdxGpu, uiFadeKey, uiFadeSlot, state, binX0, binY0, drawX1, drawY1,

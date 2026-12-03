@@ -1306,5 +1306,441 @@ void register_ps2_hd_texture_tests()
             gs.setHdTextures(false, "", "");
             gs.setRasterBackend(nullptr);
         });
+
+        tc.Run("Real Vulkan HD VRAM sub-rect upload keys and UV offsets render disjoint strips", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+            gs.setTextureFilter(GSTexFilter::Ps2, 16u);
+
+            constexpr uint32_t kSubW = 16u, kSubH = 8u;
+            std::vector<uint8_t> srcTop(kSubW * kSubH * 4u, 0u);
+            std::vector<uint8_t> srcBot(kSubW * kSubH * 4u, 0u);
+            std::vector<uint8_t> hdGreen(32u * 16u * 4u, 0u);
+            std::vector<uint8_t> hdRed(32u * 16u * 4u, 0u);
+            for (size_t i = 0u; i < srcTop.size(); i += 4u)
+            {
+                srcTop[i + 2u] = 255u;
+                srcTop[i + 3u] = 128u;
+                srcBot[i + 0u] = 255u;
+                srcBot[i + 1u] = 255u;
+                srcBot[i + 3u] = 128u;
+            }
+            for (size_t i = 0u; i < hdGreen.size(); i += 4u)
+            {
+                hdGreen[i + 1u] = 255u;
+                hdGreen[i + 3u] = 255u;
+                hdRed[i + 0u] = 255u;
+                hdRed[i + 3u] = 255u;
+            }
+
+            const uint64_t keyTop = ps2gs::computeCanonicalTextureKey(kSubW, kSubH, srcTop.data());
+            const uint64_t keyBot = ps2gs::computeCanonicalTextureKey(kSubW, kSubH, srcBot.data());
+
+            TempDirGuard tmp("gpu_subrect");
+            const auto pngTop = makeTestPng(32u, 16u, hdGreen);
+            const auto pngBot = makeTestPng(32u, 16u, hdRed);
+            writeBinaryFile(tmp.dir / "top.png", pngTop);
+            writeBinaryFile(tmp.dir / "bot.png", pngBot);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(keyTop) + "\t16\t8\t2\tpng\tct32\tfull_255\t" +
+                              hex64(ps2gs::xxh3_64(pngTop.data(), pngTop.size())) + "\ttop.png\n" +
+                              hex64(keyBot) + "\t16\t8\t2\tpng\tct32\tfull_255\t" +
+                              hex64(ps2gs::xxh3_64(pngBot.data(), pngBot.size())) + "\tbot.png\n");
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            vk->SetSeparateUiMode(GSSeparateUiMode::Off);
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+            const uint64_t tex0 = 0x1900ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                  (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35);
+
+            auto isGreen = [](std::array<uint8_t, 3> c) { return c[0] < 8u && c[1] > 240u && c[2] < 8u; };
+            auto isRed = [](std::array<uint8_t, 3> c) { return c[0] > 240u && c[1] < 8u && c[2] < 8u; };
+
+            bool ok = false;
+            std::array<uint8_t, 3> topPx{}, botPx{};
+            for (int i = 0; i < 25; ++i)
+            {
+                // Alternate disjoint Host->Local sub-rects inside page 200 (0x1900, 16x16 CT32).
+                gs.uploadImageNative((0x1900ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                     0ull, uint64_t(kSubW) | (uint64_t(kSubH) << 32), 0ull,
+                                     srcTop.data(), static_cast<uint32_t>(srcTop.size()));
+                gs.uploadImageNative((0x1900ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                     8ull << 48, uint64_t(kSubW) | (uint64_t(kSubH) << 32), 0ull,
+                                     srcBot.data(), static_cast<uint32_t>(srcBot.size()));
+
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80000000u);
+
+                // GPU draw touching page 200 disjoint blocks forces VRAM-backed texture resolution path.
+                gs.writeRegister(GS_REG_FRAME_1, (200ull) | (1ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_ZBUF_1, (200ull) | (uint64_t(GS_PSM_Z24) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (15ull << 16) | (16ull << 32) | (23ull << 48));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_PRIM, 6ull);
+                gs.writeRegister(GS_REG_RGBAQ, 0x80FFFFFFull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_XYZ2, (16ull << 4) << 16);
+                gs.writeRegister(GS_REG_XYZ2, (16ull << 4) | ((24ull << 4) << 16));
+
+                // Draw top (v=0..8) and bottom (v=8..16) strips using non-overlapping ZBUF page 140.
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((8ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((32ull << 4) << 16));
+
+                gs.writeRegister(GS_REG_UV, (8ull << 4) << 16);
+                gs.writeRegister(GS_REG_XYZ2, (32ull << 4) << 16);
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+
+                const PresentationFrame f = vk->Present(req);
+                if (f && f.width >= 64u && f.height >= 100u)
+                {
+                    const uint8_t *pT = f.pixels.data() + (size_t(32u) * f.width + 64u) * 4u;
+                    const uint8_t *pB = f.pixels.data() + (size_t(96u) * f.width + 64u) * 4u;
+                    topPx = {pT[0], pT[1], pT[2]};
+                    botPx = {pB[0], pB[1], pB[2]};
+                    if (isGreen(topPx) && isRed(botPx))
+                    {
+                        ok = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(ok, "Disjoint 16x8 sub-rects must render HD green top and HD red bottom (top=" +
+                             std::to_string(topPx[0]) + "," + std::to_string(topPx[1]) + "," +
+                             std::to_string(topPx[2]) + " bot=" + std::to_string(botPx[0]) + "," +
+                             std::to_string(botPx[1]) + "," + std::to_string(botPx[2]) + ")");
+
+            gs.setHdTextures(false, "", "");
+            gs.setRasterBackend(nullptr);
+        });
+
+        tc.Run("Real Vulkan HD PS2 !linear alpha-blended diagonal cutout preserves smooth edge and leaves Nearest untouched", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+            gs.setTextureFilter(GSTexFilter::Ps2, 16u);
+
+            constexpr uint32_t kTexW = 16u, kTexH = 8u;
+            std::vector<uint8_t> src(kTexW * kTexH * 4u, 0u);
+            std::vector<uint8_t> hdPx(64u * 32u * 4u, 0u);
+            for (uint32_t y = 0u; y < kTexH; ++y)
+                for (uint32_t x = 0u; x < 4u + y; ++x)
+                {
+                    const size_t o = (size_t(y) * kTexW + x) * 4u;
+                    src[o + 0u] = 255u; // SD = red (distinct from HD green)
+                    src[o + 3u] = 128u;
+                }
+            for (uint32_t y = 0u; y < 32u; ++y)
+                for (uint32_t x = 0u; x < 16u + y; ++x)
+                {
+                    const size_t o = (size_t(y) * 64u + x) * 4u;
+                    hdPx[o + 1u] = 255u;
+                    hdPx[o + 3u] = 255u;
+                }
+            const uint64_t key = ps2gs::computeCanonicalTextureKey(kTexW, kTexH, src.data());
+            gs.uploadImageNative((0x1900ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 src.data(), static_cast<uint32_t>(src.size()));
+
+            TempDirGuard tmp("gpu_diag_cutout");
+            const auto hdPng = makeTestPng(64u, 32u, hdPx);
+            writeBinaryFile(tmp.dir / "diag.png", hdPng);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(key) + "\t16\t8\t4\tpng\tct32\tps2_128\t" +
+                              hex64(ps2gs::xxh3_64(hdPng.data(), hdPng.size())) + "\tdiag.png\n");
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            vk->SetSeparateUiMode(GSSeparateUiMode::Off);
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+            const uint64_t tex0 = 0x1900ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                  (4ull << 26) | (3ull << 30) | (1ull << 34) | (1ull << 35);
+
+            auto drawAndScan = [&](size_t &greens, size_t &blues, size_t &blended, size_t &dark,
+                                   size_t &step1Rows, size_t &maxJump) {
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80FF0000u); // bright blue background
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                // ATE=1, ATST=GREATER(6), AREF=0, AFAIL=KEEP(0), ZTE=1, ZTST=ALWAYS(1)
+                gs.writeRegister(GS_REG_TEST_1, 1ull | (6ull << 1) | (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_COLCLAMP, 1ull);
+                gs.writeRegister(GS_REG_ALPHA_1, 0x44ull); // (Cs - Cd) * As + Cd
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull); // !linear
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 6) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                // Offset U by +2 fixed (0.125 SD = 0.5 HD texel) and stay strictly inside [0, 16)x[0, 8).
+                gs.writeRegister(GS_REG_UV, (2ull) | (0ull << 16));
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, ((16ull << 4) - 2ull) | ((8ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (128ull << 4) | ((64ull << 4) << 16));
+
+                const PresentationFrame f = vk->Present(req);
+                greens = blues = blended = dark = step1Rows = maxJump = 0u;
+                if (!f || f.width < 240u || f.height < 96u)
+                    return false;
+                size_t prevRowG = 0u;
+                bool hasPrev = false;
+                for (uint32_t y = 20u; y < 88u; ++y)
+                {
+                    size_t rowG = 0u;
+                    for (uint32_t x = 8u; x < 232u; ++x)
+                    {
+                        const uint8_t *px = f.pixels.data() + (size_t(y) * f.width + x) * 4u;
+                        if (px[1] + px[2] < 220u || px[0] > 16u)
+                            ++dark;
+                        else if (px[1] > 240u && px[2] < 16u)
+                        {
+                            ++greens;
+                            ++rowG;
+                        }
+                        else if (px[2] > 240u && px[1] < 16u)
+                            ++blues;
+                        else if (px[1] > 0u && px[1] < 240u && px[2] > 0u && px[2] < 240u)
+                            ++blended;
+                    }
+                    if (hasPrev && rowG >= prevRowG)
+                    {
+                        const size_t jump = rowG - prevRowG;
+                        if (jump == 1u)
+                            ++step1Rows;
+                        if (jump > maxJump)
+                            maxJump = jump;
+                    }
+                    prevRowG = rowG;
+                    hasPrev = true;
+                }
+                return greens > 500u && blues > 500u;
+            };
+
+            size_t gPs2 = 0u, bPs2 = 0u, blendPs2 = 0u, darkPs2 = 0u, step1Ps2 = 0u, jumpPs2 = 0u;
+            bool okPs2 = false;
+            for (int i = 0; i < 25; ++i)
+            {
+                if (drawAndScan(gPs2, bPs2, blendPs2, darkPs2, step1Ps2, jumpPs2) && step1Ps2 >= 20u)
+                {
+                    okPs2 = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(okPs2, "PS2 !linear 4x cutout must have smooth 1px diagonal steps (g=" +
+                                std::to_string(gPs2) + " b=" + std::to_string(bPs2) +
+                                " blend=" + std::to_string(blendPs2) + " dark=" + std::to_string(darkPs2) +
+                                " step1=" + std::to_string(step1Ps2) + " jump=" + std::to_string(jumpPs2) + ")");
+            t.Equals(darkPs2, size_t{0}, "PS2 !linear 4x cutout must have zero dark edge bleed");
+            t.Equals(blendPs2, size_t{0}, "PS2 !linear 4x cutout must keep binary Z-safe cutout alpha (zero fractional blend)");
+
+            gs.setTextureFilter(GSTexFilter::Nearest, 1u);
+            size_t gNear = 0u, bNear = 0u, blendNear = 0u, darkNear = 0u, step1Near = 0u, jumpNear = 0u;
+            const bool okNear = drawAndScan(gNear, bNear, blendNear, darkNear, step1Near, jumpNear);
+            t.IsTrue(okNear, "Nearest filter must still render diagonal cutout");
+            t.Equals(blendNear, size_t{0}, "Nearest filter must remain crisp with zero intermediate blend pixels");
+            t.Equals(darkNear, size_t{0}, "Nearest filter must have zero dark edge bleed");
+            t.IsTrue(step1Near <= 4u && jumpNear >= 3u && step1Ps2 >= step1Near * 5u,
+                     "Nearest filter must keep coarse texel staircase untouched (step1Near=" +
+                         std::to_string(step1Near) + " jumpNear=" + std::to_string(jumpNear) +
+                         " step1Ps2=" + std::to_string(step1Ps2) + ")");
+
+            gs.setHdTextures(false, "", "");
+            gs.setRasterBackend(nullptr);
+        });
+
+        tc.Run("Real Vulkan HD RMW readback plus small CPU patch stays HD and large patch falls back to SD", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+            gs.setTextureFilter(GSTexFilter::Ps2, 16u);
+
+            constexpr uint32_t kTexW = 16u, kTexH = 16u;
+            std::vector<uint8_t> idxBase(kTexW * kTexH, 1u);
+            std::vector<uint8_t> clutHost(16u * 16u * 4u, 0u);
+            clutHost[4u + 0u] = 255u;
+            clutHost[4u + 2u] = 255u;
+            clutHost[4u + 3u] = 128u; // index 1 = magenta
+            clutHost[8u + 1u] = 255u;
+            clutHost[8u + 2u] = 255u;
+            clutHost[8u + 3u] = 128u; // index 2 = cyan
+
+            std::vector<uint8_t> magRgba(kTexW * kTexH * 4u, 0u);
+            std::vector<uint8_t> hdGreen(32u * 32u * 4u, 0u);
+            for (size_t i = 0u; i < magRgba.size(); i += 4u)
+            {
+                magRgba[i + 0u] = 255u;
+                magRgba[i + 2u] = 255u;
+                magRgba[i + 3u] = 128u;
+            }
+            for (size_t i = 0u; i < hdGreen.size(); i += 4u)
+            {
+                hdGreen[i + 1u] = 255u;
+                hdGreen[i + 3u] = 255u;
+            }
+            const uint64_t key = ps2gs::computeCanonicalTextureKey(kTexW, kTexH, magRgba.data());
+
+            gs.uploadImageNative((0x1A00ull << 32) | (2ull << 48) | (uint64_t(GS_PSM_T8) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 idxBase.data(), static_cast<uint32_t>(idxBase.size()));
+            gs.uploadImageNative((0x1B00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, 16ull | (16ull << 32), 0ull,
+                                 clutHost.data(), static_cast<uint32_t>(clutHost.size()));
+
+            TempDirGuard tmp("gpu_rmw_patch");
+            const auto greenPng = makeTestPng(32u, 32u, hdGreen);
+            writeBinaryFile(tmp.dir / "rmw.png", greenPng);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(key) + "\t16\t16\t2\tpng\tt8\tfull_255\t" +
+                              hex64(ps2gs::xxh3_64(greenPng.data(), greenPng.size())) + "\trmw.png\n");
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            vk->SetSeparateUiMode(GSSeparateUiMode::Off);
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+            const uint64_t tex0 = 0x1A00ull | (2ull << 14) | (uint64_t(GS_PSM_T8) << 20) |
+                                  (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35) |
+                                  (0x1B00ull << 37) | (1ull << 61);
+
+            auto presentSample = [&]() {
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+                const PresentationFrame f = vk->Present(req);
+                if (!f || f.width <= 32u || f.height <= 32u)
+                    return std::array<uint8_t, 3>{0u, 0u, 0u};
+                const uint8_t *px = f.pixels.data() + (size_t(32u) * f.width + 32u) * 4u;
+                return std::array<uint8_t, 3>{px[0], px[1], px[2]};
+            };
+            auto isGreen = [](std::array<uint8_t, 3> c) { return c[0] < 8u && c[1] > 240u && c[2] < 8u; };
+            auto isMagenta = [](std::array<uint8_t, 3> c) { return c[0] > 240u && c[1] < 8u && c[2] > 240u; };
+
+            bool sawGreen = false;
+            std::array<uint8_t, 3> px0{};
+            for (int i = 0; i < 25 && !sawGreen; ++i)
+            {
+                px0 = presentSample();
+                sawGreen = isGreen(px0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(sawGreen, "Initial T8 texture must resolve HD green (got " +
+                                   std::to_string(px0[0]) + "," + std::to_string(px0[1]) + "," +
+                                   std::to_string(px0[2]) + ")");
+
+            GSTransferCommand rb{};
+            rb.bitbltbuf.sbp = 0x1A00u;
+            rb.bitbltbuf.sbw = 2u;
+            rb.bitbltbuf.spsm = GS_PSM_T8;
+            rb.trxreg.rrw = kTexW;
+            rb.trxreg.rrh = kTexH;
+            rb.direction = 1u;
+
+            // Small CPU patch (6 / 256 = 2.3% <= 5%): RMW keeps HD green fallback.
+            vk->BeginTransfer(rb);
+            std::vector<uint8_t> idxSmall = idxBase;
+            for (size_t i = 0u; i < 6u; ++i)
+                idxSmall[i] = 2u;
+            gs.uploadImageNative((0x1A00ull << 32) | (2ull << 48) | (uint64_t(GS_PSM_T8) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 idxSmall.data(), static_cast<uint32_t>(idxSmall.size()));
+            const std::array<uint8_t, 3> pxSmall = presentSample();
+            t.IsTrue(isGreen(pxSmall), "RMW small CPU patch (<=5%) must keep HD green (got " +
+                                           std::to_string(pxSmall[0]) + "," + std::to_string(pxSmall[1]) + "," +
+                                           std::to_string(pxSmall[2]) + ")");
+
+            // Large CPU patch (64 / 256 = 25% > 14%): RMW exceeds drift threshold and falls back to SD magenta.
+            vk->BeginTransfer(rb);
+            std::vector<uint8_t> idxLarge = idxBase;
+            for (size_t i = 0u; i < 64u; ++i)
+                idxLarge[i] = 2u;
+            gs.uploadImageNative((0x1A00ull << 32) | (2ull << 48) | (uint64_t(GS_PSM_T8) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 idxLarge.data(), static_cast<uint32_t>(idxLarge.size()));
+            const std::array<uint8_t, 3> pxLarge = presentSample();
+            t.IsTrue(isMagenta(pxLarge), "RMW large CPU patch (>14%) must fall back to SD magenta (got " +
+                                             std::to_string(pxLarge[0]) + "," + std::to_string(pxLarge[1]) + "," +
+                                             std::to_string(pxLarge[2]) + ")");
+
+            gs.setHdTextures(false, "", "");
+            gs.setRasterBackend(nullptr);
+        });
     });
 }

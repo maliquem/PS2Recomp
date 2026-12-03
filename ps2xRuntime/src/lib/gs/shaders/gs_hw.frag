@@ -250,7 +250,7 @@ void main()
                 float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
                 float texUf = uStart + (sx - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
                 float texVf = d.v0f + (d.v1f - d.v0f) * ((sy - float(d.unclippedY0)) * d.invH);
-                if ((d.stagingTexOff & 0x80000000u) != 0u)
+                if ((d.stagingTexOff & 0xC0000000u) != 0u)
                 {
                     texUf -= float(d.stagingTexRect & 0x7FFu);
                     texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);

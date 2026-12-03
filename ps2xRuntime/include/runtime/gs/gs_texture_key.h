@@ -42,7 +42,9 @@ namespace ps2gs
                                             uint8_t cpsm,
                                             uint8_t csm,
                                             uint8_t csa,
-                                            std::vector<uint8_t> &outRgba32);
+                                            std::vector<uint8_t> &outRgba32,
+                                            uint32_t srcX = 0u,
+                                            uint32_t srcY = 0u);
 
     uint64_t computeCanonicalTextureKeyFromVram(const uint8_t *vram,
                                                 const uint8_t *clut1024,
@@ -65,7 +67,9 @@ namespace ps2gs
                                                 uint8_t cpsm,
                                                 uint8_t csm,
                                                 uint8_t csa,
-                                                std::vector<uint8_t> &scratchRgba);
+                                                std::vector<uint8_t> &scratchRgba,
+                                                uint32_t srcX = 0u,
+                                                uint32_t srcY = 0u);
 
     bool parsePs2PsmName(std::string_view name, uint8_t &outPsm);
     const char *ps2PsmName(uint8_t psm);

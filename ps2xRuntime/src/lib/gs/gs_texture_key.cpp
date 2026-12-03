@@ -214,9 +214,12 @@ namespace ps2gs
                                             uint8_t cpsm,
                                             uint8_t csm,
                                             uint8_t csa,
-                                            std::vector<uint8_t> &outRgba32)
+                                            std::vector<uint8_t> &outRgba32,
+                                            uint32_t srcX,
+                                            uint32_t srcY)
     {
-        if (!vram || width == 0u || height == 0u || width > 1024u || height > 1024u)
+        if (!vram || width == 0u || height == 0u || width > 1024u || height > 1024u ||
+            srcX + width > 2048u || srcY + height > 2048u)
             return false;
         if (!isSupportedTexturePsm(tpsm))
             return false;
@@ -246,7 +249,7 @@ namespace ps2gs
             uint8_t *dstRow = outRgba32.data() + static_cast<size_t>(y) * width * 4u;
             for (uint32_t x = 0u; x < width; ++x)
             {
-                const uint32_t raw = GSMem::ReadTexture(pageCache, vram, tpsm, tbp0, strideBlocks, x, y);
+                const uint32_t raw = GSMem::ReadTexture(pageCache, vram, tpsm, tbp0, strideBlocks, srcX + x, srcY + y);
                 uint32_t rgba = 0u;
                 if (indexed)
                     rgba = palette[raw & idxMask];
@@ -273,9 +276,12 @@ namespace ps2gs
                                                 uint8_t cpsm,
                                                 uint8_t csm,
                                                 uint8_t csa,
-                                                std::vector<uint8_t> &scratchRgba)
+                                                std::vector<uint8_t> &scratchRgba,
+                                                uint32_t srcX,
+                                                uint32_t srcY)
     {
-        if (!decodeVramTextureToCanonicalRgba32(vram, clut1024, tbp0, tbw, tpsm, width, height, cpsm, csm, csa, scratchRgba))
+        if (!decodeVramTextureToCanonicalRgba32(vram, clut1024, tbp0, tbw, tpsm, width, height, cpsm, csm, csa,
+                                                scratchRgba, srcX, srcY))
             return 0u;
         return computeCanonicalTextureKey(width, height, scratchRgba.data());
     }
