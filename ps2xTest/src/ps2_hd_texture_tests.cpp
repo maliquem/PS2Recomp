@@ -1876,5 +1876,155 @@ void register_ps2_hd_texture_tests()
             gs.setHdTextures(false, "", "");
             gs.setRasterBackend(nullptr);
         });
+
+        tc.Run("Vulkan HW dynamic state transitions and texture filter specialization stay exact", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+            gs.setTextureFilter(GSTexFilter::Ps2, 16u);
+            vk->SetSeparateUiMode(GSSeparateUiMode::Off);
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+
+            auto samplePx = [&](const PresentationFrame &f, uint32_t x1x, uint32_t y1x) -> std::array<uint8_t, 3> {
+                const uint32_t sx = x1x * 2u + 1u;
+                const uint32_t sy = y1x * 2u + 1u;
+                if (!f || sx >= f.width || sy >= f.height)
+                    return {0u, 0u, 0u};
+                const uint8_t *px = f.pixels.data() + (size_t(sy) * f.width + sx) * 4u;
+                return {px[0], px[1], px[2]};
+            };
+            auto drawSolidSprite = [&](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                       uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint32_t z, bool abe) {
+                const uint64_t rgbaq = uint64_t(r) | (uint64_t(g) << 8) | (uint64_t(b) << 16) |
+                                       (uint64_t(a) << 24) | (0x3F800000ull << 32);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (abe ? (1ull << 6) : 0ull) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, rgbaq);
+                gs.writeRegister(GS_REG_XYZ2, (uint64_t(x0 << 4)) | (uint64_t(y0 << 4) << 16) | (uint64_t(z) << 32));
+                gs.writeRegister(GS_REG_XYZ2, (uint64_t(x1 << 4)) | (uint64_t(y1 << 4) << 16) | (uint64_t(z) << 32));
+            };
+
+            // Pass 1: ZTST/ZMSK + opaque + dual alpha + additive + subtractive + FBMSK toggles in one render pass.
+            gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+            gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+            gs.clearFramebufferContext(0u, 0x80000000u);
+            gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24)); // ZMSK=0
+            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+            gs.writeRegister(GS_REG_COLCLAMP, 1ull);
+            gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17)); // ZTST=ALWAYS
+            drawSolidSprite(0u, 0u, 200u, 100u, 40u, 40u, 40u, 128u, 0x8000u, false);
+
+            // Switch to ZTST=GEQUAL, ZMSK=1: shallow Z fails, deeper Z passes without updating Z.
+            gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32)); // ZMSK=1
+            gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (2ull << 17)); // ZTST=GEQUAL
+            drawSolidSprite(0u, 0u, 40u, 40u, 240u, 0u, 0u, 128u, 0x4000u, false);    // fails -> stays 40,40,40
+            drawSolidSprite(40u, 0u, 80u, 40u, 0u, 200u, 0u, 128u, 0xC000u, false);   // passes -> 0,200,0, Z remains 0x8000
+
+            // Switch ZMSK=0 at Z=0xA000 (passes over 0x8000), then Z=0x9000 fails on half.
+            gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24)); // ZMSK=0
+            drawSolidSprite(40u, 0u, 60u, 40u, 0u, 0u, 200u, 128u, 0xA000u, false);   // passes & writes Z=0xA000
+            drawSolidSprite(40u, 0u, 80u, 20u, 220u, 220u, 0u, 128u, 0x9000u, false); // fails at [40..60), passes at [60..80)
+
+            // Blend + FBMSK switches (back to ALWAYS, ZMSK=1).
+            gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+            gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+            // Dual alpha (blend=1) with FBMSK=0 and FBMSK=0xFF000000 (no alpha write -> single-source path).
+            gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+            drawSolidSprite(100u, 0u, 120u, 20u, 200u, 0u, 0u, 64u, 0x8000u, true); // 40 + (200-40)*0.5 = 120,20,20
+            gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24) | (0xFF000000ull << 32));
+            drawSolidSprite(120u, 0u, 140u, 20u, 200u, 0u, 0u, 64u, 0x8000u, true); // colorMask RGB only -> 120,20,20
+            // Color mask G disabled (FBMSK=0x0000FF00) over (40,40,40) -> green remains 40.
+            gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24) | (0x0000FF00ull << 32));
+            drawSolidSprite(140u, 0u, 160u, 20u, 200u, 200u, 100u, 128u, 0x8000u, false); // 200,40,100
+            // Restore FBMSK=0 and switch additive (blend=2) and subtractive (blend=3).
+            gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+            gs.writeRegister(GS_REG_ALPHA_1, 0x68ull | (0x80ull << 32)); // Cs * 1.0 + Cd
+            drawSolidSprite(160u, 0u, 180u, 20u, 100u, 50u, 20u, 128u, 0x8000u, true); // 140,90,60
+            gs.writeRegister(GS_REG_ALPHA_1, 0x62ull | (0x80ull << 32)); // Cd - Cs * 1.0
+            drawSolidSprite(160u, 20u, 180u, 40u, 15u, 10u, 5u, 128u, 0x8000u, true);  // 25,30,35
+
+            const PresentationFrame f1 = vk->Present(req);
+            auto nearPx = [](std::array<uint8_t, 3> p, int r, int g, int b, int tol = 4) {
+                return std::abs(int(p[0]) - r) <= tol && std::abs(int(p[1]) - g) <= tol && std::abs(int(p[2]) - b) <= tol;
+            };
+            const auto pFailZ = samplePx(f1, 20u, 20u);
+            const auto pZmskPrev = samplePx(f1, 50u, 30u);
+            const auto pZmskHalfFail = samplePx(f1, 50u, 10u);
+            const auto pZmskHalfPass = samplePx(f1, 70u, 10u);
+            const auto pBlendDual = samplePx(f1, 110u, 10u);
+            const auto pBlendNoAlpha = samplePx(f1, 130u, 10u);
+            const auto pMaskGreen = samplePx(f1, 150u, 10u);
+            const auto pAdd = samplePx(f1, 170u, 10u);
+            const auto pSub = samplePx(f1, 170u, 30u);
+            t.IsTrue(nearPx(pFailZ, 40, 40, 40), "ZTST=GEQUAL fail check");
+            t.IsTrue(nearPx(pZmskPrev, 0, 0, 200), "ZMSK=1 preserves old Z allowing 0xA000 over 0x8000");
+            t.IsTrue(nearPx(pZmskHalfFail, 0, 0, 200), "Z=0x9000 fails after ZMSK=0 wrote 0xA000");
+            t.IsTrue(nearPx(pZmskHalfPass, 220, 220, 0), "Z=0x9000 passes where Z stayed 0x8000");
+            t.IsTrue(nearPx(pBlendDual, 120, 20, 20), "Dual alpha blend accuracy");
+            t.IsTrue(nearPx(pBlendNoAlpha, 120, 20, 20), "FBMSK=0xFF000000 dynamic colorMask + single blend accuracy");
+            t.IsTrue(nearPx(pMaskGreen, 200, 40, 100), "FBMSK=0x0000FF00 dynamic colorMask keeps green unchanged");
+            t.IsTrue(nearPx(pAdd, 140, 90, 60), "Additive blend dynamic state accuracy");
+            t.IsTrue(nearPx(pSub, 25, 30, 35), "Subtractive blend dynamic state accuracy");
+
+            // Pass 2: kTexFilter specialization switch (Nearest vs Bilinear vs Ps2) on same 2x1 black/white texture.
+            const std::array<uint8_t, 8> tex2x1 = {
+                0u, 0u, 0u, 128u,
+                255u, 255u, 255u, 128u,
+            };
+            gs.uploadImageNative((0x1A00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, 2ull | (1ull << 32), 0ull,
+                                 tex2x1.data(), static_cast<uint32_t>(tex2x1.size()));
+            const uint64_t tex0Bw = 0x1A00ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                    (1ull << 26) | (0ull << 30) | (1ull << 34) | (1ull << 35);
+            auto renderFilterSeam = [&](GSTexFilter filter, uint64_t tex1) -> std::array<uint8_t, 3> {
+                gs.setTextureFilter(filter, 1u);
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, tex1);
+                gs.writeRegister(GS_REG_TEX0_1, tex0Bw);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, (8ull) | (8ull << 16)); // u=0.5 (left texel center)
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, (24ull) | (8ull << 16)); // u=1.5 (right texel center)
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((32ull << 4) << 16));
+                const PresentationFrame f = vk->Present(req);
+                if (!f || f.width <= 64u || f.height <= 32u)
+                    return {0u, 0u, 0u};
+                const uint8_t *px = f.pixels.data() + (size_t(32u) * f.width + 64u) * 4u; // exact midpoint x=32 (1x) -> 64 (2x)
+                return {px[0], px[1], px[2]};
+            };
+
+            const auto pxNear = renderFilterSeam(GSTexFilter::Nearest, (1ull << 5) | (1ull << 6));
+            const auto pxBil = renderFilterSeam(GSTexFilter::Bilinear, (1ull << 5) | (1ull << 6));
+            const auto pxPs2Near = renderFilterSeam(GSTexFilter::Ps2, 0ull);
+            const auto pxPs2Lin = renderFilterSeam(GSTexFilter::Ps2, (1ull << 5) | (1ull << 6));
+            t.IsTrue(pxNear[0] < 8u || pxNear[0] > 247u, "Nearest filter specialization keeps hard texel step");
+            t.IsTrue(pxBil[0] >= 100u && pxBil[0] <= 155u, "Bilinear filter specialization blends midpoint");
+            t.IsTrue(pxPs2Near[0] < 8u || pxPs2Near[0] > 247u, "Ps2 filter respects TEX1 MMAG=NEAREST");
+            t.IsTrue(pxPs2Lin[0] >= 100u && pxPs2Lin[0] <= 155u, "Ps2 filter respects TEX1 MMAG=LINEAR");
+
+            gs.setRasterBackend(nullptr);
+        });
     });
 }

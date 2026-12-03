@@ -1374,10 +1374,19 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     if (!loadVulkanLibrary(m_vk, outReason))
         return false;
 
+    uint32_t instApiVersion = ps2vk::VK_API_VERSION_1_0;
+    if (const auto enumInstVer = reinterpret_cast<ps2vk::VkResult(PS2_VKAPI_PTR *)(uint32_t *)>(
+            m_vk.vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion")))
+    {
+        uint32_t ver = 0u;
+        if (enumInstVer(&ver) == ps2vk::VK_SUCCESS && ver >= 0x00401000u)
+            instApiVersion = std::min<uint32_t>(ver, 0x00403000u);
+    }
+
     ps2vk::VkApplicationInfo app{};
     app.sType = ps2vk::VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "PS2Recomp GS Vulkan";
-    app.apiVersion = ps2vk::VK_API_VERSION_1_0;
+    app.apiVersion = instApiVersion;
 
     std::vector<const char *> instExts;
     for (const std::string &ext : hostInstanceExtensions())
@@ -1398,9 +1407,14 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
         instInfo.ppEnabledExtensionNames = nullptr;
         if (m_vk.vkCreateInstance(&instInfo, nullptr, &m_instance) != ps2vk::VK_SUCCESS)
         {
-            if (outReason) *outReason = "vkCreateInstance failed";
-            destroyVulkan();
-            return false;
+            instApiVersion = ps2vk::VK_API_VERSION_1_0;
+            app.apiVersion = instApiVersion;
+            if (m_vk.vkCreateInstance(&instInfo, nullptr, &m_instance) != ps2vk::VK_SUCCESS)
+            {
+                if (outReason) *outReason = "vkCreateInstance failed";
+                destroyVulkan();
+                return false;
+            }
         }
     }
 
@@ -1527,22 +1541,58 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     devInfo.pQueueCreateInfos = &qInfo;
     devInfo.pEnabledFeatures = &enabledFeats;
 
-    const char *const swapchainExt = "VK_KHR_swapchain";
+    gshw::DynamicStateSupport eds{};
+    if (selectedRaster && instApiVersion >= 0x00401000u && selectedProps.apiVersion >= 0x00401000u)
+        eds = gshw::queryDynamicStateSupport(reinterpret_cast<void *>(m_vk.vkGetInstanceProcAddr), m_instance, selected);
+
+    gshw::DynamicStateFeatureChain dynChain{};
+    auto buildDevExts = [&](bool withSwapchain, bool withEds1, bool withEds3, std::vector<const char *> &outExts) {
+        outExts.clear();
+        if (withSwapchain)
+            outExts.push_back("VK_KHR_swapchain");
+        if (withEds1)
+            outExts.push_back("VK_EXT_extended_dynamic_state");
+        if (withEds3)
+            outExts.push_back("VK_EXT_extended_dynamic_state3");
+        gshw::buildDynamicStateFeatureChain(withEds1, withEds3, dynChain);
+        devInfo.pNext = dynChain.pNext;
+        devInfo.enabledExtensionCount = static_cast<uint32_t>(outExts.size());
+        devInfo.ppEnabledExtensionNames = outExts.empty() ? nullptr : outExts.data();
+    };
+
+    std::vector<const char *> devExts;
     bool swapchainEnabled = false;
-    if (hostSurfaceExts)
+    bool created = false;
+    if (eds.eds1 || eds.eds3)
     {
-        devInfo.enabledExtensionCount = 1u;
-        devInfo.ppEnabledExtensionNames = &swapchainExt;
-        swapchainEnabled = m_vk.vkCreateDevice(selected, &devInfo, nullptr, &m_device) == ps2vk::VK_SUCCESS;
-        devInfo.enabledExtensionCount = 0u;
-        devInfo.ppEnabledExtensionNames = nullptr;
+        swapchainEnabled = hostSurfaceExts;
+        buildDevExts(swapchainEnabled, eds.eds1, eds.eds3, devExts);
+        created = m_vk.vkCreateDevice(selected, &devInfo, nullptr, &m_device) == ps2vk::VK_SUCCESS;
     }
-    if (!swapchainEnabled && m_vk.vkCreateDevice(selected, &devInfo, nullptr, &m_device) != ps2vk::VK_SUCCESS)
+    if (!created)
+    {
+        eds = {};
+        if (hostSurfaceExts)
+        {
+            swapchainEnabled = true;
+            buildDevExts(true, false, false, devExts);
+            created = m_vk.vkCreateDevice(selected, &devInfo, nullptr, &m_device) == ps2vk::VK_SUCCESS;
+        }
+        if (!created)
+        {
+            swapchainEnabled = false;
+            buildDevExts(false, false, false, devExts);
+            created = m_vk.vkCreateDevice(selected, &devInfo, nullptr, &m_device) == ps2vk::VK_SUCCESS;
+        }
+    }
+    if (!created)
     {
         if (outReason) *outReason = "vkCreateDevice failed";
         destroyVulkan();
         return false;
     }
+    m_extDynState1 = eds.eds1;
+    m_extDynState3 = eds.eds3;
 
 #define LOAD_DEV(fn) \
     m_vk.fn = reinterpret_cast<ps2vk::PFN_##fn>(m_vk.vkGetDeviceProcAddr(m_device, #fn)); \
@@ -4202,7 +4252,7 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
             std::string why;
             m_hwRaster = gshw::Raster::Create(reinterpret_cast<void *>(m_vk.vkGetInstanceProcAddr), m_instance,
                                               m_physicalDevice, m_device, scale, kHwImageW, kHwImageH, why,
-                                              m_anisotropyCapable, m_bcCapable);
+                                              m_anisotropyCapable, m_bcCapable, m_extDynState1, m_extDynState3);
             if (!m_hwRaster)
                 std::cerr << "[gs:scale] hardware raster: " << why << "; running as B" << std::endl;
             else
@@ -5874,7 +5924,7 @@ gshw::Raster *GSVulkanBackend::ensureUiRasterUnlocked() const
         const uint32_t scale = std::clamp(m_scale.load(std::memory_order_relaxed), 1u, 8u);
         m_uiRaster = gshw::Raster::Create(reinterpret_cast<void *>(m_vk.vkGetInstanceProcAddr), m_instance,
                                           m_physicalDevice, m_device, scale, kHwImageW, kHwImageH, why,
-                                          m_anisotropyCapable, m_bcCapable);
+                                          m_anisotropyCapable, m_bcCapable, m_extDynState1, m_extDynState3);
         if (!m_uiRaster)
         {
             static bool warned = false;

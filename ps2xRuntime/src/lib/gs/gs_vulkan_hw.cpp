@@ -10,12 +10,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -60,11 +62,13 @@ struct PipeCacheHeader
     uint32_t blobBytes;
 };
 constexpr uint32_t kPipeCacheMagic = 0x43505347u; // "GSPC"
-constexpr uint32_t kPipeCacheVersion = 1u;
+constexpr uint32_t kPipeCacheVersion = 2u;
 
-uint64_t shaderCacheHash()
+uint64_t shaderCacheHash(bool eds1, bool eds3)
 {
     uint64_t h = 14695981039346656037ull;
+    h ^= (eds1 ? 1ull : 0ull) | (eds3 ? 2ull : 0ull);
+    h *= 1099511628211ull;
     auto mix = [&](const uint32_t *words, size_t n)
     {
         for (size_t i = 0; i < n; ++i)
@@ -156,6 +160,14 @@ public:
     bool logicOp = false; // VkPhysicalDeviceFeatures::logicOp: the partial FBMSK keys (kKeyMsk)
     bool anisoEnabled = false;
     bool bcEnabled = false;
+    bool extDynState1 = false;
+    bool extDynState3 = false;
+    PFN_vkCmdSetDepthTestEnableEXT cmdSetDepthTestEnableEXT = nullptr;
+    PFN_vkCmdSetDepthWriteEnableEXT cmdSetDepthWriteEnableEXT = nullptr;
+    PFN_vkCmdSetDepthCompareOpEXT cmdSetDepthCompareOpEXT = nullptr;
+    PFN_vkCmdSetColorBlendEnableEXT cmdSetColorBlendEnableEXT = nullptr;
+    PFN_vkCmdSetColorBlendEquationEXT cmdSetColorBlendEquationEXT = nullptr;
+    PFN_vkCmdSetColorWriteMaskEXT cmdSetColorWriteMaskEXT = nullptr;
     uint32_t curTexFilter = 0u;
     uint32_t curAnisoIdx = 0u;
     // A persistent target image (ficha gs-hibrido-c passo 1), color or depth, and its store set.
@@ -223,12 +235,14 @@ public:
     VkPipelineCache pipeCache = VK_NULL_HANDLE;
     std::filesystem::path pipeCachePath;
     bool pipeCacheDirty = false;
-    std::map<int, VkPipeline> pipes;
+    std::map<uint64_t, VkPipeline> pipes;
     std::thread prewarmThread;
+    std::mutex prewarmMtx;
     std::atomic<bool> prewarmStop{false};
-    std::atomic<bool> prewarmReady{false};
+    std::atomic<bool> prewarmHasReady{false};
+    std::atomic<bool> prewarmDone{false};
     VkPipelineCache prewarmCache = VK_NULL_HANDLE;
-    std::vector<std::pair<int32_t, VkPipeline>> prewarmPipes;
+    std::vector<std::pair<uint64_t, VkPipeline>> prewarmPipes;
     struct SetEntry
     {
         Buffers buffers{};
@@ -253,12 +267,12 @@ public:
         std::vector<uint8_t> blob(blobSize);
         if (vkGetPipelineCacheData(dev, pipeCache, &blobSize, blob.data()) != VK_SUCCESS || blobSize == 0)
             return;
-        std::vector<int32_t> keys;
+        std::vector<uint64_t> keys;
         keys.reserve(pipes.size());
         for (const auto &kv : pipes)
-            if (kv.second != VK_NULL_HANDLE && kv.first >= 0)
-                keys.push_back(static_cast<int32_t>(kv.first));
-        PipeCacheHeader hdr{kPipeCacheMagic, kPipeCacheVersion, shaderCacheHash(),
+            if (kv.second != VK_NULL_HANDLE && static_cast<int32_t>(uint32_t(kv.first)) >= 0)
+                keys.push_back(kv.first);
+        PipeCacheHeader hdr{kPipeCacheMagic, kPipeCacheVersion, shaderCacheHash(extDynState1, extDynState3),
                             static_cast<uint32_t>(keys.size()), static_cast<uint32_t>(blobSize)};
         std::filesystem::path tmp = pipeCachePath;
         tmp += "." + std::to_string(currentPid()) + ".tmp";
@@ -267,7 +281,7 @@ public:
             return;
         out.write(reinterpret_cast<const char *>(&hdr), sizeof(hdr));
         if (!keys.empty())
-            out.write(reinterpret_cast<const char *>(keys.data()), static_cast<std::streamsize>(keys.size() * sizeof(int32_t)));
+            out.write(reinterpret_cast<const char *>(keys.data()), static_cast<std::streamsize>(keys.size() * sizeof(uint64_t)));
         out.write(reinterpret_cast<const char *>(blob.data()), static_cast<std::streamsize>(blobSize));
         out.close();
         if (!out)
@@ -284,8 +298,12 @@ public:
             ec.clear();
             std::filesystem::rename(tmp, pipeCachePath, ec);
             if (ec)
+            {
                 std::filesystem::remove(tmp, ec);
+                return;
+            }
         }
+        pipeCacheDirty = false;
     }
 
     ~RasterImpl() override
@@ -461,37 +479,140 @@ public:
         return p;
     }
 
-    // key -1 / -2: the load pipelines, color only / Z only (planes into the image: no blend, depth ALWAYS written).
-    VkPipeline graphics(int key, VkPipelineCache cache = VK_NULL_HANDLE)
+    struct DynPipeState
     {
-        const bool load = key < 0;
-        const bool isUi = !load && (key & kKeyUi) != 0;
-        const bool uiAdd = isUi && (key & kKeyUiAdd) != 0;
-        const bool uiSub = isUi && (key & kKeyUiSub) != 0;
-        const bool uiFade = isUi && (key & kKeyUiFade) != 0;
-        const uint32_t uiMode = (uiAdd || uiSub) ? 2u : (isUi ? 1u : 0u);
-        const bool msk = !isUi && (key & kKeyMsk) != 0, fail = (key & kKeyFail) != 0; // partial FBMSK: AND pass, then OR (fail)
-        const int afail = (!load && fail) ? ((key >> 12) & 3) : 0; // the failing samples write what AFAIL keeps
-        const VkColorComponentFlags rawColorMask = load ? VkColorComponentFlags(key == -1 ? 0xF : 0)
-            : VkColorComponentFlags(afail == 2 ? 0 : ((key >> 2) & 0xF) & (afail == 3 ? 0x7 : 0xF));
-        const VkColorComponentFlags colorMask = isUi ? VkColorComponentFlags((rawColorMask & 7u) != 0u ? 0xFu : 0u) : rawColorMask;
-        const int blend = load ? 0 : (key & 3);
-        // Single-source FS (Estudo 19 passo 1): no dual-source o1 export whenever blend != 1, kKeySingle,
-        // or alpha is not written (CT24, fbmsk alpha=0xFF, RGB_ONLY pass 2, ZB_ONLY).
-        const bool noAlphaWrite = !load && (colorMask & 8) == 0;
-        const bool single = isUi || (!load && ((key & kKeySingle) != 0 || (blend == 1 && (noAlphaWrite || (skipBits() & 256u)))));
-        const bool useSingleMod = isUi || (!load && (blend != 1 || single));
-        const bool exactZ = !load && ((key >> 12) & 3) != 0 && !(skipBits() & 64u);
+        bool load = false;
+        bool isUi = false, uiAdd = false, uiSub = false, uiFade = false;
+        uint32_t uiMode = 0u;
+        bool msk = false, fail = false, single = false, useSingleMod = false, exactZ = false;
+        int afail = 0, blend = 0;
+        VkBool32 depthTestEnable = VK_TRUE;
+        VkBool32 depthWriteEnable = VK_FALSE;
+        VkCompareOp depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        VkBool32 blendEnable = VK_FALSE;
+        VkColorBlendEquationEXT eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                                   VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
+        VkColorComponentFlags colorMask = 0xFu;
+    };
+
+    static DynPipeState computeDynPipeState(int key)
+    {
+        DynPipeState s{};
+        s.load = key < 0;
+        s.isUi = !s.load && (key & kKeyUi) != 0;
+        s.uiAdd = s.isUi && (key & kKeyUiAdd) != 0;
+        s.uiSub = s.isUi && (key & kKeyUiSub) != 0;
+        s.uiFade = s.isUi && (key & kKeyUiFade) != 0;
+        s.uiMode = (s.uiAdd || s.uiSub) ? 2u : (s.isUi ? 1u : 0u);
+        s.msk = !s.isUi && (key & kKeyMsk) != 0;
+        s.fail = (key & kKeyFail) != 0;
+        s.afail = (!s.load && s.fail) ? ((key >> 12) & 3) : 0;
+        const VkColorComponentFlags rawColorMask = s.load ? VkColorComponentFlags(key == -1 ? 0xF : 0)
+            : VkColorComponentFlags(s.afail == 2 ? 0 : ((key >> 2) & 0xF) & (s.afail == 3 ? 0x7 : 0xF));
+        s.colorMask = s.isUi ? VkColorComponentFlags((rawColorMask & 7u) != 0u ? 0xFu : 0u) : rawColorMask;
+        s.blend = s.load ? 0 : (key & 3);
+        const bool noAlphaWrite = !s.load && (s.colorMask & 8) == 0;
+        s.single = s.isUi || (!s.load && ((key & kKeySingle) != 0 || (s.blend == 1 && (noAlphaWrite || (skipBits() & 256u)))));
+        s.useSingleMod = s.isUi || (!s.load && (s.blend != 1 || s.single));
+        s.exactZ = !s.load && ((key >> 12) & 3) != 0 && !(skipBits() & 64u);
+        if (s.load)
+        {
+            s.depthTestEnable = s.depthWriteEnable = key == -2 ? VK_TRUE : VK_FALSE;
+            s.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+            return s;
+        }
+        const int ztst = (key >> 6) & 3;
+        s.depthTestEnable = VK_TRUE;
+        s.depthWriteEnable = ((key >> 8) & 1) && (s.afail == 0 || s.afail == 2) && (!s.msk || s.fail);
+        s.depthCompareOp = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS
+                           : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
+        if (s.isUi)
+        {
+            if (s.uiFade && (s.uiAdd || s.uiSub))
+            {
+                s.blendEnable = VK_TRUE;
+                s.eq = {VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE,
+                        s.uiSub ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD,
+                        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD};
+            }
+            else if (s.uiFade && s.blend != 0)
+            {
+                s.blendEnable = VK_TRUE;
+                s.eq = {VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD};
+            }
+            else if (s.uiAdd)
+            {
+                s.blendEnable = VK_TRUE;
+                s.eq = {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD,
+                        VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD};
+            }
+            else if (s.uiSub)
+            {
+                s.blendEnable = VK_TRUE;
+                s.eq = {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_REVERSE_SUBTRACT,
+                        VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD};
+            }
+            else if (s.blend != 0)
+            {
+                s.blendEnable = VK_TRUE;
+                s.eq = {VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+                        VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD};
+            }
+        }
+        else if (s.blend)
+        {
+            const bool integer = s.blend >= 2;
+            s.blendEnable = VK_TRUE;
+            s.eq.srcColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : s.single ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC1_COLOR;
+            s.eq.dstColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : s.single ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
+            s.eq.colorBlendOp = s.blend == 3 ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
+            s.eq.srcAlphaBlendFactor = s.single && s.blend == 1 ? VK_BLEND_FACTOR_CONSTANT_ALPHA : VK_BLEND_FACTOR_ONE;
+            s.eq.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+            s.eq.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
+        return s;
+    }
+
+    uint64_t canonicalPipeKey(int key, uint32_t texFilter) const
+    {
+        if (key < 0)
+            return static_cast<uint64_t>(static_cast<uint32_t>(key));
+        const uint32_t filterKey = (key & kKeyTex) ? (texFilter & 7u) : 0u;
+        const DynPipeState s = computeDynPipeState(key);
+        int ck = key;
+        if (extDynState1)
+            ck &= ~((3 << 6) | (1 << 8));
+        if (extDynState3 && !s.msk)
+        {
+            const int depthBits = extDynState1 ? 0 : (key & ((3 << 6) | (1 << 8)));
+            if (s.isUi)
+                ck = kKeyUi | depthBits | (s.uiMode == 2u ? kKeyUiAdd : 0) | (key & ((1 << 9) | kKeyTex));
+            else
+            {
+                const int outBits = (!s.useSingleMod) ? 1 : (s.single ? (1 | kKeySingle) : 0);
+                const int afailBits = extDynState1 ? (s.exactZ ? (1 << 12) : 0) : (key & (3 << 12));
+                ck = (0xFu << 2) | depthBits | outBits | afailBits | (s.fail ? kKeyFail : 0) |
+                     (key & ((1 << 9) | kKeyTex));
+            }
+        }
+        return static_cast<uint64_t>(static_cast<uint32_t>(ck)) | (static_cast<uint64_t>(filterKey) << 32u);
+    }
+
+    // key -1 / -2: the load pipelines, color only / Z only (planes into the image: no blend, depth ALWAYS written).
+    VkPipeline graphics(int key, uint32_t filterKey = 0u, VkPipelineCache cache = VK_NULL_HANDLE)
+    {
+        const DynPipeState s = computeDynPipeState(key);
         VkPipelineShaderStageCreateInfo st[2]{};
         st[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT,
-                 load ? loadVs : (exactZ ? vsExactZ : vs), "main"};
+                 s.load ? loadVs : (s.exactZ ? vsExactZ : vs), "main"};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
-                 load ? loadFs : exactZ ? (useSingleMod ? fsExactZSingle : fsExactZ) : (useSingleMod ? fsSingle : fs), "main"};
-        const uint32_t sc[6] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(single), VkBool32(fail && !msk),
-                                msk ? (fail ? 2u : 1u) : 0u, uiMode}; // kAlphaTest, kTex, kSingle, kAlphaFail, kMskPass, kUiMode
-        const VkSpecializationMapEntry se[6] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}, {5, 20, 4}};
-        const VkSpecializationInfo si{6, se, sizeof(sc), sc};
-        if (!load)
+                 s.load ? loadFs : s.exactZ ? (s.useSingleMod ? fsExactZSingle : fsExactZ) : (s.useSingleMod ? fsSingle : fs), "main"};
+        const uint32_t sc[7] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(s.single),
+                                VkBool32(s.fail && !s.msk), s.msk ? (s.fail ? 2u : 1u) : 0u, s.uiMode, filterKey & 7u};
+        const VkSpecializationMapEntry se[7] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}, {5, 20, 4}, {6, 24, 4}};
+        const VkSpecializationInfo si{7, se, sizeof(sc), sc};
+        if (!s.load)
             st[1].pSpecializationInfo = &si;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
@@ -505,95 +626,40 @@ public:
         VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
         ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
         VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+        ds.depthTestEnable = s.depthTestEnable;
+        ds.depthWriteEnable = s.depthWriteEnable;
+        ds.depthCompareOp = s.depthCompareOp;
         VkPipelineColorBlendAttachmentState cba{};
-        cba.colorWriteMask = colorMask;
-        if (load)
-        {
-            ds.depthTestEnable = ds.depthWriteEnable = key == -2 ? VK_TRUE : VK_FALSE;
-            ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
-        }
-        else
-        {
-            const int ztst = (key >> 6) & 3;
-            ds.depthTestEnable = VK_TRUE;
-            ds.depthWriteEnable = ((key >> 8) & 1) && (afail == 0 || afail == 2) && (!msk || fail); // Z with the OR pass
-            ds.depthCompareOp = ztst == 0 ? VK_COMPARE_OP_NEVER : ztst == 1 ? VK_COMPARE_OP_ALWAYS
-                                : ztst == 2 ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_GREATER;
-            if (isUi)
-            {
-                if (uiFade && (uiAdd || uiSub))
-                {
-                    cba.blendEnable = VK_TRUE;
-                    cba.srcColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
-                    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.colorBlendOp = uiSub ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
-                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.alphaBlendOp = VK_BLEND_OP_ADD;
-                }
-                else if (uiFade && blend != 0)
-                {
-                    cba.blendEnable = VK_TRUE;
-                    cba.srcColorBlendFactor = VK_BLEND_FACTOR_DST_ALPHA;
-                    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-                    cba.colorBlendOp = VK_BLEND_OP_ADD;
-                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.alphaBlendOp = VK_BLEND_OP_ADD;
-                }
-                else if (uiAdd)
-                {
-                    cba.blendEnable = VK_TRUE;
-                    cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.colorBlendOp = VK_BLEND_OP_ADD;
-                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.alphaBlendOp = VK_BLEND_OP_ADD;
-                }
-                else if (uiSub)
-                {
-                    cba.blendEnable = VK_TRUE;
-                    cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
-                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.alphaBlendOp = VK_BLEND_OP_ADD;
-                }
-                else if (blend != 0)
-                {
-                    cba.blendEnable = VK_TRUE;
-                    cba.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-                    cba.colorBlendOp = VK_BLEND_OP_ADD;
-                    cba.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-                    cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-                    cba.alphaBlendOp = VK_BLEND_OP_ADD;
-                }
-            }
-            else if (blend)
-            {
-                const bool integer = blend >= 2; // Cd + (Cs * C >> 7) or Cd - that: the ROP adds or subtracts integers
-                cba.blendEnable = VK_TRUE;
-                cba.srcColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_SRC1_COLOR;
-                cba.dstColorBlendFactor = integer ? VK_BLEND_FACTOR_ONE : single ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR;
-                cba.colorBlendOp = blend == 3 ? VK_BLEND_OP_REVERSE_SUBTRACT : VK_BLEND_OP_ADD;
-                // The PS2 writes As as is; one source: A' * 128/255 = As/255.
-                cba.srcAlphaBlendFactor = single && blend == 1 ? VK_BLEND_FACTOR_CONSTANT_ALPHA : VK_BLEND_FACTOR_ONE;
-                cba.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-                cba.alphaBlendOp = VK_BLEND_OP_ADD;
-            }
-        }
+        cba.colorWriteMask = s.colorMask;
+        cba.blendEnable = s.blendEnable;
+        cba.srcColorBlendFactor = s.eq.srcColorBlendFactor;
+        cba.dstColorBlendFactor = s.eq.dstColorBlendFactor;
+        cba.colorBlendOp = s.eq.colorBlendOp;
+        cba.srcAlphaBlendFactor = s.eq.srcAlphaBlendFactor;
+        cba.dstAlphaBlendFactor = s.eq.dstAlphaBlendFactor;
+        cba.alphaBlendOp = s.eq.alphaBlendOp;
         VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
         cb.attachmentCount = 1;
         cb.pAttachments = &cba;
-        cb.logicOpEnable = VkBool32(!load && msk);
-        cb.logicOp = fail ? VK_LOGIC_OP_OR : VK_LOGIC_OP_AND;
+        cb.logicOpEnable = VkBool32(!s.load && s.msk);
+        cb.logicOp = s.fail ? VK_LOGIC_OP_OR : VK_LOGIC_OP_AND;
         cb.blendConstants[3] = 128.0f / 255.0f;
-        const VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkDynamicState dyn[8] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        uint32_t dynCount = 2u;
+        if (!s.load && extDynState1)
+        {
+            dyn[dynCount++] = VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE_EXT;
+            dyn[dynCount++] = VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE_EXT;
+            dyn[dynCount++] = VK_DYNAMIC_STATE_DEPTH_COMPARE_OP_EXT;
+        }
+        if (!s.load && !s.msk && extDynState3)
+        {
+            dyn[dynCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_ENABLE_EXT;
+            dyn[dynCount++] = VK_DYNAMIC_STATE_COLOR_BLEND_EQUATION_EXT;
+            dyn[dynCount++] = VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT;
+        }
         VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-        dy.dynamicStateCount = 2;
+        dy.dynamicStateCount = dynCount;
         dy.pDynamicStates = dyn;
         VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
         pi.stageCount = 2;
@@ -617,107 +683,113 @@ public:
         return p;
     }
 
-    static std::vector<int32_t> defaultWarmKeys()
+    std::vector<uint64_t> defaultWarmKeys(uint32_t texFilter) const
     {
-        std::vector<int32_t> keys;
-        for (int ztst : {1, 2})
+        std::vector<int32_t> rawKeys;
+        if (extDynState1 && extDynState3)
         {
-            const int uiBase = kKeyUi | (0xFu << 2) | (ztst << 6);
-            for (int blend : {0, 1})
-            {
+            const int sceneMask = (0xFu << 2) | (1 << 6);
+            for (int tex : {0, kKeyTex})
                 for (int ate : {0, 1})
-                    keys.push_back(uiBase | kKeyTex | blend | (ate << 9));
-                keys.push_back(uiBase | kKeyTex | blend | kKeyUiFade);
-            }
-            for (int ate : {0, 1})
-            {
-                keys.push_back(uiBase | kKeyTex | 2 | kKeyUiAdd | (ate << 9));
-                keys.push_back(uiBase | kKeyTex | 3 | kKeyUiSub | (ate << 9));
-            }
-            if (ztst == 1)
-            {
-                for (int blend : {0, 1})
-                    keys.push_back(uiBase | kKeyTex | blend | (1 << 8));
-                keys.push_back(uiBase | 0);
-                keys.push_back(uiBase | 1);
-                keys.push_back(uiBase | 1 | kKeyUiFade);
-                keys.push_back(uiBase | 2 | kKeyUiAdd);
-                keys.push_back(uiBase | 2 | kKeyUiAdd | kKeyUiFade);
-            }
+                    for (int out : {0, 1, 1 | kKeySingle})
+                        rawKeys.push_back(sceneMask | tex | (ate << 9) | out);
+            for (int failBit : {0, kKeyFail})
+                for (int out : {0, 1, 1 | kKeySingle})
+                    rawKeys.push_back(sceneMask | kKeyTex | (1 << 9) | (1 << 12) | failBit | out);
+            for (int tex : {0, kKeyTex})
+                for (int ate : {0, 1})
+                    for (int mode : {1, kKeyUiAdd})
+                        rawKeys.push_back(kKeyUi | (0xFu << 2) | (1 << 6) | tex | (ate << 9) | mode);
         }
-
-        const int sceneMask = 0xFu << 2;
-        for (int ztst : {1, 2})
+        else
         {
-            for (int zwrt : {0, 1})
-            {
-                if (ztst == 1 && zwrt == 1)
-                {
-                    for (int k : {0, 1, 1 | (1 << 9)})
-                        keys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | k);
-                    continue;
-                }
-                for (int blend : {0, 1, 2, 3})
-                {
-                    if (ztst == 2 && zwrt == 0 && blend == 0)
-                        continue;
-                    for (int ate : {0, 1})
-                        keys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | blend | (ate << 9));
-                }
-            }
+            const int uiBase = kKeyUi | (0xFu << 2) | (1 << 6);
+            for (int blend : {0, 1})
+                for (int ate : {0, 1})
+                    rawKeys.push_back(uiBase | kKeyTex | blend | (ate << 9));
+            rawKeys.push_back(uiBase | kKeyTex | 2 | kKeyUiAdd);
+            rawKeys.push_back(uiBase | 0);
+            rawKeys.push_back(uiBase | 1);
+            const int sceneMask = 0xFu << 2;
+            for (int ztst : {1, 2})
+                for (int zwrt : {0, 1})
+                    for (int blend : {0, 1, 2, 3})
+                        for (int ate : {0, 1})
+                            rawKeys.push_back(sceneMask | (ztst << 6) | (zwrt << 8) | kKeyTex | blend | (ate << 9));
+            rawKeys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | kKeySingle);
+            for (int blend : {0, 1, 3})
+                rawKeys.push_back(sceneMask | (1 << 6) | blend);
         }
-        keys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | kKeySingle);
-        keys.push_back(sceneMask | (2 << 6) | (1 << 8) | kKeyTex | 1 | (1 << 9) | kKeySingle);
-        for (int afail : {1, 2, 3})
-        {
-            const int fBase = sceneMask | (2 << 6) | (1 << 8) | kKeyTex | (1 << 9) | (afail << 12);
-            keys.push_back(fBase);
-            keys.push_back(fBase | kKeyFail);
-        }
-        for (int blend : {0, 1, 3})
-            keys.push_back(sceneMask | (1 << 6) | blend);
-        keys.push_back(sceneMask | (1 << 6) | 1 | kKeySingle);
-        return keys;
+        std::vector<uint64_t> out;
+        out.reserve(rawKeys.size());
+        for (int32_t rk : rawKeys)
+            out.push_back(canonicalPipeKey(rk, texFilter));
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
     }
 
     void drainPrewarm(bool force = false)
     {
-        if (!force && !prewarmReady.load(std::memory_order_acquire))
+        if (!force && !prewarmHasReady.load(std::memory_order_acquire) &&
+            !prewarmDone.load(std::memory_order_acquire))
             return;
-        if (prewarmThread.joinable())
-            prewarmThread.join();
-        for (const auto &kv : prewarmPipes)
+        std::vector<std::pair<uint64_t, VkPipeline>> batch;
+        if (force || prewarmDone.load(std::memory_order_acquire))
+        {
+            if (prewarmThread.joinable())
+                prewarmThread.join();
+            {
+                std::lock_guard<std::mutex> lk(prewarmMtx);
+                batch.swap(prewarmPipes);
+                prewarmHasReady.store(false, std::memory_order_relaxed);
+            }
+        }
+        else
+        {
+            std::lock_guard<std::mutex> lk(prewarmMtx);
+            batch.swap(prewarmPipes);
+            prewarmHasReady.store(false, std::memory_order_relaxed);
+        }
+        for (const auto &kv : batch)
         {
             if (kv.second == VK_NULL_HANDLE)
                 continue;
             if (pipes.find(kv.first) == pipes.end())
+            {
                 pipes[kv.first] = kv.second;
+                pipeCacheDirty = true;
+            }
             else
                 vkDestroyPipeline(dev, kv.second, nullptr);
         }
-        if (!prewarmPipes.empty() || prewarmCache)
-            pipeCacheDirty = true;
-        if (prewarmCache)
+        if ((force || prewarmDone.load(std::memory_order_acquire)) && !prewarmThread.joinable())
         {
-            if (pipeCache)
-                vkMergePipelineCaches(dev, pipeCache, 1, &prewarmCache);
-            vkDestroyPipelineCache(dev, prewarmCache, nullptr);
-            prewarmCache = VK_NULL_HANDLE;
+            if (prewarmCache)
+            {
+                if (pipeCache)
+                    vkMergePipelineCaches(dev, pipeCache, 1, &prewarmCache);
+                vkDestroyPipelineCache(dev, prewarmCache, nullptr);
+                prewarmCache = VK_NULL_HANDLE;
+                pipeCacheDirty = true;
+            }
+            prewarmDone.store(false, std::memory_order_relaxed);
+            if (!force)
+                savePipeCache();
         }
-        prewarmPipes.clear();
-        prewarmReady.store(false, std::memory_order_release);
     }
 
     VkPipeline drawPipe(int key)
     {
         drainPrewarm(false);
-        auto it = pipes.find(key);
+        const uint64_t pk = canonicalPipeKey(key, curTexFilter);
+        auto it = pipes.find(pk);
         if (it != pipes.end())
             return it->second;
-        VkPipeline p = graphics(key);
+        VkPipeline p = graphics(static_cast<int32_t>(uint32_t(pk)), static_cast<uint32_t>(pk >> 32u));
         if (p)
             pipeCacheDirty = true;
-        return pipes[key] = p;
+        return pipes[pk] = p;
     }
 
     bool init()
@@ -862,7 +934,7 @@ public:
             return false;
 
         pipeCachePath = resolvePipeCachePath();
-        std::vector<int32_t> cachedKeys;
+        std::vector<uint64_t> cachedKeys;
         std::vector<uint8_t> cachedBlob;
         if (!pipeCachePath.empty())
         {
@@ -870,13 +942,13 @@ public:
             PipeCacheHeader hdr{};
             if (in && in.read(reinterpret_cast<char *>(&hdr), sizeof(hdr)) &&
                 hdr.magic == kPipeCacheMagic && hdr.version == kPipeCacheVersion &&
-                hdr.shaderHash == shaderCacheHash() && hdr.keyCount <= 4096u &&
+                hdr.shaderHash == shaderCacheHash(extDynState1, extDynState3) && hdr.keyCount <= 4096u &&
                 hdr.blobBytes > 0u && hdr.blobBytes <= 64u * 1024u * 1024u)
             {
                 cachedKeys.resize(hdr.keyCount);
                 cachedBlob.resize(hdr.blobBytes);
                 if ((!hdr.keyCount || in.read(reinterpret_cast<char *>(cachedKeys.data()),
-                                              static_cast<std::streamsize>(cachedKeys.size() * sizeof(int32_t)))) &&
+                                              static_cast<std::streamsize>(cachedKeys.size() * sizeof(uint64_t)))) &&
                     in.read(reinterpret_cast<char *>(cachedBlob.data()), static_cast<std::streamsize>(hdr.blobBytes)))
                 {
                     // Validate Vulkan cache header UUID/vendor/device so driver updates rebuild and re-save the cache.
@@ -924,57 +996,91 @@ public:
         decodePipe = compute(decodeCs);
         if (!loadColorPipe || !loadZPipe || !storePipe || !store1xPipe || !decodePipe || !target(0, false) || !target(0, true))
             return false;
-        // Pre-warm cached keys synchronously when driver blob matches; compile missing/cold keys in background.
-        std::vector<int32_t> warmTodo;
+        // Pre-warm cached keys synchronously when driver blob matches; compile missing/cold keys incrementally in background.
+        std::vector<uint64_t> warmTodo;
         if (!cachedBlob.empty())
         {
-            for (int32_t k : cachedKeys)
+            for (uint64_t pk : cachedKeys)
             {
-                if (k < 0 || (!logicOp && (k & kKeyMsk)))
+                const int32_t rk = static_cast<int32_t>(uint32_t(pk));
+                const uint32_t fk = static_cast<uint32_t>(pk >> 32u);
+                if (rk < 0 || (!logicOp && (rk & kKeyMsk)))
                     continue;
-                if (pipes.find(k) == pipes.end())
-                    pipes[k] = graphics(k);
+                const uint64_t canon = canonicalPipeKey(rk, fk);
+                if (pipes.find(canon) == pipes.end())
+                    pipes[canon] = graphics(static_cast<int32_t>(uint32_t(canon)), static_cast<uint32_t>(canon >> 32u));
             }
         }
         else
         {
-            warmTodo = std::move(cachedKeys);
+            for (uint64_t pk : cachedKeys)
+            {
+                const int32_t rk = static_cast<int32_t>(uint32_t(pk));
+                const uint32_t fk = static_cast<uint32_t>(pk >> 32u);
+                if (rk >= 0)
+                    warmTodo.push_back(canonicalPipeKey(rk, fk));
+            }
         }
         if (!(skipBits() & 32u))
         {
-            for (int32_t k : defaultWarmKeys())
-                warmTodo.push_back(k);
+            for (uint64_t pk : defaultWarmKeys(curTexFilter))
+                warmTodo.push_back(pk);
+        }
+        if (!warmTodo.empty())
+        {
             std::sort(warmTodo.begin(), warmTodo.end());
             warmTodo.erase(std::unique(warmTodo.begin(), warmTodo.end()), warmTodo.end());
-            warmTodo.erase(std::remove_if(warmTodo.begin(), warmTodo.end(), [&](int32_t k) {
-                               return k < 0 || (!logicOp && (k & kKeyMsk)) || pipes.find(k) != pipes.end();
+            warmTodo.erase(std::remove_if(warmTodo.begin(), warmTodo.end(), [&](uint64_t pk) {
+                               const int32_t rk = static_cast<int32_t>(uint32_t(pk));
+                               return rk < 0 || (!logicOp && (rk & kKeyMsk)) || pipes.find(pk) != pipes.end();
                            }),
                            warmTodo.end());
-            if (!warmTodo.empty())
+        }
+        if (!warmTodo.empty())
+        {
+            VkPipelineCacheCreateInfo wci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+            wci.initialDataSize = cachedBlob.size();
+            wci.pInitialData = cachedBlob.empty() ? nullptr : cachedBlob.data();
+            bool createdWarm = (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache);
+            if (!createdWarm && !cachedBlob.empty())
             {
-                VkPipelineCacheCreateInfo wci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-                if (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache)
-                {
-                    prewarmStop.store(false, std::memory_order_relaxed);
-                    prewarmReady.store(false, std::memory_order_relaxed);
-                    prewarmThread = std::thread([this, todo = std::move(warmTodo)]() {
-                        prewarmPipes.reserve(todo.size());
-                        for (int32_t k : todo)
+                wci.initialDataSize = 0;
+                wci.pInitialData = nullptr;
+                createdWarm = (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache);
+            }
+            if (createdWarm)
+            {
+                prewarmStop.store(false, std::memory_order_relaxed);
+                prewarmHasReady.store(false, std::memory_order_relaxed);
+                prewarmDone.store(false, std::memory_order_relaxed);
+                prewarmThread = std::thread([this, todo = std::move(warmTodo)]() {
+#if defined(_WIN32)
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+                    for (uint64_t pk : todo)
+                    {
+                        if (prewarmStop.load(std::memory_order_acquire))
+                            break;
+                        const int32_t rk = static_cast<int32_t>(uint32_t(pk));
+                        const uint32_t fk = static_cast<uint32_t>(pk >> 32u);
+                        if (VkPipeline p = graphics(rk, fk, prewarmCache))
                         {
-                            if (prewarmStop.load(std::memory_order_acquire))
-                                break;
-                            if (VkPipeline p = graphics(k, prewarmCache))
-                                prewarmPipes.emplace_back(k, p);
+                            std::lock_guard<std::mutex> lk(prewarmMtx);
+                            prewarmPipes.emplace_back(pk, p);
+                            prewarmHasReady.store(true, std::memory_order_release);
                         }
-                        prewarmReady.store(true, std::memory_order_release);
-                    });
-                }
-                else
-                {
-                    prewarmCache = VK_NULL_HANDLE;
-                }
+                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    }
+                    prewarmDone.store(true, std::memory_order_release);
+                });
+            }
+            else
+            {
+                prewarmCache = VK_NULL_HANDLE;
             }
         }
+        if (std::getenv("PS2X_GS_STATS"))
+            std::fprintf(stderr, "[gs:hw] dynamic state: eds1=%d eds3=%d\n", extDynState1 ? 1 : 0, extDynState3 ? 1 : 0);
         return true;
     }
 
@@ -1820,7 +1926,8 @@ public:
                 vkCmdSetScissor(cb, 0, 1, &sc);
                 vkCmdDraw(cb, 6, 1, 0, 0);
             }
-            int boundKey = INT32_MIN;
+            uint64_t boundPipeKey = UINT64_MAX;
+            int lastRunKey = INT32_MIN;
             if (g_partHook)
                 g_partHook(cb, kPartRuns);
             for (uint32_t i = 0; i < bt.runCount && !(skip & 4u); ++i)
@@ -1840,10 +1947,31 @@ public:
                 {
                     if (k == INT32_MIN)
                         continue;
-                    if (k != boundKey)
+                    if (k != lastRunKey)
                     {
-                        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(k));
-                        boundKey = k;
+                        const uint64_t pk = canonicalPipeKey(k, curTexFilter);
+                        if (pk != boundPipeKey)
+                        {
+                            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(k));
+                            boundPipeKey = pk;
+                        }
+                        if (extDynState1 || extDynState3)
+                        {
+                            const DynPipeState ds = computeDynPipeState(k);
+                            if (extDynState1)
+                            {
+                                cmdSetDepthTestEnableEXT(cb, ds.depthTestEnable);
+                                cmdSetDepthWriteEnableEXT(cb, ds.depthWriteEnable);
+                                cmdSetDepthCompareOpEXT(cb, ds.depthCompareOp);
+                            }
+                            if (extDynState3 && !ds.msk)
+                            {
+                                cmdSetColorBlendEnableEXT(cb, 0u, 1u, &ds.blendEnable);
+                                cmdSetColorBlendEquationEXT(cb, 0u, 1u, &ds.eq);
+                                cmdSetColorWriteMaskEXT(cb, 0u, 1u, &ds.colorMask);
+                            }
+                        }
+                        lastRunKey = k;
                     }
                     vkCmdDraw(cb, q.count * 6u, 1, 0, 0);
                 }
@@ -1992,9 +2120,100 @@ public:
 };
 } // namespace
 
+DynamicStateSupport queryDynamicStateSupport(void *vkGetInstanceProcAddr, void *instance, void *physDev)
+{
+    DynamicStateSupport out{};
+    if (!vkGetInstanceProcAddr || !instance || !physDev)
+        return out;
+    const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(vkGetInstanceProcAddr);
+    const VkInstance inst = static_cast<VkInstance>(instance);
+    const VkPhysicalDevice phys = static_cast<VkPhysicalDevice>(physDev);
+    const auto enumExts =
+        reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gipa(inst, "vkEnumerateDeviceExtensionProperties"));
+    const auto getFeats2 =
+        reinterpret_cast<PFN_vkGetPhysicalDeviceFeatures2>(gipa(inst, "vkGetPhysicalDeviceFeatures2"));
+    if (!enumExts || !getFeats2)
+        return out;
+    uint32_t extCount = 0u;
+    if (enumExts(phys, nullptr, &extCount, nullptr) != VK_SUCCESS || extCount == 0u)
+        return out;
+    std::vector<VkExtensionProperties> exts(extCount);
+    if (enumExts(phys, nullptr, &extCount, exts.data()) != VK_SUCCESS)
+        return out;
+    bool hasEds1 = false;
+    bool hasEds3 = false;
+    for (const VkExtensionProperties &ep : exts)
+    {
+        if (std::strcmp(ep.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_EXTENSION_NAME) == 0)
+            hasEds1 = true;
+        else if (std::strcmp(ep.extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME) == 0)
+            hasEds3 = true;
+    }
+    if (!hasEds1 && !hasEds3)
+        return out;
+    VkPhysicalDeviceExtendedDynamicStateFeaturesEXT eds1Feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3Feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    void **tail = &f2.pNext;
+    if (hasEds1)
+    {
+        *tail = &eds1Feat;
+        tail = &eds1Feat.pNext;
+    }
+    if (hasEds3)
+    {
+        *tail = &eds3Feat;
+        tail = &eds3Feat.pNext;
+    }
+    getFeats2(phys, &f2);
+    out.eds1 = hasEds1 && eds1Feat.extendedDynamicState != VK_FALSE;
+    out.eds3 = hasEds3 && eds3Feat.extendedDynamicState3ColorBlendEnable != VK_FALSE &&
+               eds3Feat.extendedDynamicState3ColorBlendEquation != VK_FALSE &&
+               eds3Feat.extendedDynamicState3ColorWriteMask != VK_FALSE;
+    return out;
+}
+
+void buildDynamicStateFeatureChain(bool eds1, bool eds3, DynamicStateFeatureChain &out)
+{
+    out = {};
+    static_assert(sizeof(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT) % 8u == 0u);
+    static_assert(sizeof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT) % 8u == 0u);
+    static_assert(sizeof(VkPhysicalDeviceExtendedDynamicStateFeaturesEXT) +
+                      sizeof(VkPhysicalDeviceExtendedDynamicState3FeaturesEXT) <=
+                  sizeof(out.storage));
+    size_t offset = 0u;
+    void **tail = const_cast<void **>(&out.pNext);
+    if (eds1)
+    {
+        VkPhysicalDeviceExtendedDynamicStateFeaturesEXT f1{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT};
+        f1.extendedDynamicState = VK_TRUE;
+        void *dst = out.storage + offset;
+        std::memcpy(dst, &f1, sizeof(f1));
+        *tail = dst;
+        tail = &static_cast<VkPhysicalDeviceExtendedDynamicStateFeaturesEXT *>(dst)->pNext;
+        offset += sizeof(f1);
+    }
+    if (eds3)
+    {
+        VkPhysicalDeviceExtendedDynamicState3FeaturesEXT f3{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT};
+        f3.extendedDynamicState3ColorBlendEnable = VK_TRUE;
+        f3.extendedDynamicState3ColorBlendEquation = VK_TRUE;
+        f3.extendedDynamicState3ColorWriteMask = VK_TRUE;
+        void *dst = out.storage + offset;
+        std::memcpy(dst, &f3, sizeof(f3));
+        *tail = dst;
+        tail = &static_cast<VkPhysicalDeviceExtendedDynamicState3FeaturesEXT *>(dst)->pNext;
+        offset += sizeof(f3);
+    }
+}
+
 std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance, void *physicalDevice, void *device,
                                        uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why,
-                                       bool anisoCapable, bool bcCapable)
+                                       bool anisoCapable, bool bcCapable, bool extDynState1, bool extDynState3)
 {
     const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
     const VkInstance inst = static_cast<VkInstance>(instance);
@@ -2018,6 +2237,28 @@ std::unique_ptr<Raster> Raster::Create(void *getInstanceProcAddr, void *instance
     }
     GSHW_DEV_FNS(GSHW_LOAD)
 #undef GSHW_LOAD
+    if (extDynState1)
+    {
+        r->cmdSetDepthTestEnableEXT =
+            reinterpret_cast<PFN_vkCmdSetDepthTestEnableEXT>(gdpa(r->dev, "vkCmdSetDepthTestEnableEXT"));
+        r->cmdSetDepthWriteEnableEXT =
+            reinterpret_cast<PFN_vkCmdSetDepthWriteEnableEXT>(gdpa(r->dev, "vkCmdSetDepthWriteEnableEXT"));
+        r->cmdSetDepthCompareOpEXT =
+            reinterpret_cast<PFN_vkCmdSetDepthCompareOpEXT>(gdpa(r->dev, "vkCmdSetDepthCompareOpEXT"));
+        r->extDynState1 =
+            (r->cmdSetDepthTestEnableEXT && r->cmdSetDepthWriteEnableEXT && r->cmdSetDepthCompareOpEXT);
+    }
+    if (extDynState3)
+    {
+        r->cmdSetColorBlendEnableEXT =
+            reinterpret_cast<PFN_vkCmdSetColorBlendEnableEXT>(gdpa(r->dev, "vkCmdSetColorBlendEnableEXT"));
+        r->cmdSetColorBlendEquationEXT =
+            reinterpret_cast<PFN_vkCmdSetColorBlendEquationEXT>(gdpa(r->dev, "vkCmdSetColorBlendEquationEXT"));
+        r->cmdSetColorWriteMaskEXT =
+            reinterpret_cast<PFN_vkCmdSetColorWriteMaskEXT>(gdpa(r->dev, "vkCmdSetColorWriteMaskEXT"));
+        r->extDynState3 =
+            (r->cmdSetColorBlendEnableEXT && r->cmdSetColorBlendEquationEXT && r->cmdSetColorWriteMaskEXT);
+    }
     memProps(phys, &r->mem);
     if (const auto props = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties>(gipa(inst, "vkGetPhysicalDeviceProperties")))
     {

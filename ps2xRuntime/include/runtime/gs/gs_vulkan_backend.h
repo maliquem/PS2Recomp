@@ -665,6 +665,8 @@ private:
     bool m_hwCapable = false;                 // dualSrcBlend and a graphics queue
     bool m_anisotropyCapable = false;
     bool m_bcCapable = false;
+    bool m_extDynState1 = false;
+    bool m_extDynState3 = false;
     GSTexFilter m_texFilter = GSTexFilter::Ps2;
     uint32_t m_texAnisotropy = 1u;
     bool m_hdEnabled = false;

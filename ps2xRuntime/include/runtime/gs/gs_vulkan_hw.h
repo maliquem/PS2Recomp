@@ -115,13 +115,29 @@ struct HdUploadBatchResult
     bool growBc7 = false;
 };
 
+struct DynamicStateSupport
+{
+    bool eds1 = false;
+    bool eds3 = false;
+};
+
+struct DynamicStateFeatureChain
+{
+    alignas(8) uint8_t storage[256]{};
+    const void *pNext = nullptr;
+};
+
+DynamicStateSupport queryDynamicStateSupport(void *vkGetInstanceProcAddr, void *instance, void *physDev);
+void buildDynamicStateFeatureChain(bool eds1, bool eds3, DynamicStateFeatureChain &out);
+
 class Raster
 {
 public:
     // imageW1x x imageH1x: the 1x area a target image covers (draws past it stay in the compute).
     static std::unique_ptr<Raster> Create(void *getInstanceProcAddr, void *instance, void *physicalDevice, void *device,
                                           uint32_t scale, uint32_t imageW1x, uint32_t imageH1x, std::string &why,
-                                          bool anisoCapable = false, bool bcCapable = false);
+                                          bool anisoCapable = false, bool bcCapable = false,
+                                          bool extDynState1 = false, bool extDynState3 = false);
     virtual ~Raster() = default;
     virtual void setTextureFilter(uint32_t filter, uint32_t anisotropy) = 0;
     virtual bool bcCompressionAvailable() const = 0;

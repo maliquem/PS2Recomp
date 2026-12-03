@@ -88,6 +88,7 @@ layout(constant_id = 3) const bool kAlphaFail = false;
 layout(constant_id = 4) const uint kMskPass = 0u;
 // Etapa E separated premultiplied UI target: 0 normal GS scene, 1 UI opaque/alpha-over/fade, 2 UI additive/sub.
 layout(constant_id = 5) const uint kUiMode = 0u;
+layout(constant_id = 6) const uint kTexFilter = 0u;
 #ifdef GS_HW_EARLY // bench only (ficha gpu-modo-c passo 6): the raster's Z tested before the shader, every pass
 layout(early_fragment_tests) in;
 #endif
@@ -265,9 +266,9 @@ void main()
             }
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
-            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x7FFFFFFFu, pc.texFilter, linear);
+            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x7FFFFFFFu, kTexFilter, linear);
         }
-        else if (pc.texFilter == 0u || ((entry & 0x80000000u) == 0u && ((flags >> 23u) & 1u) != 0u))
+        else if (kTexFilter == 0u || ((entry & 0x80000000u) == 0u && ((flags >> 23u) & 1u) != 0u))
         {
             if ((entry & 0x80000000u) != 0u)
             {
@@ -336,7 +337,7 @@ void main()
             }
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
-            gsTextureFiltered(s, texUV, gradX, gradY, pc.texFilter);
+            gsTextureFiltered(s, texUV, gradX, gradY, kTexFilter);
         }
     }
 #ifdef GS_HW_EXACT_Z
