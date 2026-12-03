@@ -6309,11 +6309,14 @@ bool GSVulkanBackend::onNonUiDrawToFbpUnlocked(GSDrawTag tag, uint32_t fbpBlock)
     return fadeUi;
 }
 
-void GSVulkanBackend::resetUiTargetsUnlocked() const
+void GSVulkanBackend::resetUiTargetsUnlocked(bool clearDisplayFbps) const
 {
     m_uiTargets.fill({});
-    m_displayFbpBlocks.fill(0u);
-    m_displayFbpCount = 0u;
+    if (clearDisplayFbps)
+    {
+        m_displayFbpBlocks.fill(0u);
+        m_displayFbpCount = 0u;
+    }
     m_sceneSeenFbpBlocks.fill(0u);
     m_sceneSeenFbpCount = 0u;
     m_lastUiFbpBlock = UINT32_MAX;
@@ -8560,6 +8563,10 @@ bool GSVulkanBackend::presentHeldFallbackUnlocked(std::unique_lock<std::mutex> &
         return true;
     };
 
+    const uint32_t renderScale = std::clamp(m_scale.load(std::memory_order_relaxed), 1u, 8u);
+    const uint64_t reduceSlotBytes = static_cast<uint64_t>(kPageBytes) * renderScale * renderScale;
+    const uint32_t reduceSlots =
+        (noPass1xUnlocked() && renderScale > 1u && m_sampleMode) ? std::min(m_fallbackSlots, m_scalePoolSlots) : 0u;
     const uint64_t slotBytes = static_cast<uint64_t>(kPageBytes) * scale * scale;
     const uint32_t slots = scale > 1u && m_sampleMode ? std::min(m_fallbackSlots, m_scalePoolSlots) : 0u;
 
@@ -8572,7 +8579,7 @@ bool GSVulkanBackend::presentHeldFallbackUnlocked(std::unique_lock<std::mutex> &
     if (noPass1xUnlocked())
     {
         // Under noPass1x, reduce any plane-only dirty 1x pages first (subsample 0 -> m_vramGpu), then raster targets.
-        if (slots != 0u && m_scalePool.buffer)
+        if (reduceSlots != 0u && m_scalePool.buffer)
         {
             std::vector<ps2vk::VkBufferCopy> planeCopies;
             for (uint32_t w = 0u; w < m_fallbackDirty1x.size(); ++w)
@@ -8580,8 +8587,8 @@ bool GSVulkanBackend::presentHeldFallbackUnlocked(std::unique_lock<std::mutex> &
                 {
                     const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
                     const ScalePage &sp = m_fallbackPages[page];
-                    if (sp.valid && sp.slot < slots)
-                        planeCopies.push_back({static_cast<ps2vk::VkDeviceSize>(sp.slot) * slotBytes,
+                    if (sp.valid && sp.slot < reduceSlots)
+                        planeCopies.push_back({static_cast<ps2vk::VkDeviceSize>(sp.slot) * reduceSlotBytes,
                                                static_cast<ps2vk::VkDeviceSize>(page) * kPageBytes, kPageBytes});
                 }
             if (!planeCopies.empty())
@@ -9002,7 +9009,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         for (int i = 0; !anyUiTarget && i < gshw::kUiTargets; ++i)
             anyUiTarget = m_uiTargets[i].used;
         if (anyUiTarget)
-            resetUiTargetsUnlocked();
+            resetUiTargetsUnlocked(false);
     }
     const bool uiSepActive = !request.movie && uiSeparationActiveUnlocked();
     const uint32_t displayFbpBlock = GSInternal::framePageBaseToBlock(activeDf.fbp);
@@ -9075,7 +9082,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                         gpuCandFallback = false;
             }
         }
-        if (scale > 1u && m_sampleMode)
+        if (noPass1xUnlocked() || (scale > 1u && m_sampleMode))
         {
             m_fallbackPages = m_scalePages;
             m_fallbackDirty1x = m_dirty1x;

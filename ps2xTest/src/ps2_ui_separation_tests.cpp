@@ -798,7 +798,52 @@ void register_ps2_ui_separation_tests()
                     t.Equals(pktMovieDb1.color.mapped[subPx + 2u], static_cast<uint8_t>(0u),
                              "DB1 movie present reduces HW green subtitle B=0");
                 }
+
+                // 7a. movie=true fallback at gs_scale=2 still snapshots and reduces dirty 1x fallback targets.
+                rawVk->Submit(makeQuadBatch(0u, 0u, 64u, 64u, 0u, 0u, 0u, 128u));
+                auto fbBlue = makeQuadBatch(24u, 24u, 40u, 40u, 0u, 0u, 255u, 128u);
+                fbBlue.state.context.frame.fbp = 0x46u;
+                fbBlue.state.context.frame.fbw = 10u;
+                rawVk->Submit(fbBlue);
+                regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+                gs.writeRegister(0x4Cu, 0x46ull | (10ull << 16u) | (static_cast<uint64_t>(GS_PSM_CT32) << 24u));
+                FramePacket pktMovieFb{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktMovieFb, true, 14ull), "movie=true 2x fallback present");
+                t.IsFalse(pktMovieFb.ui.valid, "movie=true fallback keeps UI separated disabled");
+                t.Equals(pktMovieFb.color.width, 64u, "movie=true fallback presents at 1x width (64)");
+                t.Equals(pktMovieFb.color.height, 64u, "movie=true fallback presents at 1x height (64)");
+                t.IsTrue(pktMovieFb.color.mapped != nullptr, "movie=true fallback 1x color output is host-mapped");
+                if (pktMovieFb.color.mapped)
+                {
+                    const size_t fbPx = (28u * pktMovieFb.color.rowPixels + 28u) * 4u;
+                    t.Equals(pktMovieFb.color.mapped[fbPx + 0u], static_cast<uint8_t>(0u),
+                             "movie=true fallback reduces 0x46 blue R=0");
+                    t.Equals(pktMovieFb.color.mapped[fbPx + 1u], static_cast<uint8_t>(0u),
+                             "movie=true fallback reduces 0x46 blue G=0");
+                    t.Equals(pktMovieFb.color.mapped[fbPx + 2u], static_cast<uint8_t>(255u),
+                             "movie=true fallback reduces 0x46 blue B=255");
+                }
+                gs.writeRegister(0x4Cu, 0ull | (10ull << 16u) | (static_cast<uint64_t>(GS_PSM_CT32) << 24u));
+
+                // 7b. movie=true -> movie=false transition preserves m_displayFbpBlocks for Signal 3 on the next frame.
                 g_testMovieActive = false;
+                regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+                auto recoverHud = makeQuadBatch(4u, 4u, 20u, 20u, 200u, 200u, 200u, 128u);
+                recoverHud.state.prim.tme = true;
+                recoverHud.state.context.tex0.tbp0 = 220u * 32u;
+                recoverHud.state.context.tex0.tbw = 1u;
+                recoverHud.state.context.tex0.psm = GS_PSM_CT32;
+                recoverHud.state.textureWidth = 16u;
+                recoverHud.state.textureHeight = 16u;
+                recoverHud.vertices[1].u = 16u * 16u;
+                recoverHud.vertices[1].v = 16u * 16u;
+                rawVk->Submit(recoverHud);
+                FramePacket pktMovieRecover{};
+                t.IsTrue(gs.latchHostFramePacketGpu(0u, pktMovieRecover, false, 15ull),
+                         "post-movie frame present succeeds");
+                t.IsTrue((pktMovieRecover.drawTagMask & kDrawTagUiMask) != 0u && pktMovieRecover.ui.valid,
+                         "post-movie frame preserves m_displayFbpBlocks for Signal 3 UI detection");
+
                 rawVk->SetMovieActiveChecker(nullptr);
                 regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
 

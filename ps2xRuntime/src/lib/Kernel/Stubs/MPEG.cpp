@@ -2540,6 +2540,7 @@ namespace ps2_stubs
         else if (frameCount == 0u)
         {
             writeBlankMpegFrame(rdram, imageAddr, width, height);
+            g_mpegPresentationHeight.store(height == 0u ? kStubMovieHeight : height, std::memory_order_release);
         }
 
         setReturnS32(ctx, 0);

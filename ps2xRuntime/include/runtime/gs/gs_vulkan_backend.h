@@ -87,6 +87,7 @@ public:
     void SetSeparateUiMode(GSSeparateUiMode mode) override;
     GSSeparateUiMode SeparateUiMode() const override { return m_separateUiMode.load(std::memory_order_relaxed); }
     void SetSeparateUiChecker(bool (*fn)()) override;
+    // shortcut: wired directly on GSVulkanBackend in PS2Runtime to keep GSRasterBackend ABI stable; mirror on GS if backends swap.
     void SetMovieActiveChecker(bool (*fn)());
     void SetUiFallbackHeuristic(bool enabled) override;
     bool UiFallbackHeuristic() const override { return m_uiFallbackHeuristic; }
@@ -416,7 +417,7 @@ private:
     int uiTargetForFbpUnlocked(uint32_t fbpBlock, bool allocate) const;
     void onSceneDrawToFbpUnlocked(uint32_t fbpBlock) const;
     bool onNonUiDrawToFbpUnlocked(GSDrawTag tag, uint32_t fbpBlock) const;
-    void resetUiTargetsUnlocked() const;
+    void resetUiTargetsUnlocked(bool clearDisplayFbps = true) const;
     void commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiDraws, int uiSlot, int uiIdx,
                                       bool uiCopied) const;
     bool shadowMirrorActiveUnlocked() const;
