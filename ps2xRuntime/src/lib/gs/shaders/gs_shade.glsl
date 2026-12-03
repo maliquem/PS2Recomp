@@ -796,7 +796,7 @@ float gsWrapFloat(float coord, float size, uint mode, uint rMin, uint rMax)
     return float((uint(int(floor(coord))) & rMin) | rMax) + fract(coord);
 }
 
-void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, uint filterMode)
+void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, uint filterMode, bool linear)
 {
     if (((s.frameInfo >> 26u) & 1u) == 0u || hdId == 0u)
         return;
@@ -807,7 +807,8 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
     vec2 hdOrigin = vec2(float(m.x & 0xFFFFu), float(m.x >> 16u));
     vec2 hdSize = max(vec2(float(m.y & 0xFFFFu), float(m.y >> 16u)), vec2(1.0));
     vec2 origSize = max(vec2(float(m.z & 0xFFFFu), float(m.z >> 16u)), vec2(1.0));
-    float layer = float(m.w & 0xFFu);
+    int layerI = int(m.w & 0xFFu);
+    float layer = float(layerI);
     bool isBc7 = ((m.w >> 8u) & 1u) != 0u;
     bool alphaFull255 = ((m.w >> 9u) & 1u) != 0u;
     float maxLod = float((m.w >> 16u) & 0xFFu);
@@ -825,9 +826,15 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
     vec2 scale2 = hdSize / origSize;
     vec2 hdCoord = wrapped * scale2;
     vec4 smp;
-    if (filterMode == 1u)
+    if (filterMode == 1u || (filterMode == 0u && !linear))
     {
-        hdCoord = clamp(floor(hdCoord) + 0.5, vec2(0.5), max(hdSize - 0.5, vec2(0.5)));
+        vec2 loNear = vec2(wrapU == 2u ? float(minU) * scale2.x + 0.5 : 0.5,
+                           wrapV == 2u ? float(minV) * scale2.y + 0.5 : 0.5);
+        vec2 hiNear = vec2(wrapU == 2u ? float(maxU + 1u) * scale2.x - 0.5 : hdSize.x - 0.5,
+                           wrapV == 2u ? float(maxV + 1u) * scale2.y - 0.5 : hdSize.y - 0.5);
+        loNear = clamp(loNear, vec2(0.5), max(hdSize - 0.5, vec2(0.5)));
+        hiNear = clamp(hiNear, loNear, max(hdSize - 0.5, vec2(0.5)));
+        hdCoord = clamp(floor(hdCoord) + 0.5, loNear, hiNear);
         vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
         smp = isBc7 ? textureLod(gsHdBc7Smp, uvw, 0.0) : textureLod(gsHdRgbaSmp, uvw, 0.0);
     }
@@ -863,6 +870,34 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
         hdCoord = clamp(hdCoord, loClamp, hiClamp);
         vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
         smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
+        if (filterMode == 0u && tcc != 0u && smp.a > 0.0 && smp.a < 0.995 && lod < 1.0)
+        {
+            vec2 su = clamp(wrapped * scale2, vec2(0.0), hdSize) - 0.5;
+            ivec2 i0 = ivec2(floor(su));
+            vec2 f = su - vec2(i0);
+            ivec2 loI = ivec2(wrapU == 2u ? int(round(float(minU) * scale2.x)) : 0,
+                              wrapV == 2u ? int(round(float(minV) * scale2.y)) : 0);
+            ivec2 hiI = ivec2(wrapU == 2u ? int(round(float(maxU + 1u) * scale2.x)) - 1 : int(hdSize.x) - 1,
+                              wrapV == 2u ? int(round(float(maxV + 1u) * scale2.y)) - 1 : int(hdSize.y) - 1);
+            loI = clamp(loI, ivec2(0), ivec2(hdSize) - 1);
+            hiI = clamp(hiI, loI, ivec2(hdSize) - 1);
+            ivec2 p0 = clamp(i0, loI, hiI);
+            ivec2 p1 = clamp(i0 + 1, loI, hiI);
+            ivec2 orgI = ivec2(hdOrigin);
+            vec4 c00 = isBc7 ? texelFetch(gsHdBc7Smp, ivec3(orgI + p0, layerI), 0) : texelFetch(gsHdRgbaSmp, ivec3(orgI + p0, layerI), 0);
+            vec4 c10 = isBc7 ? texelFetch(gsHdBc7Smp, ivec3(orgI + ivec2(p1.x, p0.y), layerI), 0) : texelFetch(gsHdRgbaSmp, ivec3(orgI + ivec2(p1.x, p0.y), layerI), 0);
+            vec4 c01 = isBc7 ? texelFetch(gsHdBc7Smp, ivec3(orgI + ivec2(p0.x, p1.y), layerI), 0) : texelFetch(gsHdRgbaSmp, ivec3(orgI + ivec2(p0.x, p1.y), layerI), 0);
+            vec4 c11 = isBc7 ? texelFetch(gsHdBc7Smp, ivec3(orgI + p1, layerI), 0) : texelFetch(gsHdRgbaSmp, ivec3(orgI + p1, layerI), 0);
+            float w00 = (1.0 - f.x) * (1.0 - f.y);
+            float w10 = f.x * (1.0 - f.y);
+            float w01 = (1.0 - f.x) * f.y;
+            float w11 = f.x * f.y;
+            float wa00 = w00 * c00.a, wa10 = w10 * c10.a, wa01 = w01 * c01.a, wa11 = w11 * c11.a;
+            float swa = wa00 + wa10 + wa01 + wa11;
+            float aOut = w00 * c00.a + w10 * c10.a + w01 * c01.a + w11 * c11.a;
+            vec3 rgbOut = swa > 1.0e-4 ? (c00.rgb * wa00 + c10.rgb * wa10 + c01.rgb * wa01 + c11.rgb * wa11) / swa : smp.rgb;
+            smp = vec4(rgbOut, aOut);
+        }
     }
 
     ivec3 rgb = clamp(ivec3(smp.rgb * 255.0 + 0.5), 0, 255);

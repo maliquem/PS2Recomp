@@ -178,25 +178,6 @@ namespace ps2gs
             return true;
         }
 
-        bool readLineBounded(std::ifstream &in, size_t maxBytes, std::string &out, bool &tooLong)
-        {
-            out.clear();
-            tooLong = false;
-            char ch = '\0';
-            while (in.get(ch))
-            {
-                if (ch == '\n')
-                    return true;
-                if (out.size() >= maxBytes)
-                {
-                    tooLong = true;
-                    return false;
-                }
-                out.push_back(ch);
-            }
-            return !out.empty();
-        }
-
         bool splitExactTabs(std::string_view line, std::string_view (&cols)[9])
         {
             size_t start = 0u;
@@ -211,6 +192,28 @@ namespace ps2gs
             if (line.find('\t', start) != std::string_view::npos)
                 return false;
             cols[8] = line.substr(start);
+            return true;
+        }
+
+        // Scans a buffered TSV file line-by-line matching readLineBounded's kMaxTsvLineBytes rule.
+        bool nextTsvLine(const char *&cur, const char *end, size_t maxBytes, std::string_view &out, bool &tooLong)
+        {
+            tooLong = false;
+            if (cur >= end)
+                return false;
+            const char *nl = static_cast<const char *>(std::memchr(cur, '\n', static_cast<size_t>(end - cur)));
+            const size_t rawLen = nl ? static_cast<size_t>(nl - cur) : static_cast<size_t>(end - cur);
+            if (rawLen > maxBytes)
+            {
+                tooLong = true;
+                return false;
+            }
+            if (!nl && rawLen == 0u)
+                return false;
+            out = std::string_view(cur, rawLen);
+            if (!out.empty() && out.back() == '\r')
+                out.remove_suffix(1u);
+            cur = nl ? (nl + 1) : end;
             return true;
         }
 
@@ -467,36 +470,34 @@ namespace ps2gs
         fs::path indexFullPath;
         if (!resolveNoSymlinkPath(packDir, manifest.indexPath, indexFullPath, &err))
             return fail("index path error: " + err);
-        if (!fs::is_regular_file(indexFullPath, ec))
-            return fail("index file is not a regular file");
-        const uint64_t indexBytes = fs::file_size(indexFullPath, ec);
-        if (ec || indexBytes > kHdPackMaxIndexBytes)
-            return fail("textures index exceeds size limit");
+        std::vector<uint8_t> tsvBytes;
+        if (!readFileBounded(indexFullPath, kHdPackMaxIndexBytes, tsvBytes, &err))
+            return fail("textures index error: " + err);
+        if (tsvBytes.empty())
+            return fail("textures index is empty");
 
-        std::ifstream tsv(indexFullPath, std::ios::binary);
-        if (!tsv.is_open())
-            return fail("failed to open textures index");
-
-        std::string line;
+        const char *cur = reinterpret_cast<const char *>(tsvBytes.data());
+        const char *const end = cur + tsvBytes.size();
+        std::string_view line;
         bool tooLong = false;
-        if (!readLineBounded(tsv, kMaxTsvLineBytes, line, tooLong))
+        if (!nextTsvLine(cur, end, kMaxTsvLineBytes, line, tooLong))
             return fail(tooLong ? "textures index header exceeds max length" : "textures index is empty");
-        if (!line.empty() && line.back() == '\r')
-            line.pop_back();
         if (line != kExpectedTsvHeader)
             return fail("textures index header mismatch");
 
+        const size_t estEntries = std::min<size_t>(kHdPackMaxEntries, tsvBytes.size() / 80u + 16u);
         std::vector<HdTextureEntry> entries;
         std::unordered_map<uint64_t, size_t> byKey;
         std::unordered_set<std::string> seenPathsLower;
+        entries.reserve(estEntries);
+        byKey.reserve(estEntries);
+        seenPathsLower.reserve(estEntries);
         uint64_t totalBytes = 0u;
         size_t lineNo = 1u;
 
-        while (readLineBounded(tsv, kMaxTsvLineBytes, line, tooLong))
+        while (nextTsvLine(cur, end, kMaxTsvLineBytes, line, tooLong))
         {
             ++lineNo;
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
             if (line.empty())
                 continue;
 
@@ -606,8 +607,6 @@ namespace ps2gs
 
         if (tooLong)
             return fail("textures.tsv line exceeds max length at line " + std::to_string(lineNo + 1u));
-        if (tsv.bad())
-            return fail("I/O error while reading textures index");
 
         m_packDir = packDir;
         m_manifest = std::move(manifest);

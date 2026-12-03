@@ -259,7 +259,7 @@ void main()
             }
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
-            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x7FFFFFFFu, pc.texFilter);
+            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x7FFFFFFFu, pc.texFilter, linear);
         }
         else if (pc.texFilter == 0u || ((entry & 0x80000000u) == 0u && ((flags >> 23u) & 1u) != 0u))
         {

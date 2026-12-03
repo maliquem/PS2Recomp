@@ -170,8 +170,7 @@ public:
     VkSampler hdAniso[5]{};
     static constexpr uint32_t kHdArrayDim = 4096u;
     static constexpr uint32_t kHdMaxArrayDim = 8192u;
-    static constexpr uint32_t kHdAlign = 64u;
-    static constexpr uint32_t kHdMaxIds = 16384u;
+    static constexpr uint32_t kHdMaxIds = 65536u;
     static constexpr size_t kHdStageBytes = 16u * 1024u * 1024u;
     static constexpr size_t kHdStageMaxBytes = 136u * 1024u * 1024u;
     struct HdBuf
@@ -181,6 +180,12 @@ public:
         void *mapped = nullptr;
         size_t size = 0u;
     };
+    struct HdShelf
+    {
+        int32_t y = 0;
+        int32_t h = 0;
+        int32_t x = 0;
+    };
     struct HdPool
     {
         Img img{};
@@ -188,9 +193,8 @@ public:
         uint32_t layers = 0u;
         uint32_t mipLevels = 1u;
         uint32_t curLayer = 0u;
-        int32_t shelfX = 0;
-        int32_t shelfY = 0;
-        int32_t shelfH = 0;
+        int32_t nextShelfY = 0;
+        std::vector<HdShelf> shelves;
         std::vector<VkImageLayout> layerLayouts;
         std::vector<std::vector<uint32_t>> layerIds;
         bool valid() const { return img.view != VK_NULL_HANDLE; }
@@ -916,7 +920,7 @@ public:
         if (isBc7 && !bcEnabled)
             return false;
         const uint32_t dim = std::min(targetDim, maxHdTextureDim());
-        const uint32_t layers = (dim > kHdArrayDim) ? (isBc7 ? 2u : 1u) : (isBc7 ? 4u : 2u);
+        const uint32_t layers = (dim > kHdArrayDim) ? (isBc7 ? 4u : 1u) : (isBc7 ? 8u : 2u);
         const uint32_t mips = isBc7 ? 5u : 1u;
         const VkFormat fmt = isBc7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
         if (!imageEx(p.img, dim, dim, mips, layers, VK_IMAGE_VIEW_TYPE_2D_ARRAY, fmt,
@@ -926,7 +930,8 @@ public:
         p.layers = layers;
         p.mipLevels = mips;
         p.curLayer = 0u;
-        p.shelfX = p.shelfY = p.shelfH = 0;
+        p.nextShelfY = 0;
+        p.shelves.clear();
         p.layerLayouts.assign(layers, VK_IMAGE_LAYOUT_UNDEFINED);
         p.layerIds.assign(layers, {});
         writeHdPoolDimsMeta();
@@ -957,7 +962,8 @@ public:
     void resetHdPoolState(HdPool &p)
     {
         p.curLayer = 0u;
-        p.shelfX = p.shelfY = p.shelfH = 0;
+        p.nextShelfY = 0;
+        p.shelves.clear();
         for (auto &ids : p.layerIds)
             ids.clear();
     }
@@ -975,23 +981,44 @@ public:
         }
     }
 
+    uint32_t hdPoolLayerCount(bool isBc7) const override
+    {
+        const HdPool &p = isBc7 ? hdBc7 : hdRgba;
+        return p.valid() ? p.layers : 0u;
+    }
+
+    uint32_t hdPoolCurLayer(bool isBc7) const override
+    {
+        const HdPool &p = isBc7 ? hdBc7 : hdRgba;
+        return p.valid() ? p.curLayer : 0u;
+    }
+
     // Caller must wait for GPU idle on prior frames (waitForInFlightUnlocked) before evicting or growing pools.
-    bool evictNextHdLayer(bool isBc7, uint32_t &outEvictedLayer) override
+    bool evictHdLayer(bool isBc7, uint32_t targetLayer) override
     {
         HdPool &p = isBc7 ? hdBc7 : hdRgba;
-        if (!p.valid() || p.layers == 0u || !hdMetaMapped)
+        if (!p.valid() || p.layers == 0u || !hdMetaMapped || targetLayer >= p.layers)
             return false;
-        const uint32_t target = (p.layers > 1u) ? ((p.curLayer + 1u) % p.layers) : 0u;
-        for (uint32_t deadId : p.layerIds[target])
+        for (uint32_t deadId : p.layerIds[targetLayer])
         {
             std::memset(hdMetaMapped + deadId * 4u, 0, 16u);
             freeHdIds.push_back(deadId);
         }
-        p.layerIds[target].clear();
-        p.curLayer = target;
-        p.shelfX = p.shelfY = p.shelfH = 0;
-        outEvictedLayer = target;
+        p.layerIds[targetLayer].clear();
+        p.curLayer = targetLayer;
+        p.nextShelfY = 0;
+        p.shelves.clear();
         return true;
+    }
+
+    bool evictNextHdLayer(bool isBc7, uint32_t &outEvictedLayer) override
+    {
+        HdPool &p = isBc7 ? hdBc7 : hdRgba;
+        if (!p.valid() || p.layers == 0u)
+            return false;
+        const uint32_t target = (p.layers > 1u) ? ((p.curLayer + 1u) % p.layers) : 0u;
+        outEvictedLayer = target;
+        return evictHdLayer(isBc7, target);
     }
 
     bool growHdPoolTo8k(bool isBc7) override
@@ -1126,28 +1153,74 @@ public:
                 stagePos = 0u;
             }
 
-            // Leave >= 16 px padding from right/bottom neighbor when the texture is smaller than the pool layer.
-            const uint32_t allocW = (u.hdW + 16u <= poolRef.dim) ? std::min(poolRef.dim, alignUp(u.hdW + 16u, kHdAlign))
+            // Keep 16 px guard band for large textures; small tiles (<= 128 px) rely on shader clamp to pack 4x denser.
+            const uint32_t pad = (u.hdW <= 128u && u.hdH <= 128u) ? 0u : 16u;
+            // BC7 VkBufferImageCopy imageOffset at every uploaded mip m (ax >> m, ay >> m) must be a multiple of 4.
+            const uint32_t mipAlign = u.isBc7 ? (4u << (usableMips - 1u)) : 4u;
+            const uint32_t allocW = (u.hdW + pad <= poolRef.dim) ? std::min(poolRef.dim, alignUp(u.hdW + pad, mipAlign))
                                                                  : poolRef.dim;
-            const uint32_t allocH = (u.hdH + 16u <= poolRef.dim) ? std::min(poolRef.dim, alignUp(u.hdH + 16u, kHdAlign))
+            const uint32_t allocH = (u.hdH + pad <= poolRef.dim) ? std::min(poolRef.dim, alignUp(u.hdH + pad, mipAlign))
                                                                  : poolRef.dim;
-            if (poolRef.shelfX + static_cast<int32_t>(allocW) > static_cast<int32_t>(poolRef.dim))
+
+            int32_t ax = -1;
+            int32_t ay = -1;
+            size_t targetShelfIdx = SIZE_MAX;
+            int32_t newShelfNextY = 0;
+            uint32_t switchToLayer = poolRef.curLayer;
+            bool needLayerSwitch = false;
+
+            const int32_t maxShelfH = static_cast<int32_t>(std::max<uint32_t>(allocH * 2u, allocH + 32u));
+            int32_t bestH = INT32_MAX;
+            for (size_t si = 0u; si < poolRef.shelves.size(); ++si)
             {
-                poolRef.shelfX = 0;
-                poolRef.shelfY += poolRef.shelfH;
-                poolRef.shelfH = 0;
-            }
-            if (poolRef.shelfY + static_cast<int32_t>(allocH) > static_cast<int32_t>(poolRef.dim))
-            {
-                const uint32_t nextLayer = (poolRef.layers > 1u) ? ((poolRef.curLayer + 1u) % poolRef.layers) : 0u;
-                if (!poolRef.layerIds[nextLayer].empty())
+                const HdShelf &s = poolRef.shelves[si];
+                if (s.h < static_cast<int32_t>(allocH) || s.h > maxShelfH)
+                    continue;
+                if ((static_cast<uint32_t>(s.y) & (mipAlign - 1u)) != 0u)
+                    continue;
+                const int32_t candX = static_cast<int32_t>(alignUp(static_cast<uint32_t>(s.x), mipAlign));
+                if (candX + static_cast<int32_t>(allocW) <= static_cast<int32_t>(poolRef.dim) && s.h < bestH)
                 {
-                    outResult.needsEvict = true;
-                    outResult.evictBc7 = u.isBc7;
-                    break;
+                    bestH = s.h;
+                    targetShelfIdx = si;
+                    ax = candX;
+                    ay = s.y;
                 }
-                poolRef.curLayer = nextLayer;
-                poolRef.shelfX = poolRef.shelfY = poolRef.shelfH = 0;
+            }
+
+            if (targetShelfIdx == SIZE_MAX)
+            {
+                const int32_t alignedY = static_cast<int32_t>(alignUp(static_cast<uint32_t>(poolRef.nextShelfY), mipAlign));
+                if (alignedY + static_cast<int32_t>(allocH) <= static_cast<int32_t>(poolRef.dim))
+                {
+                    ax = 0;
+                    ay = alignedY;
+                    newShelfNextY = alignedY + static_cast<int32_t>(allocH);
+                }
+                else
+                {
+                    uint32_t emptyLayer = UINT32_MAX;
+                    for (uint32_t step = 1u; step < poolRef.layers; ++step)
+                    {
+                        const uint32_t cand = (poolRef.curLayer + step) % poolRef.layers;
+                        if (poolRef.layerIds[cand].empty())
+                        {
+                            emptyLayer = cand;
+                            break;
+                        }
+                    }
+                    if (emptyLayer == UINT32_MAX)
+                    {
+                        outResult.needsEvict = true;
+                        outResult.evictBc7 = u.isBc7;
+                        break;
+                    }
+                    needLayerSwitch = true;
+                    switchToLayer = emptyLayer;
+                    ax = 0;
+                    ay = 0;
+                    newShelfNextY = static_cast<int32_t>(allocH);
+                }
             }
 
             const uint32_t hdId = allocHdId();
@@ -1158,10 +1231,18 @@ public:
                 break;
             }
 
-            const int32_t ax = poolRef.shelfX;
-            const int32_t ay = poolRef.shelfY;
-            poolRef.shelfX += static_cast<int32_t>(allocW);
-            poolRef.shelfH = std::max(poolRef.shelfH, static_cast<int32_t>(allocH));
+            if (needLayerSwitch)
+            {
+                poolRef.curLayer = switchToLayer;
+                poolRef.shelves.clear();
+            }
+            if (targetShelfIdx == SIZE_MAX)
+            {
+                targetShelfIdx = poolRef.shelves.size();
+                poolRef.shelves.push_back(HdShelf{ay, static_cast<int32_t>(allocH), 0});
+                poolRef.nextShelfY = newShelfNextY;
+            }
+            poolRef.shelves[targetShelfIdx].x = ax + static_cast<int32_t>(allocW);
             poolRef.layerIds[poolRef.curLayer].push_back(hdId);
 
             QueuedCopy qc{u.isBc7, poolRef.curLayer, usableMips, {}};

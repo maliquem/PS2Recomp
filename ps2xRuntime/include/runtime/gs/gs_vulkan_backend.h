@@ -447,9 +447,10 @@ private:
     void reduceUnlocked(const PageMask &pages, int why) const;
     void reduceAllUnlocked(int why) const;
     void hwResetTargetsUnlocked() const;
-    void hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why) const; // the texture cache's page versions
+    void hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why, const BlockMask *blocks = nullptr) const; // the texture cache's page versions
     void hwTexFlushUnlocked() const;                          // the texture cache forgets every entry
     uint64_t hwClutReadSigUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csa) const;
+    static uint32_t hwClutGroupMask(uint32_t tpsm, uint32_t cpsm, uint32_t csa);
 
     bool hdActiveUnlocked() const;
     void hdSyncShadowStateOnLoadUnlocked(const uint8_t *clut1024) const;
@@ -458,9 +459,16 @@ private:
                                     uint32_t startPixel, uint32_t pixelCount, const uint8_t *bytes) const;
     void hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) const;
     void hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTexClutReg &texclut) const;
-    void hdInvalidateUploadRectsUnlocked(const PageMask &pages) const;
+    void hdInvalidateUploadRectsUnlocked(const PageMask &pages, const BlockMask *blocks = nullptr) const;
     void hdInvalidateUploadRectsRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
     void hdClearGpuWrittenRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const;
+    void hdMarkGpuWrittenBlocksUnlocked(const PageMask &pages, const BlockMask *blocks) const;
+    void hdClearGpuWrittenBlocksUnlocked(const BlockMask &clearBlocks) const;
+    void hdClearAllGpuWrittenUnlocked() const;
+    void hdTouchShadowPagesUnlocked(uint32_t firstPage, uint32_t lastPage) const;
+    void hdResetShadowCacheUnlocked() const;
+    void hdRefreshShadowClutHashUnlocked(uint32_t groupMask) const;
+    uint64_t hdShadowClutHashUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csm, uint32_t csa) const;
 
     void recordSpriteUnlocked(const GSPrimitiveBatch &batch);
     void recordTriangleUnlocked(const GSPrimitiveBatch &batch);
@@ -657,10 +665,36 @@ private:
     {
         uint16_t w = 0u, h = 0u;
         uint16_t firstPage = 0u, lastPage = 0u;
+        uint16_t bw = 1u;
         uint8_t psm = 0u;
     };
     mutable std::unordered_map<uint32_t, HdUploadRect> m_hdUploadRects;
     mutable PageMask m_hdGpuWrittenPages{};
+    mutable BlockMask m_hdGpuWrittenBlocks{};
+    mutable uint32_t m_hdGpuWrittenClutMask = 0u;
+    struct HdKeyCacheKey
+    {
+        uint32_t tbp0 = 0u, tbw = 0u;
+        uint16_t origW = 0u, origH = 0u;
+        uint8_t psm = 0u, cpsm = 0u, csm = 0u, csa = 0u;
+        uint64_t clutHash = 0u;
+        bool operator==(const HdKeyCacheKey &) const = default;
+    };
+    struct HdKeyCacheKeyHash
+    {
+        size_t operator()(const HdKeyCacheKey &k) const noexcept;
+    };
+    struct HdKeyCacheEntry
+    {
+        uint64_t canonicalKey = 0u;
+        uint64_t vramGen = 0u;
+        uint16_t firstPage = 0u, lastPage = 0u;
+        bool inPack = false;
+    };
+    mutable uint64_t m_hdShadowVramGen = 1u;
+    mutable std::array<uint64_t, 512> m_hdShadowPageGen{};
+    mutable std::array<uint64_t, 32> m_hdShadowClutGroupHash{};
+    mutable std::unordered_map<HdKeyCacheKey, HdKeyCacheEntry, HdKeyCacheKeyHash> m_hdKeyCache;
     mutable std::vector<uint8_t> m_hdScratchRgba;
     mutable uint32_t m_hdStageParity = 0u;
     std::unique_ptr<gshw::Raster> m_hwRaster; // set while GSScaleMode::Hardware is on

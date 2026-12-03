@@ -952,5 +952,45 @@ void register_ps2_hd_texture_tests()
             const auto longRes = pack.load(tmp.dir, {"SLUS-20347", false});
             t.IsFalse(longRes.ok, "overlong TSV line must be rejected cleanly");
         });
+
+        tc.Run("GsHdTextureManager isSameLoadedPack, pickEvictionLayer LRU and buffered TSV edges", [](TestCase &t)
+        {
+            TempDirGuard tmp("mgr_lru");
+            const uint64_t key1 = ps2gs::computeCanonicalTextureKey(2u, 2u, std::vector<uint8_t>(16u, 0x11u).data());
+            const uint64_t key2 = ps2gs::computeCanonicalTextureKey(2u, 2u, std::vector<uint8_t>(16u, 0x22u).data());
+            const auto png1 = makeTestPng(4u, 4u, std::vector<uint8_t>(4u * 4u * 4u, 150u));
+            const auto png2 = makeTestPng(4u, 4u, std::vector<uint8_t>(4u * 4u * 4u, 210u));
+            writeBinaryFile(tmp.dir / "a.png", png1);
+            writeBinaryFile(tmp.dir / "b.png", png2);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            // Exercise CRLF line endings, blank lines, and no trailing newline on final row.
+            const std::string tsvCrlf =
+                "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\r\n"
+                "\r\n" +
+                hex64(key1) + "\t2\t2\t2\tpng\tct32\tfull_255\t" + hex64(ps2gs::xxh3_64(png1.data(), png1.size())) + "\ta.png\r\n" +
+                hex64(key2) + "\t2\t2\t2\tpng\tct32\tfull_255\t" + hex64(ps2gs::xxh3_64(png2.data(), png2.size())) + "\tb.png";
+            writeBinaryFile(tmp.dir / "textures.tsv", std::vector<uint8_t>(tsvCrlf.begin(), tsvCrlf.end()));
+
+            ps2gs::GsHdTextureManager mgr;
+            t.IsTrue(mgr.configure(true, tmp.dir.string(), ""), "configure with empty gameId must succeed");
+            t.Equals(mgr.entryCount(), size_t{2}, "buffered TSV must load both CRLF/no-EOF-newline entries");
+            t.IsTrue(mgr.isSameLoadedPack(tmp.dir.string(), ""), "same dir + empty gameId must match");
+            t.IsTrue(mgr.isSameLoadedPack(tmp.dir.string(), "SLUS-20347"), "same dir + matching gameId must match");
+            t.IsFalse(mgr.isSameLoadedPack(tmp.dir.string(), "SLUS-99999"), "mismatched gameId must not match");
+
+            mgr.markResident(key1, 10u, 0u, true);
+            mgr.markResident(key2, 11u, 1u, true);
+            // Touch layer 0 so layer 1 becomes older than layer 0, while curLayer=2 is skipped.
+            t.Equals(mgr.lookupResident(key1), int32_t{10}, "key1 must remain resident on layer 0");
+            t.Equals(mgr.pickEvictionLayer(true, 4u, 2u), uint32_t{3}, "untouched layer 3 must evict before touched layers");
+            // Simulate layer 3 also touched recently -> layer 1 must now be oldest between {0,1,3}.
+            mgr.markResident(key2, 12u, 3u, true);
+            mgr.markResident(key2, 11u, 1u, true);
+            t.Equals(mgr.lookupResident(key1), int32_t{10}, "touch key1 layer 0");
+            mgr.markResident(key1, 10u, 0u, true);
+            t.Equals(mgr.pickEvictionLayer(true, 4u, 2u), uint32_t{3}, "LRU layer 3 oldest after layer 0 and 1 touched");
+            mgr.shutdown();
+        });
     });
 }

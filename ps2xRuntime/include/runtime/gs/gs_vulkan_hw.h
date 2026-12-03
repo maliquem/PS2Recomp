@@ -131,6 +131,9 @@ public:
                                   const HdUpload *uploads,
                                   uint32_t count,
                                   HdUploadBatchResult &outResult) = 0;
+    virtual uint32_t hdPoolLayerCount(bool isBc7) const = 0;
+    virtual uint32_t hdPoolCurLayer(bool isBc7) const = 0;
+    virtual bool evictHdLayer(bool isBc7, uint32_t targetLayer) = 0;
     virtual bool evictNextHdLayer(bool isBc7, uint32_t &outEvictedLayer) = 0;
     virtual bool growHdPoolTo8k(bool isBc7) = 0;
     virtual void resetHdCache() = 0;

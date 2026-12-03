@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <system_error>
@@ -73,11 +74,17 @@ namespace ps2gs
             m_stop = true;
         }
         m_cv.notify_all();
-        if (m_worker.joinable())
-            m_worker.join();
+        for (std::thread &w : m_workers)
+            if (w.joinable())
+                w.join();
+        m_workers.clear();
 
         std::lock_guard<std::mutex> lock(m_mutex);
         m_stop = false;
+        m_touchTick = 0u;
+        m_layerTouchBc7.fill(0u);
+        m_layerTouchRgba.fill(0u);
+        m_loadedDir.clear();
         m_queue.clear();
         m_completed.clear();
         m_pending.clear();
@@ -86,13 +93,25 @@ namespace ps2gs
         m_pack.clear();
     }
 
+    bool GsHdTextureManager::isSameLoadedPack(const std::string &packDir, const std::string &gameId) const
+    {
+        if (!m_active.load(std::memory_order_acquire) || m_pack.empty())
+            return false;
+        const fs::path targetDir = resolvePackDirectory(packDir, gameId).lexically_normal();
+        if (targetDir != m_loadedDir)
+            return false;
+        if (!gameId.empty() && m_pack.manifest().gameId != gameId)
+            return false;
+        return true;
+    }
+
     bool GsHdTextureManager::configure(bool enabled, const std::string &packDir, const std::string &gameId)
     {
         shutdown();
         if (!enabled)
             return false;
 
-        const fs::path resolvedDir = resolvePackDirectory(packDir, gameId);
+        const fs::path resolvedDir = resolvePackDirectory(packDir, gameId).lexically_normal();
         const HdPackVerifyResult res = m_pack.load(resolvedDir, {gameId, false});
         if (!res.ok)
         {
@@ -109,15 +128,26 @@ namespace ps2gs
             return false;
         }
 
+        m_loadedDir = resolvedDir;
+        const unsigned hc = std::thread::hardware_concurrency();
+        const uint32_t workerCount = std::clamp(hc / 4u, 2u, 4u);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_stop = false;
-            m_worker = std::thread(&GsHdTextureManager::workerLoop, this);
+            m_workers.reserve(workerCount);
+            for (uint32_t i = 0u; i < workerCount; ++i)
+                m_workers.emplace_back(&GsHdTextureManager::workerLoop, this);
         }
         m_active.store(true, std::memory_order_release);
         std::fprintf(stderr, "[gs:hd] loaded %zu entries from %s\n",
                      m_pack.size(), resolvedDir.string().c_str());
         return true;
+    }
+
+    void GsHdTextureManager::touchLayerUnlocked(uint32_t layer, bool isBc7) const
+    {
+        if (layer < kMaxTrackedLayers)
+            (isBc7 ? m_layerTouchBc7 : m_layerTouchRgba)[layer] = ++m_touchTick;
     }
 
     int32_t GsHdTextureManager::lookupResident(uint64_t canonicalKey) const
@@ -126,7 +156,10 @@ namespace ps2gs
             return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
         const auto it = m_resident.find(canonicalKey);
-        return (it != m_resident.end() && it->second.hdId > 0u) ? static_cast<int32_t>(it->second.hdId) : 0;
+        if (it == m_resident.end() || it->second.hdId == 0u)
+            return 0;
+        touchLayerUnlocked(it->second.layer, it->second.isBc7);
+        return static_cast<int32_t>(it->second.hdId);
     }
 
     int32_t GsHdTextureManager::lookupOrRequest(uint64_t canonicalKey)
@@ -138,7 +171,10 @@ namespace ps2gs
             std::lock_guard<std::mutex> lock(m_mutex);
             const auto it = m_resident.find(canonicalKey);
             if (it != m_resident.end() && it->second.hdId > 0u)
+            {
+                touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 return static_cast<int32_t>(it->second.hdId);
+            }
             if (m_failed.find(canonicalKey) != m_failed.end())
                 return -1;
             if (m_pending.find(canonicalKey) != m_pending.end())
@@ -154,7 +190,10 @@ namespace ps2gs
             if (m_stop)
                 return -1;
             if (const auto it = m_resident.find(canonicalKey); it != m_resident.end() && it->second.hdId > 0u)
+            {
+                touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 return static_cast<int32_t>(it->second.hdId);
+            }
             if (m_failed.find(canonicalKey) != m_failed.end())
                 return -1;
             if (!m_pending.emplace(canonicalKey).second)
@@ -211,7 +250,10 @@ namespace ps2gs
         std::lock_guard<std::mutex> lock(m_mutex);
         m_pending.erase(key);
         if (hdId > 0u)
+        {
             m_resident[key] = ResidentInfo{hdId, layer, isBc7};
+            touchLayerUnlocked(layer, isBc7);
+        }
     }
 
     void GsHdTextureManager::markFailed(uint64_t key)
@@ -221,9 +263,33 @@ namespace ps2gs
         m_failed.insert(key);
     }
 
+    uint32_t GsHdTextureManager::pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer) const
+    {
+        if (layerCount <= 1u)
+            return 0u;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto &touches = isBc7 ? m_layerTouchBc7 : m_layerTouchRgba;
+        const uint32_t limit = std::min<uint32_t>(layerCount, static_cast<uint32_t>(kMaxTrackedLayers));
+        uint32_t best = (curLayer + 1u) % limit;
+        uint64_t bestTick = UINT64_MAX;
+        for (uint32_t l = 0u; l < limit; ++l)
+        {
+            if (l == curLayer)
+                continue;
+            if (touches[l] < bestTick)
+            {
+                bestTick = touches[l];
+                best = l;
+            }
+        }
+        return best;
+    }
+
     void GsHdTextureManager::evictLayer(uint32_t layer, bool isBc7)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        if (layer < kMaxTrackedLayers)
+            (isBc7 ? m_layerTouchBc7 : m_layerTouchRgba)[layer] = 0u;
         for (auto it = m_resident.begin(); it != m_resident.end();)
         {
             if (it->second.layer == layer && it->second.isBc7 == isBc7)
@@ -236,11 +302,26 @@ namespace ps2gs
     void GsHdTextureManager::resetResident()
     {
         std::lock_guard<std::mutex> lock(m_mutex);
+        m_touchTick = 0u;
+        m_layerTouchBc7.fill(0u);
+        m_layerTouchRgba.fill(0u);
         m_resident.clear();
         m_completed.clear();
         m_pending.clear();
         m_failed.clear();
         m_queue.clear();
+    }
+
+    HdStatsSnapshot GsHdTextureManager::statsSnapshot() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return HdStatsSnapshot{
+            m_resident.size(),
+            m_queue.size(),
+            m_completed.size(),
+            m_pending.size(),
+            m_failed.size(),
+        };
     }
 
     void GsHdTextureManager::workerLoop()

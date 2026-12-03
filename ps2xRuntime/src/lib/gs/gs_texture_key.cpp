@@ -230,6 +230,17 @@ namespace ps2gs
         const uint32_t strideBlocks = std::max(tbw, 1u);
         outRgba32.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
 
+        std::array<uint32_t, 256> palette{};
+        uint32_t idxMask = 0xFFu;
+        if (indexed)
+        {
+            const bool fourBit = (tpsm == GS_PSM_T4 || tpsm == GS_PSM_T4HL || tpsm == GS_PSM_T4HH);
+            const uint32_t palCount = fourBit ? 16u : 256u;
+            idxMask = palCount - 1u;
+            for (uint32_t i = 0u; i < palCount; ++i)
+                palette[i] = resolveClutPreTexa(clut1024, i, cpsm, csm, csa, tpsm);
+        }
+
         for (uint32_t y = 0u; y < height; ++y)
         {
             uint8_t *dstRow = outRgba32.data() + static_cast<size_t>(y) * width * 4u;
@@ -238,7 +249,7 @@ namespace ps2gs
                 const uint32_t raw = GSMem::ReadTexture(pageCache, vram, tpsm, tbp0, strideBlocks, x, y);
                 uint32_t rgba = 0u;
                 if (indexed)
-                    rgba = resolveClutPreTexa(clut1024, raw, cpsm, csm, csa, tpsm);
+                    rgba = palette[raw & idxMask];
                 else if (tpsm == GS_PSM_CT32 || tpsm == GS_PSM_Z32)
                     rgba = raw;
                 else if (tpsm == GS_PSM_CT24 || tpsm == GS_PSM_Z24)

@@ -2,11 +2,13 @@
 
 #include "runtime/gs/gs_hd_texture_pack.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -25,6 +27,15 @@ namespace ps2gs
         HdDecodedImage image;
     };
 
+    struct HdStatsSnapshot
+    {
+        size_t resident = 0u;
+        size_t queued = 0u;
+        size_t completed = 0u;
+        size_t pending = 0u;
+        size_t failed = 0u;
+    };
+
     class GsHdTextureManager
     {
     public:
@@ -35,6 +46,7 @@ namespace ps2gs
         GsHdTextureManager &operator=(const GsHdTextureManager &) = delete;
 
         bool configure(bool enabled, const std::string &packDir, const std::string &gameId);
+        bool isSameLoadedPack(const std::string &packDir, const std::string &gameId) const;
         void shutdown();
 
         bool active() const { return m_active.load(std::memory_order_acquire); }
@@ -53,8 +65,10 @@ namespace ps2gs
 
         void markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7);
         void markFailed(uint64_t key);
+        uint32_t pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer) const;
         void evictLayer(uint32_t layer, bool isBc7);
         void resetResident();
+        HdStatsSnapshot statsSnapshot() const;
 
     private:
         struct ResidentInfo
@@ -64,15 +78,22 @@ namespace ps2gs
             bool isBc7 = false;
         };
 
+        static constexpr size_t kMaxTrackedLayers = 16u;
+        void touchLayerUnlocked(uint32_t layer, bool isBc7) const;
         void workerLoop();
 
         HdTexturePack m_pack;
+        std::filesystem::path m_loadedDir;
         std::atomic<bool> m_active{false};
 
         mutable std::mutex m_mutex;
         std::condition_variable m_cv;
         bool m_stop = false;
-        std::thread m_worker;
+        std::vector<std::thread> m_workers;
+
+        mutable uint64_t m_touchTick = 0u;
+        mutable std::array<uint64_t, kMaxTrackedLayers> m_layerTouchBc7{};
+        mutable std::array<uint64_t, kMaxTrackedLayers> m_layerTouchRgba{};
 
         std::deque<HdTextureEntry> m_queue;
         std::deque<CompletedHdImage> m_completed;
