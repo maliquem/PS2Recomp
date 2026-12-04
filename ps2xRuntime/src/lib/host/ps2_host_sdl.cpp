@@ -423,7 +423,8 @@ namespace ps2host
             return;
         }
 
-        if (ui || !ps2menu::isOpen())
+        uint64_t vt = 0u, seq = 0u;
+        if (ui || !g_presenter->canInterpolate(vt, seq))
             g_presenter->present(nullptr, ui);
     }
 

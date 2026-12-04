@@ -148,6 +148,15 @@ Vec3 applyMat(const double R[3][3], const Vec3 &v)
     };
 }
 
+Vec3 applyMatT(const double R[3][3], const Vec3 &v)
+{
+    return {
+        R[0][0] * v.x + R[1][0] * v.y + R[2][0] * v.z,
+        R[0][1] * v.x + R[1][1] * v.y + R[2][1] * v.z,
+        R[0][2] * v.x + R[1][2] * v.y + R[2][2] * v.z,
+    };
+}
+
 // Horn's quaternion method: finds (q, t) minimizing sum || R(q)*p_i + t - q_i ||^2
 bool hornFit(const Vec3 *p, const Vec3 *qPts, size_t n, double outQ[4], double outR[3][3], Vec3 &outT)
 {
@@ -316,30 +325,29 @@ void mulMat4Vec4D(const double m[16], const double v[4], double out[4])
 
 bool projectWorld(const GSCameraData &cam, const Vec3 &world, float &outX, float &outY, float &outQ)
 {
-    if (!cam.valid)
+    if (!cam.valid || std::abs(cam.viewport[2]) < 1.0f || std::abs(cam.viewport[3]) < 1.0f)
         return false;
+    const double sx = static_cast<double>(cam.viewport[2]) * 0.5;
+    const double sy = static_cast<double>(cam.viewport[3]) * 0.5;
+    const double cx = static_cast<double>(cam.viewport[0]) + sx;
+    const double cy = static_cast<double>(cam.viewport[1]) + sy;
     double v4[4]{world.x, world.y, world.z, 1.0};
+    double clip[4]{};
     if (cam.clipSpace)
     {
         double viewV[4]{};
         mulMat4Vec4(cam.view, v4, viewV);
-        double clip[4]{};
         mulMat4Vec4(cam.proj, viewV, clip);
-        if (clip[3] <= 1e-5)
-            return false;
-        const double invW = 1.0 / clip[3];
-        outX = static_cast<float>(clip[0] * invW * cam.viewport[0] + cam.viewport[2]);
-        outY = static_cast<float>(clip[1] * invW * cam.viewport[1] + cam.viewport[3]);
-        outQ = static_cast<float>(invW);
-        return true;
     }
-    double clip[4]{};
-    mulMat4Vec4(cam.proj, v4, clip);
+    else
+    {
+        mulMat4Vec4(cam.proj, v4, clip);
+    }
     if (clip[3] <= 1e-5)
         return false;
     const double invW = 1.0 / clip[3];
-    outX = static_cast<float>(clip[0] * invW * cam.viewport[0] + cam.viewport[2]);
-    outY = static_cast<float>(clip[1] * invW * cam.viewport[1] + cam.viewport[3]);
+    outX = static_cast<float>(clip[0] * invW * sx + cx);
+    outY = static_cast<float>(clip[1] * invW * sy + cy);
     outQ = static_cast<float>(invW);
     return true;
 }
@@ -831,12 +839,12 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
     Vec3 tInterp{};
     if (fitResult.hasCameraFit)
     {
-        slerpQuat(qIdent, fitResult.q, 1.0 - phaseT, qInterp);
+        // pNew = R * pOld + t  ==>  pOld = R^T * (pNew - t) = R^T * pNew - R^T * t
+        const double qInv[4]{fitResult.q[0], -fitResult.q[1], -fitResult.q[2], -fitResult.q[3]};
+        slerpQuat(qIdent, qInv, 1.0 - phaseT, qInterp);
         quatToMat(qInterp, rInterp);
-        // p(t) = R_inv_step * p_new + t_step interpolating from older (t=0) to newer (t=1)
-        tInterp.x = (1.0 - phaseT) * (-fitResult.t[0]);
-        tInterp.y = (1.0 - phaseT) * (-fitResult.t[1]);
-        tInterp.z = (1.0 - phaseT) * (-fitResult.t[2]);
+        const Vec3 invT = applyMatT(fitResult.R, Vec3{-fitResult.t[0], -fitResult.t[1], -fitResult.t[2]});
+        tInterp = (1.0 - phaseT) * invT;
     }
 
     double invNewerProj[16]{};
@@ -912,7 +920,7 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
                 if (d.sources[i].kind != GSVertexSourceKind::Vu1World)
                     continue;
                 const Vec3 pNew{d.sources[i].pos[0], d.sources[i].pos[1], d.sources[i].pos[2]};
-                const Vec3 pOldEst = applyMat(fitResult.R, pNew) - Vec3{fitResult.t[0], fitResult.t[1], fitResult.t[2]};
+                const Vec3 pOldEst = applyMatT(fitResult.R, pNew - Vec3{fitResult.t[0], fitResult.t[1], fitResult.t[2]});
                 float ox = 0.0f, oy = 0.0f, oq = 1.0f;
                 if (projectWorld(olderCam, pOldEst, ox, oy, oq))
                 {
@@ -922,14 +930,18 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
                 }
             }
         }
-        else if (plan.cls == DrawClass::Path2Perspective && hasInvNewerProj && std::abs(newerCam.viewport[0]) > 1e-3f &&
-                 std::abs(newerCam.viewport[1]) > 1e-3f)
+        else if (plan.cls == DrawClass::Path2Perspective && hasInvNewerProj && std::abs(newerCam.viewport[2]) >= 1.0f &&
+                 std::abs(newerCam.viewport[3]) >= 1.0f)
         {
+            const double vpSx = static_cast<double>(newerCam.viewport[2]) * 0.5;
+            const double vpSy = static_cast<double>(newerCam.viewport[3]) * 0.5;
+            const double vpCx = static_cast<double>(newerCam.viewport[0]) + vpSx;
+            const double vpCy = static_cast<double>(newerCam.viewport[1]) + vpSy;
             for (int i = 0; i < 3; ++i)
             {
                 const double w = 1.0 / std::max(static_cast<double>(d.q[i]), 1e-5);
-                const double ndcX = (d.origX[i] - newerCam.viewport[2]) / newerCam.viewport[0];
-                const double ndcY = (d.origY[i] - newerCam.viewport[3]) / newerCam.viewport[1];
+                const double ndcX = (d.origX[i] - vpCx) / vpSx;
+                const double ndcY = (d.origY[i] - vpCy) / vpSy;
                 const double clip[4]{ndcX * w, ndcY * w, 0.0, w};
                 double view[4]{};
                 mulMat4Vec4D(invNewerProj, clip, view);
@@ -940,8 +952,8 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
                 if (clipNew[3] > 1e-5)
                 {
                     const double invW = 1.0 / clipNew[3];
-                    newX[i] = static_cast<float>(clipNew[0] * invW * newerCam.viewport[0] + newerCam.viewport[2]);
-                    newY[i] = static_cast<float>(clipNew[1] * invW * newerCam.viewport[1] + newerCam.viewport[3]);
+                    newX[i] = static_cast<float>(clipNew[0] * invW * vpSx + vpCx);
+                    newY[i] = static_cast<float>(clipNew[1] * invW * vpSy + vpCy);
                     changed = true;
                 }
             }

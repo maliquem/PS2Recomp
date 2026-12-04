@@ -1955,8 +1955,11 @@ void GSVulkanBackend::destroyVulkan()
         destroyBuffer(m_fallbackVram);
         destroyBuffer(m_presentOut);
         destroyBuffer(m_presentUi);
-        destroyBuffer(m_redrawClut);
-        destroyBuffer(m_redrawVram);
+        for (uint32_t i = 0u; i < 2u; ++i)
+        {
+            destroyBuffer(m_redrawClut[i]);
+            destroyBuffer(m_redrawVram[i]);
+        }
         for (FrameSlot *slot : slots)
         {
             destroyBuffer(slot->hwDecodeBuf);
@@ -3056,13 +3059,14 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     if (uiCopy && uiCopy->raster && uiCopy->buffer)
         uiCopy->raster->copyColorToBuffer(m_presentCmdBuf, uiCopy->slot, reinterpret_cast<uint64_t>(uiCopy->buffer),
                                           uiCopy->srcX, uiCopy->srcY, uiCopy->width, uiCopy->height);
-    if (m_redrawVram.buffer && m_redrawClut.buffer &&
+    const uint32_t rIdx = m_redrawBufIdx & 1u;
+    if (m_redrawVram[rIdx].buffer && m_redrawClut[rIdx].buffer &&
         ps2post::smoothMotion.load(std::memory_order_relaxed) && countFrame)
     {
         const ps2vk::VkBufferCopy vramSnap{0u, 0u, kVramBytes};
         const ps2vk::VkBufferCopy clutSnap{0u, 0u, kClutBytes};
-        m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_redrawVram.buffer, 1u, &vramSnap);
-        m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_clutGpu.buffer, m_redrawClut.buffer, 1u, &clutSnap);
+        m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_redrawVram[rIdx].buffer, 1u, &vramSnap);
+        m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_clutGpu.buffer, m_redrawClut[rIdx].buffer, 1u, &clutSnap);
     }
     partEndUnlocked(m_presentCmdBuf, m_presentParts);
 
@@ -9223,17 +9227,26 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         uiCopy = {uiR, m_presentUi.buffer, push.crt1.originX * uiScale, push.crt1.originY * uiScale,
                   presentWidth * uiScale, presentHeight * uiScale, uiSlot};
     }
-    const bool wantRedrawSnap = gpuOut && !request.movie && ps2post::smoothMotion.load(std::memory_order_relaxed) &&
-                                ensureHostBuffer(m_redrawVram, kVramBytes,
-                                                 ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                                     ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                                     ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                                 false) &&
-                                ensureHostBuffer(m_redrawClut, kClutBytes,
-                                                 ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                                     ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                                     ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                                 false);
+    bool wantRedrawSnap = gpuOut && !request.movie && ps2post::smoothMotion.load(std::memory_order_relaxed);
+    if (wantRedrawSnap)
+    {
+        const bool anyTexFb = std::any_of(m_redrawDraws.begin(), m_redrawDraws.end(),
+                                          [](const GSRedrawDraw &d) { return d.isTexFb; });
+        if (anyTexFb && noPass1xUnlocked() && !m_dirty1x.empty())
+            reduceUnlocked(m_dirty1x, kRTex);
+        m_redrawBufIdx ^= 1u;
+        const uint32_t rIdx = m_redrawBufIdx & 1u;
+        wantRedrawSnap = ensureHostBuffer(m_redrawVram[rIdx], kVramBytes,
+                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          false) &&
+                         ensureHostBuffer(m_redrawClut[rIdx], kClutBytes,
+                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          false);
+    }
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
                                                  true, uiCopy.buffer ? &uiCopy : nullptr);
@@ -9546,8 +9559,9 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             snap->scale = scale;
             snap->drawSequence = ++m_redrawSeq;
             snap->hasUnsupportedDraws = m_redrawUnsupported;
-            snap->vramBuffer = handleBits(m_redrawVram.buffer);
-            snap->clutBuffer = handleBits(m_redrawClut.buffer);
+            const uint32_t rIdx = m_redrawBufIdx & 1u;
+            snap->vramBuffer = handleBits(m_redrawVram[rIdx].buffer);
+            snap->clutBuffer = handleBits(m_redrawClut[rIdx].buffer);
             snap->hdPackDir = m_hdPackDir;
             snap->hdGameId = m_hdGameId;
             const uint32_t srcBlock = GSInternal::framePageBaseToBlock(sourceFbp);

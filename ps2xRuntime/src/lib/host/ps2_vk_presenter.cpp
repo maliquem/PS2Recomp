@@ -234,7 +234,6 @@ struct VkPresenter::Impl
     std::vector<gshw::Run> redrawRuns;
     std::vector<gshw::Decode> redrawDecodes;
     std::vector<uint32_t> redrawEntriesCpu;
-    std::vector<uint32_t> redrawSlotsCpu;
     std::vector<uint8_t> redrawSpritesCpu;
     std::vector<uint8_t> redrawTrisCpu;
 
@@ -1013,7 +1012,8 @@ struct VkPresenter::Impl
         }
         redrawSpritesCpu.resize(std::max<size_t>(spriteCount, 1u) * kDrawStride, 0u);
         redrawTrisCpu.resize(std::max<size_t>(triCount, 1u) * kDrawStride, 0u);
-        redrawSlotsCpu.assign(0x100000u + std::max<size_t>(triCount, 1u), 0u);
+        std::vector<uint32_t> spriteSlots(std::max<size_t>(spriteCount, 1u), 0u);
+        std::vector<uint32_t> triSlots(std::max<size_t>(triCount, 1u), 0u);
         redrawEntriesCpu.reserve(placedDraws.size());
 
         struct TexKey
@@ -1085,14 +1085,14 @@ struct VkPresenter::Impl
             if (d.isTriangle)
             {
                 std::memcpy(redrawTrisCpu.data() + size_t(tIdx) * kDrawStride, d.gpuDraw, kDrawStride);
-                redrawSlotsCpu[0x100000u + tIdx] = texSlot;
+                triSlots[tIdx] = texSlot;
                 encodedIdx = 0x80000000u | tIdx;
                 ++tIdx;
             }
             else
             {
                 std::memcpy(redrawSpritesCpu.data() + size_t(sIdx) * kDrawStride, d.gpuDraw, kDrawStride);
-                redrawSlotsCpu[sIdx] = texSlot;
+                spriteSlots[sIdx] = texSlot;
                 encodedIdx = sIdx;
                 ++sIdx;
             }
@@ -1121,10 +1121,11 @@ struct VkPresenter::Impl
             return false;
 
         const VkBufferUsageFlags ssboUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        const VkDeviceSize neededSlotBytes = (0x100000u + std::max<size_t>(triCount, 1u)) * sizeof(uint32_t);
         if (!ensureHostBuf(redrawSpritesBuf, redrawSpritesCpu.size(), ssboUsage, true) ||
             !ensureHostBuf(redrawTrisBuf, redrawTrisCpu.size(), ssboUsage, true) ||
             !ensureHostBuf(redrawEntriesBuf, redrawEntriesCpu.size() * sizeof(uint32_t), ssboUsage, true) ||
-            !ensureHostBuf(redrawSlotsBuf, redrawSlotsCpu.size() * sizeof(uint32_t), ssboUsage, true) ||
+            !ensureHostBuf(redrawSlotsBuf, neededSlotBytes, ssboUsage, true) ||
             !ensureHostBuf(redrawDummyBuf, 256u, ssboUsage, false) ||
             !ensureHostBuf(redrawColorCopyBuf, VkDeviceSize(outW) * outH * 4u,
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false))
@@ -1133,7 +1134,9 @@ struct VkPresenter::Impl
         std::memcpy(redrawSpritesBuf.mapped, redrawSpritesCpu.data(), redrawSpritesCpu.size());
         std::memcpy(redrawTrisBuf.mapped, redrawTrisCpu.data(), redrawTrisCpu.size());
         std::memcpy(redrawEntriesBuf.mapped, redrawEntriesCpu.data(), redrawEntriesCpu.size() * sizeof(uint32_t));
-        std::memcpy(redrawSlotsBuf.mapped, redrawSlotsCpu.data(), redrawSlotsCpu.size() * sizeof(uint32_t));
+        auto *slotsMapped = static_cast<uint32_t *>(redrawSlotsBuf.mapped);
+        std::memcpy(slotsMapped, spriteSlots.data(), spriteSlots.size() * sizeof(uint32_t));
+        std::memcpy(slotsMapped + 0x100000u, triSlots.data(), triSlots.size() * sizeof(uint32_t));
 
         gshw::Buffers bufs{};
         bufs.vram = snap.vramBuffer;
