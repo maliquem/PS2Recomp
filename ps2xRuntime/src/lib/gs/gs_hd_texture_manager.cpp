@@ -97,6 +97,11 @@ namespace ps2gs
         m_pack.clear();
     }
 
+    std::filesystem::path GsHdTextureManager::resolvePackDir(const std::string &packDir, const std::string &gameId)
+    {
+        return resolvePackDirectory(packDir, gameId).lexically_normal();
+    }
+
     bool GsHdTextureManager::isSameLoadedPack(const std::string &packDir, const std::string &gameId) const
     {
         if (!m_active.load(std::memory_order_acquire) || (m_pack.empty() && m_pack.widescreenSize() == 0u))

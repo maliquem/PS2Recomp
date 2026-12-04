@@ -71,6 +71,10 @@ public:
     void waitFrame();
     // `packet` null or not fresh = draw the last scene again. `imgui` may be null.
     void present(const FramePacket *packet, ImDrawData *imgui);
+    // Re-renders the scene at intermediate phase t in (0, 1) using the last two real snapshots.
+    bool presentInterpolated(double phaseT, ImDrawData *imgui, double *outRedrawCostS = nullptr);
+    bool canInterpolate(uint64_t &outVsyncTick, uint64_t &outDrawSequence) const;
+    void resetSmoothMotion();
     void requestResize() { m_resizePending = true; }
     void setVsync(bool vsync);
 

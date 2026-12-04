@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -281,9 +282,28 @@ struct GSDrawState
     uint32_t overrideHdId = 0u;
 };
 
+enum class GSVertexSourceKind : uint8_t
+{
+    None = 0,
+    Vu1World = 1,
+    Vu1Skinned = 2,
+    Vu1Fx = 3,
+};
+
+struct GSVertexSource
+{
+    uint64_t vertexId = 0u;
+    float pos[3]{};
+    float h = 0.0f;
+    uint16_t screenX16 = 0u;
+    uint16_t screenY16 = 0u;
+    GSVertexSourceKind kind = GSVertexSourceKind::None;
+};
+
 struct GSPrimitiveBatch
 {
     std::array<GSVertex, 3> vertices{};
+    std::array<GSVertexSource, 3> vertexSources{};
     uint8_t vertexCount = 0;
     GSDrawState state{};
 };
@@ -347,6 +367,67 @@ struct GSCameraData
     bool clipSpace = true; // true: view + proj from engine; false: fused VU1 screen/clip matrix in proj
 };
 
+struct GSRedrawDraw
+{
+    bool isTriangle = false;
+    GSDrawTag drawTag = GSDrawTag::Scene;
+    uint8_t gsPath = 0u;
+    bool isTexFb = false;
+    bool fst = false;
+    int hwKey = -1;
+    uint32_t fbp = 0u;
+    uint32_t fbw = 1u;
+    uint32_t fpsm = 0u;
+    uint32_t zbp = 0u;
+    uint32_t zpsm = 0u;
+    int32_t binX0 = 0;
+    int32_t binY0 = 0;
+    int32_t binX1 = 0;
+    int32_t binY1 = 0;
+    int32_t scissorX0 = 0;
+    int32_t scissorY0 = 0;
+    int32_t scissorX1 = 0;
+    int32_t scissorY1 = 0;
+    uint64_t hdKey = 0u;
+    uint32_t hdOrigW = 0u;
+    uint32_t hdOrigH = 0u;
+    uint32_t hdSubRect = 0u;
+    uint32_t texDim = 0u;
+    uint32_t texMeta = 0u;
+    uint32_t texaPacked = 0u;
+    uint32_t tbp0 = 0u;
+    uint32_t texFirst = 0u;
+    uint32_t texLast = 0u;
+    bool usesVramTex = false;
+    std::array<GSVertexSource, 3> sources{};
+    float origX[3]{};
+    float origY[3]{};
+    float s[3]{};
+    float t[3]{};
+    float q[3]{};
+    alignas(16) uint8_t gpuDraw[256]{};
+};
+
+struct GSRedrawSnapshot
+{
+    uint32_t displayFbp = 0u;
+    uint32_t sourceFbp = 0u;
+    uint32_t fbw = 1u;
+    uint32_t psm = 0u;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint32_t originX = 0u;
+    uint32_t originY = 0u;
+    uint32_t scale = 1u;
+    uint64_t drawSequence = 0u;
+    bool hasUnsupportedDraws = false;
+    uint64_t vramBuffer = 0u;
+    uint64_t clutBuffer = 0u;
+    std::string hdPackDir;
+    std::string hdGameId;
+    std::vector<GSRedrawDraw> draws;
+};
+
 // A presented field that stays on the GPU: rows of `rowPixels` RGBA8 texels in a device buffer.
 // `mapped` lets a caller read it back on demand (captures, parity); valid until the next latch.
 struct GSGpuFrame
@@ -379,6 +460,7 @@ struct GSGpuFrame
     bool widescreen2dBackdrop = false;
     GSCameraData camera{};
     float contentAspect = 0.0f;
+    std::shared_ptr<const GSRedrawSnapshot> redraw;
 
     explicit operator bool() const { return buffer != 0u && width != 0u && height != 0u; }
 };
@@ -420,6 +502,7 @@ struct FramePacket
     CameraData camera{};
     uint32_t drawTagMask = 0u;
     float contentAspect = 0.0f;
+    std::shared_ptr<const GSRedrawSnapshot> redraw;
 
     explicit operator bool() const { return static_cast<bool>(color); }
 
@@ -438,6 +521,7 @@ struct FramePacket
         pkt.camera = gpu.camera;
         pkt.drawTagMask = gpu.drawTagMask;
         pkt.contentAspect = gpu.contentAspect;
+        pkt.redraw = gpu.redraw;
         if (gpu.uiValid && gpu.uiBuffer != 0u && gpu.uiWidth != 0u && gpu.uiHeight != 0u)
         {
             pkt.ui.buffer = gpu.uiBuffer;

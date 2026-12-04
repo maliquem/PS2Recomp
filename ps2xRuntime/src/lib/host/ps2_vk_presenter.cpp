@@ -9,14 +9,20 @@
 #include "ps2_fmv.h"
 #include "ps2_frame_graph.h"
 #include "ps2_postprocess.h"
+#include "ps2_smooth_motion.h"
+#include "ps2_user_config.h"
+#include "runtime/gs/gs_hd_texture_pack.h"
+#include "runtime/gs/gs_vulkan_hw.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -29,6 +35,7 @@ namespace
     X(vkGetPhysicalDeviceSurfacePresentModesKHR)   \
     X(vkGetPhysicalDeviceMemoryProperties)         \
     X(vkGetPhysicalDeviceQueueFamilyProperties)    \
+    X(vkGetPhysicalDeviceFeatures)                 \
     X(vkDestroySurfaceKHR)
 
 #define PS2X_VK_DEVICE_FNS(X)     \
@@ -187,6 +194,48 @@ struct VkPresenter::Impl
     std::string dumpReq; // PS2X_PRESENT_DUMP_REQ: while this file exists, dump to the prefix it holds, then delete it
     VkBuffer dumpBuffer = VK_NULL_HANDLE;
     VkDeviceMemory dumpMemory = VK_NULL_HANDLE;
+
+    // Smooth Motion (Etapa I.2): host-side GPU redraw between consecutive real frames.
+    FramePacket olderPacket{};
+    FramePacket newerPacket{};
+    uint64_t olderDrawSeq = 0u;
+    uint64_t newerDrawSeq = 0u;
+    ps2host::SmoothMotionMatcher smoothMatcher{};
+    ps2host::SmoothMotionMatcher::FitResult smoothFit{};
+    bool smoothFitReady = false;
+    std::unique_ptr<gshw::Raster> redrawRaster;
+    uint32_t redrawScale = 0u;
+    VkImage redrawScene = VK_NULL_HANDLE;
+    VkDeviceMemory redrawSceneMemory = VK_NULL_HANDLE;
+    VkImageView redrawSceneView = VK_NULL_HANDLE;
+    uint32_t redrawSceneCapW = 0u, redrawSceneCapH = 0u;
+    uint32_t redrawSceneW = 0u, redrawSceneH = 0u;
+    bool redrawSceneInitialized = false;
+    VkImageView lastFrameGraphView = VK_NULL_HANDLE;
+
+    struct HostBuf
+    {
+        VkBuffer buf = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        void *mapped = nullptr;
+        VkDeviceSize cap = 0u;
+    };
+    HostBuf redrawSpritesBuf{};
+    HostBuf redrawTrisBuf{};
+    HostBuf redrawEntriesBuf{};
+    HostBuf redrawSlotsBuf{};
+    HostBuf redrawDummyBuf{};
+    HostBuf redrawColorCopyBuf{};
+    std::vector<GSRedrawDraw> placedDraws;
+    ps2gs::HdTexturePack hdPack;
+    std::string hdPackDir;
+    std::string hdGameId;
+    std::unordered_map<uint64_t, uint32_t> hdUploadedCache;
+    std::vector<gshw::Run> redrawRuns;
+    std::vector<gshw::Decode> redrawDecodes;
+    std::vector<uint32_t> redrawEntriesCpu;
+    std::vector<uint8_t> redrawSpritesCpu;
+    std::vector<uint8_t> redrawTrisCpu;
 
     bool load(void *gipa)
     {
@@ -732,10 +781,429 @@ struct VkPresenter::Impl
         const VkImageView inView = fmvImg ? ((fmvImg == fmvSharp) ? fmvSharpView : fmvOutView) : sceneView;
         const uint32_t inW = fmvImg ? fmvOutW : sceneW;
         const uint32_t inH = fmvImg ? fmvOutH : sceneH;
+        if (lastFrameGraphView != inView)
+        {
+            frameGraph.notifyInputRecreated();
+            lastFrameGraphView = inView;
+        }
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h)));
         return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
                                   uiValid ? uiView : VK_NULL_HANDLE);
+    }
+
+    void destroyHostBuf(HostBuf &hb)
+    {
+        if (hb.buf)
+            vk.vkDestroyBuffer(device, hb.buf, nullptr);
+        if (hb.mem)
+            vk.vkFreeMemory(device, hb.mem, nullptr);
+        hb = {};
+    }
+
+    bool ensureHostBuf(HostBuf &hb, VkDeviceSize bytes, VkBufferUsageFlags usage, bool hostVisible)
+    {
+        if (hb.buf && bytes <= hb.cap)
+            return true;
+        destroyHostBuf(hb);
+        const VkDeviceSize allocBytes = std::max<VkDeviceSize>(bytes, 256u);
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = allocBytes;
+        bi.usage = usage;
+        if (vk.vkCreateBuffer(device, &bi, nullptr, &hb.buf) != VK_SUCCESS)
+            return false;
+        VkMemoryRequirements req{};
+        vk.vkGetBufferMemoryRequirements(device, hb.buf, &req);
+        VkPhysicalDeviceMemoryProperties props{};
+        vk.vkGetPhysicalDeviceMemoryProperties(physicalDevice, &props);
+        const VkMemoryPropertyFlags want = hostVisible
+                                               ? (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
+                                               : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = UINT32_MAX;
+        for (uint32_t i = 0; i < props.memoryTypeCount && ai.memoryTypeIndex == UINT32_MAX; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want)
+                ai.memoryTypeIndex = i;
+        if (ai.memoryTypeIndex == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &hb.mem) != VK_SUCCESS)
+        {
+            destroyHostBuf(hb);
+            return false;
+        }
+        vk.vkBindBufferMemory(device, hb.buf, hb.mem, 0);
+        if (hostVisible && vk.vkMapMemory(device, hb.mem, 0, allocBytes, 0, &hb.mapped) != VK_SUCCESS)
+        {
+            destroyHostBuf(hb);
+            return false;
+        }
+        hb.cap = allocBytes;
+        return true;
+    }
+
+    bool ensureRedrawScene(uint32_t w, uint32_t h)
+    {
+        if (redrawScene && w <= redrawSceneCapW && h <= redrawSceneCapH)
+            return true;
+        destroyImage(redrawScene, redrawSceneMemory, redrawSceneView);
+        frameGraph.notifyInputRecreated();
+        redrawSceneCapW = std::max(w, redrawSceneCapW);
+        redrawSceneCapH = std::max(h, redrawSceneCapH);
+        redrawSceneInitialized = false;
+        if (createImage(redrawSceneCapW, redrawSceneCapH,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        redrawScene, redrawSceneMemory, redrawSceneView))
+            return true;
+        destroyImage(redrawScene, redrawSceneMemory, redrawSceneView);
+        return false;
+    }
+
+    bool ensureRedrawRaster(uint32_t scale)
+    {
+        if (redrawRaster && redrawScale == scale)
+            return true;
+        redrawRaster.reset();
+        hdUploadedCache.clear();
+        VkPhysicalDeviceFeatures feats{};
+        if (vk.vkGetPhysicalDeviceFeatures)
+            vk.vkGetPhysicalDeviceFeatures(physicalDevice, &feats);
+        const uint32_t texFilter = static_cast<uint32_t>(std::max(0, ps2cfg::getInt("video.tex_filter", 0)));
+        const uint32_t texAniso = static_cast<uint32_t>(std::max(1, ps2cfg::getInt("video.anisotropy", 1)));
+        std::string why;
+        redrawRaster = gshw::Raster::Create(
+            reinterpret_cast<void *>(vk.vkGetInstanceProcAddr), instance, physicalDevice, device, scale,
+            1024u, 512u, why, feats.samplerAnisotropy == VK_TRUE, feats.textureCompressionBC == VK_TRUE,
+            false, false, texFilter, texAniso);
+        if (!redrawRaster)
+        {
+            std::fprintf(stderr, "[smooth] redraw raster unavailable: %s\n", why.c_str());
+            return false;
+        }
+        redrawScale = scale;
+        return true;
+    }
+
+    void destroySmoothMotion()
+    {
+        redrawRaster.reset();
+        redrawScale = 0u;
+        destroyImage(redrawScene, redrawSceneMemory, redrawSceneView);
+        destroyHostBuf(redrawSpritesBuf);
+        destroyHostBuf(redrawTrisBuf);
+        destroyHostBuf(redrawEntriesBuf);
+        destroyHostBuf(redrawSlotsBuf);
+        destroyHostBuf(redrawDummyBuf);
+        destroyHostBuf(redrawColorCopyBuf);
+        olderPacket = {};
+        newerPacket = {};
+        olderDrawSeq = 0u;
+        newerDrawSeq = 0u;
+        smoothFit = {};
+        smoothFitReady = false;
+        hdUploadedCache.clear();
+    }
+
+    bool recordSmoothRedraw(double phaseT)
+    {
+        if (!smoothFitReady || !newerPacket.redraw || newerPacket.movie)
+            return false;
+        const GSRedrawSnapshot &snap = *newerPacket.redraw;
+        const uint32_t scale = std::max<uint32_t>(snap.scale, 1u);
+        if (snap.width == 0u || snap.height == 0u || snap.vramBuffer == 0u || snap.clutBuffer == 0u)
+            return false;
+        if (!ensureRedrawRaster(scale))
+            return false;
+
+        const uint32_t outW = std::min<uint32_t>(snap.width * scale, 1024u * scale);
+        const uint32_t outH = std::min<uint32_t>(snap.height * scale, 512u * scale);
+        if (!ensureRedrawScene(outW, outH))
+            return false;
+
+        smoothMatcher.place(snap, olderPacket.camera, newerPacket.camera, smoothFit, phaseT, placedDraws);
+        if (placedDraws.empty())
+            return false;
+
+        if (!snap.hdPackDir.empty() && (hdPackDir != snap.hdPackDir || hdGameId != snap.hdGameId))
+        {
+            hdPack = ps2gs::HdTexturePack{};
+            hdUploadedCache.clear();
+            hdPackDir = snap.hdPackDir;
+            hdGameId = snap.hdGameId;
+            ps2gs::HdPackVerifyOptions opts{};
+            opts.expectedGameId = snap.hdGameId;
+            opts.verifyFiles = false;
+            (void)hdPack.load(snap.hdPackDir, opts);
+        }
+
+        // Upload any HD textures used in placedDraws not yet cached in redrawRaster.
+        if (!hdPack.empty())
+        {
+            std::vector<gshw::HdUpload> uploads;
+            std::vector<ps2gs::HdDecodedImage> decodedImgs;
+            std::vector<std::vector<gshw::HdMip>> decodedMips;
+            struct UploadMeta
+            {
+                uint64_t key;
+                uint32_t origW;
+                uint32_t origH;
+            };
+            std::vector<UploadMeta> uploadMeta;
+            for (const GSRedrawDraw &d : placedDraws)
+            {
+                if (d.hdKey == 0u || hdUploadedCache.count(d.hdKey))
+                    continue;
+                if (std::any_of(uploadMeta.begin(), uploadMeta.end(),
+                                [&](const UploadMeta &m) { return m.key == d.hdKey; }))
+                    continue;
+                const ps2gs::HdTextureEntry *entry = hdPack.find(d.hdKey);
+                if (!entry)
+                    continue;
+                ps2gs::HdDecodedImage dec{};
+                if (!hdPack.decodeEntry(*entry, dec) || dec.data.empty())
+                    continue;
+                uploadMeta.push_back({d.hdKey, entry->origW ? entry->origW : 1u, entry->origH ? entry->origH : 1u});
+                std::vector<gshw::HdMip> mips;
+                mips.reserve(dec.mips.size());
+                for (const ps2gs::DdsMipSlice &s : dec.mips)
+                    mips.push_back({s.width, s.height, s.offset, s.size});
+                decodedMips.push_back(std::move(mips));
+                decodedImgs.push_back(std::move(dec));
+            }
+            if (!decodedImgs.empty())
+            {
+                uploads.resize(decodedImgs.size());
+                for (size_t i = 0; i < decodedImgs.size(); ++i)
+                {
+                    const auto &dec = decodedImgs[i];
+                    uploads[i].key = uploadMeta[i].key;
+                    uploads[i].origW = uploadMeta[i].origW;
+                    uploads[i].origH = uploadMeta[i].origH;
+                    uploads[i].hdW = dec.width;
+                    uploads[i].hdH = dec.height;
+                    uploads[i].mipCount = std::max<uint32_t>(dec.mipCount, 1u);
+                    uploads[i].isBc7 = (dec.format == ps2gs::HdTexFormat::DdsBc7);
+                    uploads[i].alphaFull255 = (dec.alphaMode == ps2gs::HdAlphaMode::Full_255);
+                    uploads[i].data = dec.data.data();
+                    uploads[i].dataBytes = dec.data.size();
+                    uploads[i].mips = decodedMips[i].empty() ? nullptr : decodedMips[i].data();
+                }
+                gshw::HdUploadBatchResult upRes{};
+                redrawRaster->uploadHdTextures(cmd, 0u, uploads.data(), static_cast<uint32_t>(uploads.size()), upRes);
+                for (const gshw::HdUploaded &u : upRes.uploaded)
+                    hdUploadedCache[u.key] = u.hdId | 0x80000000u;
+            }
+        }
+
+        constexpr size_t kDrawStride = 256u;
+        redrawSpritesCpu.clear();
+        redrawTrisCpu.clear();
+        redrawEntriesCpu.clear();
+        redrawDecodes.clear();
+        redrawRuns.clear();
+
+        uint32_t spriteCount = 0u;
+        uint32_t triCount = 0u;
+        for (const GSRedrawDraw &d : placedDraws)
+        {
+            if (d.isTriangle)
+                ++triCount;
+            else
+                ++spriteCount;
+        }
+        redrawSpritesCpu.resize(std::max<size_t>(spriteCount, 1u) * kDrawStride, 0u);
+        redrawTrisCpu.resize(std::max<size_t>(triCount, 1u) * kDrawStride, 0u);
+        std::vector<uint32_t> spriteSlots(std::max<size_t>(spriteCount, 1u), 0u);
+        std::vector<uint32_t> triSlots(std::max<size_t>(triCount, 1u), 0u);
+        redrawEntriesCpu.reserve(placedDraws.size());
+
+        struct TexKey
+        {
+            uint32_t tbp0, texMeta, texDim, texaPacked;
+            bool operator==(const TexKey &o) const
+            {
+                return tbp0 == o.tbp0 && texMeta == o.texMeta && texDim == o.texDim && texaPacked == o.texaPacked;
+            }
+        };
+        struct TexKeyHash
+        {
+            size_t operator()(const TexKey &k) const
+            {
+                uint64_t h = k.tbp0 * 0x9E3779B97F4A7C15ull;
+                h ^= static_cast<uint64_t>(k.texMeta) << 17u;
+                h ^= static_cast<uint64_t>(k.texDim) * 0xBF58476D1CE4E5B9ull;
+                h ^= k.texaPacked;
+                return static_cast<size_t>(h);
+            }
+        };
+        std::unordered_map<TexKey, uint32_t, TexKeyHash> atlasCache;
+        int32_t atlasX = 0, atlasY = 0, atlasRowH = 0;
+
+        uint32_t sIdx = 0u, tIdx = 0u;
+        const int32_t S = static_cast<int32_t>(scale);
+        for (const GSRedrawDraw &d : placedDraws)
+        {
+            uint32_t texSlot = 0u;
+            const bool isTextured = (d.hwKey & gshw::kKeyTex) != 0;
+            if (isTextured)
+            {
+                auto hdIt = (d.hdKey != 0u) ? hdUploadedCache.find(d.hdKey) : hdUploadedCache.end();
+                if (hdIt != hdUploadedCache.end())
+                {
+                    texSlot = hdIt->second;
+                }
+                else
+                {
+                    const TexKey tk{d.tbp0, d.texMeta, d.texDim, d.texaPacked};
+                    auto it = atlasCache.find(tk);
+                    if (it != atlasCache.end())
+                    {
+                        texSlot = it->second;
+                    }
+                    else
+                    {
+                        const int32_t tw = std::max<int32_t>(1, static_cast<int32_t>(d.texDim & 0xFFFFu));
+                        const int32_t th = std::max<int32_t>(1, static_cast<int32_t>(d.texDim >> 16u));
+                        if (atlasX + tw > gshw::kAtlasSize)
+                        {
+                            atlasX = 0;
+                            atlasY += atlasRowH;
+                            atlasRowH = 0;
+                        }
+                        if (atlasY + th <= gshw::kAtlasSize)
+                        {
+                            redrawDecodes.push_back({atlasX, atlasY, tw, th, d.tbp0, d.texMeta, d.texDim, d.texaPacked, 0u, 0u});
+                            texSlot = static_cast<uint32_t>(atlasX) | (static_cast<uint32_t>(atlasY) << 16u);
+                            atlasX += tw;
+                            atlasRowH = std::max(atlasRowH, th);
+                            atlasCache[tk] = texSlot;
+                        }
+                    }
+                }
+            }
+
+            uint32_t encodedIdx = 0u;
+            if (d.isTriangle)
+            {
+                std::memcpy(redrawTrisCpu.data() + size_t(tIdx) * kDrawStride, d.gpuDraw, kDrawStride);
+                triSlots[tIdx] = texSlot;
+                encodedIdx = 0x80000000u | tIdx;
+                ++tIdx;
+            }
+            else
+            {
+                std::memcpy(redrawSpritesCpu.data() + size_t(sIdx) * kDrawStride, d.gpuDraw, kDrawStride);
+                spriteSlots[sIdx] = texSlot;
+                encodedIdx = sIdx;
+                ++sIdx;
+            }
+
+            const uint32_t entryIdx = static_cast<uint32_t>(redrawEntriesCpu.size());
+            redrawEntriesCpu.push_back(encodedIdx);
+
+            const int32_t sx0 = d.scissorX0 * S;
+            const int32_t sy0 = d.scissorY0 * S;
+            const int32_t sx1 = (d.scissorX1 + 1) * S;
+            const int32_t sy1 = (d.scissorY1 + 1) * S;
+            if (!redrawRuns.empty() && redrawRuns.back().key == d.hwKey &&
+                redrawRuns.back().x0 == sx0 && redrawRuns.back().y0 == sy0 &&
+                redrawRuns.back().x1 == sx1 && redrawRuns.back().y1 == sy1 &&
+                redrawRuns.back().first + redrawRuns.back().count == entryIdx)
+            {
+                ++redrawRuns.back().count;
+            }
+            else
+            {
+                redrawRuns.push_back({d.hwKey, entryIdx, 1u, sx0, sy0, sx1, sy1});
+            }
+        }
+
+        if (redrawEntriesCpu.empty() || redrawRuns.empty())
+            return false;
+
+        const VkBufferUsageFlags ssboUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        const VkDeviceSize neededSlotBytes = (0x100000u + std::max<size_t>(triCount, 1u)) * sizeof(uint32_t);
+        if (!ensureHostBuf(redrawSpritesBuf, redrawSpritesCpu.size(), ssboUsage, true) ||
+            !ensureHostBuf(redrawTrisBuf, redrawTrisCpu.size(), ssboUsage, true) ||
+            !ensureHostBuf(redrawEntriesBuf, redrawEntriesCpu.size() * sizeof(uint32_t), ssboUsage, true) ||
+            !ensureHostBuf(redrawSlotsBuf, neededSlotBytes, ssboUsage, true) ||
+            !ensureHostBuf(redrawDummyBuf, 256u, ssboUsage, false) ||
+            !ensureHostBuf(redrawColorCopyBuf, VkDeviceSize(outW) * outH * 4u,
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false))
+            return false;
+
+        std::memcpy(redrawSpritesBuf.mapped, redrawSpritesCpu.data(), redrawSpritesCpu.size());
+        std::memcpy(redrawTrisBuf.mapped, redrawTrisCpu.data(), redrawTrisCpu.size());
+        std::memcpy(redrawEntriesBuf.mapped, redrawEntriesCpu.data(), redrawEntriesCpu.size() * sizeof(uint32_t));
+        auto *slotsMapped = static_cast<uint32_t *>(redrawSlotsBuf.mapped);
+        std::memcpy(slotsMapped, spriteSlots.data(), spriteSlots.size() * sizeof(uint32_t));
+        std::memcpy(slotsMapped + 0x100000u, triSlots.data(), triSlots.size() * sizeof(uint32_t));
+
+        gshw::Buffers bufs{};
+        bufs.vram = snap.vramBuffer;
+        bufs.clut = snap.clutBuffer;
+        bufs.staging = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
+        bufs.sprites = reinterpret_cast<uint64_t>(redrawSpritesBuf.buf);
+        bufs.tris = reinterpret_cast<uint64_t>(redrawTrisBuf.buf);
+        bufs.entries = reinterpret_cast<uint64_t>(redrawEntriesBuf.buf);
+        bufs.slots = reinterpret_cast<uint64_t>(redrawSlotsBuf.buf);
+        bufs.decodes = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
+        bufs.scaleTable = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
+        bufs.scalePool = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
+
+        gshw::Batch batch{};
+        batch.fbp = snap.displayFbp;
+        batch.fbw = std::max<uint32_t>(snap.fbw, 1u);
+        batch.fpsm = snap.psm;
+        batch.zbp = placedDraws.front().zbp;
+        batch.zpsm = placedDraws.front().zpsm;
+        batch.z = true;
+        batch.clearUi = true;
+        batch.x0 = static_cast<int32_t>(snap.originX);
+        batch.y0 = static_cast<int32_t>(snap.originY);
+        batch.x1 = static_cast<int32_t>(snap.originX + std::min<uint32_t>(snap.width, 1024u));
+        batch.y1 = static_cast<int32_t>(snap.originY + std::min<uint32_t>(snap.height, 512u));
+        batch.firstRun = 0u;
+        batch.runCount = static_cast<uint32_t>(redrawRuns.size());
+        batch.firstDecode = 0u;
+        batch.decodeCount = static_cast<uint32_t>(redrawDecodes.size());
+        batch.slot = 0;
+        batch.zslot = 0;
+        batch.firstLoad = 0u;
+        batch.loadCount = 0u;
+
+        if (!redrawRaster->record(cmd, bufs, batch, redrawRuns.data(), redrawDecodes.data(), nullptr))
+            return false;
+        redrawRaster->settle(cmd);
+        redrawRaster->copyColorToBuffer(cmd, 0, reinterpret_cast<uint64_t>(redrawColorCopyBuf.buf), 0u, 0u, outW, outH);
+
+        VkBufferMemoryBarrier bmb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        bmb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        bmb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bmb.buffer = redrawColorCopyBuf.buf;
+        bmb.offset = 0u;
+        bmb.size = VkDeviceSize(outW) * outH * 4u;
+        vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                0, 0, nullptr, 1, &bmb, 0, nullptr);
+
+        const VkImageLayout from = redrawSceneInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        imageBarrier(vk, cmd, redrawScene, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferImageCopy reg{};
+        reg.bufferRowLength = outW;
+        reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        reg.imageExtent = {outW, outH, 1};
+        vk.vkCmdCopyBufferToImage(cmd, redrawColorCopyBuf.buf, redrawScene,
+                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
+        imageBarrier(vk, cmd, redrawScene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        redrawSceneInitialized = true;
+        redrawSceneW = outW;
+        redrawSceneH = outH;
+        return true;
     }
 
     // FMV steps 2/3/5: scales the movie scene into fmvOut (rect size), then optionally sharpens it into fmvSharp.
@@ -1015,6 +1483,7 @@ void VkPresenter::shutdown()
     if (p.surface)
         p.vk.vkDestroySurfaceKHR(p.instance, p.surface, nullptr);
     p.destroyFmv();
+    p.destroySmoothMotion();
     p.frameGraph.shutdown();
     p.destroyImage(p.scene, p.sceneMemory, p.sceneView);
     p.destroyImage(p.uiImg, p.uiMemory, p.uiView);
@@ -1068,6 +1537,37 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
     {
         if (p.ensureScene(packet->color.width, packet->color.height))
             p.recordSceneCopy(*packet);
+        if (ps2post::smoothMotion.load(std::memory_order_relaxed) && packet->redraw)
+        {
+            if (packet->redraw->drawSequence != p.newerDrawSeq)
+            {
+                p.olderPacket = std::move(p.newerPacket);
+                p.olderDrawSeq = p.newerDrawSeq;
+                p.newerPacket = *packet;
+                p.newerPacket.color.mapped = nullptr;
+                p.newerDrawSeq = packet->redraw->drawSequence;
+                if (p.olderPacket.redraw && p.newerPacket.redraw && !p.olderPacket.movie && !p.newerPacket.movie)
+                {
+                    p.smoothFit = p.smoothMatcher.fit(*p.olderPacket.redraw, *p.newerPacket.redraw,
+                                                      p.olderPacket.camera, p.newerPacket.camera);
+                    p.smoothFitReady = p.smoothFit.ok;
+                    static const bool s_smoothLog = [] { const char *v = std::getenv("PS2X_SMOOTH_LOG"); return v && *v && *v != '0'; }();
+                    if (s_smoothLog)
+                        std::fprintf(stderr, "[smooth] fit ok=%d cam=%d matched=%u inliers=%u angle=%.2f trans=%.2f draws=%zu\n",
+                                     p.smoothFitReady ? 1 : 0, p.smoothFit.hasCameraFit ? 1 : 0,
+                                     p.smoothFit.matchedPairs, p.smoothFit.inlierPairs,
+                                     p.smoothFit.camAngleDeg, p.smoothFit.camTrans, p.newerPacket.redraw->draws.size());
+                }
+                else
+                {
+                    p.smoothFitReady = false;
+                }
+            }
+        }
+        else if (!ps2post::smoothMotion.load(std::memory_order_relaxed))
+        {
+            p.smoothFitReady = false;
+        }
     }
     else if (packet)
         p.sceneValid = false; // a latched tick without a field shows black, as the raylib path did
@@ -1136,6 +1636,152 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
         m_resizePending = true;
+}
+
+bool VkPresenter::canInterpolate(uint64_t &outVsyncTick, uint64_t &outDrawSequence) const
+{
+    if (!m || !m->device || !m->newerPacket.redraw)
+        return false;
+    outVsyncTick = m->newerPacket.vsyncTick;
+    outDrawSequence = m->newerPacket.redraw->drawSequence;
+    return m->smoothFitReady && !m->newerPacket.movie && !m->olderPacket.movie;
+}
+
+void VkPresenter::resetSmoothMotion()
+{
+    if (!m)
+        return;
+    m->olderPacket = {};
+    m->newerPacket = {};
+    m->olderDrawSeq = 0u;
+    m->newerDrawSeq = 0u;
+    m->smoothFit = {};
+    m->smoothFitReady = false;
+}
+
+bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *outRedrawCostS)
+{
+    Impl &p = *m;
+    if (!p.device || !p.smoothFitReady || !p.newerPacket.redraw)
+        return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    p.waitFence();
+    if (m_resizePending || !p.swapchain)
+    {
+        if (!p.createSwapchain())
+            return false;
+        m_resizePending = false;
+    }
+
+    uint32_t index = 0;
+    VkResult r = p.vk.vkAcquireNextImageKHR(p.device, p.swapchain, UINT64_MAX, p.acquired, VK_NULL_HANDLE, &index);
+    if (r == VK_ERROR_OUT_OF_DATE_KHR)
+    {
+        m_resizePending = true;
+        return false;
+    }
+    if (r == VK_SUBOPTIMAL_KHR)
+        m_resizePending = true;
+    else if (r != VK_SUCCESS)
+        return false;
+
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    p.vk.vkBeginCommandBuffer(p.cmd, &bi);
+    const bool redrawn = p.recordSmoothRedraw(phaseT);
+
+    const float targetAspect = (p.newerPacket.contentAspect > 0.1f) ? p.newerPacket.contentAspect : (4.0f / 3.0f);
+    const OutputRect rect = (redrawn || p.sceneValid)
+                                ? letterboxAspect(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height), targetAspect)
+                                : OutputRect{};
+    ps2vk::FrameGraphOutput postOut{};
+    if (redrawn)
+    {
+        if (p.lastFrameGraphView != p.redrawSceneView)
+        {
+            p.frameGraph.notifyInputRecreated();
+            p.lastFrameGraphView = p.redrawSceneView;
+        }
+        const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(rect.w)));
+        const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(rect.h)));
+        postOut = p.frameGraph.execute(
+            p.cmd, p.redrawScene, p.redrawSceneView, p.redrawSceneW, p.redrawSceneH, targetW, targetH,
+            p.newerPacket, true, p.uiValid ? p.uiView : VK_NULL_HANDLE);
+    }
+    else
+    {
+        postOut = p.recordPostProcess(rect, false);
+    }
+    p.recordLetterbox(p.images[index], rect, postOut);
+
+    auto lock = p.lockQueue();
+    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+    rb.renderPass = p.renderPass;
+    rb.framebuffer = p.framebuffers[index];
+    rb.renderArea.extent = p.extent;
+    p.vk.vkCmdBeginRenderPass(p.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    if (imgui && p.imgui)
+        ImGui_ImplVulkan_RenderDrawData(imgui, p.cmd);
+    p.vk.vkCmdEndRenderPass(p.cmd);
+
+    const std::string request = (p.dumpAt && !p.dumpReq.empty()) ? readDumpRequest(p.dumpReq.c_str()) : std::string();
+    const VkImage prevDumpImg = p.dumpSceneImage;
+    const uint32_t prevDumpW = p.dumpSceneW;
+    const uint32_t prevDumpH = p.dumpSceneH;
+    p.dumpSceneImage = p.redrawScene;
+    p.dumpSceneW = p.redrawSceneW;
+    p.dumpSceneH = p.redrawSceneH;
+    const bool dump = !request.empty() && p.recordDump(p.images[index]);
+    p.dumpSceneImage = prevDumpImg;
+    p.dumpSceneW = prevDumpW;
+    p.dumpSceneH = prevDumpH;
+
+    const VkResult endRes = p.vk.vkEndCommandBuffer(p.cmd);
+    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount = 1;
+    si.pWaitSemaphores = &p.acquired;
+    si.pWaitDstStageMask = &waitStage;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &p.cmd;
+    si.signalSemaphoreCount = 1;
+    si.pSignalSemaphores = &p.renderDone[index];
+    p.vk.vkResetFences(p.device, 1, &p.fence);
+    const VkResult subRes = p.vk.vkQueueSubmit(p.queue, 1, &si, p.fence);
+    if (endRes != VK_SUCCESS || subRes != VK_SUCCESS)
+    {
+        if (dump)
+            p.freeDump();
+        return false;
+    }
+    p.inFlight = true;
+
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &p.renderDone[index];
+    pi.swapchainCount = 1;
+    pi.pSwapchains = &p.swapchain;
+    pi.pImageIndices = &index;
+    r = p.vk.vkQueuePresentKHR(p.queue, &pi);
+    lock = {};
+    if (dump)
+    {
+        p.dumpSceneW = p.redrawSceneW;
+        p.dumpSceneH = p.redrawSceneH;
+        p.writeDump(request);
+        p.dumpSceneW = prevDumpW;
+        p.dumpSceneH = prevDumpH;
+        std::remove(p.dumpReq.c_str());
+    }
+    if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
+        m_resizePending = true;
+    if (outRedrawCostS)
+        *outRedrawCostS = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    static const bool s_smoothLog = [] { const char *v = std::getenv("PS2X_SMOOTH_LOG"); return v && *v && *v != '0'; }();
+    if (s_smoothLog)
+        std::fprintf(stderr, "[smooth] interpolated phase=%.3f redrawn=%d draws=%zu\n",
+                     phaseT, redrawn ? 1 : 0, p.placedDraws.size());
+    return redrawn;
 }
 
 bool VkPresenter::imguiInit()

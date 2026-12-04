@@ -125,6 +125,44 @@ namespace ps2post
         return enumByName(name, kAspectNames, AspectMode::Auto);
     }
 
+    int smoothMotionTargetFpsByName(const char *name)
+    {
+        if (!name || !*name)
+            return 0;
+        std::string_view sv(name);
+        if (eqAsciiNoCase(sv, "auto"))
+            return 0;
+        uint32_t parsed = 0u;
+        if (parseU32Token(sv, parsed))
+        {
+            for (int v : kSmoothMotionFpsChoices)
+                if (v > 0 && static_cast<uint32_t>(v) == parsed)
+                    return v;
+            if (parsed >= 60u && parsed <= 480u)
+                return static_cast<int>(parsed);
+        }
+        std::fprintf(stderr, "[post] unknown smooth_motion_fps value \"%s\", using \"auto\"\n", name);
+        return 0;
+    }
+
+    int smoothMotionFpsChoiceIndex(int fps)
+    {
+        if (fps <= 0)
+            return 0;
+        int best = 1;
+        int bestDiff = std::abs(kSmoothMotionFpsChoices[1] - fps);
+        for (int i = 2; i < static_cast<int>(std::size(kSmoothMotionFpsChoices)); ++i)
+        {
+            const int diff = std::abs(kSmoothMotionFpsChoices[i] - fps);
+            if (diff < bestDiff)
+            {
+                bestDiff = diff;
+                best = i;
+            }
+        }
+        return best;
+    }
+
     float resolveTargetAspect()
     {
         constexpr float kFourThree = 4.0f / 3.0f;
@@ -157,6 +195,7 @@ namespace ps2post
         if (mode == SeparateUiMode::On)
             return true;
         return isWidescreenRequested() ||
+               smoothMotion.load(std::memory_order_relaxed) ||
                tonemap.load(std::memory_order_relaxed) != static_cast<int>(TonemapMode::Off) ||
                fxaa.load(std::memory_order_relaxed) ||
                cas.load(std::memory_order_relaxed) ||
@@ -202,6 +241,8 @@ namespace ps2post
         separateUi.store(static_cast<int>(SeparateUiMode::Auto), std::memory_order_relaxed);
         aspectMode.store(static_cast<int>(AspectMode::Auto), std::memory_order_relaxed);
         hostWindowAspect.store(4.0f / 3.0f, std::memory_order_relaxed);
+        smoothMotion.store(false, std::memory_order_relaxed);
+        smoothMotionTargetFps.store(0, std::memory_order_relaxed);
         setLutPath("");
         bumpLutGeneration();
     }
@@ -268,6 +309,9 @@ namespace ps2post
 
         const std::string sepUiStr = ps2cfg::envString("PS2X_GS_SEPARATE_UI", "video.separate_ui", "auto");
         separateUi.store(static_cast<int>(separateUiByName(sepUiStr.c_str())), std::memory_order_relaxed);
+        smoothMotion.store(ps2cfg::envBool("PS2X_SMOOTH_MOTION", "video.smooth_motion", false), std::memory_order_relaxed);
+        const std::string smFpsStr = ps2cfg::envString("PS2X_SMOOTH_MOTION_FPS", "video.smooth_motion_fps", "auto");
+        smoothMotionTargetFps.store(smoothMotionTargetFpsByName(smFpsStr.c_str()), std::memory_order_relaxed);
         bumpLutGeneration();
     }
 

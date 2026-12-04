@@ -16,6 +16,9 @@
 #include "Stubs/Audio.h"
 #include "Stubs/GS.h"
 #include "Stubs/VU.h"
+#include "ps2_postprocess.h"
+#include "runtime/gs/gs_vulkan_backend.h"
+#include "../../ps2xRuntime/src/lib/host/ps2_smooth_motion.h"
 
 #include <atomic>
 #include <cstdint>
@@ -1539,6 +1542,203 @@ void register_ps2_runtime_expansion_tests()
             uint32_t directCmd = 0u;
             std::memcpy(&directCmd, rdram.data() + kBaseAddr + 12u, sizeof(directCmd));
             t.Equals(directCmd, 0x50000001u, "sceVif1PkCloseDirectCode should store a 1-QW DIRECT length");
+        });
+
+        tc.Run("SmoothMotionPacer schedules extra phases within 85% budget and trips breaker on overload", [](TestCase &t)
+        {
+            ps2host::SmoothMotionPacer pacer;
+            ps2host::SmoothMotionPacerConfig cfg{};
+            cfg.refreshHz = 120.0;
+            cfg.targetFps = 120;
+
+            double nowS = 1.0;
+            for (int i = 1; i <= 8; ++i)
+            {
+                nowS += 1.0 / 60.0;
+                pacer.onRealFrame(nowS, static_cast<uint64_t>(i), static_cast<uint64_t>(i), true, cfg);
+                pacer.recordRedrawCost(0.002);
+            }
+            t.IsTrue(pacer.plannedExtra() == 1, "120 Hz over 60 Hz should plan 1 extra frame");
+            double phaseT = 0.0;
+            t.IsTrue(pacer.popDuePhase(nowS + 0.009, phaseT), "extra phase should become due mid-interval");
+            t.IsTrue(phaseT > 0.4 && phaseT < 0.6, "single extra frame should be at phase ~0.5");
+
+            // Simulate consecutive late real flips -> overload breaker trips
+            nowS += 0.030;
+            pacer.onRealFrame(nowS, 9u, 9u, true, cfg);
+            nowS += 0.030;
+            pacer.onRealFrame(nowS, 10u, 10u, true, cfg);
+            t.IsTrue(pacer.breakerTripped(), "breaker should trip after 2 late flips");
+            t.Equals(pacer.plannedExtra(), 0, "tripped breaker should schedule 0 extra frames");
+        });
+
+        tc.Run("SmoothMotionMatcher fits rigid camera, interpolates scene triangle/background, and keeps UI unchanged", [](TestCase &t)
+        {
+            struct GpuTriMirror
+            {
+                int32_t bounds[4];
+                int32_t vx[4];
+                int32_t vy[4];
+                float s[4];
+                float t[4];
+                float q[4];
+                float uv01[4];
+                float uv2_pad[4];
+                double z0, z1, z2, invArea;
+                uint32_t rgba[4];
+                uint32_t fogColor;
+                uint32_t frameInfo;
+                uint32_t fbmsk;
+                uint32_t depthInfo;
+                uint32_t testLo;
+                uint32_t alphaLo;
+                uint32_t alphaFix;
+                uint32_t tbp0;
+                uint32_t texMeta;
+                uint32_t texDim;
+                uint32_t clampLo;
+                uint32_t clampHi;
+                uint32_t texaPacked;
+                uint32_t pad0, pad1, hdSubRect;
+                double invAreaSample;
+            };
+            static_assert(sizeof(GpuTriMirror) <= 256u, "GpuTriMirror size");
+
+            GSRedrawSnapshot older{}, newer{};
+            older.displayFbp = newer.displayFbp = 0u;
+            older.width = newer.width = 640u;
+            older.height = newer.height = 448u;
+            older.scale = newer.scale = 1u;
+
+            auto makeTri = [](float x0, float y0, float x1, float y1, float x2, float y2,
+                              float wx0, float wy0, float wz0, float wx1, float wy1, float wz1, float wx2, float wy2, float wz2,
+                              GSDrawTag tag) {
+                GSRedrawDraw d{};
+                d.isTriangle = true;
+                d.drawTag = tag;
+                d.scissorX1 = 639;
+                d.scissorY1 = 447;
+                d.origX[0] = x0; d.origY[0] = y0;
+                d.origX[1] = x1; d.origY[1] = y1;
+                d.origX[2] = x2; d.origY[2] = y2;
+                d.sources[0] = {101u, {wx0, wy0, wz0}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+                d.sources[1] = {102u, {wx1, wy1, wz1}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+                d.sources[2] = {103u, {wx2, wy2, wz2}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+                GpuTriMirror tri{};
+                tri.vx[0] = static_cast<int32_t>(x0 * 16.0f); tri.vy[0] = static_cast<int32_t>(y0 * 16.0f);
+                tri.vx[1] = static_cast<int32_t>(x1 * 16.0f); tri.vy[1] = static_cast<int32_t>(y1 * 16.0f);
+                tri.vx[2] = static_cast<int32_t>(x2 * 16.0f); tri.vy[2] = static_cast<int32_t>(y2 * 16.0f);
+                std::memcpy(d.gpuDraw, &tri, sizeof(tri));
+                return d;
+            };
+
+            older.draws.push_back(makeTri(100.0f, 100.0f, 200.0f, 100.0f, 100.0f, 200.0f,
+                                          0.0f, 0.0f, 10.0f, 10.0f, 0.0f, 10.0f, 0.0f, 10.0f, 10.0f, GSDrawTag::Scene));
+            newer.draws.push_back(makeTri(120.0f, 100.0f, 220.0f, 100.0f, 120.0f, 200.0f,
+                                          2.0f, 0.0f, 10.0f, 12.0f, 0.0f, 10.0f, 2.0f, 10.0f, 10.0f, GSDrawTag::Scene));
+            // UI triangle must remain untouched
+            older.draws.push_back(makeTri(10.0f, 10.0f, 40.0f, 10.0f, 10.0f, 40.0f,
+                                          0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, GSDrawTag::Ui));
+            newer.draws.push_back(makeTri(30.0f, 10.0f, 60.0f, 10.0f, 30.0f, 40.0f,
+                                          0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, GSDrawTag::Ui));
+
+            ps2host::SmoothMotionMatcher matcher;
+            GSCameraData cam{};
+            const auto fit = matcher.fit(older, newer, cam, cam);
+            t.IsTrue(fit.ok, "matcher fit should succeed");
+            t.IsTrue(fit.hasCameraFit, "Horn rigid camera fit should succeed with 3 world pairs");
+
+            std::vector<GSRedrawDraw> placed;
+            matcher.place(newer, cam, cam, fit, 0.5, placed);
+            GpuTriMirror outScene{}, outUi{};
+            std::memcpy(&outScene, placed[0].gpuDraw, sizeof(outScene));
+            std::memcpy(&outUi, placed[1].gpuDraw, sizeof(outUi));
+            t.Equals(outScene.vx[0], static_cast<int32_t>(110.0f * 16.0f), "scene triangle vx[0] should interpolate to midpoint 110");
+            t.Equals(outUi.vx[0], static_cast<int32_t>(30.0f * 16.0f), "UI triangle must not be interpolated");
+        });
+
+        tc.Run("GSVulkanBackend captures GSRedrawSnapshot for SmoothMotionMatcher at 2x scale", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk)
+                return;
+
+            ps2post::resetDefaults();
+            ps2post::smoothMotion.store(true, std::memory_order_relaxed);
+
+            GSVulkanBackend *rawVk = static_cast<GSVulkanBackend *>(vk.get());
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x1ull;
+            regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            regs.display1 = (3ull << 23u) | ((64ull * 4ull - 1ull) << 32u) | (63ull << 44u);
+            regs.smode2 = 0x3ull;
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.setRasterBackend(std::move(vk));
+            rawVk->SetRenderScale(2u, GSScaleMode::Hardware);
+            rawVk->SetSeparateUiChecker(&ps2post::isUiSeparationActive);
+
+            auto makeFrame = [&](float dx, uint64_t vsyncTick, FramePacket &outPkt) {
+                GSPrimitiveBatch tri{};
+                tri.vertexCount = 3u;
+                tri.state.prim.type = GS_PRIM_TRIANGLE;
+                tri.state.prim.fst = true;
+                tri.state.context.frame.fbp = 0u;
+                tri.state.context.frame.fbw = 10u;
+                tri.state.context.frame.psm = GS_PSM_CT32;
+                tri.state.context.zbuf.zbp = 140u;
+                tri.state.context.zbuf.psm = GS_PSM_Z24;
+                tri.state.context.zbuf.zmask = true;
+                tri.state.context.scissor = {0u, 63u, 0u, 63u};
+                tri.state.drawTag = GSDrawTag::Scene;
+                tri.state.drawTagExplicit = true;
+                tri.vertices[0] = {10.0f + dx, 10.0f, 100.0, 255, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+                tri.vertices[1] = {40.0f + dx, 10.0f, 100.0, 255, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+                tri.vertices[2] = {10.0f + dx, 40.0f, 100.0, 255, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+                tri.vertexSources[0] = {1001u, {1.0f + dx, 1.0f, 10.0f}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+                tri.vertexSources[1] = {1002u, {4.0f + dx, 1.0f, 10.0f}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+                tri.vertexSources[2] = {1003u, {1.0f + dx, 4.0f, 10.0f}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+
+                GSPrimitiveBatch ui{};
+                ui.vertexCount = 2u;
+                ui.state.prim.type = GS_PRIM_SPRITE;
+                ui.state.prim.fst = true;
+                ui.state.context.frame = tri.state.context.frame;
+                ui.state.context.zbuf = tri.state.context.zbuf;
+                ui.state.context.scissor = tri.state.context.scissor;
+                ui.state.drawTag = GSDrawTag::Ui;
+                ui.state.drawTagExplicit = true;
+                ui.vertices[0] = {4.0f, 4.0f, 1.0, 255, 255, 255, 128, 1.0f, 0, 0, 0, 0, 0};
+                ui.vertices[1] = {12.0f, 12.0f, 1.0, 255, 255, 255, 128, 1.0f, 0, 0, 0, 0, 0};
+
+                rawVk->Submit(tri);
+                rawVk->Submit(ui);
+                return gs.latchHostFramePacketGpu(0u, outPkt, false, vsyncTick);
+            };
+
+            FramePacket pkt1{}, pkt2{};
+            t.IsTrue(makeFrame(0.0f, 1ull, pkt1), "frame 1 Vulkan present should succeed");
+            t.IsTrue(makeFrame(10.0f, 2ull, pkt2), "frame 2 Vulkan present should succeed");
+            t.IsTrue(pkt1.redraw != nullptr && pkt2.redraw != nullptr, "both frames should carry GSRedrawSnapshot");
+            t.IsTrue(pkt2.redraw->vramBuffer != 0u && pkt2.redraw->clutBuffer != 0u, "snapshot must hold VRAM/CLUT buffers");
+            t.Equals(pkt2.redraw->scale, 2u, "snapshot must capture 2x scale");
+            t.IsTrue(pkt2.ui.valid, "UI separation must remain active while Smooth Motion is enabled");
+            t.Equals(pkt2.redraw->draws.size(), size_t{1u}, "UI draw must be excluded from scene redraw snapshot");
+
+            ps2host::SmoothMotionMatcher matcher;
+            const auto fit = matcher.fit(*pkt1.redraw, *pkt2.redraw, pkt1.camera, pkt2.camera);
+            t.IsTrue(fit.ok && fit.hasCameraFit, "matcher should fit rigid transform from live GSVulkanBackend snapshots");
+
+            std::vector<GSRedrawDraw> placed;
+            matcher.place(*pkt2.redraw, pkt1.camera, pkt2.camera, fit, 0.5, placed);
+            t.Equals(placed.size(), size_t{1u}, "placed draws count");
+            int32_t vx0 = 0;
+            std::memcpy(&vx0, placed[0].gpuDraw + 16u, sizeof(vx0));
+            t.Equals(vx0, static_cast<int32_t>(15.0f * 16.0f), "placed triangle vx[0] should be midpoint 15.0 * 16");
+
+            ps2post::resetDefaults();
         });
     });
 }

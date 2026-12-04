@@ -797,6 +797,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
+                                     m_gs.clearVu1KickSources();
                                      cpuContext->vu0_vpu_stat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
@@ -832,6 +833,7 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);
+                                     m_gs.clearVu1KickSources();
                                      cpuContext->vu0_vpu_stat =
                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
@@ -2781,7 +2783,8 @@ void PS2Runtime::run()
         if (!skipPresent)
         {
             const bool displayDrawn = ps2x::pacing::g_frameskipDisplayDrawn.load(std::memory_order_acquire);
-            if (displayDrawn || ++undrawnHostFrames > 4u)
+            const uint32_t undrawnLimit = std::max<uint32_t>(4u, static_cast<uint32_t>(ps2host::hostLoopHz() / 15.0));
+            if (displayDrawn || ++undrawnHostFrames > undrawnLimit)
             {
                 undrawnHostFrames = 0u;
                 // Only the fallback marks the display drawn, so a GS swap meanwhile is never overwritten.

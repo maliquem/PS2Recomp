@@ -10,6 +10,7 @@
 #if PS2X_GS_HW
 #include "runtime/gs/gs_hd_texture_manager.h"
 #endif
+#include "ps2_postprocess.h"
 
 #include <algorithm>
 #include <bit>
@@ -1955,6 +1956,11 @@ void GSVulkanBackend::destroyVulkan()
         destroyBuffer(m_fallbackVram);
         destroyBuffer(m_presentOut);
         destroyBuffer(m_presentUi);
+        for (uint32_t i = 0u; i < 2u; ++i)
+        {
+            destroyBuffer(m_redrawClut[i]);
+            destroyBuffer(m_redrawVram[i]);
+        }
         for (FrameSlot *slot : slots)
         {
             destroyBuffer(slot->hwDecodeBuf);
@@ -3054,6 +3060,15 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     if (uiCopy && uiCopy->raster && uiCopy->buffer)
         uiCopy->raster->copyColorToBuffer(m_presentCmdBuf, uiCopy->slot, reinterpret_cast<uint64_t>(uiCopy->buffer),
                                           uiCopy->srcX, uiCopy->srcY, uiCopy->width, uiCopy->height);
+    const uint32_t rIdx = m_redrawBufIdx & 1u;
+    if (m_redrawVram[rIdx].buffer && m_redrawClut[rIdx].buffer &&
+        ps2post::smoothMotion.load(std::memory_order_relaxed) && countFrame)
+    {
+        const ps2vk::VkBufferCopy vramSnap{0u, 0u, kVramBytes};
+        const ps2vk::VkBufferCopy clutSnap{0u, 0u, kClutBytes};
+        m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_redrawVram[rIdx].buffer, 1u, &vramSnap);
+        m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_clutGpu.buffer, m_redrawClut[rIdx].buffer, 1u, &clutSnap);
+    }
     partEndUnlocked(m_presentCmdBuf, m_presentParts);
 
     if (m_vk.vkEndCommandBuffer(m_presentCmdBuf) != ps2vk::VK_SUCCESS)
@@ -6192,6 +6207,9 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
                                          uint64_t *outCanonicalKey) const
 {
     slot = 0u;
+    m_redrawLastHdKey = 0u;
+    m_redrawLastHdOrigW = 0u;
+    m_redrawLastHdOrigH = 0u;
     if (outHdSubRect)
         *outHdSubRect = 0u;
     if (outCanonicalKey)
@@ -6470,6 +6488,9 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
                                            uint32_t &slot, const HdUvRect *uvRect, uint32_t *outHdSubRect) const
 {
     slot = 0u;
+    m_redrawLastHdKey = 0u;
+    m_redrawLastHdOrigW = 0u;
+    m_redrawLastHdOrigH = 0u;
     if (outHdSubRect)
         *outHdSubRect = 0u;
     outUsesVramTex = false;
@@ -6663,6 +6684,9 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                                               const HdUvRect *uvRect, uint32_t *outHdSubRect,
                                               uint64_t *outCanonicalKey) const
 {
+    m_redrawLastHdKey = 0u;
+    m_redrawLastHdOrigW = 0u;
+    m_redrawLastHdOrigH = 0u;
     if (outHdSubRect)
         *outHdSubRect = 0u;
     if (outCanonicalKey)
@@ -6796,6 +6820,9 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                     if (it->second.hdId > 0)
                     {
                         g_stats.hdHit += g_stats.on;
+                        m_redrawLastHdKey = it->second.canonicalKey;
+                        m_redrawLastHdOrigW = origW;
+                        m_redrawLastHdOrigH = origH;
                         if (outHdSubRect)
                             *outHdSubRect = subRectPacked;
                     }
@@ -6956,6 +6983,9 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             if (hdStatus > 0)
             {
                 g_stats.hdHit += g_stats.on;
+                m_redrawLastHdKey = hdCanonicalKey;
+                m_redrawLastHdOrigW = origW;
+                m_redrawLastHdOrigH = origH;
                 slot = 0x80000000u | static_cast<uint32_t>(hdStatus);
                 if (outHdSubRect)
                     *outHdSubRect = subRectPacked;
@@ -7740,7 +7770,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             }
         }
         // Check if this sprite can read directly from a deferred linear PSMCT32 upload in staging[].
-        if (spriteUv.valid && ctx.tex0.psm == GS_PSM_CT32 && !linear && m_texFilter == GSTexFilter::Ps2 && !m_deferredUploads.empty())
+        if (!ps2post::smoothMotion.load(std::memory_order_relaxed) &&
+            spriteUv.valid && ctx.tex0.psm == GS_PSM_CT32 && !linear && m_texFilter == GSTexFilter::Ps2 && !m_deferredUploads.empty())
         {
             const uint32_t tbw = std::max<uint32_t>(ctx.tex0.tbw, 1u);
             for (const DeferredUpload &u : m_deferredUploads)
@@ -7941,6 +7972,76 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t idx = m_spriteCount++;
     static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[idx] = d;
+    if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) && m_redrawDraws.size() < 65536u)
+    {
+        static_assert(sizeof(GpuSpriteDraw) <= sizeof(GSRedrawDraw::gpuDraw), "GpuSpriteDraw fits in GSRedrawDraw");
+        int rKey = hwKey;
+        bool isTexFb = false;
+        if (rKey < 0)
+        {
+            rKey = gsHwKey(state, true);
+            if (rKey == -kHwTexFb)
+            {
+                GSDrawState stNoFb = state;
+                stNoFb.context.tex0.tbp0 = stNoFb.context.frame.fbp * 32u + 1u;
+                rKey = gsHwKey(stNoFb, true);
+                isTexFb = (rKey >= 0);
+            }
+            if (rKey >= 0)
+            {
+                if (state.prim.tme)
+                    rKey |= gshw::kKeyTex;
+                else if ((rKey & 3) == 1 && ((ctx.alpha >> 4u) & 3u) == 0u && !(ctx.fba & 1u) && !state.pabe && v1.a <= 128u)
+                    rKey |= gshw::kKeySingle;
+            }
+        }
+        if (rKey >= 0)
+        {
+            GSRedrawDraw rd{};
+            rd.isTriangle = false;
+            rd.drawTag = state.drawTag;
+            rd.gsPath = g_gsSource.path;
+            rd.isTexFb = isTexFb;
+            rd.fst = state.prim.fst;
+            rd.hwKey = rKey;
+            rd.fbp = fbpBlock;
+            rd.fbw = fbw;
+            rd.fpsm = ctx.frame.psm & 0x3Fu;
+            rd.zbp = zbpBlock;
+            rd.zpsm = ctx.zbuf.psm & 0x3Fu;
+            rd.binX0 = binX0;
+            rd.binY0 = binY0;
+            rd.binX1 = drawX1;
+            rd.binY1 = drawY1;
+            rd.scissorX0 = ctx.scissor.x0;
+            rd.scissorY0 = ctx.scissor.y0;
+            rd.scissorX1 = ctx.scissor.x1;
+            rd.scissorY1 = ctx.scissor.y1;
+            rd.hdKey = m_redrawLastHdKey;
+            rd.hdOrigW = m_redrawLastHdOrigW;
+            rd.hdOrigH = m_redrawLastHdOrigH;
+            rd.hdSubRect = hdSubRect;
+            rd.texDim = d.texDim;
+            rd.texMeta = d.texMeta;
+            rd.texaPacked = d.texaPacked;
+            rd.tbp0 = d.tbp0;
+            rd.texFirst = texFirst;
+            rd.texLast = texLast;
+            rd.usesVramTex = usesVramTex;
+            rd.origX[0] = v0.x - static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+            rd.origY[0] = v0.y - static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+            rd.origX[1] = v1.x - static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+            rd.origY[1] = v1.y - static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+            rd.s[0] = u0f; rd.t[0] = v0f;
+            rd.s[1] = u1f; rd.t[1] = v1f;
+            std::memcpy(rd.gpuDraw, &d, sizeof(d));
+            m_redrawDraws.push_back(rd);
+        }
+        else if (state.drawTag == GSDrawTag::Scene)
+        {
+            m_redrawUnsupported = true;
+        }
+    }
     if (m_keepRecords)
     {
         m_keptRecords.push_back(0u);
@@ -8322,6 +8423,82 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t idx = m_triangleCount++;
     static_cast<GpuTriangleDraw *>(m_cur.triangleBuf.mapped)[idx] = d;
+    if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) && m_redrawDraws.size() < 65536u)
+    {
+        static_assert(sizeof(GpuTriangleDraw) <= sizeof(GSRedrawDraw::gpuDraw), "GpuTriangleDraw fits in GSRedrawDraw");
+        int rKey = hwKey;
+        bool isTexFb = false;
+        if (rKey < 0)
+        {
+            rKey = gsHwKey(state, true);
+            if (rKey == -kHwTexFb)
+            {
+                GSDrawState stNoFb = state;
+                stNoFb.context.tex0.tbp0 = stNoFb.context.frame.fbp * 32u + 1u;
+                rKey = gsHwKey(stNoFb, true);
+                isTexFb = (rKey >= 0);
+            }
+            if (rKey >= 0)
+            {
+                const uint32_t maxAlpha = std::max({v0.a, v1.a, v2.a});
+                if (state.prim.tme)
+                    rKey |= gshw::kKeyTex;
+                else if ((rKey & 3) == 1 && ((ctx.alpha >> 4u) & 3u) == 0u && !(ctx.fba & 1u) && !state.pabe && maxAlpha <= 128u)
+                    rKey |= gshw::kKeySingle;
+            }
+        }
+        if (rKey >= 0)
+        {
+            GSRedrawDraw rd{};
+            rd.isTriangle = true;
+            rd.drawTag = state.drawTag;
+            rd.gsPath = g_gsSource.path;
+            rd.isTexFb = isTexFb;
+            rd.fst = state.prim.fst;
+            rd.hwKey = rKey;
+            rd.fbp = fbpBlock;
+            rd.fbw = fbw;
+            rd.fpsm = ctx.frame.psm & 0x3Fu;
+            rd.zbp = zbpBlock;
+            rd.zpsm = ctx.zbuf.psm & 0x3Fu;
+            rd.binX0 = binX0;
+            rd.binY0 = binY0;
+            rd.binX1 = maxX;
+            rd.binY1 = maxY;
+            rd.scissorX0 = ctx.scissor.x0;
+            rd.scissorY0 = ctx.scissor.y0;
+            rd.scissorX1 = ctx.scissor.x1;
+            rd.scissorY1 = ctx.scissor.y1;
+            rd.hdKey = m_redrawLastHdKey;
+            rd.hdOrigW = m_redrawLastHdOrigW;
+            rd.hdOrigH = m_redrawLastHdOrigH;
+            rd.hdSubRect = triSubRect;
+            rd.texDim = d.texDim;
+            rd.texMeta = d.texMeta;
+            rd.texaPacked = d.texaPacked;
+            rd.tbp0 = d.tbp0;
+            rd.texFirst = texFirst;
+            rd.texLast = texLast;
+            rd.usesVramTex = state.prim.tme;
+            rd.sources = batch.vertexSources;
+            const float ofxPx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+            const float ofyPx = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+            for (int vi = 0; vi < 3; ++vi)
+            {
+                rd.origX[vi] = batch.vertices[vi].x - ofxPx;
+                rd.origY[vi] = batch.vertices[vi].y - ofyPx;
+                rd.s[vi] = batch.vertices[vi].s;
+                rd.t[vi] = batch.vertices[vi].t;
+                rd.q[vi] = batch.vertices[vi].q;
+            }
+            std::memcpy(rd.gpuDraw, &d, sizeof(d));
+            m_redrawDraws.push_back(rd);
+        }
+        else if (state.drawTag == GSDrawTag::Scene)
+        {
+            m_redrawUnsupported = true;
+        }
+    }
     if (m_keepRecords)
     {
         m_keptRecords.push_back(1u);
@@ -9175,6 +9352,26 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         uiCopy = {uiR, m_presentUi.buffer, push.crt1.originX * uiScale, push.crt1.originY * uiScale,
                   presentWidth * uiScale, presentHeight * uiScale, uiSlot};
     }
+    bool wantRedrawSnap = gpuOut && !request.movie && ps2post::smoothMotion.load(std::memory_order_relaxed);
+    if (wantRedrawSnap)
+    {
+        const bool anyTexFb = std::any_of(m_redrawDraws.begin(), m_redrawDraws.end(),
+                                          [](const GSRedrawDraw &d) { return d.isTexFb; });
+        if (anyTexFb && noPass1xUnlocked() && !m_dirty1x.empty())
+            reduceUnlocked(m_dirty1x, kRTex);
+        m_redrawBufIdx ^= 1u;
+        const uint32_t rIdx = m_redrawBufIdx & 1u;
+        wantRedrawSnap = ensureHostBuffer(m_redrawVram[rIdx], kVramBytes,
+                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          false) &&
+                         ensureHostBuffer(m_redrawClut[rIdx], kClutBytes,
+                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                              ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                          false);
+    }
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
                                                  true, uiCopy.buffer ? &uiCopy : nullptr);
@@ -9499,6 +9696,46 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }
     if (gpuOut && submitted)
     {
+        if (wantRedrawSnap)
+        {
+            auto snap = std::make_shared<GSRedrawSnapshot>();
+            snap->displayFbp = displayFbp;
+            snap->sourceFbp = sourceFbp;
+            snap->fbw = push.crt1.pitch ? push.crt1.pitch : 10u;
+            snap->psm = push.crt1.psm;
+            snap->width = presentWidth;
+            snap->height = presentHeight;
+            snap->originX = push.crt1.originX;
+            snap->originY = push.crt1.originY;
+            snap->scale = scale;
+            snap->drawSequence = ++m_redrawSeq;
+            snap->hasUnsupportedDraws = m_redrawUnsupported;
+            const uint32_t rIdx = m_redrawBufIdx & 1u;
+            snap->vramBuffer = handleBits(m_redrawVram[rIdx].buffer);
+            snap->clutBuffer = handleBits(m_redrawClut[rIdx].buffer);
+            snap->hdPackDir = m_hdPackDir;
+            snap->hdGameId = m_hdGameId;
+            const uint32_t srcBlock = GSInternal::framePageBaseToBlock(sourceFbp);
+            const uint32_t dispBlock = GSInternal::framePageBaseToBlock(displayFbp);
+            std::vector<GSRedrawDraw> remaining;
+            remaining.reserve(m_redrawDraws.size() / 4u + 1u);
+            snap->draws.reserve(m_redrawDraws.size());
+            for (const GSRedrawDraw &rd : m_redrawDraws)
+            {
+                if (rd.fbp == srcBlock || rd.fbp == dispBlock)
+                    snap->draws.push_back(rd);
+                else
+                    remaining.push_back(rd);
+            }
+            m_redrawDraws.swap(remaining);
+            m_redrawUnsupported = false;
+            gpuOut->redraw = std::move(snap);
+        }
+        else if (!m_redrawDraws.empty())
+        {
+            m_redrawDraws.clear();
+            m_redrawUnsupported = false;
+        }
         // Packed rows. The scaled frame stays device-local, so it has no mapped pointer.
         gpuOut->buffer = handleBits(scale > 1u ? m_presentScaled.buffer : m_presentOut.buffer);
         gpuOut->mapped = scale > 1u ? nullptr : static_cast<const uint8_t *>(m_presentOut.mapped);

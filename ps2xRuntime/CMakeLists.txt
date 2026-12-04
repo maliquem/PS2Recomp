@@ -582,6 +582,7 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/host/ps2_host_sdl.cpp
         src/lib/host/ps2_vk_presenter.cpp
         src/lib/host/ps2_frame_graph.cpp
+        src/lib/host/ps2_smooth_motion.cpp
         src/lib/host/ps2_input.cpp
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp

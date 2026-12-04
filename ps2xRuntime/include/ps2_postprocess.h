@@ -58,6 +58,8 @@ namespace ps2post
         Count
     };
     inline constexpr const char *kAspectNames[] = {"auto", "4:3", "16:9", "21:9"};
+    inline constexpr int kSmoothMotionFpsChoices[] = {0, 90, 120, 144, 165, 240};
+    inline constexpr const char *kSmoothMotionFpsNames[] = {"auto", "90", "120", "144", "165", "240"};
 
     struct Lut3D
     {
@@ -84,12 +86,16 @@ namespace ps2post
     inline std::atomic<int> aspectMode{static_cast<int>(AspectMode::Auto)};
     inline std::atomic<float> hostWindowAspect{4.0f / 3.0f};
     inline std::atomic<bool> widescreenSupported{true}; // false only when SDL_Renderer CPU fallback is active
+    inline std::atomic<bool> smoothMotion{false};
+    inline std::atomic<int> smoothMotionTargetFps{0}; // 0 = auto (display refresh)
 
     DeinterlaceMode deinterlaceByName(const char *name);
     TonemapMode tonemapByName(const char *name);
     LutPreset lutByName(const char *name);
     SeparateUiMode separateUiByName(const char *name);
     AspectMode aspectByName(const char *name);
+    int smoothMotionTargetFpsByName(const char *name);
+    int smoothMotionFpsChoiceIndex(int fps);
     float resolveTargetAspect();
     bool isWidescreenRequested();
     bool isUiSeparationActive();

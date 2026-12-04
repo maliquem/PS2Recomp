@@ -414,6 +414,27 @@ namespace
                 };
                 display.items.push_back(std::move(it));
             }
+            display.items.push_back(toggle({"Smooth Motion", "Smooth Motion"},
+                                           [] { return ps2post::smoothMotion.load(std::memory_order_relaxed); },
+                                           [](bool on) {
+                                               ps2post::smoothMotion.store(on, std::memory_order_relaxed);
+                                               ps2cfg::setBool("video.smooth_motion", on);
+                                               ps2cfg::save();
+                                           }));
+            {
+                Item it{Kind::Choice, {"Smooth Motion FPS", "FPS do Smooth Motion"}};
+                it.choices = {{"Auto", "Automático"}, {"90"}, {"120"}, {"144"}, {"165"}, {"240"}};
+                it.getIndex = [] {
+                    return ps2post::smoothMotionFpsChoiceIndex(ps2post::smoothMotionTargetFps.load(std::memory_order_relaxed));
+                };
+                it.setIndex = [](int i) {
+                    const int clamped = std::clamp(i, 0, static_cast<int>(std::size(ps2post::kSmoothMotionFpsChoices)) - 1);
+                    ps2post::smoothMotionTargetFps.store(ps2post::kSmoothMotionFpsChoices[clamped], std::memory_order_relaxed);
+                    ps2cfg::setString("video.smooth_motion_fps", ps2post::kSmoothMotionFpsNames[clamped]);
+                    ps2cfg::save();
+                };
+                display.items.push_back(std::move(it));
+            }
         }
         else
         {
