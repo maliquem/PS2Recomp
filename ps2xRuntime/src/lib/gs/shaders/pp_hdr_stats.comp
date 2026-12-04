@@ -1,0 +1,94 @@
+#version 450
+// Etapa N: Measure 64x36 scene log-average luminance, light lift share, mean luma, and 3D scenery highlight share.
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0) uniform sampler2D uSrc;
+layout(binding = 1) uniform sampler2D uLightMask;
+layout(binding = 2, rgba16f) uniform writeonly image2D uDst;
+
+layout(push_constant, std430) uniform Params
+{
+    vec4 params0;  // x: paper, y: peak, z: lightsBoost, w: knee
+    vec4 params1;  // x: shadows, y: sceneStretch, z: expMin, w: expMax
+    vec4 params2;  // x: dynAdapt, y: dynArea, z: dynSceneArea, w: unused
+    ivec4 params3; // x: srcW, y: srcH, z: flags, w: maskStepPx
+} pc;
+
+vec3 hdrEotf(vec3 c, bool gamma22)
+{
+    c = max(c, vec3(0.0));
+    if (gamma22)
+        return pow(c, vec3(2.2));
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, step(vec3(0.04045), c));
+}
+
+float hdrLuma(vec3 l)
+{
+    return dot(l, vec3(0.2126, 0.7152, 0.0722));
+}
+
+float sceneT(float y)
+{
+    float x = log2(max(y, 1e-6) / 0.18);
+    return x <= 0.0 ? 0.0 : x * smoothstep(0.0, 2.47, x);
+}
+
+float liftWeight(vec2 uv, vec3 c, bool hasLights, float knee, vec2 uvStep)
+{
+    if (!hasLights)
+        return 0.0;
+    float m = 0.0;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            vec2 tuv = clamp(uv + vec2(float(x), float(y)) * uvStep, vec2(0.0), vec2(1.0));
+            m += textureLod(uLightMask, tuv, 0.0).r;
+        }
+    }
+    float mx = max(c.r, max(c.g, c.b));
+    float t = clamp((mx - knee) / max(1.0 - knee, 1e-4), 0.0, 1.0);
+    return (m * (1.0 / 9.0)) * (t * t * (3.0 - 2.0 * t));
+}
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (q.x >= 64 || q.y >= 36)
+        return;
+
+    bool gamma22 = (pc.params3.z & 1) != 0;
+    bool hasLights = ((pc.params3.z & 4) != 0) && (pc.params0.z > 0.0);
+    bool isPure3d = ((pc.params3.z & 16) != 0) && (pc.params1.y > 0.0);
+
+    vec2 texDim = max(vec2(textureSize(uSrc, 0)), vec2(1.0));
+    vec2 activeSrc = vec2(max(pc.params3.xy, ivec2(1)));
+    vec2 uvScale = activeSrc / texDim;
+    vec2 uvMin = vec2(0.5) / texDim;
+    vec2 uvMax = (activeSrc - 0.5) / texDim;
+    vec2 uvStep = vec2(float(max(pc.params3.w, 1))) / activeSrc;
+
+    float sg = 0.0;
+    float sw = 0.0;
+    float sl = 0.0;
+    float sa = 0.0;
+    for (int j = 0; j < 4; ++j)
+    {
+        for (int i = 0; i < 4; ++i)
+        {
+            vec2 uv = (vec2(q) + (vec2(float(i), float(j)) + 0.5) * 0.25) / vec2(64.0, 36.0);
+            vec2 uvSrc = clamp(uv * uvScale, uvMin, uvMax);
+            vec3 c = clamp(textureLod(uSrc, uvSrc, 0.0).rgb, 0.0, 1.0);
+            float L = hdrLuma(hdrEotf(c, gamma22));
+            sg += log2(max(L, 0.005));
+            sw += liftWeight(uv, c, hasLights, pc.params0.w, uvStep);
+            sl += L;
+            if (isPure3d)
+                sa += min(sceneT(L) / 2.47, 1.0);
+        }
+    }
+    imageStore(uDst, q, vec4(sg, sw, sl, sa) * (1.0 / 16.0));
+}

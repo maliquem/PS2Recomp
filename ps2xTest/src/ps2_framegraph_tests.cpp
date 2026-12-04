@@ -84,6 +84,17 @@ namespace
         bool crtOn;
         int lutPreset;
         std::string lutP;
+        int hdrM;
+        int hdrCon;
+        float hdrConOv;
+        int hdrLgt;
+        float hdrLgtOv;
+        bool hdrDyn;
+        int hdrPaper;
+        int hdrPeak;
+        bool hdrAct;
+        float hdrSdrW;
+        float hdrDispP;
 
         PostStateGuard()
             : deint(ps2post::deinterlace.load()),
@@ -93,12 +104,24 @@ namespace
               casStr(ps2post::casStrength.load()),
               crtOn(ps2post::crt.load()),
               lutPreset(ps2post::lut.load()),
-              lutP(ps2post::lutPath())
+              lutP(ps2post::lutPath()),
+              hdrM(ps2post::hdrMode.load()),
+              hdrCon(ps2post::hdrContrast.load()),
+              hdrConOv(ps2post::hdrContrastOverride.load()),
+              hdrLgt(ps2post::hdrLights.load()),
+              hdrLgtOv(ps2post::hdrLightsOverride.load()),
+              hdrDyn(ps2post::hdrDynamic.load()),
+              hdrPaper(ps2post::hdrPaperNits.load()),
+              hdrPeak(ps2post::hdrPeakNits.load()),
+              hdrAct(ps2post::hdrActive.load()),
+              hdrSdrW(ps2post::hdrSdrWhiteNits.load()),
+              hdrDispP(ps2post::hdrDisplayPeakNits.load())
         {
             ps2post::resetDefaults();
         }
         ~PostStateGuard()
         {
+            ps2post::resetDefaults();
             ps2post::deinterlace.store(deint);
             ps2post::tonemap.store(tm);
             ps2post::fxaa.store(fx);
@@ -107,6 +130,17 @@ namespace
             ps2post::crt.store(crtOn);
             ps2post::lut.store(lutPreset);
             ps2post::setLutPath(lutP);
+            ps2post::hdrMode.store(hdrM);
+            ps2post::hdrContrast.store(hdrCon);
+            ps2post::hdrContrastOverride.store(hdrConOv);
+            ps2post::hdrLights.store(hdrLgt);
+            ps2post::hdrLightsOverride.store(hdrLgtOv);
+            ps2post::hdrDynamic.store(hdrDyn);
+            ps2post::hdrPaperNits.store(hdrPaper);
+            ps2post::hdrPeakNits.store(hdrPeak);
+            ps2post::hdrActive.store(hdrAct);
+            ps2post::hdrSdrWhiteNits.store(hdrSdrW);
+            ps2post::hdrDisplayPeakNits.store(hdrDispP);
             ps2post::bumpLutGeneration();
         }
     };
@@ -263,7 +297,9 @@ namespace
                      uint32_t uiW = 0u,
                      uint32_t uiH = 0u,
                      uint32_t backingW = 0u,
-                     uint32_t backingH = 0u)
+                     uint32_t backingH = 0u,
+                     std::vector<float> *outHdrFloats = nullptr,
+                     VkFormat *outFormat = nullptr)
         {
             const uint32_t imgW = std::max(inW, backingW);
             const uint32_t imgH = std::max(inH, backingH);
@@ -271,7 +307,7 @@ namespace
             const bool hasUi = uiRgba && uiW > 0u && uiH > 0u &&
                                uiRgba->size() >= size_t(uiW) * uiH * 4u;
             const VkDeviceSize uiBytes = hasUi ? VkDeviceSize(uiW) * uiH * 4u : 0u;
-            const VkDeviceSize maxBytes = std::max(inBytes + uiBytes, VkDeviceSize(targetW) * targetH * 4u);
+            const VkDeviceSize maxBytes = std::max(inBytes + uiBytes, VkDeviceSize(targetW) * targetH * 8u);
 
             VkBuffer stg = VK_NULL_HANDLE;
             VkDeviceMemory stgMem = VK_NULL_HANDLE;
@@ -452,6 +488,8 @@ namespace
             outW = fgOut.width;
             outH = fgOut.height;
             outProcessed = fgOut.processed;
+            if (outFormat)
+                *outFormat = fgOut.format;
 
             reg.imageExtent = {fgOut.width, fgOut.height, 1};
             vkCopyImgToBuf(cmd, fgOut.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg, 1, &reg);
@@ -473,9 +511,41 @@ namespace
                 return false;
             }
 
-            const size_t outBytes = static_cast<size_t>(outW) * outH * 4u;
-            outRgba.resize(outBytes);
-            std::memcpy(outRgba.data(), mapped, outBytes);
+            const size_t pxCount = static_cast<size_t>(outW) * outH;
+            if (fgOut.format == VK_FORMAT_R16G16B16A16_SFLOAT)
+            {
+                if (outHdrFloats)
+                {
+                    outHdrFloats->resize(pxCount * 4u);
+                    const auto *hp = static_cast<const uint16_t *>(mapped);
+                    for (size_t i = 0u; i < pxCount * 4u; ++i)
+                    {
+                        const uint16_t h = hp[i];
+                        const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16u;
+                        const uint32_t e = (h >> 10u) & 31u;
+                        const uint32_t m = h & 0x3FFu;
+                        uint32_t bits = 0u;
+                        if (e == 0u)
+                        {
+                            const float f = static_cast<float>(m) * (1.0f / 16777216.0f);
+                            std::memcpy(&bits, &f, sizeof(bits));
+                            bits |= s;
+                        }
+                        else if (e == 31u)
+                            bits = s | 0x7F800000u | (m << 13u);
+                        else
+                            bits = s | ((e + 112u) << 23u) | (m << 13u);
+                        std::memcpy(&(*outHdrFloats)[i], &bits, sizeof(float));
+                    }
+                }
+                outRgba.clear();
+            }
+            else
+            {
+                const size_t outBytes = pxCount * 4u;
+                outRgba.resize(outBytes);
+                std::memcpy(outRgba.data(), mapped, outBytes);
+            }
             cleanup();
             return true;
         }
@@ -1218,6 +1288,149 @@ void register_ps2_framegraph_tests()
             const size_t botLeftIdx = (size_t(tgtH - 1u) * tgtW + 1u) * 4u;
             t.IsTrue(outOver[botLeftIdx + 0] < 30u && outOver[botLeftIdx + 2] > 150u,
                      "oversized backing ui_compose must not leak stale pixels outside active srcSize");
+        });
+
+        tc.Run("postprocess hdr config parsing, hidden-window default guard, and Regra 1 bypass", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            EnvVarGuard gHid("PS2X_HIDDEN_WINDOW", "1");
+            EnvVarGuard gCfg("PS2X_CONFIG", nullptr);
+            EnvVarGuard gHdr("PS2X_HDR", nullptr);
+            EnvVarGuard gCon("PS2X_HDR_CONTRAST", nullptr);
+            EnvVarGuard gLgt("PS2X_HDR_LIGHTS", nullptr);
+            EnvVarGuard gDyn("PS2X_HDR_DYNAMIC", nullptr);
+
+            ps2post::loadFromUserConfig();
+            t.Equals(ps2post::hdrMode.load(), static_cast<int>(ps2post::HdrMode::Off),
+                     "Hidden test window without PS2X_HDR keeps HDR swapchain off for SDR parity");
+
+            EnvVarGuard gHdrOn("PS2X_HDR", "scrgb");
+            EnvVarGuard gConHigh("PS2X_HDR_CONTRAST", "high");
+            EnvVarGuard gLgtMid("PS2X_HDR_LIGHTS", "mid");
+            EnvVarGuard gDynOn("PS2X_HDR_DYNAMIC", "1");
+            EnvVarGuard gPaper("PS2X_HDR_PAPER", "240");
+            EnvVarGuard gPeak("PS2X_HDR_PEAK", "1000");
+            ps2post::loadFromUserConfig();
+            t.Equals(ps2post::hdrMode.load(), static_cast<int>(ps2post::HdrMode::ScRgb), "PS2X_HDR=scrgb parsed");
+            t.Equals(ps2post::hdrContrast.load(), static_cast<int>(ps2post::HdrContrast::High), "PS2X_HDR_CONTRAST=high");
+            t.Equals(ps2post::hdrLights.load(), static_cast<int>(ps2post::HdrLights::Mid), "PS2X_HDR_LIGHTS=mid");
+            t.IsTrue(ps2post::hdrDynamic.load(), "PS2X_HDR_DYNAMIC=1");
+            t.Equals(ps2post::hdrPaperNits.load(), 240, "PS2X_HDR_PAPER=240");
+            t.Equals(ps2post::hdrPeakNits.load(), 1000, "PS2X_HDR_PEAK=1000");
+
+            ps2post::resetDefaults();
+            ps2post::hdrActive.store(true);
+            t.IsTrue(!ps2post::isHdrGradingActive(), "Default HDR (Contrast=Off, Lights=Off, Dynamic=Off) does not run grading");
+            t.IsTrue(!ps2post::isUiSeparationActive(), "Default HDR without UI-needing grading does not force UI separation");
+            ps2post::hdrLights.store(static_cast<int>(ps2post::HdrLights::High));
+            t.IsTrue(ps2post::isHdrGradingActive(), "HDR grading activates when lights > 0 and hdrActive");
+            t.IsTrue(ps2post::isUiSeparationActive(), "UI separation activates when HDR grading is active");
+        });
+
+        tc.Run("hdr_scene lifts 3D scenery and additive lights while 2D background and UI stay at paper white", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            const uint32_t w = 32u, h = 24u;
+            std::vector<uint8_t> scene(w * h * 4u, 0u);
+            for (uint32_t y = 0u; y < h; ++y)
+                for (uint32_t x = 0u; x < w; ++x)
+                {
+                    const size_t i = (size_t(y) * w + x) * 4u;
+                    const uint8_t v = (x < 16u) ? 255u : 64u;
+                    scene[i + 0] = v;
+                    scene[i + 1] = v;
+                    scene[i + 2] = v;
+                    scene[i + 3] = 255u;
+                }
+            std::vector<uint8_t> ui(w * h * 4u, 0u);
+            // Solid white UI strip covering top half of the frame (over both lit and unlit regions).
+            for (uint32_t y = 0u; y < 8u; ++y)
+                for (uint32_t x = 0u; x < w; ++x)
+                {
+                    const size_t i = (size_t(y) * w + x) * 4u;
+                    ui[i + 0] = 255u;
+                    ui[i + 1] = 255u;
+                    ui[i + 2] = 255u;
+                    ui[i + 3] = 255u;
+                }
+
+            ps2post::resetDefaults();
+            ps2post::hdrActive.store(true);
+            ps2post::hdrPaperNits.store(160); // 2.0 scRGB units
+            ps2post::hdrPeakNits.store(800);  // 10.0 scRGB units
+            ps2post::hdrContrast.store(static_cast<int>(ps2post::HdrContrast::High));
+            ps2post::hdrLights.store(static_cast<int>(ps2post::HdrLights::High));
+
+            // Case 1: Pure 3D scene (no Background draw tag) -> bright scenery at left lifts above paperWhite (2.0), UI stays 2.0.
+            FramePacket pkt3d{};
+            pkt3d.nativeWidth = w;
+            pkt3d.nativeHeight = h;
+            pkt3d.scale = 1u;
+            pkt3d.drawTagMask = kDrawTagSceneMask;
+            pkt3d.hdrLights.push_back({0.0f, 0.5f, 0.25f, 1.0f});
+
+            std::vector<uint8_t> dummy8;
+            std::vector<float> outF;
+            VkFormat outFmt = VK_FORMAT_UNDEFINED;
+            uint32_t ow = 0u, oh = 0u;
+            bool proc = false;
+            t.IsTrue(vk.runPass(w, h, w, h, scene, pkt3d, true, dummy8, ow, oh, proc, &ui, w, h, 0u, 0u, &outF, &outFmt) && proc,
+                     "hdr_scene + ui_compose_hdr must execute cleanly");
+            t.Equals(static_cast<int>(outFmt), static_cast<int>(VK_FORMAT_R16G16B16A16_SFLOAT),
+                     "HDR grading pipeline must output RGBA16F linear scRGB");
+
+            const size_t uiPx = (size_t(4u) * w + 4u) * 4u;
+            const size_t lightPx = (size_t(18u) * w + 4u) * 4u;
+            const size_t unlit3dPx = (size_t(18u) * w + 12u) * 4u;
+            t.IsTrue(std::fabs(outF[uiPx] - 2.0f) < 0.08f,
+                     "Opaque UI over bright HDR region must stay clamped at paper white (2.0 scRGB = 160 nits)");
+            t.IsTrue(outF[lightPx] > 5.0f && outF[lightPx] <= 10.1f,
+                     "Additive light center must lift toward display peak");
+            t.IsTrue(outF[unlit3dPx] > 2.2f,
+                     "Pure 3D bright scenery lifts smoothly above paper white with Contrast=High");
+
+            // Case 2: 2D Background scene (e.g. SH field) -> unlit white stays at paper white (2.0), only light lifts!
+            FramePacket pkt2d = pkt3d;
+            pkt2d.drawTagMask = kDrawTagBackgroundMask | kDrawTagSceneMask;
+            outF.clear();
+            t.IsTrue(vk.runPass(w, h, w, h, scene, pkt2d, true, dummy8, ow, oh, proc, &ui, w, h, 0u, 0u, &outF, &outFmt) && proc,
+                     "2D-background scene HDR pass must execute cleanly");
+            t.IsTrue(std::fabs(outF[uiPx] - 2.0f) < 0.08f, "UI in 2D-background scene stays at paper white");
+            t.IsTrue(std::fabs(outF[unlit3dPx] - 2.0f) < 0.12f,
+                     "Unlit 2D background / bright character stays at paper white in mixed 2D+3D field");
+            t.IsTrue(outF[lightPx] > 5.0f, "Additive spell/fire light still lifts in 2D-background field");
+
+            // Case 3: Movie frame bypasses HDR grading completely.
+            pkt2d.movie = true;
+            outFmt = VK_FORMAT_UNDEFINED;
+            t.IsTrue(vk.runPass(w, h, w, h, scene, pkt2d, true, dummy8, ow, oh, proc, &ui, w, h, 0u, 0u, &outF, &outFmt) && !proc,
+                     "FMV movie frame bypasses HDR grading and UI composition");
+
+            // Case 4: Dynamic tone mapping compresses full-screen flash highlight vs static boost.
+            const float staticPeak = outF.empty() ? 0.0f : outF[lightPx];
+            (void)staticPeak;
+            std::vector<uint8_t> flashScene(w * h * 4u, 255u);
+            FramePacket pktFlash{};
+            pktFlash.nativeWidth = w;
+            pktFlash.nativeHeight = h;
+            pktFlash.scale = 1u;
+            pktFlash.drawTagMask = kDrawTagBackgroundMask | kDrawTagSceneMask;
+            pktFlash.hdrLights.push_back({0.0f, 0.0f, 1.0f, 1.0f});
+            ps2post::hdrDynamic.store(false);
+            std::vector<float> flashStatic;
+            t.IsTrue(vk.runPass(w, h, w, h, flashScene, pktFlash, true, dummy8, ow, oh, proc, nullptr, 0u, 0u, 0u, 0u, &flashStatic, &outFmt) && proc,
+                     "Static full flash pass must execute");
+            ps2post::hdrDynamic.store(true);
+            std::vector<float> flashDyn;
+            t.IsTrue(vk.runPass(w, h, w, h, flashScene, pktFlash, true, dummy8, ow, oh, proc, nullptr, 0u, 0u, 0u, 0u, &flashDyn, &outFmt) && proc,
+                     "Dynamic HDR stats + adapt + scene pass must execute");
+            const size_t centerPx = (size_t(h / 2u) * w + (w / 2u)) * 4u;
+            t.IsTrue(flashDyn[centerPx] < flashStatic[centerPx] * 0.7f,
+                     "Dynamic flash adaptation must compress full-screen highlight glare vs static boost");
         });
     });
 }

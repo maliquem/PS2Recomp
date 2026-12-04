@@ -18,7 +18,7 @@ namespace
     using Value = toml::ordered_value;
 
     constexpr const char *kTemplate = R"(# PS2Recomp player settings. Delete this file to get the defaults back.
-# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_ASPECT, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_GS_SEPARATE_UI, PS2X_SMOOTH_MOTION*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_DEINTERLACE, PS2X_TONEMAP, PS2X_FXAA, PS2X_CAS*, PS2X_CRT, PS2X_LUT*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
+# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_ASPECT, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_GS_SEPARATE_UI, PS2X_SMOOTH_MOTION*, PS2X_HDR*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_DEINTERLACE, PS2X_TONEMAP, PS2X_FXAA, PS2X_CAS*, PS2X_CRT, PS2X_LUT*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
 # The pause menu (Esc, or Guide / Back+Start on a controller) changes most of these and saves them here.
 
 [display]
@@ -73,6 +73,18 @@ separate_ui = "auto"
 smooth_motion = false
 # Target display rate for Smooth Motion: "auto" (match monitor refresh), or "90", "120", "144", "165", "240".
 smooth_motion_fps = "auto"
+# Native HDR output: "auto" (scRGB when the display has HDR on, SDR otherwise), "off", "scrgb", or "hdr10".
+hdr = "auto"
+# HDR contrast: "off", "low", "mid", "high", "max" (deeper shadows, plus bright 3D scenery in full-3D scenes).
+hdr_contrast = "off"
+# HDR scene light highlight boost: "off", "low", "mid", "high".
+hdr_lights = "off"
+# Dynamic HDR tone mapping (reduces flash glare on GPU and recovers smoothly).
+hdr_dynamic = false
+# HDR paper white in nits: 0 = Auto (Windows SDR content brightness), or 160..400.
+hdr_paper_nits = 0
+# HDR peak brightness in nits: 0 = Auto (display max luminance), or 400..2000.
+hdr_peak_nits = 0
 
 [gs]
 # "vulkan" (default) or "cpu".

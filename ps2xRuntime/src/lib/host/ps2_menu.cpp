@@ -54,6 +54,8 @@ namespace
         std::function<int()> getIndex;
         std::function<void(int)> setIndex;
         std::function<void()> run;
+        std::function<Text()> getValue;
+        std::function<Text()> getDynamicLabel;
         Text value;
         int bind = -1;
     };
@@ -78,6 +80,7 @@ namespace
     constexpr Sint16 kStickNav = 16000;
     constexpr int kRampChoices[] = {0, 100, 250, 500};
 
+    Section g_hdrSection{"hdr", {"HDR", "HDR"}};
     std::vector<Section> g_sections;
     bool g_builtins = false;
     int g_lang = -1; // -1 unknown, 0 en, 1 pt
@@ -98,7 +101,9 @@ namespace
     bool g_quit = false;
     bool g_dirty = true;
     bool g_scrollToSelection = false;
-    int g_tab = 0, g_row = 0, g_col = 0;
+    int g_tab = 0, g_row = 0, g_col = 0, g_parentRow = 0;
+    std::string g_subpage;
+    uint64_t g_lastHdrSig = 0u;
     Capture g_capture = Capture::None;
     uint64_t g_captureEndNs = 0;
 
@@ -188,11 +193,188 @@ namespace
         return it;
     }
 
+    void enterSubpage(const std::string &id)
+    {
+        g_parentRow = g_row;
+        g_subpage = id;
+        g_row = 0;
+        g_col = 0;
+        const auto &items = g_hdrSection.items;
+        while (g_row < static_cast<int>(items.size()) - 1 && items[static_cast<size_t>(g_row)].kind == Kind::Info)
+            ++g_row;
+        g_scrollToSelection = true;
+        g_dirty = true;
+    }
+
+    uint64_t currentHdrSignature()
+    {
+        const uint64_t cap = ps2post::hdrDisplayCapable.load(std::memory_order_relaxed) ? 1ull : 0ull;
+        const uint64_t active = ps2post::hdrActive.load(std::memory_order_relaxed) ? 2ull : 0ull;
+        const uint64_t fmt = static_cast<uint64_t>(ps2post::hdrActiveFormat.load(std::memory_order_relaxed)) << 2u;
+        const uint64_t paper = static_cast<uint64_t>(std::lround(ps2post::effectiveHdrPaperNits())) << 6u;
+        const uint64_t peak = static_cast<uint64_t>(std::lround(ps2post::effectiveHdrPeakNits())) << 20u;
+        return cap | active | fmt | paper | peak;
+    }
+
     Item info(Text label, Text value)
     {
         Item it{Kind::Info, std::move(label)};
         it.value = std::move(value);
         return it;
+    }
+
+    void initHdrSubpage()
+    {
+        g_hdrSection.items.clear();
+        g_hdrSection.items.push_back(action({"< Back to Display", "< Voltar ao Vídeo"}, [] {
+            g_subpage.clear();
+            const int n = static_cast<int>(g_sections[static_cast<size_t>(g_tab)].items.size());
+            g_row = std::clamp(g_parentRow, 0, std::max(n - 1, 0));
+            g_col = 0;
+            g_scrollToSelection = true;
+            g_dirty = true;
+        }));
+        {
+            Item st{Kind::Info, {"Screen", "Tela"}};
+            st.getValue = []() -> Text {
+                if (!ps2host::gpuPresent())
+                    return {"Requires Vulkan", "Exige Vulkan"};
+                if (!ps2post::hdrDisplayCapable.load(std::memory_order_relaxed) &&
+                    !ps2post::hdrActive.load(std::memory_order_relaxed))
+                    return {"SDR mode (OS HDR off)", "SDR (HDR off no sistema)"};
+                if (ps2post::hdrActive.load(std::memory_order_relaxed))
+                {
+                    const char *fmt = (ps2post::hdrActiveFormat.load(std::memory_order_relaxed) == 2) ? "HDR10" : "scRGB";
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "%s (%.0f / %.0f nits)", fmt,
+                                  ps2post::effectiveHdrPaperNits(), ps2post::effectiveHdrPeakNits());
+                    return {buf, buf};
+                }
+                return {"HDR ready (off)", "HDR pronta (desligado)"};
+            };
+            g_hdrSection.items.push_back(std::move(st));
+        }
+        {
+            Item note{Kind::Info, {"", ""}};
+            note.getDynamicLabel = []() -> Text {
+                if (!ps2host::gpuPresent())
+                    return {"Switch to Vulkan renderer for native HDR.", "Use o renderizador Vulkan para HDR nativo."};
+                if (!ps2post::hdrDisplayCapable.load(std::memory_order_relaxed) &&
+                    !ps2post::hdrActive.load(std::memory_order_relaxed))
+                    return {"Turn on HDR in OS display settings to enable HDR.", "Ative o HDR nas configurações de tela para usar HDR."};
+                return {"Only bright scene lights rise above paper white.", "Só luzes da cena sobem acima do branco do papel."};
+            };
+            g_hdrSection.items.push_back(std::move(note));
+        }
+        {
+            Item it{Kind::Choice, {"Output", "Saída"}};
+            it.choices = {{"Auto", "Automático"}, {"Off", "Desligado"}, {"scRGB", "scRGB"}, {"HDR10", "HDR10"}};
+            it.getIndex = [] {
+                return std::clamp(ps2post::hdrMode.load(std::memory_order_relaxed), 0,
+                                  static_cast<int>(ps2post::HdrMode::Count) - 1);
+            };
+            it.setIndex = [](int i) {
+                const int clamped = std::clamp(i, 0, static_cast<int>(ps2post::HdrMode::Count) - 1);
+                ps2post::hdrMode.store(clamped, std::memory_order_relaxed);
+                ps2cfg::setString("video.hdr", ps2post::kHdrModeNames[clamped]);
+                ps2cfg::save();
+                ps2post::requestHdrSwapchainRefresh();
+            };
+            g_hdrSection.items.push_back(std::move(it));
+        }
+        {
+            Item it{Kind::Choice, {"Contrast", "Contraste"}};
+            it.choices = {{"Off", "Desligado"}, {"Low", "Baixo"}, {"Mid", "Médio"}, {"High", "Alto"}, {"Max", "Máximo"}};
+            it.getIndex = [] {
+                const float ov = ps2post::hdrContrastOverride.load(std::memory_order_relaxed);
+                if (ov >= 0.0f)
+                {
+                    int best = 0;
+                    for (int i = 1; i < static_cast<int>(std::size(ps2post::kHdrContrastValues)); ++i)
+                        if (std::fabs(ps2post::kHdrContrastValues[i] - ov) <
+                            std::fabs(ps2post::kHdrContrastValues[best] - ov))
+                            best = i;
+                    return best;
+                }
+                return std::clamp(ps2post::hdrContrast.load(std::memory_order_relaxed), 0,
+                                  static_cast<int>(ps2post::HdrContrast::Count) - 1);
+            };
+            it.setIndex = [](int i) {
+                const int clamped = std::clamp(i, 0, static_cast<int>(ps2post::HdrContrast::Count) - 1);
+                ps2post::hdrContrastOverride.store(-1.0f, std::memory_order_relaxed);
+                ps2post::hdrContrast.store(clamped, std::memory_order_relaxed);
+                ps2cfg::setString("video.hdr_contrast", ps2post::kHdrContrastNames[clamped]);
+                ps2cfg::save();
+            };
+            g_hdrSection.items.push_back(std::move(it));
+        }
+        {
+            Item it{Kind::Choice, {"Lights", "Luzes"}};
+            it.choices = {{"Off", "Desligado"}, {"Low", "Baixo"}, {"Mid", "Médio"}, {"High", "Alto"}};
+            it.getIndex = [] {
+                const float ov = ps2post::hdrLightsOverride.load(std::memory_order_relaxed);
+                if (ov >= 0.0f)
+                {
+                    int best = 0;
+                    for (int i = 1; i < static_cast<int>(std::size(ps2post::kHdrLightsValues)); ++i)
+                        if (std::fabs(ps2post::kHdrLightsValues[i] - ov) <
+                            std::fabs(ps2post::kHdrLightsValues[best] - ov))
+                            best = i;
+                    return best;
+                }
+                return std::clamp(ps2post::hdrLights.load(std::memory_order_relaxed), 0,
+                                  static_cast<int>(ps2post::HdrLights::Count) - 1);
+            };
+            it.setIndex = [](int i) {
+                const int clamped = std::clamp(i, 0, static_cast<int>(ps2post::HdrLights::Count) - 1);
+                ps2post::hdrLightsOverride.store(-1.0f, std::memory_order_relaxed);
+                ps2post::hdrLights.store(clamped, std::memory_order_relaxed);
+                ps2cfg::setString("video.hdr_lights", ps2post::kHdrLightsNames[clamped]);
+                ps2cfg::save();
+            };
+            g_hdrSection.items.push_back(std::move(it));
+        }
+        g_hdrSection.items.push_back(toggle({"Dynamic", "Dinâmico"},
+                                            [] { return ps2post::hdrDynamic.load(std::memory_order_relaxed); },
+                                            [](bool on) {
+                                                ps2post::hdrDynamic.store(on, std::memory_order_relaxed);
+                                                ps2cfg::setBool("video.hdr_dynamic", on);
+                                                ps2cfg::save();
+                                            }));
+        {
+            Item it{Kind::Choice, {"Paper white", "Brilho"}};
+            it.choices.push_back({"Auto", "Automático"});
+            for (size_t i = 1; i < std::size(ps2post::kHdrPaperChoices); ++i)
+                it.choices.push_back({std::to_string(ps2post::kHdrPaperChoices[i]) + " nits", ""});
+            it.getIndex = [] {
+                return ps2post::hdrPaperChoiceIndex(ps2post::hdrPaperNits.load(std::memory_order_relaxed));
+            };
+            it.setIndex = [](int i) {
+                const int clamped = std::clamp(i, 0, static_cast<int>(std::size(ps2post::kHdrPaperChoices)) - 1);
+                const int nits = ps2post::kHdrPaperChoices[clamped];
+                ps2post::hdrPaperNits.store(nits, std::memory_order_relaxed);
+                ps2cfg::setInt("video.hdr_paper_nits", nits);
+                ps2cfg::save();
+            };
+            g_hdrSection.items.push_back(std::move(it));
+        }
+        {
+            Item it{Kind::Choice, {"Peak", "Pico"}};
+            it.choices.push_back({"Auto", "Automático"});
+            for (size_t i = 1; i < std::size(ps2post::kHdrPeakChoices); ++i)
+                it.choices.push_back({std::to_string(ps2post::kHdrPeakChoices[i]) + " nits", ""});
+            it.getIndex = [] {
+                return ps2post::hdrPeakChoiceIndex(ps2post::hdrPeakNits.load(std::memory_order_relaxed));
+            };
+            it.setIndex = [](int i) {
+                const int clamped = std::clamp(i, 0, static_cast<int>(std::size(ps2post::kHdrPeakChoices)) - 1);
+                const int nits = ps2post::kHdrPeakChoices[clamped];
+                ps2post::hdrPeakNits.store(nits, std::memory_order_relaxed);
+                ps2cfg::setInt("video.hdr_peak_nits", nits);
+                ps2cfg::save();
+            };
+            g_hdrSection.items.push_back(std::move(it));
+        }
     }
 
     void ensureBuiltins()
@@ -304,7 +486,22 @@ namespace
                 ps2cfg::save();
             }));
         }
-        display.items.push_back(info({"HDR", "HDR"}, {"Coming soon", "Em breve"}));
+        initHdrSubpage();
+        {
+            Item hdr = action({"HDR", "HDR"}, [] { enterSubpage("hdr"); });
+            hdr.getValue = []() -> Text {
+                if (!ps2host::gpuPresent())
+                    return {"Unavailable", "Indisponível"};
+                if (ps2post::hdrActive.load(std::memory_order_relaxed))
+                    return (ps2post::hdrActiveFormat.load(std::memory_order_relaxed) == 2)
+                               ? Text{"HDR10 >", "HDR10 >"}
+                               : Text{"scRGB >", "scRGB >"};
+                if (!ps2post::hdrDisplayCapable.load(std::memory_order_relaxed))
+                    return {"SDR display >", "Tela SDR >"};
+                return {"Off >", "Desligado >"};
+            };
+            display.items.push_back(std::move(hdr));
+        }
         if (ps2host::gpuPresent())
         {
             {
@@ -747,6 +944,7 @@ div { display: block; }
 .row:hover { background-color: #23273f; }
 .row.sel { background-color: #343b66; }
 .label { display: inline-block; width: 340dp; }
+.label.full { width: 700dp; }
 .val { display: inline-block; width: 180dp; padding: 0 8dp; color: #b9c4ff; }
 .val.wide { width: 340dp; }
 .val.cur { background-color: #5562b0; color: #ffffff; }
@@ -756,7 +954,7 @@ scrollbarvertical { width: 8dp; }
 scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
 </style></head><body><div id="shade"></div><div id="panel"><div id="title"></div><div id="tabs"></div><div id="list"></div><div id="hint"></div></div></body></rml>)";
 
-    Section &curSection() { return g_sections[static_cast<size_t>(g_tab)]; }
+    Section &curSection() { return (g_subpage == "hdr") ? g_hdrSection : g_sections[static_cast<size_t>(g_tab)]; }
 
     bool selectable(const Item &it) { return it.kind != Kind::Info; }
 
@@ -772,6 +970,8 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
     std::string valueText(const Item &it, int col)
     {
         const bool pt = isPt();
+        if (it.getValue)
+            return esc(tr(it.getValue()));
         switch (it.kind)
         {
         case Kind::Toggle:
@@ -795,10 +995,12 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
     void rebuild()
     {
         g_dirty = false;
+        g_lastHdrSig = currentHdrSignature();
         if (!g_doc)
             return;
         const bool pt = isPt();
-        g_doc->GetElementById("title")->SetInnerRML(pt ? "Pausado" : "Paused");
+        g_doc->GetElementById("title")->SetInnerRML(
+            (g_subpage == "hdr") ? (pt ? "Pausado · Vídeo · HDR" : "Paused · Display · HDR") : (pt ? "Pausado" : "Paused"));
 
         std::string tabs;
         for (size_t i = 0; i < g_sections.size(); ++i)
@@ -813,9 +1015,13 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
             const Item &it = items[r];
             const bool sel = static_cast<int>(r) == g_row;
             const std::string id = std::to_string(r);
+            const Text dynLabel = it.getDynamicLabel ? it.getDynamicLabel() : it.label;
+            const bool hasVal = it.getValue || it.kind != Kind::Action;
+            const bool fullWidthInfo = (it.kind == Kind::Info && !it.getValue && it.value.en.empty() && it.value.pt.empty());
             rows += "<div class=\"row" + std::string(sel ? " sel" : "") + "\" id=\"row-" + id + "\"><span class=\"label" +
-                    std::string(it.kind == Kind::Info ? " dim" : "") + "\">" + esc(tr(it.label)) + "</span>";
-            const int cells = it.kind == Kind::KeyBind ? ps2input::kKeysPerAction : it.kind == Kind::Action ? 0 : 1;
+                    std::string(it.kind == Kind::Info ? " dim" : "") + std::string(fullWidthInfo ? " full" : "") + "\">" +
+                    esc(tr(dynLabel)) + "</span>";
+            const int cells = fullWidthInfo ? 0 : (it.kind == Kind::KeyBind ? ps2input::kKeysPerAction : (hasVal ? 1 : 0));
             for (int c = 0; c < cells; ++c)
             {
                 const bool capturing = sel && g_capture != Capture::None && (it.kind != Kind::KeyBind || c == g_col);
@@ -839,6 +1045,9 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
                 hint = pt ? "Aperte um botão do controle para " + name + " (5 s). Esc / Guide: cancelar · Delete: apagar"
                           : "Press a controller button for " + name + " (5 s). Esc / Guide: cancel · Delete: clear";
         }
+        else if (g_subpage == "hdr")
+            hint = pt ? "Setas / direcional: mover · Enter / A: escolher · Esc / B: voltar ao Vídeo"
+                      : "Arrows / D-pad: move · Enter / A: select · Esc / B: back to Display";
         else
             hint = pt ? "Setas / direcional: mover · Enter / A: escolher · Q E / LB RB: abas · Esc / B: voltar ao jogo"
                       : "Arrows / D-pad: move · Enter / A: select · Q E / LB RB: tabs · Esc / B: back to the game";
@@ -855,6 +1064,13 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
         }
         g_pauseCv.notify_all();
         g_capture = Capture::None;
+        if (!g_subpage.empty())
+        {
+            g_subpage.clear();
+            const int n = static_cast<int>(curSection().items.size());
+            g_row = std::clamp(g_parentRow, 0, std::max(n - 1, 0));
+            g_col = 0;
+        }
         std::fill(std::begin(g_dpad), std::end(g_dpad), false);
         g_stickX = g_stickY = 0;
         g_navDir = -1;
@@ -938,6 +1154,7 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
 
     void moveTab(int delta)
     {
+        g_subpage.clear();
         const int n = static_cast<int>(g_sections.size());
         g_tab = ((g_tab + delta) % n + n) % n;
         firstRow();
@@ -958,6 +1175,15 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
     {
         if (g_capture != Capture::None)
             endCapture();
+        else if (!g_subpage.empty())
+        {
+            g_subpage.clear();
+            const int n = static_cast<int>(curSection().items.size());
+            g_row = std::clamp(g_parentRow, 0, std::max(n - 1, 0));
+            g_col = 0;
+            g_scrollToSelection = true;
+            g_dirty = true;
+        }
         else
             setOpen(false);
     }
@@ -989,8 +1215,9 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
             return;
         if (kind == "tab")
         {
-            if (click && a != g_tab && a < static_cast<int>(g_sections.size()))
+            if (click && a < static_cast<int>(g_sections.size()) && (a != g_tab || !g_subpage.empty()))
             {
+                g_subpage.clear();
                 g_tab = a;
                 firstRow();
                 g_dirty = true;
@@ -1381,7 +1608,7 @@ namespace ps2menu::host
             g_ctx->SetDimensions(dims);
             g_ctx->SetDensityIndependentPixelRatio(std::max(0.5f, static_cast<float>(dims.y) / 720.0f));
         }
-        if (g_dirty)
+        if (g_dirty || currentHdrSignature() != g_lastHdrSig)
             rebuild();
         g_ctx->Update();
         if (g_scrollToSelection)

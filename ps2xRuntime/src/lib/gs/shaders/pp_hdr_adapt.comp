@@ -1,0 +1,42 @@
+#version 450
+// Etapa N: Reduce 64x36 HDR frame stats into 1x1 temporal adaptation state (instant flash clamp, smooth recovery).
+
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(binding = 0) uniform sampler2D uStats;
+layout(binding = 1) uniform sampler2D uPrev;
+layout(binding = 2, rgba32f) uniform writeonly image2D uDst;
+
+layout(push_constant, std430) uniform Params
+{
+    float k;
+    float kCut;
+    vec2 pad;
+} pc;
+
+void main()
+{
+    if (gl_GlobalInvocationID.x != 0u || gl_GlobalInvocationID.y != 0u)
+        return;
+
+    vec4 s = vec4(0.0);
+    for (int y = 0; y < 36; ++y)
+        for (int x = 0; x < 64; ++x)
+            s += texelFetch(uStats, ivec2(x, y), 0);
+    s *= 1.0 / float(64 * 36);
+
+    if (pc.k >= 1.0)
+    {
+        imageStore(uDst, ivec2(0), s);
+        return;
+    }
+
+    vec4 q = texelFetch(uPrev, ivec2(0), 0);
+    float kl = abs(s.r - q.r) > 1.5 ? pc.kCut : pc.k;
+    vec4 outState = vec4(
+        mix(q.r, s.r, kl),
+        s.g > q.g ? s.g : mix(q.g, s.g, pc.k),
+        mix(q.b, s.b, kl),
+        mix(q.a, s.a, kl));
+    imageStore(uDst, ivec2(0), outState);
+}

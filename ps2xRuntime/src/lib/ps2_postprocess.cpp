@@ -125,6 +125,145 @@ namespace ps2post
         return enumByName(name, kAspectNames, AspectMode::Auto);
     }
 
+    HdrMode hdrModeByName(const char *name)
+    {
+        if (!name || !*name)
+            return HdrMode::Auto;
+        std::string_view sv(name);
+        if (eqAsciiNoCase(sv, "1") || eqAsciiNoCase(sv, "true") || eqAsciiNoCase(sv, "on"))
+            return HdrMode::ScRgb;
+        if (eqAsciiNoCase(sv, "0") || eqAsciiNoCase(sv, "false"))
+            return HdrMode::Off;
+        return enumByName(name, kHdrModeNames, HdrMode::Auto);
+    }
+
+    namespace
+    {
+        template <typename Enum, size_t N>
+        int nearestPresetIndex(float val, const float (&table)[N])
+        {
+            int best = 0;
+            float bestDiff = std::fabs(table[0] - val);
+            for (size_t i = 1; i < N; ++i)
+            {
+                const float d = std::fabs(table[i] - val);
+                if (d < bestDiff)
+                {
+                    bestDiff = d;
+                    best = static_cast<int>(i);
+                }
+            }
+            return best;
+        }
+
+        template <size_t N>
+        int nearestIntPresetIndex(int val, const int (&table)[N])
+        {
+            if (val <= 0)
+                return 0;
+            int best = 1;
+            int bestDiff = std::abs(table[1] - val);
+            for (size_t i = 2; i < N; ++i)
+            {
+                const int d = std::abs(table[i] - val);
+                if (d < bestDiff)
+                {
+                    bestDiff = d;
+                    best = static_cast<int>(i);
+                }
+            }
+            return best;
+        }
+    } // namespace
+
+    HdrContrast hdrContrastByName(const char *name)
+    {
+        if (!name || !*name)
+            return HdrContrast::Off;
+        float num = 0.0f;
+        if (parseFloatToken(std::string_view(name), num))
+            return static_cast<HdrContrast>(nearestPresetIndex<HdrContrast>(std::clamp(num, 0.0f, 1.5f), kHdrContrastValues));
+        return enumByName(name, kHdrContrastNames, HdrContrast::Off);
+    }
+
+    HdrLights hdrLightsByName(const char *name)
+    {
+        if (!name || !*name)
+            return HdrLights::Off;
+        float num = 0.0f;
+        if (parseFloatToken(std::string_view(name), num))
+            return static_cast<HdrLights>(nearestPresetIndex<HdrLights>(std::clamp(num, 0.0f, 1.0f), kHdrLightsValues));
+        return enumByName(name, kHdrLightsNames, HdrLights::Off);
+    }
+
+    int hdrPaperChoiceIndex(int nits)
+    {
+        return nearestIntPresetIndex(nits, kHdrPaperChoices);
+    }
+
+    int hdrPeakChoiceIndex(int nits)
+    {
+        return nearestIntPresetIndex(nits, kHdrPeakChoices);
+    }
+
+    int clampHdrPaperNits(int nits)
+    {
+        return nits <= 0 ? 0 : std::clamp(nits, 160, 400);
+    }
+
+    int clampHdrPeakNits(int nits)
+    {
+        return nits <= 0 ? 0 : std::clamp(nits, 400, 2000);
+    }
+
+    float hdrContrastValue()
+    {
+        const float ov = hdrContrastOverride.load(std::memory_order_relaxed);
+        if (ov >= 0.0f)
+            return std::clamp(ov, 0.0f, 1.5f);
+        const int idx = std::clamp(hdrContrast.load(std::memory_order_relaxed), 0,
+                                   static_cast<int>(HdrContrast::Count) - 1);
+        return kHdrContrastValues[idx];
+    }
+
+    float hdrLightsValue()
+    {
+        const float ov = hdrLightsOverride.load(std::memory_order_relaxed);
+        if (ov >= 0.0f)
+            return std::clamp(ov, 0.0f, 1.0f);
+        const int idx = std::clamp(hdrLights.load(std::memory_order_relaxed), 0,
+                                   static_cast<int>(HdrLights::Count) - 1);
+        return kHdrLightsValues[idx];
+    }
+
+    float effectiveHdrPaperNits()
+    {
+        const int cfg = hdrPaperNits.load(std::memory_order_relaxed);
+        if (cfg > 0)
+            return static_cast<float>(clampHdrPaperNits(cfg));
+        return std::max(hdrSdrWhiteNits.load(std::memory_order_relaxed), 80.0f);
+    }
+
+    float effectiveHdrPeakNits()
+    {
+        const float paper = effectiveHdrPaperNits();
+        const int cfg = hdrPeakNits.load(std::memory_order_relaxed);
+        const float raw = (cfg > 0) ? static_cast<float>(clampHdrPeakNits(cfg))
+                                    : std::max(hdrDisplayPeakNits.load(std::memory_order_relaxed), paper);
+        return std::max(raw, paper);
+    }
+
+    bool isHdrGradingActive()
+    {
+        return hdrActive.load(std::memory_order_relaxed) &&
+               (hdrContrastValue() > 0.0f || hdrLightsValue() > 0.0f || hdrDynamic.load(std::memory_order_relaxed));
+    }
+
+    void requestHdrSwapchainRefresh()
+    {
+        hdrSwapchainEpoch.fetch_add(1u, std::memory_order_release);
+    }
+
     int smoothMotionTargetFpsByName(const char *name)
     {
         if (!name || !*name)
@@ -195,6 +334,7 @@ namespace ps2post
         if (mode == SeparateUiMode::On)
             return true;
         return isWidescreenRequested() ||
+               isHdrGradingActive() ||
                smoothMotion.load(std::memory_order_relaxed) ||
                tonemap.load(std::memory_order_relaxed) != static_cast<int>(TonemapMode::Off) ||
                fxaa.load(std::memory_order_relaxed) ||
@@ -243,6 +383,25 @@ namespace ps2post
         hostWindowAspect.store(4.0f / 3.0f, std::memory_order_relaxed);
         smoothMotion.store(false, std::memory_order_relaxed);
         smoothMotionTargetFps.store(0, std::memory_order_relaxed);
+        hdrMode.store(static_cast<int>(HdrMode::Off), std::memory_order_relaxed);
+        hdrContrast.store(static_cast<int>(HdrContrast::Off), std::memory_order_relaxed);
+        hdrContrastOverride.store(-1.0f, std::memory_order_relaxed);
+        hdrLights.store(static_cast<int>(HdrLights::Off), std::memory_order_relaxed);
+        hdrLightsOverride.store(-1.0f, std::memory_order_relaxed);
+        hdrDynamic.store(false, std::memory_order_relaxed);
+        hdrPaperNits.store(0, std::memory_order_relaxed);
+        hdrPeakNits.store(0, std::memory_order_relaxed);
+        hdrGamma22.store(false, std::memory_order_relaxed);
+        hdrKnee.store(0.6f, std::memory_order_relaxed);
+        hdrDebugTint.store(false, std::memory_order_relaxed);
+        hdrForce.store(false, std::memory_order_relaxed);
+        hdrActive.store(false, std::memory_order_relaxed);
+        hdrActiveFormat.store(0, std::memory_order_relaxed);
+        hdrDisplayCapable.store(false, std::memory_order_relaxed);
+        hdrScRgbSupported.store(false, std::memory_order_relaxed);
+        hdrHdr10Supported.store(false, std::memory_order_relaxed);
+        hdrSdrWhiteNits.store(80.0f, std::memory_order_relaxed);
+        hdrDisplayPeakNits.store(80.0f, std::memory_order_relaxed);
         setLutPath("");
         bumpLutGeneration();
     }
@@ -312,6 +471,72 @@ namespace ps2post
         smoothMotion.store(ps2cfg::envBool("PS2X_SMOOTH_MOTION", "video.smooth_motion", false), std::memory_order_relaxed);
         const std::string smFpsStr = ps2cfg::envString("PS2X_SMOOTH_MOTION_FPS", "video.smooth_motion_fps", "auto");
         smoothMotionTargetFps.store(smoothMotionTargetFpsByName(smFpsStr.c_str()), std::memory_order_relaxed);
+
+        // Etapa N: HDR config (follows the same hidden-window guard as aspect_ratio so test parity stays 8-bit SDR).
+        const char *hdrEnv = std::getenv("PS2X_HDR");
+        if (hdrEnv && *hdrEnv)
+        {
+            hdrMode.store(static_cast<int>(hdrModeByName(hdrEnv)), std::memory_order_relaxed);
+        }
+        else
+        {
+            const char *hidden = std::getenv("PS2X_HIDDEN_WINDOW");
+            const char *chosen = std::getenv("PS2X_CONFIG");
+            const bool hiddenDefault = hidden && *hidden && std::strcmp(hidden, "0") != 0 && !(chosen && *chosen);
+            if (hiddenDefault)
+            {
+                hdrMode.store(static_cast<int>(HdrMode::Off), std::memory_order_relaxed);
+            }
+            else
+            {
+                const std::string hdrStr = ps2cfg::getString("video.hdr", "auto");
+                hdrMode.store(static_cast<int>(hdrModeByName(hdrStr.c_str())), std::memory_order_relaxed);
+            }
+        }
+        const std::string hdrContrastStr = ps2cfg::envString("PS2X_HDR_CONTRAST", "video.hdr_contrast", "off");
+        hdrContrast.store(static_cast<int>(hdrContrastByName(hdrContrastStr.c_str())), std::memory_order_relaxed);
+        {
+            float cNum = 0.0f;
+            const char *cEnv = std::getenv("PS2X_HDR_CONTRAST");
+            hdrContrastOverride.store((cEnv && *cEnv && parseFloatToken(cEnv, cNum)) ? std::clamp(cNum, 0.0f, 1.5f) : -1.0f,
+                                      std::memory_order_relaxed);
+        }
+        const std::string hdrLightsStr = ps2cfg::envString("PS2X_HDR_LIGHTS", "video.hdr_lights", "off");
+        hdrLights.store(static_cast<int>(hdrLightsByName(hdrLightsStr.c_str())), std::memory_order_relaxed);
+        {
+            float bNum = 0.0f;
+            const char *bEnv = std::getenv("PS2X_HDR_BOOST");
+            const char *lEnv = std::getenv("PS2X_HDR_LIGHTS");
+            if (bEnv && *bEnv && parseFloatToken(bEnv, bNum))
+            {
+                bNum = std::clamp(bNum, 0.0f, 1.0f);
+                hdrLightsOverride.store(bNum, std::memory_order_relaxed);
+                hdrLights.store(nearestPresetIndex<HdrLights>(bNum, kHdrLightsValues), std::memory_order_relaxed);
+            }
+            else if (lEnv && *lEnv && parseFloatToken(lEnv, bNum))
+            {
+                hdrLightsOverride.store(std::clamp(bNum, 0.0f, 1.0f), std::memory_order_relaxed);
+            }
+            else
+            {
+                hdrLightsOverride.store(-1.0f, std::memory_order_relaxed);
+            }
+        }
+        hdrDynamic.store(ps2cfg::envBool("PS2X_HDR_DYNAMIC", "video.hdr_dynamic", false), std::memory_order_relaxed);
+        hdrPaperNits.store(clampHdrPaperNits(ps2cfg::envInt("PS2X_HDR_PAPER", "video.hdr_paper_nits", 0)),
+                           std::memory_order_relaxed);
+        hdrPeakNits.store(clampHdrPeakNits(ps2cfg::envInt("PS2X_HDR_PEAK", "video.hdr_peak_nits", 0)),
+                          std::memory_order_relaxed);
+        const char *gammaEnv = std::getenv("PS2X_HDR_GAMMA");
+        hdrGamma22.store(gammaEnv && std::strcmp(gammaEnv, "2.2") == 0, std::memory_order_relaxed);
+        const float knee = std::clamp(
+            static_cast<float>(ps2cfg::envDouble("PS2X_HDR_KNEE", "video.hdr_knee", 0.6)), 0.0f, 0.95f);
+        hdrKnee.store(knee, std::memory_order_relaxed);
+        const char *dbgEnv = std::getenv("PS2X_HDR_DEBUG");
+        hdrDebugTint.store(dbgEnv && *dbgEnv && std::strcmp(dbgEnv, "0") != 0, std::memory_order_relaxed);
+        const char *forceEnv = std::getenv("PS2X_HDR_FORCE");
+        hdrForce.store(forceEnv && *forceEnv && std::strcmp(forceEnv, "0") != 0, std::memory_order_relaxed);
+        requestHdrSwapchainRefresh();
         bumpLutGeneration();
     }
 

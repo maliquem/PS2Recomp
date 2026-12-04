@@ -103,11 +103,17 @@ namespace
         if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN)
         {
             SDL_SetWindowFullscreen(g_window, false);
+            ps2post::requestHdrSwapchainRefresh();
+            if (g_presenter)
+                g_presenter->requestResize();
             return;
         }
         const SDL_DisplayMode *mode = exclusive ? SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(g_window)) : nullptr;
         SDL_SetWindowFullscreenMode(g_window, mode); // null = borderless desktop
         SDL_SetWindowFullscreen(g_window, true);
+        ps2post::requestHdrSwapchainRefresh();
+        if (g_presenter)
+            g_presenter->requestResize();
     }
 
     bool openRendererFallback(bool vsync)
@@ -334,6 +340,12 @@ namespace ps2host
                         ps2post::hostWindowAspect.store(static_cast<float>(pw) / static_cast<float>(ph),
                                                         std::memory_order_relaxed);
                 }
+                if (g_presenter)
+                    g_presenter->requestResize();
+                break;
+            case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            case SDL_EVENT_WINDOW_HDR_STATE_CHANGED:
+                ps2post::requestHdrSwapchainRefresh();
                 if (g_presenter)
                     g_presenter->requestResize();
                 break;

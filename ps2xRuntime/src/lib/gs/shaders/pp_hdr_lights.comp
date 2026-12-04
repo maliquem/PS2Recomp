@@ -1,0 +1,46 @@
+#version 450
+// Etapa N: Rasterize clustered additive scene light bounding boxes into an R8 soft ellipse mask.
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(binding = 0, rgba8) uniform writeonly image2D uDst;
+
+struct LightBox
+{
+    vec4 rect; // normalized (x0, y0, x1, y1) in [0..1]
+};
+
+layout(std430, binding = 1) readonly buffer LightBoxes
+{
+    LightBox boxes[];
+} uLights;
+
+layout(push_constant, std430) uniform Params
+{
+    ivec2 size;
+    uint count;
+    uint pad;
+} pc;
+
+void main()
+{
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, pc.size)))
+        return;
+
+    vec2 uv = (vec2(q) + 0.5) / vec2(pc.size);
+    float m = 0.0;
+    uint n = min(pc.count, 128u);
+    vec2 pxMargin = 1.0 / max(vec2(pc.size), vec2(1.0));
+    for (uint i = 0u; i < n; ++i)
+    {
+        vec4 r = uLights.boxes[i].rect;
+        vec2 rMin = r.xy - pxMargin;
+        vec2 rMax = r.zw + pxMargin;
+        vec2 halfSize = max(0.5 * (rMax - rMin), vec2(1e-4));
+        vec2 center = 0.5 * (rMin + rMax);
+        vec2 vl = (uv - center) / halfSize;
+        m = max(m, 1.0 - smoothstep(0.3, 1.0, length(vl)));
+    }
+    imageStore(uDst, q, vec4(m, 0.0, 0.0, 1.0));
+}

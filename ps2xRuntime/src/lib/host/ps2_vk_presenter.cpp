@@ -16,7 +16,9 @@
 #include "runtime/gs/gs_vulkan_shaders.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
@@ -88,7 +90,10 @@ namespace
     X(vkCreatePipelineLayout)     \
     X(vkDestroyPipelineLayout)    \
     X(vkCreateComputePipelines)   \
+    X(vkCreateGraphicsPipelines)  \
     X(vkDestroyPipeline)          \
+    X(vkCreateSampler)            \
+    X(vkDestroySampler)           \
     X(vkCreateDescriptorPool)     \
     X(vkDestroyDescriptorPool)    \
     X(vkAllocateDescriptorSets)   \
@@ -96,7 +101,10 @@ namespace
     X(vkCmdBindPipeline)          \
     X(vkCmdBindDescriptorSets)    \
     X(vkCmdPushConstants)         \
-    X(vkCmdDispatch)
+    X(vkCmdDispatch)              \
+    X(vkCmdSetViewport)           \
+    X(vkCmdSetScissor)            \
+    X(vkCmdDraw)
 
     struct Fns
     {
@@ -115,6 +123,72 @@ namespace
         uint32_t filter, deband;
         float sharpen;
     };
+
+    // Push constants of hdr_present.frag.
+    struct HdrPresentPush
+    {
+        float rectNorm[4];
+        float sceneUvScale[4];
+        float paper;
+        float shoulderPeak;
+        uint32_t flags;
+        uint32_t pad;
+    };
+
+    float halfToFloat(uint16_t h)
+    {
+        const uint32_t s = static_cast<uint32_t>(h & 0x8000u) << 16u;
+        const uint32_t e = (h >> 10u) & 31u;
+        const uint32_t m = h & 0x3FFu;
+        uint32_t bits = 0u;
+        if (e == 0u)
+        {
+            const float f = static_cast<float>(m) * (1.0f / 16777216.0f);
+            std::memcpy(&bits, &f, sizeof(bits));
+            bits |= s;
+        }
+        else if (e == 31u)
+        {
+            bits = s | 0x7F800000u | (m << 13u);
+        }
+        else
+        {
+            bits = s | ((e + 112u) << 23u) | (m << 13u);
+        }
+        float out = 0.0f;
+        std::memcpy(&out, &bits, sizeof(out));
+        return out;
+    }
+
+    float pqToLinear(float pq)
+    {
+        pq = std::clamp(pq, 0.0f, 1.0f);
+        if (pq <= 0.0f)
+            return 0.0f;
+        constexpr float m1 = 2610.0f / 16384.0f;
+        constexpr float m2 = 2523.0f / 32.0f;
+        constexpr float c1 = 3424.0f / 4096.0f;
+        constexpr float c2 = 2413.0f / 128.0f;
+        constexpr float c3 = 2392.0f / 128.0f;
+        const float p = std::pow(pq, 1.0f / m2);
+        const float num = std::max(p - c1, 0.0f);
+        const float den = std::max(c2 - c3 * p, 1e-6f);
+        return std::pow(num / den, 1.0f / m1);
+    }
+
+    void rec2020ToRec709(float r20, float g20, float b20, float &r709, float &g709, float &b709)
+    {
+        r709 = 1.6604910f * r20 - 0.5876411f * g20 - 0.0728499f * b20;
+        g709 = -0.1245505f * r20 + 1.1328999f * g20 - 0.0083494f * b20;
+        b709 = -0.0181508f * r20 - 0.1005789f * g20 + 1.1187297f * b20;
+    }
+
+    uint8_t linearToSrgbByte(float lin)
+    {
+        const float c = std::clamp(lin, 0.0f, 1.0f);
+        const float s = (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+        return static_cast<uint8_t>(std::lround(std::clamp(s, 0.0f, 1.0f) * 255.0f));
+    }
 }
 
 struct VkPresenter::Impl
@@ -130,7 +204,10 @@ struct VkPresenter::Impl
     bool vsync = false;
 
     VkSurfaceKHR surface = VK_NULL_HANDLE;
+    std::vector<VkSurfaceFormatKHR> surfaceFormats;
     VkSurfaceFormatKHR format{};
+    int activeHdrFormat = 0; // 0 = SDR, 1 = scRGB, 2 = HDR10
+    uint64_t hdrSwapchainEpochObserved = 0u;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     VkPresentModeKHR unsyncedMode = VK_PRESENT_MODE_FIFO_KHR; // best non-vsync mode the surface offers
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
@@ -140,6 +217,28 @@ struct VkPresenter::Impl
     std::vector<VkFramebuffer> framebuffers;
     std::vector<VkSemaphore> renderDone; // per swapchain image: present may still wait on it after the fence
     VkRenderPass renderPass = VK_NULL_HANDLE;
+    bool renderPassIsOverlay = false;
+    VkRenderPass imguiRenderPass = VK_NULL_HANDLE;
+
+    // Native HDR presentation pass & offscreen RGBA8 overlay target for ImGui/RmlUi.
+    VkRenderPass hdrPresentPass = VK_NULL_HANDLE;
+    VkFormat hdrPresentPassFormat = VK_FORMAT_UNDEFINED;
+    VkDescriptorSetLayout hdrPresentSetLayout = VK_NULL_HANDLE;
+    VkPipelineLayout hdrPresentPipeLayout = VK_NULL_HANDLE;
+    VkPipeline hdrPresentPipeline = VK_NULL_HANDLE;
+    VkDescriptorPool hdrPresentPool = VK_NULL_HANDLE;
+    VkDescriptorSet hdrPresentSet = VK_NULL_HANDLE;
+    VkSampler hdrPresentSampler = VK_NULL_HANDLE;
+    std::array<VkImageView, 2> hdrPresentBoundViews{};
+    VkImage overlayImg = VK_NULL_HANDLE;
+    VkDeviceMemory overlayMemory = VK_NULL_HANDLE;
+    VkImageView overlayView = VK_NULL_HANDLE;
+    VkFramebuffer overlayFb = VK_NULL_HANDLE;
+    uint32_t overlayW = 0u, overlayH = 0u;
+    VkImage hdrDummyImg = VK_NULL_HANDLE;
+    VkDeviceMemory hdrDummyMemory = VK_NULL_HANDLE;
+    VkImageView hdrDummyView = VK_NULL_HANDLE;
+    bool hdrDummyInitialized = false;
 
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cmd = VK_NULL_HANDLE;
@@ -165,6 +264,7 @@ struct VkPresenter::Impl
     ps2vk::FrameGraph frameGraph;
     VkImage dumpSceneImage = VK_NULL_HANDLE;
     uint32_t dumpSceneW = 0, dumpSceneH = 0;
+    VkFormat dumpSceneFormat = VK_FORMAT_R8G8B8A8_UNORM;
 
     // FMV steps 2/5 (fmv_scale.comp): a movie frame is scaled into fmvOut, sized to the letterbox rect, which is
     // then copied 1:1. Built on the first movie frame; if anything fails, movies keep the nearest blit.
@@ -284,6 +384,403 @@ struct VkPresenter::Impl
         images.clear();
     }
 
+    void destroyOverlayResources()
+    {
+        if (overlayFb)
+            vk.vkDestroyFramebuffer(device, overlayFb, nullptr);
+        overlayFb = VK_NULL_HANDLE;
+        destroyImage(overlayImg, overlayMemory, overlayView);
+        overlayW = 0u;
+        overlayH = 0u;
+        hdrPresentBoundViews = {};
+    }
+
+    void destroyHdrPresentResources()
+    {
+        destroyOverlayResources();
+        destroyImage(hdrDummyImg, hdrDummyMemory, hdrDummyView);
+        hdrDummyInitialized = false;
+        if (hdrPresentPipeline)
+            vk.vkDestroyPipeline(device, hdrPresentPipeline, nullptr);
+        if (hdrPresentPool)
+            vk.vkDestroyDescriptorPool(device, hdrPresentPool, nullptr);
+        if (hdrPresentPipeLayout)
+            vk.vkDestroyPipelineLayout(device, hdrPresentPipeLayout, nullptr);
+        if (hdrPresentSetLayout)
+            vk.vkDestroyDescriptorSetLayout(device, hdrPresentSetLayout, nullptr);
+        if (hdrPresentSampler)
+            vk.vkDestroySampler(device, hdrPresentSampler, nullptr);
+        if (hdrPresentPass)
+            vk.vkDestroyRenderPass(device, hdrPresentPass, nullptr);
+        hdrPresentPipeline = VK_NULL_HANDLE;
+        hdrPresentPool = VK_NULL_HANDLE;
+        hdrPresentSet = VK_NULL_HANDLE;
+        hdrPresentPipeLayout = VK_NULL_HANDLE;
+        hdrPresentSetLayout = VK_NULL_HANDLE;
+        hdrPresentSampler = VK_NULL_HANDLE;
+        hdrPresentPass = VK_NULL_HANDLE;
+        hdrPresentPassFormat = VK_FORMAT_UNDEFINED;
+        hdrPresentBoundViews = {};
+    }
+
+    void selectSwapchainFormat()
+    {
+        if (surfaceFormats.empty())
+            return;
+
+        VkSurfaceFormatKHR sdrFmt = surfaceFormats[0];
+        for (const VkSurfaceFormatKHR &f : surfaceFormats)
+        {
+            if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
+                f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
+            {
+                sdrFmt = f;
+                break;
+            }
+        }
+
+        const VkSurfaceFormatKHR *scRgbFmt = nullptr;
+        const VkSurfaceFormatKHR *hdr10Fmt = nullptr;
+        for (const VkSurfaceFormatKHR &f : surfaceFormats)
+        {
+            if (!scRgbFmt && f.format == VK_FORMAT_R16G16B16A16_SFLOAT &&
+                f.colorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT)
+                scRgbFmt = &f;
+            if (!hdr10Fmt && f.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 &&
+                f.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT)
+                hdr10Fmt = &f;
+        }
+
+        bool hdrEnabled = false;
+        float whiteLevel = 1.0f;
+        float headroom = 1.0f;
+        if (window)
+        {
+            const SDL_PropertiesID props = SDL_GetWindowProperties(window);
+            hdrEnabled = SDL_GetBooleanProperty(props, SDL_PROP_WINDOW_HDR_ENABLED_BOOLEAN, false);
+            whiteLevel = std::max(1.0f, SDL_GetFloatProperty(props, SDL_PROP_WINDOW_SDR_WHITE_LEVEL_FLOAT, 1.0f));
+            headroom = std::max(1.0f, SDL_GetFloatProperty(props, SDL_PROP_WINDOW_HDR_HEADROOM_FLOAT, 1.0f));
+        }
+
+        ps2post::hdrDisplayCapable.store(hdrEnabled, std::memory_order_relaxed);
+        ps2post::hdrScRgbSupported.store(scRgbFmt != nullptr, std::memory_order_relaxed);
+        ps2post::hdrHdr10Supported.store(hdr10Fmt != nullptr, std::memory_order_relaxed);
+        ps2post::hdrSdrWhiteNits.store(whiteLevel * 80.0f, std::memory_order_relaxed);
+        ps2post::hdrDisplayPeakNits.store(whiteLevel * headroom * 80.0f, std::memory_order_relaxed);
+
+        const auto mode = static_cast<ps2post::HdrMode>(ps2post::hdrMode.load(std::memory_order_relaxed));
+        const bool forced = ps2post::hdrForce.load(std::memory_order_relaxed);
+        const bool allowHdr = (hdrEnabled || forced) && mode != ps2post::HdrMode::Off;
+
+        VkSurfaceFormatKHR chosen = sdrFmt;
+        int chosenType = 0;
+        if (allowHdr)
+        {
+            if (mode == ps2post::HdrMode::Hdr10)
+            {
+                if (hdr10Fmt)
+                {
+                    chosen = *hdr10Fmt;
+                    chosenType = 2;
+                }
+            }
+            else if (mode == ps2post::HdrMode::ScRgb)
+            {
+                if (scRgbFmt)
+                {
+                    chosen = *scRgbFmt;
+                    chosenType = 1;
+                }
+            }
+            else // Auto: scRGB by default on desktop compositors, HDR10 when scRGB isn't exposed (e.g. gamescope)
+            {
+                if (scRgbFmt)
+                {
+                    chosen = *scRgbFmt;
+                    chosenType = 1;
+                }
+                else if (hdr10Fmt)
+                {
+                    chosen = *hdr10Fmt;
+                    chosenType = 2;
+                }
+            }
+        }
+
+        format = chosen;
+        activeHdrFormat = chosenType;
+        ps2post::hdrActive.store(activeHdrFormat != 0, std::memory_order_relaxed);
+        ps2post::hdrActiveFormat.store(activeHdrFormat, std::memory_order_relaxed);
+        hdrSwapchainEpochObserved = ps2post::hdrSwapchainEpoch.load(std::memory_order_acquire);
+    }
+
+    bool ensureRenderPasses()
+    {
+        const bool wantOverlayRp = (activeHdrFormat != 0);
+        if (!renderPass || renderPassIsOverlay != wantOverlayRp ||
+            (!wantOverlayRp && hdrPresentPassFormat != format.format))
+        {
+            if (renderPass)
+            {
+                vk.vkDestroyRenderPass(device, renderPass, nullptr);
+                renderPass = VK_NULL_HANDLE;
+            }
+
+            VkAttachmentDescription att{};
+            att.format = wantOverlayRp ? VK_FORMAT_R8G8B8A8_UNORM : format.format;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = wantOverlayRp ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att.initialLayout = wantOverlayRp ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            att.finalLayout = wantOverlayRp ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+
+            VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1;
+            sub.pColorAttachments = &ref;
+
+            VkSubpassDependency dep{};
+            dep.srcSubpass = 0;
+            dep.dstSubpass = VK_SUBPASS_EXTERNAL;
+            dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            dep.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+            VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+            rp.attachmentCount = 1;
+            rp.pAttachments = &att;
+            rp.subpassCount = 1;
+            rp.pSubpasses = &sub;
+            if (wantOverlayRp)
+            {
+                rp.dependencyCount = 1;
+                rp.pDependencies = &dep;
+            }
+            if (vk.vkCreateRenderPass(device, &rp, nullptr, &renderPass) != VK_SUCCESS)
+                return false;
+            renderPassIsOverlay = wantOverlayRp;
+            if (!wantOverlayRp)
+                hdrPresentPassFormat = format.format;
+        }
+
+        if (wantOverlayRp)
+        {
+            if (!hdrPresentPass || hdrPresentPassFormat != format.format)
+            {
+                if (hdrPresentPipeline)
+                {
+                    vk.vkDestroyPipeline(device, hdrPresentPipeline, nullptr);
+                    hdrPresentPipeline = VK_NULL_HANDLE;
+                }
+                if (hdrPresentPass)
+                {
+                    vk.vkDestroyRenderPass(device, hdrPresentPass, nullptr);
+                    hdrPresentPass = VK_NULL_HANDLE;
+                }
+                VkAttachmentDescription att{};
+                att.format = format.format;
+                att.samples = VK_SAMPLE_COUNT_1_BIT;
+                att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+                VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+                VkSubpassDescription sub{};
+                sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+                sub.colorAttachmentCount = 1;
+                sub.pColorAttachments = &ref;
+                VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+                rp.attachmentCount = 1;
+                rp.pAttachments = &att;
+                rp.subpassCount = 1;
+                rp.pSubpasses = &sub;
+                if (vk.vkCreateRenderPass(device, &rp, nullptr, &hdrPresentPass) != VK_SUCCESS)
+                    return false;
+                hdrPresentPassFormat = format.format;
+            }
+        }
+        else if (hdrPresentPass)
+        {
+            destroyHdrPresentResources();
+        }
+
+        if (imgui && imguiRenderPass != renderPass)
+        {
+            ImGui_ImplVulkan_PipelineInfo pi{};
+            pi.RenderPass = renderPass;
+            pi.Subpass = 0;
+            pi.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+            ImGui_ImplVulkan_CreateMainPipeline(&pi);
+            imguiRenderPass = renderPass;
+        }
+        return true;
+    }
+
+    bool ensureHdrPresentPipeline()
+    {
+        if (!hdrPresentPass)
+            return false;
+        if (!hdrPresentSampler)
+        {
+            VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+            sci.magFilter = VK_FILTER_LINEAR;
+            sci.minFilter = VK_FILTER_LINEAR;
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            if (vk.vkCreateSampler(device, &sci, nullptr, &hdrPresentSampler) != VK_SUCCESS)
+                return false;
+        }
+        if (!hdrDummyImg)
+        {
+            if (!createImage(1u, 1u, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             hdrDummyImg, hdrDummyMemory, hdrDummyView))
+                return false;
+            hdrDummyInitialized = false;
+        }
+        if (!hdrPresentSetLayout)
+        {
+            const VkDescriptorSetLayoutBinding bindings[2] = {
+                {0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                {1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+            };
+            VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            li.bindingCount = 2u;
+            li.pBindings = bindings;
+            if (vk.vkCreateDescriptorSetLayout(device, &li, nullptr, &hdrPresentSetLayout) != VK_SUCCESS)
+                return false;
+        }
+        if (!hdrPresentPipeLayout)
+        {
+            const VkPushConstantRange range{VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(HdrPresentPush)};
+            VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+            pli.setLayoutCount = 1u;
+            pli.pSetLayouts = &hdrPresentSetLayout;
+            pli.pushConstantRangeCount = 1u;
+            pli.pPushConstantRanges = &range;
+            if (vk.vkCreatePipelineLayout(device, &pli, nullptr, &hdrPresentPipeLayout) != VK_SUCCESS)
+                return false;
+        }
+        if (!hdrPresentPool)
+        {
+            const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u};
+            VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            dpi.maxSets = 1u;
+            dpi.poolSizeCount = 1u;
+            dpi.pPoolSizes = &poolSize;
+            if (vk.vkCreateDescriptorPool(device, &dpi, nullptr, &hdrPresentPool) != VK_SUCCESS)
+                return false;
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = hdrPresentPool;
+            ai.descriptorSetCount = 1u;
+            ai.pSetLayouts = &hdrPresentSetLayout;
+            if (vk.vkAllocateDescriptorSets(device, &ai, &hdrPresentSet) != VK_SUCCESS)
+                return false;
+        }
+        if (hdrPresentPipeline)
+            return true;
+
+        VkShaderModuleCreateInfo vmi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        vmi.codeSize = sizeof(ps2vk_shaders::kHdrPresentVertSpv);
+        vmi.pCode = ps2vk_shaders::kHdrPresentVertSpv;
+        VkShaderModuleCreateInfo fmi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        fmi.codeSize = sizeof(ps2vk_shaders::kHdrPresentFragSpv);
+        fmi.pCode = ps2vk_shaders::kHdrPresentFragSpv;
+        VkShaderModule vertMod = VK_NULL_HANDLE, fragMod = VK_NULL_HANDLE;
+        if (vk.vkCreateShaderModule(device, &vmi, nullptr, &vertMod) != VK_SUCCESS ||
+            vk.vkCreateShaderModule(device, &fmi, nullptr, &fragMod) != VK_SUCCESS)
+        {
+            if (vertMod) vk.vkDestroyShaderModule(device, vertMod, nullptr);
+            if (fragMod) vk.vkDestroyShaderModule(device, fragMod, nullptr);
+            return false;
+        }
+
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vertMod;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+        stages[1].module = fragMod;
+        stages[1].pName = "main";
+
+        VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+        ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+        vp.viewportCount = 1u;
+        vp.scissorCount = 1u;
+        VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+        rs.polygonMode = VK_POLYGON_MODE_FILL;
+        rs.cullMode = VK_CULL_MODE_NONE;
+        rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+        ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState cbAtt{};
+        cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                               VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+        cb.attachmentCount = 1u;
+        cb.pAttachments = &cbAtt;
+        const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+        VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+        dyn.dynamicStateCount = 2u;
+        dyn.pDynamicStates = dynStates;
+
+        VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+        gi.stageCount = 2u;
+        gi.pStages = stages;
+        gi.pVertexInputState = &vi;
+        gi.pInputAssemblyState = &ia;
+        gi.pViewportState = &vp;
+        gi.pRasterizationState = &rs;
+        gi.pMultisampleState = &ms;
+        gi.pColorBlendState = &cb;
+        gi.pDynamicState = &dyn;
+        gi.layout = hdrPresentPipeLayout;
+        gi.renderPass = hdrPresentPass;
+        gi.subpass = 0u;
+        const VkResult res = vk.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1u, &gi, nullptr, &hdrPresentPipeline);
+        vk.vkDestroyShaderModule(device, vertMod, nullptr);
+        vk.vkDestroyShaderModule(device, fragMod, nullptr);
+        return res == VK_SUCCESS;
+    }
+
+    bool ensureOverlayTarget(uint32_t w, uint32_t h)
+    {
+        if (overlayImg && overlayFb && overlayW == w && overlayH == h)
+            return true;
+        destroyOverlayResources();
+        if (!createImage(w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         overlayImg, overlayMemory, overlayView))
+            return false;
+        VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fi.renderPass = renderPass;
+        fi.attachmentCount = 1u;
+        fi.pAttachments = &overlayView;
+        fi.width = w;
+        fi.height = h;
+        fi.layers = 1u;
+        if (vk.vkCreateFramebuffer(device, &fi, nullptr, &overlayFb) != VK_SUCCESS)
+        {
+            destroyOverlayResources();
+            return false;
+        }
+        overlayW = w;
+        overlayH = h;
+        return true;
+    }
+
     // False when the window has no area (minimized): nothing to present until it comes back.
     bool createSwapchain()
     {
@@ -307,7 +804,14 @@ struct VkPresenter::Impl
             auto lock = lockQueue();
             vk.vkQueueWaitIdle(queue); // old renderDone semaphores may still be waited on by a present
         }
+        const VkFormat prevFmt = format.format;
+        const VkColorSpaceKHR prevCs = format.colorSpace;
+        selectSwapchainFormat();
+        if (!ensureRenderPasses())
+            return false;
         destroySwapchainViews();
+        if (activeHdrFormat == 0 || overlayW != want.width || overlayH != want.height)
+            destroyOverlayResources();
 
         uint32_t imageCount = std::max(caps.minImageCount, presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? 3u : 2u);
         if (caps.maxImageCount != 0)
@@ -329,7 +833,8 @@ struct VkPresenter::Impl
         ci.imageColorSpace = format.colorSpace;
         ci.imageExtent = want;
         ci.imageArrayLayers = 1;
-        ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+        ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        (activeHdrFormat == 0 ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u) |
                         (dumpAt ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ci.preTransform = caps.currentTransform;
@@ -349,6 +854,12 @@ struct VkPresenter::Impl
             return false;
         }
         extent = want;
+        if (format.format != prevFmt || format.colorSpace != prevCs)
+        {
+            std::fprintf(stderr, "[host] Vulkan swapchain updated format=%d colorspace=%d hdr=%d (paper=%.0f peak=%.0f)\n",
+                         static_cast<int>(format.format), static_cast<int>(format.colorSpace), activeHdrFormat,
+                         ps2post::effectiveHdrPaperNits(), ps2post::effectiveHdrPeakNits());
+        }
 
         uint32_t count = 0;
         vk.vkGetSwapchainImagesKHR(device, swapchain, &count, nullptr);
@@ -357,6 +868,7 @@ struct VkPresenter::Impl
         views.resize(count);
         framebuffers.resize(count);
         renderDone.resize(count);
+        const VkRenderPass targetPass = (activeHdrFormat != 0) ? hdrPresentPass : renderPass;
         for (uint32_t i = 0; i < count; ++i)
         {
             VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -366,7 +878,7 @@ struct VkPresenter::Impl
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             vk.vkCreateImageView(device, &vi, nullptr, &views[i]);
             VkFramebufferCreateInfo fi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-            fi.renderPass = renderPass;
+            fi.renderPass = targetPass;
             fi.attachmentCount = 1;
             fi.pAttachments = &views[i];
             fi.width = extent.width;
@@ -674,15 +1186,17 @@ struct VkPresenter::Impl
         }
     }
 
-    // Records the readback copies after the ImGui pass (image in PRESENT_SRC); false if no host buffer.
+    // Records the readback copies after presentation (image in PRESENT_SRC); false if no host buffer.
     bool recordDump(VkImage target)
     {
         const VkImage scImg = dumpSceneImage ? dumpSceneImage : scene;
         const uint32_t scW = dumpSceneImage ? dumpSceneW : sceneW;
         const uint32_t scH = dumpSceneImage ? dumpSceneH : sceneH;
-        const VkDeviceSize presentBytes = VkDeviceSize(extent.width) * extent.height * 4u;
+        const VkDeviceSize presBpp = (format.format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
+        const VkDeviceSize scBpp = (dumpSceneFormat == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
+        const VkDeviceSize presentBytes = VkDeviceSize(extent.width) * extent.height * presBpp;
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bi.size = presentBytes + VkDeviceSize(scW) * scH * 4u;
+        bi.size = presentBytes + VkDeviceSize(scW) * scH * scBpp;
         bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         if (vk.vkCreateBuffer(device, &bi, nullptr, &dumpBuffer) != VK_SUCCESS)
             return false;
@@ -726,15 +1240,20 @@ struct VkPresenter::Impl
         return true;
     }
 
-    // Binary PPMs (RGB); the swapchain may be BGRA.
+    // Binary PPMs (RGB) + HDR probe telemetry when presenting HDR.
     void writeDump(const std::string &dumpPrefix)
     {
         waitFence();
         void *mapped = nullptr;
         if (vk.vkMapMemory(device, dumpMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS)
         {
-            const bool bgra = format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_B8G8R8A8_SRGB;
-            auto write = [](const std::string &path, const uint8_t *px, uint32_t w, uint32_t h, bool swap) {
+            const uint32_t scW = dumpSceneImage ? dumpSceneW : sceneW;
+            const uint32_t scH = dumpSceneImage ? dumpSceneH : sceneH;
+            const VkDeviceSize presBpp = (format.format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
+            const VkDeviceSize presentBytes = VkDeviceSize(extent.width) * extent.height * presBpp;
+            const auto *bytes = static_cast<const uint8_t *>(mapped);
+
+            auto writeRgb8Ppm = [](const std::string &path, const uint8_t *px, uint32_t w, uint32_t h, bool swap) {
                 std::FILE *f = std::fopen(path.c_str(), "wb");
                 if (!f)
                     return;
@@ -753,11 +1272,137 @@ struct VkPresenter::Impl
                 }
                 std::fclose(f);
             };
-            const uint32_t scW = dumpSceneImage ? dumpSceneW : sceneW;
-            const uint32_t scH = dumpSceneImage ? dumpSceneH : sceneH;
-            const auto *bytes = static_cast<const uint8_t *>(mapped);
-            write(dumpPrefix + ".present.ppm", bytes, extent.width, extent.height, bgra);
-            write(dumpPrefix + ".scene.ppm", bytes + size_t(extent.width) * extent.height * 4u, scW, scH, false);
+
+            auto decodeHdrPixel = [&](size_t idx, float &r, float &g, float &b) {
+                if (format.format == VK_FORMAT_R16G16B16A16_SFLOAT)
+                {
+                    const auto *hp = reinterpret_cast<const uint16_t *>(bytes) + idx * 4u;
+                    r = halfToFloat(hp[0]);
+                    g = halfToFloat(hp[1]);
+                    b = halfToFloat(hp[2]);
+                }
+                else
+                {
+                    const auto *wp = reinterpret_cast<const uint32_t *>(bytes) + idx;
+                    const uint32_t w = *wp;
+                    const float pqR = static_cast<float>(w & 0x3FFu) / 1023.0f;
+                    const float pqG = static_cast<float>((w >> 10u) & 0x3FFu) / 1023.0f;
+                    const float pqB = static_cast<float>((w >> 20u) & 0x3FFu) / 1023.0f;
+                    const float lR = pqToLinear(pqR) * (10000.0f / 80.0f);
+                    const float lG = pqToLinear(pqG) * (10000.0f / 80.0f);
+                    const float lB = pqToLinear(pqB) * (10000.0f / 80.0f);
+                    rec2020ToRec709(lR, lG, lB, r, g, b);
+                }
+            };
+
+            if (format.format == VK_FORMAT_R16G16B16A16_SFLOAT || format.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+            {
+                const float paper = std::max(ps2post::effectiveHdrPaperNits() / 80.0f, 1.0f);
+                const float peak = std::max(ps2post::effectiveHdrPeakNits() / 80.0f, paper);
+                const float lim = paper * 1.02f;
+                const size_t total = static_cast<size_t>(extent.width) * extent.height;
+                double sumY = 0.0;
+                float minNits = 1e9f;
+                float maxVal = 0.0f;
+                uint64_t overCount = 0u;
+
+                std::FILE *fp = std::fopen((dumpPrefix + ".present.ppm").c_str(), "wb");
+                std::FILE *fprobe = std::fopen((dumpPrefix + ".hdr_probe.ppm").c_str(), "wb");
+                if (fp)
+                    std::fprintf(fp, "P6\n%u %u\n255\n", extent.width, extent.height);
+                if (fprobe)
+                    std::fprintf(fprobe, "P6\n%u %u\n255\n", extent.width, extent.height);
+                std::vector<uint8_t> rowPres(size_t(extent.width) * 3u);
+                std::vector<uint8_t> rowProbe(size_t(extent.width) * 3u);
+
+                for (uint32_t y = 0; y < extent.height; ++y)
+                {
+                    for (uint32_t x = 0; x < extent.width; ++x)
+                    {
+                        float r = 0.0f, g = 0.0f, b = 0.0f;
+                        decodeHdrPixel(static_cast<size_t>(y) * extent.width + x, r, g, b);
+                        const float luma = std::max(0.2126f * r + 0.7152f * g + 0.0722f * b, 0.0f);
+                        const float mx = std::max({r, g, b});
+                        sumY += luma;
+                        minNits = std::min(minNits, luma * 80.0f);
+                        maxVal = std::max(maxVal, mx);
+                        if (mx > lim)
+                            ++overCount;
+
+                        rowPres[x * 3 + 0] = linearToSrgbByte(r / paper);
+                        rowPres[x * 3 + 1] = linearToSrgbByte(g / paper);
+                        rowPres[x * 3 + 2] = linearToSrgbByte(b / paper);
+
+                        if (mx <= lim)
+                        {
+                            const uint8_t v = linearToSrgbByte(luma / paper);
+                            rowProbe[x * 3 + 0] = v;
+                            rowProbe[x * 3 + 1] = v;
+                            rowProbe[x * 3 + 2] = v;
+                        }
+                        else
+                        {
+                            const float t = (peak > paper) ? std::min((mx - paper) / (peak - paper), 1.0f) : 1.0f;
+                            rowProbe[x * 3 + 0] = 255u;
+                            rowProbe[x * 3 + 1] = static_cast<uint8_t>(std::lround(255.0f * (1.0f - t)));
+                            rowProbe[x * 3 + 2] = 0u;
+                        }
+                    }
+                    if (fp)
+                        std::fwrite(rowPres.data(), 1, rowPres.size(), fp);
+                    if (fprobe)
+                        std::fwrite(rowProbe.data(), 1, rowProbe.size(), fprobe);
+                }
+                if (fp)
+                    std::fclose(fp);
+                if (fprobe)
+                    std::fclose(fprobe);
+
+                if (std::FILE *fs = std::fopen((dumpPrefix + ".hdr_stats.txt").c_str(), "wb"))
+                {
+                    const double meanNits = total ? (sumY / static_cast<double>(total)) * 80.0 : 0.0;
+                    const double overPct = total ? (100.0 * static_cast<double>(overCount) / static_cast<double>(total)) : 0.0;
+                    std::fprintf(fs,
+                                 "format=%s\npaper_nits=%.2f\npeak_nits=%.2f\nmin_nits=%.4f\nmean_nits=%.4f\nmax_nits=%.4f\nover_paper_pct=%.4f\n",
+                                 format.format == VK_FORMAT_R16G16B16A16_SFLOAT ? "scrgb" : "hdr10",
+                                 paper * 80.0f, peak * 80.0f, total ? minNits : 0.0f, meanNits, maxVal * 80.0f, overPct);
+                    std::fclose(fs);
+                }
+            }
+            else
+            {
+                const bool bgra = format.format == VK_FORMAT_B8G8R8A8_UNORM || format.format == VK_FORMAT_B8G8R8A8_SRGB;
+                writeRgb8Ppm(dumpPrefix + ".present.ppm", bytes, extent.width, extent.height, bgra);
+            }
+
+            const uint8_t *scPtr = bytes + presentBytes;
+            if (dumpSceneFormat == VK_FORMAT_R16G16B16A16_SFLOAT)
+            {
+                std::FILE *fsc = std::fopen((dumpPrefix + ".scene.ppm").c_str(), "wb");
+                if (fsc)
+                {
+                    const float paper = std::max(ps2post::effectiveHdrPaperNits() / 80.0f, 1.0f);
+                    std::fprintf(fsc, "P6\n%u %u\n255\n", scW, scH);
+                    std::vector<uint8_t> row(size_t(scW) * 3u);
+                    const auto *hp = reinterpret_cast<const uint16_t *>(scPtr);
+                    for (uint32_t y = 0; y < scH; ++y)
+                    {
+                        for (uint32_t x = 0; x < scW; ++x)
+                        {
+                            const size_t i = (size_t(y) * scW + x) * 4u;
+                            row[x * 3 + 0] = linearToSrgbByte(halfToFloat(hp[i + 0]) / paper);
+                            row[x * 3 + 1] = linearToSrgbByte(halfToFloat(hp[i + 1]) / paper);
+                            row[x * 3 + 2] = linearToSrgbByte(halfToFloat(hp[i + 2]) / paper);
+                        }
+                        std::fwrite(row.data(), 1, row.size(), fsc);
+                    }
+                    std::fclose(fsc);
+                }
+            }
+            else
+            {
+                writeRgb8Ppm(dumpPrefix + ".scene.ppm", scPtr, scW, scH, false);
+            }
             std::fprintf(stderr, "[host] present dump %s (format=%d colorspace=%d)\n", dumpPrefix.c_str(),
                          static_cast<int>(format.format), static_cast<int>(format.colorSpace));
         }
@@ -1279,6 +1924,7 @@ struct VkPresenter::Impl
             dumpSceneImage = postOut.image;
             dumpSceneW = postOut.width;
             dumpSceneH = postOut.height;
+            dumpSceneFormat = postOut.format;
             const int32_t x0 = static_cast<int32_t>(r.x);
             const int32_t y0 = static_cast<int32_t>(r.y);
             const float dw = r.w, dh = r.h;
@@ -1301,10 +1947,170 @@ struct VkPresenter::Impl
             dumpSceneImage = VK_NULL_HANDLE;
             dumpSceneW = 0u;
             dumpSceneH = 0u;
+            dumpSceneFormat = VK_FORMAT_R8G8B8A8_UNORM;
         }
         imageBarrier(vk, cmd, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+    }
+
+    void recordFinalPresent(uint32_t swapIdx, const OutputRect &r, const ps2vk::FrameGraphOutput &postOut, ImDrawData *drawData)
+    {
+        if (activeHdrFormat == 0)
+        {
+            recordLetterbox(images[swapIdx], r, postOut);
+            VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            rb.renderPass = renderPass;
+            rb.framebuffer = framebuffers[swapIdx];
+            rb.renderArea.extent = extent;
+            vk.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
+            if (drawData && imgui)
+                ImGui_ImplVulkan_RenderDrawData(drawData, cmd);
+            vk.vkCmdEndRenderPass(cmd);
+            return;
+        }
+
+        if (!ensureHdrPresentPipeline())
+        {
+            recordLetterbox(images[swapIdx], r, postOut);
+            return;
+        }
+
+        if (!hdrDummyInitialized)
+        {
+            imageBarrier(vk, cmd, hdrDummyImg, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         0u, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            const VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 0.0f}};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            vk.vkCmdClearColorImage(cmd, hdrDummyImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+            imageBarrier(vk, cmd, hdrDummyImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            hdrDummyInitialized = true;
+        }
+
+        const bool hasScene = sceneValid && postOut.image && postOut.view && postOut.width > 0u && postOut.height > 0u;
+        if (hasScene)
+        {
+            dumpSceneImage = postOut.image;
+            dumpSceneW = postOut.width;
+            dumpSceneH = postOut.height;
+            dumpSceneFormat = postOut.format;
+            imageBarrier(vk, cmd, postOut.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        }
+        else
+        {
+            dumpSceneImage = VK_NULL_HANDLE;
+            dumpSceneW = 0u;
+            dumpSceneH = 0u;
+            dumpSceneFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        }
+
+        bool hasOverlay = false;
+        VkImageView activeOverlayView = hdrDummyView;
+        if (drawData && imgui && ensureOverlayTarget(extent.width, extent.height))
+        {
+            const VkClearValue clearZero{{{0.0f, 0.0f, 0.0f, 0.0f}}};
+            VkRenderPassBeginInfo orb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            orb.renderPass = renderPass;
+            orb.framebuffer = overlayFb;
+            orb.renderArea.extent = extent;
+            orb.clearValueCount = 1u;
+            orb.pClearValues = &clearZero;
+            vk.vkCmdBeginRenderPass(cmd, &orb, VK_SUBPASS_CONTENTS_INLINE);
+            ImGui_ImplVulkan_RenderDrawData(drawData, cmd);
+            vk.vkCmdEndRenderPass(cmd);
+            hasOverlay = true;
+            activeOverlayView = overlayView;
+        }
+
+        const VkImageView activeSceneView = hasScene ? postOut.view : hdrDummyView;
+        if (hdrPresentBoundViews[0] != activeSceneView || hdrPresentBoundViews[1] != activeOverlayView)
+        {
+            const VkDescriptorImageInfo imgs[2] = {
+                {hdrPresentSampler, activeSceneView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                {hdrPresentSampler, activeOverlayView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            };
+            VkWriteDescriptorSet wr[2]{};
+            for (uint32_t i = 0u; i < 2u; ++i)
+            {
+                wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                wr[i].dstSet = hdrPresentSet;
+                wr[i].dstBinding = i;
+                wr[i].descriptorCount = 1u;
+                wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                wr[i].pImageInfo = &imgs[i];
+            }
+            vk.vkUpdateDescriptorSets(device, 2u, wr, 0u, nullptr);
+            hdrPresentBoundViews = {activeSceneView, activeOverlayView};
+        }
+
+        VkRenderPassBeginInfo hrb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        hrb.renderPass = hdrPresentPass;
+        hrb.framebuffer = framebuffers[swapIdx];
+        hrb.renderArea.extent = extent;
+        vk.vkCmdBeginRenderPass(cmd, &hrb, VK_SUBPASS_CONTENTS_INLINE);
+
+        const VkViewport vp{0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+        const VkRect2D sc{{0, 0}, extent};
+        vk.vkCmdSetViewport(cmd, 0u, 1u, &vp);
+        vk.vkCmdSetScissor(cmd, 0u, 1u, &sc);
+        vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hdrPresentPipeline);
+        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hdrPresentPipeLayout, 0u, 1u, &hdrPresentSet, 0u, nullptr);
+
+        uint32_t backingW = hasScene ? postOut.width : 1u;
+        uint32_t backingH = hasScene ? postOut.height : 1u;
+        if (hasScene)
+        {
+            if (postOut.image == scene)
+            {
+                backingW = std::max(sceneCapW, 1u);
+                backingH = std::max(sceneCapH, 1u);
+            }
+            else if (postOut.image == redrawScene)
+            {
+                backingW = std::max(redrawSceneCapW, 1u);
+                backingH = std::max(redrawSceneCapH, 1u);
+            }
+        }
+        const float paper = ps2post::effectiveHdrPaperNits() / 80.0f;
+        const float effPeak = ps2post::effectiveHdrPeakNits() / 80.0f;
+        const float dispPeak = std::max(ps2post::hdrDisplayPeakNits.load(std::memory_order_relaxed) / 80.0f, paper);
+        const bool dyn = ps2post::hdrDynamic.load(std::memory_order_relaxed);
+        const bool wantShoulder = ps2post::hdrDisplayCapable.load(std::memory_order_relaxed) &&
+                                  (dyn || effPeak > dispPeak * 1.001f);
+        const float shoulder = wantShoulder ? dispPeak : 0.0f;
+        const bool gamma22 = ps2post::hdrGamma22.load(std::memory_order_relaxed);
+        const bool sceneLinear = hasScene && (postOut.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+
+        const HdrPresentPush push{
+            {hasScene ? (r.x / static_cast<float>(extent.width)) : 0.0f,
+             hasScene ? (r.y / static_cast<float>(extent.height)) : 0.0f,
+             hasScene ? (r.w / static_cast<float>(extent.width)) : 0.0f,
+             hasScene ? (r.h / static_cast<float>(extent.height)) : 0.0f},
+            {hasScene ? (static_cast<float>(postOut.width) / static_cast<float>(backingW)) : 1.0f,
+             hasScene ? (static_cast<float>(postOut.height) / static_cast<float>(backingH)) : 1.0f,
+             0.5f / static_cast<float>(backingW),
+             0.5f / static_cast<float>(backingH)},
+            paper,
+            shoulder,
+            (gamma22 ? 1u : 0u) | (sceneLinear ? 2u : 0u) | ((activeHdrFormat == 2) ? 4u : 0u) | (hasOverlay ? 8u : 0u),
+            0u,
+        };
+        vk.vkCmdPushConstants(cmd, hdrPresentPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(push), &push);
+        vk.vkCmdDraw(cmd, 3u, 1u, 0u, 0u);
+        vk.vkCmdEndRenderPass(cmd);
+
+        if (hasScene)
+        {
+            imageBarrier(vk, cmd, postOut.image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                         VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
     }
 };
 
@@ -1383,29 +2189,14 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
 
     uint32_t count = 0;
     p.vk.vkGetPhysicalDeviceSurfaceFormatsKHR(p.physicalDevice, p.surface, &count, nullptr);
-    std::vector<VkSurfaceFormatKHR> formats(count);
-    p.vk.vkGetPhysicalDeviceSurfaceFormatsKHR(p.physicalDevice, p.surface, &count, formats.data());
-    if (formats.empty())
+    p.surfaceFormats.resize(count);
+    p.vk.vkGetPhysicalDeviceSurfaceFormatsKHR(p.physicalDevice, p.surface, &count, p.surfaceFormats.data());
+    if (p.surfaceFormats.empty())
     {
         error = "surface reports no formats";
         return false;
     }
-    // UNORM on purpose: the GS output is already display-encoded, as raylib showed it.
-    p.format = formats[0];
-    for (const VkSurfaceFormatKHR &f : formats)
-        if ((f.format == VK_FORMAT_B8G8R8A8_UNORM || f.format == VK_FORMAT_R8G8B8A8_UNORM) &&
-            f.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)
-        {
-            p.format = f;
-            break;
-        }
-    // The dump reads 4 bytes per pixel: other formats (e.g. 16-bit float) would overrun its buffer.
-    if (p.dumpAt && p.format.format != VK_FORMAT_B8G8R8A8_UNORM && p.format.format != VK_FORMAT_R8G8B8A8_UNORM)
-    {
-        std::fprintf(stderr, "[host] present dump disabled: swapchain format %d is not 8-bit RGBA\n",
-                     static_cast<int>(p.format.format));
-        p.dumpAt = 0;
-    }
+    p.selectSwapchainFormat();
 
     p.vk.vkGetPhysicalDeviceSurfacePresentModesKHR(p.physicalDevice, p.surface, &count, nullptr);
     std::vector<VkPresentModeKHR> modes(count);
@@ -1417,26 +2208,7 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
         p.unsyncedMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     p.presentMode = vsync ? VK_PRESENT_MODE_FIFO_KHR : p.unsyncedMode;
 
-    VkAttachmentDescription att{};
-    att.format = p.format.format;
-    att.samples = VK_SAMPLE_COUNT_1_BIT;
-    att.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    att.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-    att.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
-    VkSubpassDescription sub{};
-    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-    sub.colorAttachmentCount = 1;
-    sub.pColorAttachments = &ref;
-    VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-    rp.attachmentCount = 1;
-    rp.pAttachments = &att;
-    rp.subpassCount = 1;
-    rp.pSubpasses = &sub;
-    if (p.vk.vkCreateRenderPass(p.device, &rp, nullptr, &p.renderPass) != VK_SUCCESS)
+    if (!p.ensureRenderPasses())
     {
         error = "vkCreateRenderPass failed";
         return false;
@@ -1460,8 +2232,11 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
     if (!p.frameGraph.init(ctx))
         std::fprintf(stderr, "[host] frame graph unavailable; post-processing disabled\n");
     m_resizePending = true;
-    std::fprintf(stderr, "[host] Vulkan swapchain format=%d colorspace=%d present_mode=%d vsync=%d\n",
-                 static_cast<int>(p.format.format), static_cast<int>(p.format.colorSpace),
+    std::fprintf(stderr, "[host] Vulkan swapchain format=%d colorspace=%d hdr=%d (scRGB=%d HDR10=%d disp=%d) present_mode=%d vsync=%d\n",
+                 static_cast<int>(p.format.format), static_cast<int>(p.format.colorSpace), p.activeHdrFormat,
+                 ps2post::hdrScRgbSupported.load(std::memory_order_relaxed) ? 1 : 0,
+                 ps2post::hdrHdr10Supported.load(std::memory_order_relaxed) ? 1 : 0,
+                 ps2post::hdrDisplayCapable.load(std::memory_order_relaxed) ? 1 : 0,
                  static_cast<int>(p.presentMode), vsync ? 1 : 0);
     return true;
 }
@@ -1484,11 +2259,14 @@ void VkPresenter::shutdown()
         p.vk.vkDestroySurfaceKHR(p.instance, p.surface, nullptr);
     p.destroyFmv();
     p.destroySmoothMotion();
+    p.destroyHdrPresentResources();
     p.frameGraph.shutdown();
     p.destroyImage(p.scene, p.sceneMemory, p.sceneView);
     p.destroyImage(p.uiImg, p.uiMemory, p.uiView);
     if (p.renderPass)
         p.vk.vkDestroyRenderPass(p.device, p.renderPass, nullptr);
+    ps2post::hdrActive.store(false, std::memory_order_relaxed);
+    ps2post::hdrActiveFormat.store(0, std::memory_order_relaxed);
     if (p.fence)
         p.vk.vkDestroyFence(p.device, p.fence, nullptr);
     if (p.acquired)
@@ -1510,7 +2288,8 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
     if (!p.device)
         return;
     p.waitFence();
-    if (m_resizePending || !p.swapchain)
+    if (m_resizePending || !p.swapchain ||
+        p.hdrSwapchainEpochObserved != ps2post::hdrSwapchainEpoch.load(std::memory_order_acquire))
     {
         if (!p.createSwapchain())
             return; // minimized; the scene copy waits for the next fresh field
@@ -1576,18 +2355,10 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
                                 ? letterboxAspect(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height), targetAspect)
                                 : OutputRect{};
     const ps2vk::FrameGraphOutput postOut = p.recordPostProcess(rect, fresh);
-    p.recordLetterbox(p.images[index], rect, postOut);
 
     // Shared queue: ImGui's texture uploads submit on it too, so hold the lock from here.
     auto lock = p.lockQueue();
-    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    rb.renderPass = p.renderPass;
-    rb.framebuffer = p.framebuffers[index];
-    rb.renderArea.extent = p.extent;
-    p.vk.vkCmdBeginRenderPass(p.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-    if (imgui && p.imgui)
-        ImGui_ImplVulkan_RenderDrawData(imgui, p.cmd);
-    p.vk.vkCmdEndRenderPass(p.cmd);
+    p.recordFinalPresent(index, rect, postOut, imgui);
     const bool dumpNow = p.dumpAt && ++p.presentCount == p.dumpAt;
     // dumpAt is zero when the swapchain cannot be read back. A request that cannot be served this present
     // (no scene, no host memory) stays in its file for the next one.
@@ -1599,7 +2370,8 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
                      static_cast<unsigned long long>(p.presentCount));
     const VkResult endRes = p.vk.vkEndCommandBuffer(p.cmd);
 
-    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkPipelineStageFlags waitStage =
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &p.acquired;
@@ -1666,7 +2438,8 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
         return false;
     const auto t0 = std::chrono::steady_clock::now();
     p.waitFence();
-    if (m_resizePending || !p.swapchain)
+    if (m_resizePending || !p.swapchain ||
+        p.hdrSwapchainEpochObserved != ps2post::hdrSwapchainEpoch.load(std::memory_order_acquire))
     {
         if (!p.createSwapchain())
             return false;
@@ -1712,32 +2485,30 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
     {
         postOut = p.recordPostProcess(rect, false);
     }
-    p.recordLetterbox(p.images[index], rect, postOut);
-
-    auto lock = p.lockQueue();
-    VkRenderPassBeginInfo rb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-    rb.renderPass = p.renderPass;
-    rb.framebuffer = p.framebuffers[index];
-    rb.renderArea.extent = p.extent;
-    p.vk.vkCmdBeginRenderPass(p.cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-    if (imgui && p.imgui)
-        ImGui_ImplVulkan_RenderDrawData(imgui, p.cmd);
-    p.vk.vkCmdEndRenderPass(p.cmd);
-
-    const std::string request = (p.dumpAt && !p.dumpReq.empty()) ? readDumpRequest(p.dumpReq.c_str()) : std::string();
     const VkImage prevDumpImg = p.dumpSceneImage;
     const uint32_t prevDumpW = p.dumpSceneW;
     const uint32_t prevDumpH = p.dumpSceneH;
+    const VkFormat prevDumpFmt = p.dumpSceneFormat;
     p.dumpSceneImage = p.redrawScene;
     p.dumpSceneW = p.redrawSceneW;
     p.dumpSceneH = p.redrawSceneH;
+    p.dumpSceneFormat = postOut.image ? postOut.format : VK_FORMAT_R8G8B8A8_UNORM;
+    auto lock = p.lockQueue();
+    p.recordFinalPresent(index, rect, postOut, imgui);
+
+    const std::string request = (p.dumpAt && !p.dumpReq.empty()) ? readDumpRequest(p.dumpReq.c_str()) : std::string();
+    const uint32_t activeDumpW = p.dumpSceneW;
+    const uint32_t activeDumpH = p.dumpSceneH;
+    const VkFormat activeDumpFmt = p.dumpSceneFormat;
     const bool dump = !request.empty() && p.recordDump(p.images[index]);
     p.dumpSceneImage = prevDumpImg;
     p.dumpSceneW = prevDumpW;
     p.dumpSceneH = prevDumpH;
+    p.dumpSceneFormat = prevDumpFmt;
 
     const VkResult endRes = p.vk.vkEndCommandBuffer(p.cmd);
-    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    const VkPipelineStageFlags waitStage =
+        VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.waitSemaphoreCount = 1;
     si.pWaitSemaphores = &p.acquired;
@@ -1766,11 +2537,13 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
     lock = {};
     if (dump)
     {
-        p.dumpSceneW = p.redrawSceneW;
-        p.dumpSceneH = p.redrawSceneH;
+        p.dumpSceneW = activeDumpW;
+        p.dumpSceneH = activeDumpH;
+        p.dumpSceneFormat = activeDumpFmt;
         p.writeDump(request);
         p.dumpSceneW = prevDumpW;
         p.dumpSceneH = prevDumpH;
+        p.dumpSceneFormat = prevDumpFmt;
         std::remove(p.dumpReq.c_str());
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
@@ -1813,6 +2586,8 @@ bool VkPresenter::imguiInit()
     info.PipelineInfoMain.Subpass = 0;
     info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     p.imgui = ImGui_ImplVulkan_Init(&info);
+    if (p.imgui)
+        p.imguiRenderPass = p.renderPass;
     return p.imgui;
 }
 
@@ -1839,4 +2614,5 @@ void VkPresenter::imguiShutdown()
     m->waitFence();
     ImGui_ImplVulkan_Shutdown();
     m->imgui = false;
+    m->imguiRenderPass = VK_NULL_HANDLE;
 }

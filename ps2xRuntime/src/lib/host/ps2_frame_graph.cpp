@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 
@@ -42,7 +44,8 @@ namespace
     X(vkCmdBindDescriptorSets)           \
     X(vkCmdPushConstants)                \
     X(vkCmdDispatch)                     \
-    X(vkCmdCopyImage)
+    X(vkCmdCopyImage)                    \
+    X(vkCmdClearColorImage)
 
     struct FgVk
     {
@@ -59,6 +62,7 @@ namespace
         VkImageView view = VK_NULL_HANDLE;
         uint32_t w = 0u;
         uint32_t h = 0u;
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
         VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
         uint64_t lastUsedEpoch = 0u;
     };
@@ -124,6 +128,30 @@ namespace
         int32_t srcW, srcH, pad0, pad1;
     };
 
+    struct HdrLightsPush
+    {
+        int32_t w, h;
+        uint32_t count, pad;
+    };
+
+    struct HdrAdaptPush
+    {
+        float k, kCut, pad0, pad1;
+    };
+
+    struct HdrScenePush
+    {
+        float params0[4];
+        float params1[4];
+        float params2[4];
+        int32_t params3[4];
+    };
+
+    constexpr uint32_t kHdrMaxLightBoxes = 128u;
+    constexpr uint32_t kHdrDynStatsW = 64u;
+    constexpr uint32_t kHdrDynStatsH = 36u;
+    constexpr float kHdrDynAdaptSpeed = 0.5f;
+
     uint32_t findMemoryType(const FgVk &vk, VkPhysicalDevice phys, uint32_t typeBits, VkMemoryPropertyFlags want)
     {
         VkPhysicalDeviceMemoryProperties props{};
@@ -165,6 +193,7 @@ namespace ps2vk
         VkDevice device = VK_NULL_HANDLE;
 
         VkSampler linearSampler = VK_NULL_HANDLE;
+        VkSampler nearestSampler = VK_NULL_HANDLE;
         std::vector<ImageRes> scratch;
         uint64_t epoch = 0u;
         uint64_t resourceGen = 1u;
@@ -188,13 +217,31 @@ namespace ps2vk
         uint64_t uploadedLutGen = 0u;
         int uploadedLutPreset = -1;
 
+        // Etapa N HDR resources, allocated on demand when HDR scene grading is active.
+        ImageRes hdrLightMask{};
+        ImageRes hdrStatsImg{};
+        ImageRes hdrAdaptImg[2]{};
+        ImageRes hdrDummyRgba8{};
+        ImageRes hdrDummyRgba32f{};
+        uint32_t hdrAdaptCur = 0u;
+        bool hdrAdaptValid = false;
+        uint64_t hdrAdaptLastNs = 0u;
+        VkBuffer hdrLightBuf = VK_NULL_HANDLE;
+        VkDeviceMemory hdrLightMem = VK_NULL_HANDLE;
+        void *hdrLightMapped = nullptr;
+
         ComputePassRes deinterlacePass{};
         ComputePassRes tonemapPass{};
         ComputePassRes fxaaPass{};
         ComputePassRes casPass{};
         ComputePassRes crtPass{};
         ComputePassRes lutPass{};
+        ComputePassRes hdrLightsPass{};
+        ComputePassRes hdrStatsPass{};
+        ComputePassRes hdrAdaptPass{};
+        ComputePassRes hdrScenePass{};
         ComputePassRes uiComposePass{};
+        ComputePassRes uiComposeHdrPass{};
 
         std::vector<FramePass> passes;
 
@@ -235,9 +282,13 @@ namespace ps2vk
             img = ImageRes{};
         }
 
-        bool ensureImage(ImageRes &img, uint32_t w, uint32_t h, VkImageUsageFlags usage)
+        bool ensureImage(ImageRes &img,
+                         uint32_t w,
+                         uint32_t h,
+                         VkImageUsageFlags usage,
+                         VkFormat format = VK_FORMAT_R8G8B8A8_UNORM)
         {
-            if (img.image && img.w == w && img.h == h)
+            if (img.image && img.w == w && img.h == h && img.format == format)
                 return true;
             destroyImage(img);
             if (w == 0u || h == 0u)
@@ -245,7 +296,7 @@ namespace ps2vk
 
             VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ii.imageType = VK_IMAGE_TYPE_2D;
-            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.format = format;
             ii.extent = {w, h, 1};
             ii.mipLevels = 1;
             ii.arrayLayers = 1;
@@ -272,7 +323,7 @@ namespace ps2vk
             VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             vi.image = img.image;
             vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.format = format;
             vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             if (vk.vkCreateImageView(device, &vi, nullptr, &img.view) != VK_SUCCESS)
             {
@@ -281,6 +332,7 @@ namespace ps2vk
             }
             img.w = w;
             img.h = h;
+            img.format = format;
             img.layout = VK_IMAGE_LAYOUT_UNDEFINED;
             return true;
         }
@@ -302,11 +354,11 @@ namespace ps2vk
             }
         }
 
-        size_t acquireScratch(uint32_t w, uint32_t h, VkImage curImg, VkImage inImg)
+        size_t acquireScratch(uint32_t w, uint32_t h, VkFormat format, VkImage curImg, VkImage inImg)
         {
             for (size_t i = 0; i < scratch.size(); ++i)
             {
-                if (scratch[i].w == w && scratch[i].h == h &&
+                if (scratch[i].w == w && scratch[i].h == h && scratch[i].format == format &&
                     scratch[i].image != curImg && scratch[i].image != inImg)
                 {
                     scratch[i].lastUsedEpoch = epoch;
@@ -316,7 +368,8 @@ namespace ps2vk
             ImageRes fresh{};
             if (!ensureImage(fresh, w, h,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             format))
                 return SIZE_MAX;
             fresh.lastUsedEpoch = epoch;
             scratch.push_back(fresh);
@@ -421,16 +474,108 @@ namespace ps2vk
 
         bool ensureSampler()
         {
-            if (linearSampler)
+            if (!linearSampler)
+            {
+                VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                sci.magFilter = VK_FILTER_LINEAR;
+                sci.minFilter = VK_FILTER_LINEAR;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                if (vk.vkCreateSampler(device, &sci, nullptr, &linearSampler) != VK_SUCCESS)
+                    return false;
+            }
+            if (!nearestSampler)
+            {
+                VkSamplerCreateInfo nci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                nci.magFilter = VK_FILTER_NEAREST;
+                nci.minFilter = VK_FILTER_NEAREST;
+                nci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                nci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                nci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                nci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                if (vk.vkCreateSampler(device, &nci, nullptr, &nearestSampler) != VK_SUCCESS)
+                    return false;
+            }
+            return true;
+        }
+
+        void destroyHdrResources()
+        {
+            destroyImage(hdrLightMask);
+            destroyImage(hdrStatsImg);
+            destroyImage(hdrAdaptImg[0]);
+            destroyImage(hdrAdaptImg[1]);
+            destroyImage(hdrDummyRgba8);
+            destroyImage(hdrDummyRgba32f);
+            hdrAdaptCur = 0u;
+            hdrAdaptValid = false;
+            hdrAdaptLastNs = 0u;
+            if (hdrLightBuf || hdrLightMem)
+                ++resourceGen;
+            if (hdrLightBuf)
+                vk.vkDestroyBuffer(device, hdrLightBuf, nullptr);
+            if (hdrLightMem)
+                vk.vkFreeMemory(device, hdrLightMem, nullptr);
+            hdrLightBuf = VK_NULL_HANDLE;
+            hdrLightMem = VK_NULL_HANDLE;
+            hdrLightMapped = nullptr;
+        }
+
+        bool ensureZeroDummyImage(VkCommandBuffer cmd, ImageRes &img, VkFormat fmt)
+        {
+            const bool created = (img.image == VK_NULL_HANDLE || img.format != fmt);
+            if (!ensureImage(img, 1u, 1u, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, fmt))
+                return false;
+            if (created || img.layout == VK_IMAGE_LAYOUT_UNDEFINED)
+            {
+                imageBarrier(vk, cmd, img.image, img.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             0u, VK_ACCESS_TRANSFER_WRITE_BIT,
+                             VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                const VkClearColorValue zero{{0.0f, 0.0f, 0.0f, 0.0f}};
+                const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+                vk.vkCmdClearColorImage(cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+                imageBarrier(vk, cmd, img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                             VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                img.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            }
+            return true;
+        }
+
+        bool ensureHdrLightBuffer()
+        {
+            if (hdrLightBuf && hdrLightMapped)
                 return true;
-            VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-            sci.magFilter = VK_FILTER_LINEAR;
-            sci.minFilter = VK_FILTER_LINEAR;
-            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-            sci.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            sci.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-            return vk.vkCreateSampler(device, &sci, nullptr, &linearSampler) == VK_SUCCESS;
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(kHdrMaxLightBoxes) * 16ull;
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = bytes;
+            bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            if (vk.vkCreateBuffer(device, &bi, nullptr, &hdrLightBuf) != VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vk.vkGetBufferMemoryRequirements(device, hdrLightBuf, &req);
+            const uint32_t type = findMemoryType(vk, physicalDevice, req.memoryTypeBits,
+                                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            if (type == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &hdrLightMem) != VK_SUCCESS ||
+                vk.vkBindBufferMemory(device, hdrLightBuf, hdrLightMem, 0) != VK_SUCCESS ||
+                vk.vkMapMemory(device, hdrLightMem, 0, bytes, 0, &hdrLightMapped) != VK_SUCCESS)
+            {
+                vk.vkDestroyBuffer(device, hdrLightBuf, nullptr);
+                if (hdrLightMem)
+                    vk.vkFreeMemory(device, hdrLightMem, nullptr);
+                hdrLightBuf = VK_NULL_HANDLE;
+                hdrLightMem = VK_NULL_HANDLE;
+                hdrLightMapped = nullptr;
+                return false;
+            }
+            ++resourceGen;
+            return true;
         }
 
         void destroyLutBuffer()
@@ -845,7 +990,325 @@ namespace ps2vk
                 },
             });
 
-            // 7. Separated premultiplied UI composition (runs cleanly after CRT/Tonemap/FXAA/CAS/LUT).
+            // 7. Etapa N: Native HDR grading & light lift (RGBA8 -> linear scRGB RGBA16F).
+            passes.push_back(FramePass{
+                "hdr_scene",
+                true,
+                [](const FramePacket &pkt) {
+                    return !pkt.movie && ps2post::isHdrGradingActive();
+                },
+                nullptr,
+                [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
+                    if (!ensureSampler() ||
+                        !ensureComputePass(hdrScenePass, ps2vk_shaders::kPpHdrSceneSpv,
+                                           sizeof(ps2vk_shaders::kPpHdrSceneSpv),
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                                           sizeof(HdrScenePush)))
+                        return false;
+
+                    const float rawPaper = ps2post::effectiveHdrPaperNits() / 80.0f;
+                    const float rawPeak = ps2post::effectiveHdrPeakNits() / 80.0f;
+                    const float lightsBoost = ps2post::hdrLightsValue();
+                    const float contrastVal = ps2post::hdrContrastValue();
+                    const bool isPure3d = (ctx.packet.drawTagMask & kDrawTagBackgroundMask) == 0u;
+                    const bool dynOn = ps2post::hdrDynamic.load(std::memory_order_relaxed);
+                    const bool gamma22 = ps2post::hdrGamma22.load(std::memory_order_relaxed);
+                    const bool debugTint = ps2post::hdrDebugTint.load(std::memory_order_relaxed);
+                    const int32_t maskStepPx = (dst.height >= 1080u) ? static_cast<int32_t>(dst.height / 540u) : 1;
+
+                    // 7a. Rasterize additive light boxes into RGBA8 soft ellipse mask (or bind 1x1 zero dummy).
+                    const uint32_t lightCount =
+                        (!ctx.packet.hdrLights.empty() && lightsBoost > 0.0f && rawPeak > rawPaper)
+                            ? static_cast<uint32_t>(std::min<size_t>(ctx.packet.hdrLights.size(), kHdrMaxLightBoxes))
+                            : 0u;
+                    VkImageView lightView = VK_NULL_HANDLE;
+                    if (lightCount > 0u)
+                    {
+                        const uint32_t lmW = std::max(1u, std::min(src.width, 960u));
+                        const uint32_t lmH = std::max(1u, std::min(src.height, 540u));
+                        if (ensureImage(hdrLightMask, lmW, lmH,
+                                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                        VK_FORMAT_R8G8B8A8_UNORM) &&
+                            ensureHdrLightBuffer() &&
+                            ensureComputePass(hdrLightsPass, ps2vk_shaders::kPpHdrLightsSpv,
+                                              sizeof(ps2vk_shaders::kPpHdrLightsSpv),
+                                              {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                              sizeof(HdrLightsPush)))
+                        {
+                            float *dstBoxes = static_cast<float *>(hdrLightMapped);
+                            for (uint32_t i = 0u; i < lightCount; ++i)
+                            {
+                                const GSHdrLightBox &b = ctx.packet.hdrLights[i];
+                                dstBoxes[i * 4u + 0u] = b.x0;
+                                dstBoxes[i * 4u + 1u] = b.y0;
+                                dstBoxes[i * 4u + 2u] = b.x1;
+                                dstBoxes[i * 4u + 3u] = b.y1;
+                            }
+                            if (hdrLightsPass.boundGen != resourceGen ||
+                                hdrLightsPass.boundViews[0] != hdrLightMask.view ||
+                                hdrLightsPass.boundBuffer != hdrLightBuf)
+                            {
+                                const VkDescriptorImageInfo img{VK_NULL_HANDLE, hdrLightMask.view, VK_IMAGE_LAYOUT_GENERAL};
+                                const VkDescriptorBufferInfo buf{hdrLightBuf, 0, VK_WHOLE_SIZE};
+                                VkWriteDescriptorSet wr[2]{};
+                                wr[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                wr[0].dstSet = hdrLightsPass.set;
+                                wr[0].dstBinding = 0;
+                                wr[0].descriptorCount = 1;
+                                wr[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                                wr[0].pImageInfo = &img;
+                                wr[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                wr[1].dstSet = hdrLightsPass.set;
+                                wr[1].dstBinding = 1;
+                                wr[1].descriptorCount = 1;
+                                wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                                wr[1].pBufferInfo = &buf;
+                                vk.vkUpdateDescriptorSets(device, 2u, wr, 0, nullptr);
+                                hdrLightsPass.boundViews = {hdrLightMask.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                                hdrLightsPass.boundBuffer = hdrLightBuf;
+                                hdrLightsPass.boundGen = resourceGen;
+                            }
+                            const bool undef = (hdrLightMask.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+                            imageBarrier(vk, ctx.cmd, hdrLightMask.image, hdrLightMask.layout, VK_IMAGE_LAYOUT_GENERAL,
+                                         undef ? 0u : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                         undef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrLightsPass.pipeline);
+                            vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrLightsPass.pipeLayout,
+                                                       0, 1, &hdrLightsPass.set, 0, nullptr);
+                            const HdrLightsPush lpush{static_cast<int32_t>(lmW), static_cast<int32_t>(lmH), lightCount, 0u};
+                            vk.vkCmdPushConstants(ctx.cmd, hdrLightsPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                                  0, sizeof(lpush), &lpush);
+                            vk.vkCmdDispatch(ctx.cmd, (lmW + 15u) / 16u, (lmH + 7u) / 8u, 1u);
+                            imageBarrier(vk, ctx.cmd, hdrLightMask.image, VK_IMAGE_LAYOUT_GENERAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            hdrLightMask.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            lightView = hdrLightMask.view;
+                        }
+                    }
+                    const bool hasLights = (lightView != VK_NULL_HANDLE);
+                    if (!hasLights)
+                    {
+                        if (!ensureZeroDummyImage(ctx.cmd, hdrDummyRgba8, VK_FORMAT_R8G8B8A8_UNORM))
+                            return false;
+                        lightView = hdrDummyRgba8.view;
+                    }
+
+                    const int32_t baseFlags =
+                        (gamma22 ? 1 : 0) |
+                        (dynOn ? 2 : 0) |
+                        (hasLights ? 4 : 0) |
+                        (debugTint ? 8 : 0) |
+                        (isPure3d ? 16 : 0);
+
+                    HdrScenePush push{
+                        {rawPaper, rawPeak, lightsBoost, std::clamp(ps2post::hdrKnee.load(std::memory_order_relaxed), 0.0f, 0.95f)},
+                        {0.4f * contrastVal, isPure3d ? 0.45f * contrastVal : 0.0f, 0.85f, 1.0f},
+                        {0.5f, 0.015f, 0.30f, 0.0f},
+                        {static_cast<int32_t>(src.width), static_cast<int32_t>(src.height), baseFlags, maskStepPx},
+                    };
+
+                    // 7b. Dynamic GPU exposure & highlight compressor (64x36 stats -> 1x1 ping-pong adapt).
+                    VkImageView adaptView = VK_NULL_HANDLE;
+                    bool dynReady = false;
+                    if (dynOn)
+                    {
+                        if (!ensureZeroDummyImage(ctx.cmd, hdrDummyRgba32f, VK_FORMAT_R32G32B32A32_SFLOAT))
+                            return false;
+
+                        if (hdrAdaptValid && !ctx.fresh)
+                        {
+                            adaptView = hdrAdaptImg[hdrAdaptCur].view;
+                            dynReady = (adaptView != VK_NULL_HANDLE);
+                        }
+                        else if (ensureImage(hdrStatsImg, kHdrDynStatsW, kHdrDynStatsH,
+                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                             VK_FORMAT_R16G16B16A16_SFLOAT) &&
+                                 ensureImage(hdrAdaptImg[0], 1u, 1u,
+                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                             VK_FORMAT_R32G32B32A32_SFLOAT) &&
+                                 ensureImage(hdrAdaptImg[1], 1u, 1u,
+                                             VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                             VK_FORMAT_R32G32B32A32_SFLOAT) &&
+                                 ensureComputePass(hdrStatsPass, ps2vk_shaders::kPpHdrStatsSpv,
+                                                   sizeof(ps2vk_shaders::kPpHdrStatsSpv),
+                                                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                                                   sizeof(HdrScenePush)) &&
+                                 ensureComputePass(hdrAdaptPass, ps2vk_shaders::kPpHdrAdaptSpv,
+                                                   sizeof(ps2vk_shaders::kPpHdrAdaptSpv),
+                                                   {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                                                   sizeof(HdrAdaptPush)))
+                        {
+                            if (hdrStatsPass.boundGen != resourceGen ||
+                                hdrStatsPass.boundViews[0] != src.view ||
+                                hdrStatsPass.boundViews[1] != lightView ||
+                                hdrStatsPass.boundViews[2] != hdrStatsImg.view)
+                            {
+                                const VkDescriptorImageInfo imgs[3] = {
+                                    {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                    {linearSampler, lightView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                    {VK_NULL_HANDLE, hdrStatsImg.view, VK_IMAGE_LAYOUT_GENERAL},
+                                };
+                                VkWriteDescriptorSet wr[3]{};
+                                for (uint32_t i = 0u; i < 3u; ++i)
+                                {
+                                    wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                    wr[i].dstSet = hdrStatsPass.set;
+                                    wr[i].dstBinding = i;
+                                    wr[i].descriptorCount = 1;
+                                    wr[i].descriptorType = (i == 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                                     : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                                    wr[i].pImageInfo = &imgs[i];
+                                }
+                                vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
+                                hdrStatsPass.boundViews = {src.view, lightView, hdrStatsImg.view, VK_NULL_HANDLE};
+                                hdrStatsPass.boundGen = resourceGen;
+                            }
+                            const bool stUndef = (hdrStatsImg.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+                            imageBarrier(vk, ctx.cmd, hdrStatsImg.image, hdrStatsImg.layout, VK_IMAGE_LAYOUT_GENERAL,
+                                         stUndef ? 0u : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                         stUndef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrStatsPass.pipeline);
+                            vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrStatsPass.pipeLayout,
+                                                       0, 1, &hdrStatsPass.set, 0, nullptr);
+                            vk.vkCmdPushConstants(ctx.cmd, hdrStatsPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                                  0, sizeof(push), &push);
+                            vk.vkCmdDispatch(ctx.cmd, (kHdrDynStatsW + 15u) / 16u, (kHdrDynStatsH + 7u) / 8u, 1u);
+                            imageBarrier(vk, ctx.cmd, hdrStatsImg.image, VK_IMAGE_LAYOUT_GENERAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            hdrStatsImg.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+                            const uint64_t nowNs = static_cast<uint64_t>(
+                                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count());
+                            float dt = hdrAdaptLastNs ? static_cast<float>(nowNs - hdrAdaptLastNs) * 1e-9f : 1.0f;
+                            dt = std::clamp(dt, 0.0f, 0.25f);
+                            hdrAdaptLastNs = nowNs;
+                            const float k = hdrAdaptValid ? (1.0f - std::exp(-dt / kHdrDynAdaptSpeed)) : 1.0f;
+                            const float kCut = hdrAdaptValid ? (1.0f - std::exp(-4.0f * dt / kHdrDynAdaptSpeed)) : 1.0f;
+
+                            const uint32_t nextIdx = hdrAdaptValid ? (hdrAdaptCur ^ 1u) : hdrAdaptCur;
+                            const VkImageView prevView = hdrAdaptValid ? hdrAdaptImg[hdrAdaptCur].view : hdrDummyRgba32f.view;
+                            ImageRes &dstAdapt = hdrAdaptImg[nextIdx];
+
+                            if (hdrAdaptPass.boundGen != resourceGen ||
+                                hdrAdaptPass.boundViews[0] != hdrStatsImg.view ||
+                                hdrAdaptPass.boundViews[1] != prevView ||
+                                hdrAdaptPass.boundViews[2] != dstAdapt.view)
+                            {
+                                const VkDescriptorImageInfo imgs[3] = {
+                                    {nearestSampler, hdrStatsImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                    {nearestSampler, prevView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                    {VK_NULL_HANDLE, dstAdapt.view, VK_IMAGE_LAYOUT_GENERAL},
+                                };
+                                VkWriteDescriptorSet wr[3]{};
+                                for (uint32_t i = 0u; i < 3u; ++i)
+                                {
+                                    wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                                    wr[i].dstSet = hdrAdaptPass.set;
+                                    wr[i].dstBinding = i;
+                                    wr[i].descriptorCount = 1;
+                                    wr[i].descriptorType = (i == 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                                     : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                                    wr[i].pImageInfo = &imgs[i];
+                                }
+                                vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
+                                hdrAdaptPass.boundViews = {hdrStatsImg.view, prevView, dstAdapt.view, VK_NULL_HANDLE};
+                                hdrAdaptPass.boundGen = resourceGen;
+                            }
+                            const bool adUndef = (dstAdapt.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+                            imageBarrier(vk, ctx.cmd, dstAdapt.image, dstAdapt.layout, VK_IMAGE_LAYOUT_GENERAL,
+                                         adUndef ? 0u : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                                         adUndef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrAdaptPass.pipeline);
+                            vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrAdaptPass.pipeLayout,
+                                                       0, 1, &hdrAdaptPass.set, 0, nullptr);
+                            const HdrAdaptPush apush{k, kCut, 0.0f, 0.0f};
+                            vk.vkCmdPushConstants(ctx.cmd, hdrAdaptPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                                  0, sizeof(apush), &apush);
+                            vk.vkCmdDispatch(ctx.cmd, 1u, 1u, 1u);
+                            imageBarrier(vk, ctx.cmd, dstAdapt.image, VK_IMAGE_LAYOUT_GENERAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                            dstAdapt.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                            hdrAdaptCur = nextIdx;
+                            hdrAdaptValid = true;
+                            adaptView = dstAdapt.view;
+                            dynReady = true;
+                        }
+                    }
+                    else
+                    {
+                        hdrAdaptValid = false;
+                        hdrAdaptLastNs = 0u;
+                    }
+
+                    if (!dynReady)
+                    {
+                        if (!ensureZeroDummyImage(ctx.cmd, hdrDummyRgba32f, VK_FORMAT_R32G32B32A32_SFLOAT))
+                            return false;
+                        adaptView = hdrDummyRgba32f.view;
+                        push.params3[2] &= ~2;
+                    }
+
+                    push.params3[0] = static_cast<int32_t>(dst.width);
+                    push.params3[1] = static_cast<int32_t>(dst.height);
+
+                    if (hdrScenePass.boundGen != resourceGen ||
+                        hdrScenePass.boundViews[0] != src.view ||
+                        hdrScenePass.boundViews[1] != lightView ||
+                        hdrScenePass.boundViews[2] != adaptView ||
+                        hdrScenePass.boundViews[3] != dst.view)
+                    {
+                        const VkDescriptorImageInfo imgs[4] = {
+                            {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                            {linearSampler, lightView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                            {nearestSampler, adaptView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                            {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL},
+                        };
+                        VkWriteDescriptorSet wr[4]{};
+                        for (uint32_t i = 0u; i < 4u; ++i)
+                        {
+                            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                            wr[i].dstSet = hdrScenePass.set;
+                            wr[i].dstBinding = i;
+                            wr[i].descriptorCount = 1;
+                            wr[i].descriptorType = (i == 3u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                             : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                            wr[i].pImageInfo = &imgs[i];
+                        }
+                        vk.vkUpdateDescriptorSets(device, 4u, wr, 0, nullptr);
+                        hdrScenePass.boundViews = {src.view, lightView, adaptView, dst.view};
+                        hdrScenePass.boundGen = resourceGen;
+                    }
+
+                    vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrScenePass.pipeline);
+                    vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrScenePass.pipeLayout,
+                                               0, 1, &hdrScenePass.set, 0, nullptr);
+                    vk.vkCmdPushConstants(ctx.cmd, hdrScenePass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                          0, sizeof(push), &push);
+                    vk.vkCmdDispatch(ctx.cmd, (dst.width + 15u) / 16u, (dst.height + 7u) / 8u, 1u);
+                    return true;
+                },
+                [](const FramePassContext &, VkFormat) { return VK_FORMAT_R16G16B16A16_SFLOAT; },
+            });
+
+            // 8. Separated premultiplied UI composition (runs cleanly after CRT/Tonemap/FXAA/CAS/LUT/HDR).
             passes.push_back(FramePass{
                 "ui_compose",
                 true,
@@ -861,18 +1324,22 @@ namespace ps2vk
                     }
                 },
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
+                    const bool hdrOut = (dst.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+                    ComputePassRes &passRes = hdrOut ? uiComposeHdrPass : uiComposePass;
+                    const uint32_t *spv = hdrOut ? ps2vk_shaders::kPpUiComposeHdrSpv : ps2vk_shaders::kPpUiComposeSpv;
+                    const size_t spvBytes = hdrOut ? sizeof(ps2vk_shaders::kPpUiComposeHdrSpv)
+                                                   : sizeof(ps2vk_shaders::kPpUiComposeSpv);
                     if (ctx.uiView == VK_NULL_HANDLE || !ensureSampler() ||
-                        !ensureComputePass(uiComposePass, ps2vk_shaders::kPpUiComposeSpv,
-                                           sizeof(ps2vk_shaders::kPpUiComposeSpv),
+                        !ensureComputePass(passRes, spv, spvBytes,
                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
                                            sizeof(UiComposePush)))
                         return false;
-                    if (uiComposePass.boundGen != resourceGen ||
-                        uiComposePass.boundViews[0] != src.view ||
-                        uiComposePass.boundViews[1] != dst.view ||
-                        uiComposePass.boundViews[2] != ctx.uiView ||
-                        uiComposePass.boundSampler != linearSampler)
+                    if (passRes.boundGen != resourceGen ||
+                        passRes.boundViews[0] != src.view ||
+                        passRes.boundViews[1] != dst.view ||
+                        passRes.boundViews[2] != ctx.uiView ||
+                        passRes.boundSampler != linearSampler)
                     {
                         const VkDescriptorImageInfo imgs[3] = {
                             {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -883,7 +1350,7 @@ namespace ps2vk
                         for (uint32_t i = 0; i < 3u; ++i)
                         {
                             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            wr[i].dstSet = uiComposePass.set;
+                            wr[i].dstSet = passRes.set;
                             wr[i].dstBinding = i;
                             wr[i].descriptorCount = 1;
                             wr[i].descriptorType = (i == 1u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -891,19 +1358,21 @@ namespace ps2vk
                             wr[i].pImageInfo = &imgs[i];
                         }
                         vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
-                        uiComposePass.boundViews = {src.view, dst.view, ctx.uiView, VK_NULL_HANDLE};
-                        uiComposePass.boundSampler = linearSampler;
-                        uiComposePass.boundGen = resourceGen;
+                        passRes.boundViews = {src.view, dst.view, ctx.uiView, VK_NULL_HANDLE};
+                        passRes.boundSampler = linearSampler;
+                        passRes.boundGen = resourceGen;
                     }
 
-                    vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, uiComposePass.pipeline);
-                    vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, uiComposePass.pipeLayout,
-                                               0, 1, &uiComposePass.set, 0, nullptr);
+                    vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passRes.pipeline);
+                    vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passRes.pipeLayout,
+                                               0, 1, &passRes.set, 0, nullptr);
+                    const float gain = hdrOut ? (ps2post::effectiveHdrPaperNits() / 80.0f) : 1.0f;
+                    const uint32_t flags = (hdrOut && ps2post::hdrGamma22.load(std::memory_order_relaxed)) ? 1u : 0u;
                     UiComposePush push{
                         static_cast<int32_t>(dst.width),
                         static_cast<int32_t>(dst.height),
-                        1.0f,
-                        0u,
+                        gain,
+                        flags,
                         {0.0f, 0.0f, 1.0f, 1.0f},
                         static_cast<int32_t>(src.width),
                         static_cast<int32_t>(src.height),
@@ -911,10 +1380,15 @@ namespace ps2vk
                         0,
                     };
                     computeUiAnchorRect(ctx.packet.contentAspect, push.anchorRect);
-                    vk.vkCmdPushConstants(ctx.cmd, uiComposePass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                    vk.vkCmdPushConstants(ctx.cmd, passRes.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (dst.width + 15u) / 16u, (dst.height + 7u) / 8u, 1u);
                     return true;
+                },
+                [](const FramePassContext &, VkFormat srcFormat) {
+                    return (srcFormat == VK_FORMAT_R16G16B16A16_SFLOAT)
+                               ? VK_FORMAT_R16G16B16A16_SFLOAT
+                               : VK_FORMAT_R8G8B8A8_UNORM;
                 },
             });
         }
@@ -975,16 +1449,25 @@ namespace ps2vk
         m->pruneScratch(true);
         m->clearHistory();
         m->destroyLutBuffer();
+        m->destroyHdrResources();
         m->destroyPassRes(m->deinterlacePass);
         m->destroyPassRes(m->tonemapPass);
         m->destroyPassRes(m->fxaaPass);
         m->destroyPassRes(m->casPass);
         m->destroyPassRes(m->crtPass);
         m->destroyPassRes(m->lutPass);
+        m->destroyPassRes(m->hdrLightsPass);
+        m->destroyPassRes(m->hdrStatsPass);
+        m->destroyPassRes(m->hdrAdaptPass);
+        m->destroyPassRes(m->hdrScenePass);
         m->destroyPassRes(m->uiComposePass);
+        m->destroyPassRes(m->uiComposeHdrPass);
         if (m->linearSampler)
             m->vk.vkDestroySampler(m->device, m->linearSampler, nullptr);
+        if (m->nearestSampler)
+            m->vk.vkDestroySampler(m->device, m->nearestSampler, nullptr);
         m->linearSampler = VK_NULL_HANDLE;
+        m->nearestSampler = VK_NULL_HANDLE;
         m->passes.clear();
         m->device = VK_NULL_HANDLE;
         m->physicalDevice = VK_NULL_HANDLE;
@@ -1043,6 +1526,9 @@ namespace ps2vk
         if (static_cast<ps2post::LutPreset>(ps2post::lut.load(std::memory_order_relaxed)) == ps2post::LutPreset::Off &&
             m->lutBuf)
             m->destroyLutBuffer();
+        if (!ps2post::isHdrGradingActive() &&
+            (m->hdrLightBuf || m->hdrStatsImg.image || m->hdrLightMask.image || m->hdrDummyRgba8.image))
+            m->destroyHdrResources();
 
         std::vector<const FramePass *> active;
         active.reserve(m->passes.size());
@@ -1070,7 +1556,7 @@ namespace ps2vk
             return out;
 
         VkImageLayout inputLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        FrameGraphImageRef cur{inputImage, inputView, inWidth, inHeight};
+        FrameGraphImageRef cur{inputImage, inputView, inWidth, inHeight, VK_FORMAT_R8G8B8A8_UNORM};
         VkImageLayout curLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         size_t curIdx = SIZE_MAX;
 
@@ -1084,7 +1570,8 @@ namespace ps2vk
             if (dstW == 0u || dstH == 0u)
                 continue;
 
-            const size_t dstIdx = m->acquireScratch(dstW, dstH, cur.image, inputImage);
+            const VkFormat dstFmt = pass->outputFormat ? pass->outputFormat(ctx, cur.format) : cur.format;
+            const size_t dstIdx = m->acquireScratch(dstW, dstH, dstFmt, cur.image, inputImage);
             if (dstIdx == SIZE_MAX)
                 break;
             ImageRes &dstRes = m->scratch[dstIdx];
@@ -1116,7 +1603,7 @@ namespace ps2vk
                                   : (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
-            const FrameGraphImageRef dstRef{dstRes.image, dstRes.view, dstRes.w, dstRes.h};
+            const FrameGraphImageRef dstRef{dstRes.image, dstRes.view, dstRes.w, dstRes.h, dstRes.format};
             if (!pass->record || !pass->record(ctx, cur, dstRef))
             {
                 dstRes.layout = VK_IMAGE_LAYOUT_GENERAL;
@@ -1148,6 +1635,7 @@ namespace ps2vk
         out.view = cur.view;
         out.width = cur.width;
         out.height = cur.height;
+        out.format = cur.format;
         return out;
     }
 } // namespace ps2vk

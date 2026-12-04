@@ -428,6 +428,14 @@ struct GSRedrawSnapshot
     std::vector<GSRedrawDraw> draws;
 };
 
+struct GSHdrLightBox
+{
+    float x0 = 0.0f; // normalized [0, 1] inside the display rect
+    float y0 = 0.0f;
+    float x1 = 0.0f;
+    float y1 = 0.0f;
+};
+
 // A presented field that stays on the GPU: rows of `rowPixels` RGBA8 texels in a device buffer.
 // `mapped` lets a caller read it back on demand (captures, parity); valid until the next latch.
 struct GSGpuFrame
@@ -461,6 +469,7 @@ struct GSGpuFrame
     GSCameraData camera{};
     float contentAspect = 0.0f;
     std::shared_ptr<const GSRedrawSnapshot> redraw;
+    std::vector<GSHdrLightBox> hdrLights;
 
     explicit operator bool() const { return buffer != 0u && width != 0u && height != 0u; }
 };
@@ -503,6 +512,7 @@ struct FramePacket
     uint32_t drawTagMask = 0u;
     float contentAspect = 0.0f;
     std::shared_ptr<const GSRedrawSnapshot> redraw;
+    std::vector<GSHdrLightBox> hdrLights;
 
     explicit operator bool() const { return static_cast<bool>(color); }
 
@@ -522,6 +532,7 @@ struct FramePacket
         pkt.drawTagMask = gpu.drawTagMask;
         pkt.contentAspect = gpu.contentAspect;
         pkt.redraw = gpu.redraw;
+        pkt.hdrLights = gpu.hdrLights;
         if (gpu.uiValid && gpu.uiBuffer != 0u && gpu.uiWidth != 0u && gpu.uiHeight != 0u)
         {
             pkt.ui.buffer = gpu.uiBuffer;

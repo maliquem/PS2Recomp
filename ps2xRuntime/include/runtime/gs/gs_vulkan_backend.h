@@ -836,4 +836,20 @@ private:
     mutable uint64_t m_redrawLastHdKey = 0u;
     mutable uint32_t m_redrawLastHdOrigW = 0u;
     mutable uint32_t m_redrawLastHdOrigH = 0u;
+
+    // Etapa N: Additive scene light bounding boxes (1x GS coordinates) collected for HDR highlight boost.
+    struct PendingHdrLight
+    {
+        uint32_t fbpBlock = 0u;
+        int32_t x0 = 0;
+        int32_t y0 = 0;
+        int32_t x1 = 0;
+        int32_t y1 = 0;
+    };
+    mutable std::vector<PendingHdrLight> m_hdrLights;
+    void noteHdrDrawUnlocked(const GSPrimitiveBatch &batch, uint32_t fbpBlock,
+                             int32_t x0, int32_t y0, int32_t x1, int32_t y1) const;
+    std::vector<GSHdrLightBox> collectHdrLightsUnlocked(uint32_t srcBlock, uint32_t dispBlock,
+                                                        int32_t originX, int32_t originY,
+                                                        uint32_t width, uint32_t height) const;
 };

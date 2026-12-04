@@ -61,6 +61,42 @@ namespace ps2post
     inline constexpr int kSmoothMotionFpsChoices[] = {0, 90, 120, 144, 165, 240};
     inline constexpr const char *kSmoothMotionFpsNames[] = {"auto", "90", "120", "144", "165", "240"};
 
+    enum class HdrMode : int
+    {
+        Auto = 0,
+        Off = 1,
+        ScRgb = 2,
+        Hdr10 = 3,
+        Count
+    };
+    inline constexpr const char *kHdrModeNames[] = {"auto", "off", "scrgb", "hdr10"};
+
+    enum class HdrContrast : int
+    {
+        Off = 0,
+        Low = 1,
+        Mid = 2,
+        High = 3,
+        Max = 4,
+        Count
+    };
+    inline constexpr const char *kHdrContrastNames[] = {"off", "low", "mid", "high", "max"};
+    inline constexpr float kHdrContrastValues[] = {0.0f, 0.4f, 0.7f, 1.0f, 1.4f};
+
+    enum class HdrLights : int
+    {
+        Off = 0,
+        Low = 1,
+        Mid = 2,
+        High = 3,
+        Count
+    };
+    inline constexpr const char *kHdrLightsNames[] = {"off", "low", "mid", "high"};
+    inline constexpr float kHdrLightsValues[] = {0.0f, 0.3f, 0.6f, 0.9f};
+
+    inline constexpr int kHdrPaperChoices[] = {0, 160, 200, 240, 280, 320, 360, 400};
+    inline constexpr int kHdrPeakChoices[] = {0, 400, 600, 800, 1000, 1200, 1500, 2000};
+
     struct Lut3D
     {
         uint32_t size = 0u;
@@ -89,11 +125,48 @@ namespace ps2post
     inline std::atomic<bool> smoothMotion{false};
     inline std::atomic<int> smoothMotionTargetFps{0}; // 0 = auto (display refresh)
 
+    // Etapa N: Native HDR output & scene grading (UI stays at paper white).
+    inline std::atomic<int> hdrMode{static_cast<int>(HdrMode::Auto)};
+    inline std::atomic<int> hdrContrast{static_cast<int>(HdrContrast::Off)};
+    inline std::atomic<float> hdrContrastOverride{-1.0f}; // >= 0 when set numerically via env
+    inline std::atomic<int> hdrLights{static_cast<int>(HdrLights::Off)};
+    inline std::atomic<float> hdrLightsOverride{-1.0f}; // >= 0 when set numerically via PS2X_HDR_BOOST
+    inline std::atomic<bool> hdrDynamic{false};
+    inline std::atomic<int> hdrPaperNits{0}; // 0 = Auto (Windows SDR white level)
+    inline std::atomic<int> hdrPeakNits{0};  // 0 = Auto (display headroom peak)
+    inline std::atomic<bool> hdrGamma22{false};
+    inline std::atomic<float> hdrKnee{0.6f};
+    inline std::atomic<bool> hdrDebugTint{false};
+    inline std::atomic<bool> hdrForce{false};
+    inline std::atomic<uint64_t> hdrSwapchainEpoch{1u};
+
+    // Runtime display/swapchain status updated by VkPresenter / host window events.
+    inline std::atomic<bool> hdrActive{false};
+    inline std::atomic<int> hdrActiveFormat{0}; // 0 = SDR, 1 = scRGB, 2 = HDR10
+    inline std::atomic<bool> hdrDisplayCapable{false};
+    inline std::atomic<bool> hdrScRgbSupported{false};
+    inline std::atomic<bool> hdrHdr10Supported{false};
+    inline std::atomic<float> hdrSdrWhiteNits{80.0f};
+    inline std::atomic<float> hdrDisplayPeakNits{80.0f};
+
     DeinterlaceMode deinterlaceByName(const char *name);
     TonemapMode tonemapByName(const char *name);
     LutPreset lutByName(const char *name);
     SeparateUiMode separateUiByName(const char *name);
     AspectMode aspectByName(const char *name);
+    HdrMode hdrModeByName(const char *name);
+    HdrContrast hdrContrastByName(const char *name);
+    HdrLights hdrLightsByName(const char *name);
+    int hdrPaperChoiceIndex(int nits);
+    int hdrPeakChoiceIndex(int nits);
+    int clampHdrPaperNits(int nits);
+    int clampHdrPeakNits(int nits);
+    float hdrContrastValue();
+    float hdrLightsValue();
+    float effectiveHdrPaperNits();
+    float effectiveHdrPeakNits();
+    bool isHdrGradingActive();
+    void requestHdrSwapchainRefresh();
     int smoothMotionTargetFpsByName(const char *name);
     int smoothMotionFpsChoiceIndex(int fps);
     float resolveTargetAspect();

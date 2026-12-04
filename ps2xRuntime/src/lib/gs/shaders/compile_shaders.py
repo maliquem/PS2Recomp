@@ -1,9 +1,11 @@
 import ctypes as c
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 
 SHADERS_DIR = Path(__file__).resolve().parent
@@ -39,6 +41,14 @@ SHADERS = (
     ('kPpCrtSpv', 'pp_crt.comp'),
     ('kPpLutSpv', 'pp_lut.comp'),
     ('kPpUiComposeSpv', 'pp_ui_compose.comp'),
+    # Etapa N (native HDR output & scene grading).
+    ('kPpUiComposeHdrSpv', 'pp_ui_compose.comp', 'HDR_OUTPUT'),
+    ('kPpHdrLightsSpv', 'pp_hdr_lights.comp'),
+    ('kPpHdrStatsSpv', 'pp_hdr_stats.comp'),
+    ('kPpHdrAdaptSpv', 'pp_hdr_adapt.comp'),
+    ('kPpHdrSceneSpv', 'pp_hdr_scene.comp'),
+    ('kHdrPresentVertSpv', 'hdr_present.vert'),
+    ('kHdrPresentFragSpv', 'hdr_present.frag'),
 )
 
 
@@ -107,6 +117,19 @@ def verify_address_formulas():
     print('All PS2 GS swizzle formulas verified exact.')
 
 
+def find_glslang_validator():
+    env_path = os.environ.get('GLSLANG_VALIDATOR')
+    if env_path and Path(env_path).is_file():
+        return Path(env_path)
+    found = shutil.which('glslangValidator')
+    if found:
+        return Path(found)
+    renderdoc_fallback = Path(r'K:\src\_ext\RenderDoc_1.47\RenderDoc_1.47_64\plugins\spirv\glslangValidator.exe')
+    if renderdoc_fallback.is_file():
+        return renderdoc_fallback
+    return None
+
+
 def find_shaderc_library():
     env_path = os.environ.get('SHADERC_DLL')
     if env_path:
@@ -120,8 +143,7 @@ def find_shaderc_library():
     local_fallback = Path(r'K:\Emulation\PS2\shaderc_shared.dll')
     if local_fallback.is_file():
         return local_fallback
-    raise RuntimeError(
-        'Neither glslc nor shaderc_shared was found. Install Vulkan SDK (glslc) or set SHADERC_DLL.')
+    return None
 
 
 STAGES = {'.comp': ('compute', 2), '.vert': ('vertex', 0), '.frag': ('fragment', 1)}
@@ -129,6 +151,8 @@ STAGES = {'.comp': ('compute', 2), '.vert': ('vertex', 0), '.frag': ('fragment',
 
 def compile_with_shaderc(source_bytes, name, kind=2):
     dll_path = find_shaderc_library()
+    if dll_path is None:
+        return None
     s = c.CDLL(str(dll_path))
     for key, result, args in (
         ('compiler_initialize', c.c_void_p, []),
@@ -180,11 +204,68 @@ def compile_shader(filename, define=None):
         p = subprocess.run([glslc, '-O', f'-fshader-stage={stage}', '-o', '-', '-'],
                            input=expanded, capture_output=True, check=True)
         return p.stdout
-    return compile_with_shaderc(expanded, filename, kind)
+    spv = compile_with_shaderc(expanded, filename, kind)
+    if spv is not None:
+        return spv
+    glslang = find_glslang_validator()
+    if glslang is not None:
+        with tempfile.NamedTemporaryFile(suffix='.spv', delete=False) as tf:
+            tmp_out = Path(tf.name)
+        try:
+            glslang_stage = Path(filename).suffix.lstrip('.')
+            p = subprocess.run(
+                [str(glslang), '--stdin', '-V', '-S', glslang_stage, '--target-env', 'vulkan1.0', '-o', str(tmp_out)],
+                input=expanded, capture_output=True)
+            if p.returncode != 0:
+                msg = (p.stderr or p.stdout or b'').decode(errors='replace')
+                raise RuntimeError(f'{filename}: glslangValidator failed:\n{msg}')
+            return tmp_out.read_bytes()
+        finally:
+            tmp_out.unlink(missing_ok=True)
+    raise RuntimeError('Neither glslc, shaderc_shared, nor glslangValidator was found.')
+
+
+def format_symbol(sym, words):
+    lines = [f'alignas(4) inline constexpr uint32_t {sym}[{len(words)}] = {{']
+    for i in range(0, len(words), 8):
+        chunk = ', '.join(f'0x{w:08X}u' for w in words[i:i + 8])
+        lines.append(f'    {chunk},')
+    lines.append('};')
+    return '\n'.join(lines)
 
 
 def main():
     verify_address_formulas()
+    only = set()
+    args = sys.argv[1:]
+    if args and args[0] == '--only':
+        only = set(args[1:])
+        if not only:
+            raise RuntimeError('--only requires at least one symbol name')
+
+    if only:
+        if not HEADER_OUT.is_file():
+            raise RuntimeError(f'Missing {HEADER_OUT} for --only update')
+        text = HEADER_OUT.read_text(encoding='utf-8')
+        for sym, filename, *define in SHADERS:
+            if sym not in only:
+                continue
+            spv = compile_shader(filename, *define)
+            assert len(spv) >= 20 and len(spv) % 4 == 0, filename
+            words = [int.from_bytes(spv[i:i + 4], 'little') for i in range(0, len(spv), 4)]
+            print(f'Compiled {filename} {define}: {len(spv)} bytes ({len(words)} SPIR-V words)')
+            block = format_symbol(sym, words)
+            pat = re.compile(rf'alignas\(4\) inline constexpr uint32_t {re.escape(sym)}\[\d+\] = \{{.*?\n\}};\r?\n?', re.DOTALL)
+            if pat.search(text):
+                text = pat.sub(block + '\n', text, count=1)
+            else:
+                marker = '} // namespace ps2vk_shaders'
+                assert marker in text, marker
+                text = text.replace(marker, block + '\n\n' + marker, 1)
+        HEADER_OUT.write_text(text, encoding='utf-8')
+        print(f'Updated {HEADER_OUT}')
+        return
+
     lines = [
         '#pragma once',
         '',
@@ -199,11 +280,7 @@ def main():
         assert len(spv) >= 20 and len(spv) % 4 == 0, filename
         words = [int.from_bytes(spv[i:i + 4], 'little') for i in range(0, len(spv), 4)]
         print(f'Compiled {filename} {define}: {len(spv)} bytes ({len(words)} SPIR-V words)')
-        lines.append(f'alignas(4) inline constexpr uint32_t {sym}[{len(words)}] = {{')
-        for i in range(0, len(words), 8):
-            chunk = ', '.join(f'0x{w:08X}u' for w in words[i:i + 8])
-            lines.append(f'    {chunk},')
-        lines.append('};')
+        lines.append(format_symbol(sym, words))
         lines.append('')
     lines.append('} // namespace ps2vk_shaders')
     lines.append('')

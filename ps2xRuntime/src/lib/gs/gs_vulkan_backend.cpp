@@ -1394,28 +1394,68 @@ bool GSVulkanBackend::initVulkan(std::string *outReason)
     for (const std::string &ext : hostInstanceExtensions())
         instExts.push_back(ext.c_str());
 
+    bool hostSurfaceExts = !instExts.empty();
+    if (hostSurfaceExts)
+    {
+        using PFN_vkEnumInstExt = ps2vk::VkResult(PS2_VKAPI_PTR *)(const char *, uint32_t *, void *);
+        const auto enumInstExt = reinterpret_cast<PFN_vkEnumInstExt>(
+            m_vk.vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceExtensionProperties"));
+        if (enumInstExt)
+        {
+            struct VkExtProp
+            {
+                char extensionName[256];
+                uint32_t specVersion;
+            };
+            uint32_t extCount = 0u;
+            if (enumInstExt(nullptr, &extCount, nullptr) == ps2vk::VK_SUCCESS && extCount > 0u)
+            {
+                std::vector<VkExtProp> props(extCount);
+                if (enumInstExt(nullptr, &extCount, props.data()) == ps2vk::VK_SUCCESS)
+                {
+                    for (uint32_t i = 0u; i < extCount; ++i)
+                    {
+                        if (std::strcmp(props[i].extensionName, "VK_EXT_swapchain_colorspace") == 0)
+                        {
+                            instExts.push_back("VK_EXT_swapchain_colorspace");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     ps2vk::VkInstanceCreateInfo instInfo{};
     instInfo.sType = ps2vk::VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     instInfo.pApplicationInfo = &app;
     instInfo.enabledExtensionCount = static_cast<uint32_t>(instExts.size());
     instInfo.ppEnabledExtensionNames = instExts.empty() ? nullptr : instExts.data();
 
-    bool hostSurfaceExts = !instExts.empty();
     if (m_vk.vkCreateInstance(&instInfo, nullptr, &m_instance) != ps2vk::VK_SUCCESS)
     {
-        // The GS still runs without surface extensions; the host then uses its CPU-upload presenter.
-        hostSurfaceExts = false;
-        instInfo.enabledExtensionCount = 0u;
-        instInfo.ppEnabledExtensionNames = nullptr;
-        if (m_vk.vkCreateInstance(&instInfo, nullptr, &m_instance) != ps2vk::VK_SUCCESS)
+        // Retry with just the surface extensions before dropping swapchain support completely.
+        instExts.clear();
+        for (const std::string &ext : hostInstanceExtensions())
+            instExts.push_back(ext.c_str());
+        instInfo.enabledExtensionCount = static_cast<uint32_t>(instExts.size());
+        instInfo.ppEnabledExtensionNames = instExts.empty() ? nullptr : instExts.data();
+        if (instExts.empty() || m_vk.vkCreateInstance(&instInfo, nullptr, &m_instance) != ps2vk::VK_SUCCESS)
         {
-            instApiVersion = ps2vk::VK_API_VERSION_1_0;
-            app.apiVersion = instApiVersion;
+            // The GS still runs without surface extensions; the host then uses its CPU-upload presenter.
+            hostSurfaceExts = false;
+            instInfo.enabledExtensionCount = 0u;
+            instInfo.ppEnabledExtensionNames = nullptr;
             if (m_vk.vkCreateInstance(&instInfo, nullptr, &m_instance) != ps2vk::VK_SUCCESS)
             {
-                if (outReason) *outReason = "vkCreateInstance failed";
-                destroyVulkan();
-                return false;
+                instApiVersion = ps2vk::VK_API_VERSION_1_0;
+                app.apiVersion = instApiVersion;
+                if (m_vk.vkCreateInstance(&instInfo, nullptr, &m_instance) != ps2vk::VK_SUCCESS)
+                {
+                    if (outReason) *outReason = "vkCreateInstance failed";
+                    destroyVulkan();
+                    return false;
+                }
             }
         }
     }
@@ -5116,6 +5156,7 @@ void GSVulkanBackend::Reset()
     m_frameHasNonSolidScene = false;
     m_frameHasWidescreen2d = false;
     m_frameBgPs2tKeys.clear();
+    m_hdrLights.clear();
     m_prevFrameBgSetKey.store(0u, std::memory_order_relaxed);
     m_cpuFallback.Reset();
     m_clutCbp.fill(0u);
@@ -6019,6 +6060,206 @@ gshw::Raster *GSVulkanBackend::ensureUiRasterUnlocked() const
 #else
     return nullptr;
 #endif
+}
+
+void GSVulkanBackend::noteHdrDrawUnlocked(const GSPrimitiveBatch &batch,
+                                          uint32_t fbpBlock,
+                                          int32_t x0,
+                                          int32_t y0,
+                                          int32_t x1,
+                                          int32_t y1) const
+{
+    if (!ps2post::hdrActive.load(std::memory_order_relaxed) || ps2post::hdrLightsValue() <= 0.0f)
+        return;
+    if (x1 <= x0 || y1 <= y0)
+        return;
+
+    const GSDrawState &st = batch.state;
+    const GSContext &ctx = st.context;
+    const GSDrawTag tag = st.drawTag;
+    if (tag == GSDrawTag::Ui)
+        return;
+
+    // An opaque or heavy-alpha Background/Transition cover hides additive lights previously drawn on this target.
+    if (tag == GSDrawTag::Background || tag == GSDrawTag::Transition)
+    {
+        const uint32_t a = static_cast<uint32_t>(ctx.alpha & 3u);
+        const uint32_t b = static_cast<uint32_t>((ctx.alpha >> 2u) & 3u);
+        const uint32_t c = static_cast<uint32_t>((ctx.alpha >> 4u) & 3u);
+        const uint32_t d = static_cast<uint32_t>((ctx.alpha >> 6u) & 3u);
+        bool opaqueCover = !st.prim.abe;
+        if (!opaqueCover && a == 0u && b == 1u && d == 1u)
+        {
+            uint8_t minAlpha = 255u;
+            if (c == 2u)
+            {
+                minAlpha = static_cast<uint8_t>((ctx.alpha >> 32u) & 0xFFu);
+            }
+            else if (c == 0u)
+            {
+                for (uint8_t i = 0u; i < batch.vertexCount; ++i)
+                    minAlpha = std::min(minAlpha, batch.vertices[i].a);
+            }
+            opaqueCover = (minAlpha >= 112u);
+        }
+        if (opaqueCover)
+        {
+            std::erase_if(m_hdrLights, [&](const PendingHdrLight &l) {
+                return l.fbpBlock == fbpBlock && l.x0 >= x0 && l.y0 >= y0 && l.x1 <= x1 && l.y1 <= y1;
+            });
+        }
+        return;
+    }
+
+    if (tag != GSDrawTag::Scene || !st.prim.abe)
+        return;
+
+    // Additive blend in PS2 GS: ((A - B) * C >> 7) + D with A=Cs(0), B=0(2), D=Cd(1).
+    const uint32_t a = static_cast<uint32_t>(ctx.alpha & 3u);
+    const uint32_t b = static_cast<uint32_t>((ctx.alpha >> 2u) & 3u);
+    const uint32_t c = static_cast<uint32_t>((ctx.alpha >> 4u) & 3u);
+    const uint32_t d = static_cast<uint32_t>((ctx.alpha >> 6u) & 3u);
+    if (a != 0u || b != 2u || d != 1u)
+        return;
+
+    // Exclude full-screen framebuffer self-samples (e.g. screen-wide capture blur passes).
+    const int32_t spanW = x1 - x0;
+    const int32_t spanH = y1 - y0;
+    if (st.prim.tme && isKnownDisplayFbpUnlocked(ctx.tex0.tbp0) && spanW >= 320 && spanH >= 180)
+        return;
+
+    uint8_t maxA = 0u;
+    uint8_t maxR = 0u, maxG = 0u, maxB = 0u;
+    uint8_t minR = 255u, minG = 255u, minB = 255u;
+    for (uint8_t i = 0u; i < batch.vertexCount; ++i)
+    {
+        const GSVertex &v = batch.vertices[i];
+        maxA = std::max(maxA, v.a);
+        maxR = std::max(maxR, v.r);
+        maxG = std::max(maxG, v.g);
+        maxB = std::max(maxB, v.b);
+        minR = std::min(minR, v.r);
+        minG = std::min(minG, v.g);
+        minB = std::min(minB, v.b);
+    }
+
+    float factor = 1.0f;
+    if (c == 0u)
+    {
+        if (st.pabe && (maxA & 0x80u) == 0u)
+            return;
+        factor = static_cast<float>(maxA) / 128.0f;
+    }
+    else if (c == 2u)
+    {
+        const uint32_t fix = static_cast<uint32_t>((ctx.alpha >> 32u) & 0xFFu);
+        factor = static_cast<float>(fix) / 128.0f;
+    }
+    if (factor <= 0.01f)
+        return;
+
+    const bool decalTex = st.prim.tme && ctx.tex0.tfx == 1u;
+    const float rgbDenom = st.prim.tme ? 128.0f : 255.0f;
+    const float rf = decalTex ? 1.0f : std::clamp(static_cast<float>(maxR) / rgbDenom, 0.0f, 1.0f);
+    const float gf = decalTex ? 1.0f : std::clamp(static_cast<float>(maxG) / rgbDenom, 0.0f, 1.0f);
+    const float bf = decalTex ? 1.0f : std::clamp(static_cast<float>(maxB) / rgbDenom, 0.0f, 1.0f);
+    const float mx = std::max({rf, gf, bf});
+    if (mx * factor < 0.04f)
+        return; // near-black additive draw adds nothing
+
+    if (!decalTex)
+    {
+        const float rMin = std::clamp(static_cast<float>(minR) / rgbDenom, 0.0f, 1.0f);
+        const float gMin = std::clamp(static_cast<float>(minG) / rgbDenom, 0.0f, 1.0f);
+        const float bMin = std::clamp(static_cast<float>(minB) / rgbDenom, 0.0f, 1.0f);
+        const float mn = std::min({rMin, gMin, bMin});
+        if (mx * factor < 0.4f && (mx - mn) < 0.5f * mx)
+            return; // dim grey dust/smoke (matches BoF4 emit_dim_grey)
+    }
+
+    if (m_hdrLights.size() >= 1024u)
+        return;
+    m_hdrLights.push_back({fbpBlock, x0, y0, x1, y1});
+}
+
+std::vector<GSHdrLightBox> GSVulkanBackend::collectHdrLightsUnlocked(uint32_t srcBlock,
+                                                                     uint32_t dispBlock,
+                                                                     int32_t originX,
+                                                                     int32_t originY,
+                                                                     uint32_t width,
+                                                                     uint32_t height) const
+{
+    std::vector<GSHdrLightBox> out;
+    if (m_hdrLights.empty() || width == 0u || height == 0u)
+        return out;
+
+    struct Box
+    {
+        float x0, y0, x1, y1;
+    };
+    std::vector<Box> clusters;
+    clusters.reserve(64u);
+    const float fw = static_cast<float>(width);
+    const float fh = static_cast<float>(height);
+    constexpr size_t kMaxClusters = 128u;
+
+    for (const PendingHdrLight &l : m_hdrLights)
+    {
+        if (l.fbpBlock != srcBlock && l.fbpBlock != dispBlock)
+            continue;
+        const float x0 = std::clamp(static_cast<float>(l.x0 - originX), 0.0f, fw);
+        const float y0 = std::clamp(static_cast<float>(l.y0 - originY), 0.0f, fh);
+        const float x1 = std::clamp(static_cast<float>(l.x1 - originX), 0.0f, fw);
+        const float y1 = std::clamp(static_cast<float>(l.y1 - originY), 0.0f, fh);
+        if (x1 <= x0 || y1 <= y0)
+            continue;
+
+        bool merged = false;
+        for (Box &c : clusters)
+        {
+            if (x0 <= c.x1 + 2.0f && x1 >= c.x0 - 2.0f &&
+                y0 <= c.y1 + 2.0f && y1 >= c.y0 - 2.0f)
+            {
+                c.x0 = std::min(c.x0, x0);
+                c.y0 = std::min(c.y0, y0);
+                c.x1 = std::max(c.x1, x1);
+                c.y1 = std::max(c.y1, y1);
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && clusters.size() < kMaxClusters)
+            clusters.push_back({x0, y0, x1, y1});
+    }
+
+    for (bool again = true; again;)
+    {
+        again = false;
+        for (size_t a = 0u; a < clusters.size(); ++a)
+        {
+            for (size_t b = a + 1u; b < clusters.size(); ++b)
+            {
+                if (clusters[b].x0 > clusters[a].x1 + 2.0f || clusters[b].x1 < clusters[a].x0 - 2.0f ||
+                    clusters[b].y0 > clusters[a].y1 + 2.0f || clusters[b].y1 < clusters[a].y0 - 2.0f)
+                    continue;
+                clusters[a].x0 = std::min(clusters[a].x0, clusters[b].x0);
+                clusters[a].y0 = std::min(clusters[a].y0, clusters[b].y0);
+                clusters[a].x1 = std::max(clusters[a].x1, clusters[b].x1);
+                clusters[a].y1 = std::max(clusters[a].y1, clusters[b].y1);
+                clusters[b] = clusters.back();
+                clusters.pop_back();
+                again = true;
+                --b;
+            }
+        }
+    }
+
+    const float invW = 1.0f / fw;
+    const float invH = 1.0f / fh;
+    out.reserve(clusters.size());
+    for (const Box &c : clusters)
+        out.push_back({c.x0 * invW, c.y0 * invH, c.x1 * invW, c.y1 * invH});
+    return out;
 }
 
 GSDrawTag GSVulkanBackend::classifyBatchDrawTagUnlocked(const GSPrimitiveBatch &batch) const
@@ -8064,6 +8305,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                              usesVramTex, texFirst, texLast);
         return;
     }
+    noteHdrDrawUnlocked(batch, fbpBlock, binX0, binY0, drawX1 + 1, drawY1 + 1);
     const bool fadeUiDraws = onNonUiDrawToFbpUnlocked(state.drawTag, fbpBlock);
     m_batchDraws.push_back({idx, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
@@ -8524,6 +8766,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                              state.prim.tme, texFirst, texLast);
         return;
     }
+    noteHdrDrawUnlocked(batch, fbpBlock, binX0, binY0, maxX + 1, maxY + 1);
     const bool fadeUiDraws = onNonUiDrawToFbpUnlocked(state.drawTag, fbpBlock);
     m_batchDraws.push_back({idx | 0x80000000u, tx0, ty0, tx1, ty1});
     if (hwKey >= 0)
@@ -8624,6 +8867,7 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     g_hw.clears += g_stats.on;
     captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
     const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(context.frame.fbp);
+    std::erase_if(m_hdrLights, [&](const PendingHdrLight &l) { return l.fbpBlock == fbpBlock; });
     if (const int uidx = uiTargetForFbpUnlocked(fbpBlock, false); uidx >= 0)
     {
         if (m_batchHw == 2 && m_activeUiTarget == uidx)
@@ -9471,10 +9715,27 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }
     m_prevFrameBgSetKey.store(bgSetKey, std::memory_order_relaxed);
     const bool uiCopied = (uiCopy.buffer != nullptr);
+    std::vector<GSHdrLightBox> frameHdrLights;
+    if (gpuOut && submitted && !request.movie && !m_hdrLights.empty())
+    {
+        frameHdrLights = collectHdrLightsUnlocked(
+            GSInternal::framePageBaseToBlock(sourceFbp), displayFbpBlock,
+            static_cast<int32_t>(push.crt1.originX), static_cast<int32_t>(push.crt1.originY),
+            presentWidth, presentHeight);
+    }
+    auto consumeHdrLights = [&]() {
+        const uint32_t srcBlk = GSInternal::framePageBaseToBlock(sourceFbp);
+        std::erase_if(m_hdrLights, [&](const PendingHdrLight &l) {
+            return l.fbpBlock == srcBlk || l.fbpBlock == displayFbpBlock;
+        });
+    };
     if (hold || !mayFallback)
     {
         if (submitted)
+        {
+            consumeHdrLights();
             commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
+        }
         lock.unlock();
         if (onCommitted)
             onCommitted(commitCtx);
@@ -9562,7 +9823,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         if (!hold)
         {
             if (submitted)
+            {
+                consumeHdrLights();
                 commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
+            }
             // m_mutex was kept through the fence (no copy buffer, or the old path under test).
             if (!anyNonBlack)
             {
@@ -9572,6 +9836,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                     gpuOut->drawTagMask = frameTagMask;
                     gpuOut->solidSceneOnly = frameSolidSceneOnly;
                     gpuOut->widescreen2dBackdrop = frameWidescreen2d;
+                    gpuOut->hdrLights = std::move(frameHdrLights);
                 }
                 return fb;
             }
@@ -9683,6 +9948,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                     gpuOut->drawTagMask = frameTagMask;
                     gpuOut->solidSceneOnly = frameSolidSceneOnly;
                     gpuOut->widescreen2dBackdrop = frameWidescreen2d;
+                    gpuOut->hdrLights = std::move(frameHdrLights);
                 }
                 return fallback;
             }
@@ -9756,6 +10022,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         gpuOut->drawTagMask = frameTagMask;
         gpuOut->solidSceneOnly = frameSolidSceneOnly;
         gpuOut->widescreen2dBackdrop = frameWidescreen2d;
+        gpuOut->hdrLights = std::move(frameHdrLights);
         gpuOut->uiValid = uiCopied;
         if (gpuOut->uiValid)
         {

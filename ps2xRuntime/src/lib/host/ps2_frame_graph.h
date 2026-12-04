@@ -20,6 +20,7 @@ namespace ps2vk
         uint32_t width = 0u;
         uint32_t height = 0u;
         bool processed = false; // false when all passes were bypassed (Regra 1 zero-cost exact parity)
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     };
 
     struct FrameGraphImageRef
@@ -28,6 +29,7 @@ namespace ps2vk
         VkImageView view = VK_NULL_HANDLE;
         uint32_t width = 0u;
         uint32_t height = 0u;
+        VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     };
 
     struct FramePassContext
@@ -49,10 +51,11 @@ namespace ps2vk
         std::function<bool(const FramePacket &)> isEnabled;
         std::function<void(const FramePassContext &, uint32_t &outW, uint32_t &outH)> outputExtent;
         std::function<bool(const FramePassContext &, const FrameGraphImageRef &src, const FrameGraphImageRef &dst)> record;
+        std::function<VkFormat(const FramePassContext &, VkFormat srcFormat)> outputFormat = nullptr;
     };
 
     // Modular Vulkan compute frame graph with lazy per-pass allocation and ping-pong targets.
-    // Built-in order: deinterlace -> tonemap -> fxaa -> cas -> crt -> color_grade -> ui_compose.
+    // Built-in order: deinterlace -> tonemap -> fxaa -> cas -> crt -> color_grade -> hdr_scene -> ui_compose.
     // When no pass is active, execute() returns the untouched input immediately with zero GPU cost.
     class FrameGraph
     {
