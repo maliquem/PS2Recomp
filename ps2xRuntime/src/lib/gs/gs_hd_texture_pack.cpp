@@ -677,6 +677,68 @@ namespace ps2gs
         uint64_t totalBytes = 0u;
         size_t lineNo = 1u;
 
+        auto parseAndVerifyTail = [&](std::string_view fmtCol,
+                                      std::string_view alphaCol,
+                                      std::string_view xxh3Col,
+                                      std::string_view relCol,
+                                      uint64_t hdW64,
+                                      uint64_t hdH64,
+                                      size_t rowLine,
+                                      const char *tag,
+                                      std::unordered_set<std::string> &seenPaths,
+                                      HdTexFormat &outFmt,
+                                      HdAlphaMode &outAlpha,
+                                      uint64_t &outXxh3,
+                                      std::string &outRel,
+                                      std::string &outErr) -> bool {
+            if (fmtCol == "png")
+                outFmt = HdTexFormat::Png;
+            else if (fmtCol == "dds_bc7")
+            {
+                outFmt = HdTexFormat::DdsBc7;
+                if ((hdW64 % 4u) != 0u || (hdH64 % 4u) != 0u)
+                {
+                    outErr = std::string(tag) + "dds_bc7 dimensions must be multiples of 4 at line " + std::to_string(rowLine);
+                    return false;
+                }
+            }
+            else
+            {
+                outErr = "unsupported " + std::string(tag) + "format at line " + std::to_string(rowLine);
+                return false;
+            }
+            if (alphaCol == "ps2_128")
+                outAlpha = HdAlphaMode::Ps2_128;
+            else if (alphaCol == "full_255")
+                outAlpha = HdAlphaMode::Full_255;
+            else
+            {
+                outErr = "invalid " + std::string(tag) + "alpha_mode at line " + std::to_string(rowLine);
+                return false;
+            }
+            if (!parseHex64Strict(xxh3Col, outXxh3))
+            {
+                outErr = "invalid " + std::string(tag) + "file_xxh3 hex at line " + std::to_string(rowLine);
+                return false;
+            }
+            std::string pathErr;
+            if (!isSafeRelativePackPath(relCol, &pathErr))
+            {
+                outErr = "unsafe " + std::string(tag) + "rel_path at line " + std::to_string(rowLine) + ": " + pathErr;
+                return false;
+            }
+            outRel.assign(relCol.begin(), relCol.end());
+            if (!seenPaths.emplace(asciiLower(outRel)).second)
+            {
+                outErr = "case-insensitive duplicate " + std::string(tag) + "rel_path at line " + std::to_string(rowLine);
+                return false;
+            }
+            if (opts.verifyFiles &&
+                !verifyPackImageFile(packDir, outRel, outFmt, outXxh3, hdW64, hdH64, rowLine, totalBytes, outErr))
+                return false;
+            return true;
+        };
+
         while (nextTsvLine(cur, end, kMaxTsvLineBytes, line, tooLong))
         {
             ++lineNo;
@@ -710,40 +772,11 @@ namespace ps2gs
             entry.origH = static_cast<uint16_t>(origH);
             entry.scale = static_cast<uint16_t>(scale);
 
-            if (cols[4] == "png")
-                entry.format = HdTexFormat::Png;
-            else if (cols[4] == "dds_bc7")
-            {
-                entry.format = HdTexFormat::DdsBc7;
-                if ((hdW64 % 4u) != 0u || (hdH64 % 4u) != 0u)
-                    return fail("dds_bc7 dimensions must be multiples of 4 at line " + std::to_string(lineNo));
-            }
-            else
-                return fail("unsupported format at line " + std::to_string(lineNo));
-
             if (!parsePs2PsmName(cols[5], entry.psm))
                 return fail("invalid psm at line " + std::to_string(lineNo));
 
-            if (cols[6] == "ps2_128")
-                entry.alphaMode = HdAlphaMode::Ps2_128;
-            else if (cols[6] == "full_255")
-                entry.alphaMode = HdAlphaMode::Full_255;
-            else
-                return fail("invalid alpha_mode at line " + std::to_string(lineNo));
-
-            if (!parseHex64Strict(cols[7], entry.fileXxh3))
-                return fail("invalid file_xxh3 hex at line " + std::to_string(lineNo));
-
-            if (!isSafeRelativePackPath(cols[8], &err))
-                return fail("unsafe rel_path at line " + std::to_string(lineNo) + ": " + err);
-            entry.relPath.assign(cols[8].begin(), cols[8].end());
-            const std::string lowerRel = asciiLower(entry.relPath);
-            if (!seenPathsLower.emplace(lowerRel).second)
-                return fail("case-insensitive duplicate rel_path at line " + std::to_string(lineNo));
-
-            if (opts.verifyFiles &&
-                !verifyPackImageFile(packDir, entry.relPath, entry.format, entry.fileXxh3,
-                                     hdW64, hdH64, lineNo, totalBytes, err))
+            if (!parseAndVerifyTail(cols[4], cols[6], cols[7], cols[8], hdW64, hdH64, lineNo, "",
+                                    seenPathsLower, entry.format, entry.alphaMode, entry.fileXxh3, entry.relPath, err))
                 return fail(err);
 
             byKey.emplace(entry.key, entries.size());
@@ -814,37 +847,8 @@ namespace ps2gs
                 w.scale = static_cast<uint16_t>(scale);
                 w.anchorX = static_cast<uint16_t>(anchorX);
 
-                if (cols[6] == "png")
-                    w.format = HdTexFormat::Png;
-                else if (cols[6] == "dds_bc7")
-                {
-                    w.format = HdTexFormat::DdsBc7;
-                    if ((hdW64 % 4u) != 0u || (hdH64 % 4u) != 0u)
-                        return fail("widescreen dds_bc7 dimensions must be multiples of 4 at line " + std::to_string(wsLineNo));
-                }
-                else
-                    return fail("unsupported widescreen format at line " + std::to_string(wsLineNo));
-
-                if (cols[7] == "ps2_128")
-                    w.alphaMode = HdAlphaMode::Ps2_128;
-                else if (cols[7] == "full_255")
-                    w.alphaMode = HdAlphaMode::Full_255;
-                else
-                    return fail("invalid widescreen alpha_mode at line " + std::to_string(wsLineNo));
-
-                if (!parseHex64Strict(cols[8], w.fileXxh3))
-                    return fail("invalid widescreen file_xxh3 hex at line " + std::to_string(wsLineNo));
-
-                if (!isSafeRelativePackPath(cols[9], &err))
-                    return fail("unsafe widescreen rel_path at line " + std::to_string(wsLineNo) + ": " + err);
-                w.relPath.assign(cols[9].begin(), cols[9].end());
-                const std::string lowerRel = asciiLower(w.relPath);
-                if (!wsSeenPathsLower.emplace(lowerRel).second)
-                    return fail("case-insensitive duplicate widescreen rel_path at line " + std::to_string(wsLineNo));
-
-                if (opts.verifyFiles &&
-                    !verifyPackImageFile(packDir, w.relPath, w.format, w.fileXxh3,
-                                         hdW64, hdH64, wsLineNo, totalBytes, err))
+                if (!parseAndVerifyTail(cols[6], cols[7], cols[8], cols[9], hdW64, hdH64, wsLineNo, "widescreen ",
+                                        wsSeenPathsLower, w.format, w.alphaMode, w.fileXxh3, w.relPath, err))
                     return fail(err);
 
                 wsByKey.emplace(w.key, wsEntries.size());

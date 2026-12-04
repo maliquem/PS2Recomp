@@ -436,11 +436,11 @@ namespace ps2gs
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         return HdStatsSnapshot{
-            m_resident.size(),
+            m_resident.size() + m_wsResident.size(),
             m_queue.size(),
             m_completed.size(),
-            m_pending.size(),
-            m_failed.size(),
+            m_pending.size() + m_wsPending.size(),
+            m_failed.size() + m_wsFailed.size(),
         };
     }
 

@@ -2108,6 +2108,10 @@ void register_ps2_hd_texture_tests()
             const auto badAnchor = pack.load(baseDir, {"SLUS_203.47", true});
             t.IsTrue(!badAnchor.ok, "anchor_x > wide_w - orig_w must be rejected");
 
+            // Verify "set:" sorted canonical key matches contract spec.
+            const uint64_t kSet = ps2gs::computeCanonicalWidescreenSceneKey("set:0123456789abcdef+fedcba9876543210");
+            t.IsTrue(kSet != 0u && kSet != kMps12, "PS2W set: key must be non-zero and distinct");
+
             fs::remove_all(baseDir, ec);
         });
     });

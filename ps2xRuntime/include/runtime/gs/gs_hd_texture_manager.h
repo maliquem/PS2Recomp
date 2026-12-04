@@ -62,7 +62,6 @@ namespace ps2gs
 
         bool active() const { return m_active.load(std::memory_order_acquire); }
         size_t entryCount() const { return m_pack.size() + m_pack.widescreenSize(); }
-        size_t widescreenEntryCount() const { return m_pack.widescreenSize(); }
 
         // Returns resident hdId (> 0), or 0 if not yet resident.
         int32_t lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr) const;

@@ -691,11 +691,13 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
                 if (target > (4.0f / 3.0f) + 0.01f)
                     latchedAspect = std::min(target, 16.0f / 9.0f);
             }
-            else if (latchedAspect <= 0.0f && out.solidSceneOnly)
+            else if (out.solidSceneOnly)
             {
                 const float target = ps2post::resolveTargetAspect();
                 if (target > (4.0f / 3.0f) + 0.01f)
                     latchedAspect = std::min(target, 16.0f / 9.0f);
+                else if (latchedAspect <= 0.0f)
+                    latchedAspect = 4.0f / 3.0f;
             }
         }
         out.contentAspect = latchedAspect;
@@ -898,6 +900,13 @@ ps2gs::HdWidescreenResidency GS::queryWidescreenBackdrop(uint64_t canonicalKey, 
     return vk ? vk->QueryWidescreenBackdrop(canonicalKey, requestIfMissing) : ps2gs::HdWidescreenResidency{};
 }
 
+uint64_t GS::lastBackgroundSetKey() const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get());
+    return vk ? vk->LastBackgroundSetKey() : 0u;
+}
+
 bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GSDrawTag tag)
 {
     if (sceneKey == 0u || viewH <= 0.0f)
@@ -910,6 +919,8 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     if (!m_backend)
         return false;
+    if (auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get()))
+        vk->TouchHdLayerTag(ws.layerTag);
 
     const GSContext &ctx = activeContext();
     const float wideW = static_cast<float>(ws.wideW);

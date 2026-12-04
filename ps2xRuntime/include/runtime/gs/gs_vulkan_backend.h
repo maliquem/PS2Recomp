@@ -96,6 +96,8 @@ public:
     void ClearDrawTagTextureHashes() override;
     void NotifyDisplayFbp(uint32_t fbpBlock) override;
     ps2gs::HdWidescreenResidency QueryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing = true) const;
+    uint64_t LastBackgroundSetKey() const { return m_prevFrameBgSetKey.load(std::memory_order_relaxed); }
+    void TouchHdLayerTag(uint8_t layerTag);
     uint32_t LastDrawTagMaskForTests() const { return m_lastDrawTagMask; }
     bool LastUiValidForTests() const { return m_lastUiValid; }
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
@@ -754,7 +756,7 @@ private:
     // The atlas's shelf allocators: [0] the cache's top half, kept across batches; [1] the bottom half, the open
     // batch's scratch for staging textures (never cached, so they do not spread over the cache's texels).
     mutable std::array<HwShelf, 2> m_hwShelf{};
-    mutable std::map<std::array<uint32_t, 8>, uint32_t> m_hwTexSeen; // open batch: texture fields -> atlas origin
+    mutable std::map<std::array<uint32_t, 8>, std::pair<uint32_t, uint64_t>> m_hwTexSeen; // open batch: texture fields -> {slot, canonicalKey}
     // Texture cache (ficha gs-hibrido-c passo 3): a decoded texture stays in the atlas across batches and submissions
     // while no page it reads is written after its decode. Key: the decode fields without the staging words, plus the
     // CLUT groups it reads. m_hwTexNew: the open batch's entries, gone with it when it closes empty.
@@ -821,4 +823,6 @@ private:
     mutable uint32_t m_lastDrawTagMask = 0u;
     mutable bool m_frameHasNonSolidScene = false;
     mutable bool m_frameHasWidescreen2d = false;
+    mutable std::vector<uint64_t> m_frameBgPs2tKeys;
+    std::atomic<uint64_t> m_prevFrameBgSetKey{0u};
 };
