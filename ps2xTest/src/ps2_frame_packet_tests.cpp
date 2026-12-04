@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include "host/ps2_vk_presenter.h"
 #include "ps2_postprocess.h"
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_frontend.h"
@@ -6,6 +7,8 @@
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/ps2_memory.h"
 
+#include <cmath>
+#include <cstring>
 #include <memory>
 #include <vector>
 
@@ -91,17 +94,123 @@ void register_ps2_frame_packet_tests()
 
             // SMODE2 = 0x3 (INT=1, FFMD=1 progressive frame mode, as used by Shadow Hearts) -> fieldMode=false.
             regs.smode2 = 0x3ull;
+            GSCameraData testCam{};
+            testCam.view[0] = 1.0f;
+            testCam.proj[0] = 2.5f;
+            testCam.viewport[2] = 640.0f;
+            testCam.viewport[3] = 448.0f;
+            testCam.valid = true;
+            gs.setFrameCamera(testCam);
+            gs.setFrameContentAspect(16.0f / 9.0f);
+            const uint64_t prevFrames = gs.frameCount();
             FramePacket progPkt{};
             t.IsTrue(gs.latchHostFramePacketGpu(0u, progPkt, false, 9ull), "progressive FramePacket must succeed");
+            t.Equals(gs.frameCount(), prevFrames + 1u, "latch must increment GS frameCount");
             t.Equals(progPkt.smode2, 0x3ull, "FramePacket must preserve progressive SMODE2=0x3");
             t.IsFalse(progPkt.fieldMode, "INT=1, FFMD=1 must set fieldMode=false");
+            t.IsTrue(progPkt.camera.valid, "FramePacket must latch valid GSCameraData");
+            t.IsTrue(std::fabs(progPkt.camera.proj[0] - 2.5f) < 1e-4f, "FramePacket must copy latched camera proj[0]");
+            t.IsTrue(std::fabs(progPkt.contentAspect - (16.0f / 9.0f)) < 1e-4f, "FramePacket must copy contentAspect");
 
-            // Movie frames present at 1x and carry movie=true.
+            // Movie frames present at 1x, carry movie=true, and reset camera / widescreen aspect.
             FramePacket moviePkt{};
             t.IsTrue(gs.latchHostFramePacketGpu(448u, moviePkt, true, 8ull), "movie FramePacket must succeed");
             t.IsTrue(moviePkt.movie, "movie flag must propagate");
             t.Equals(moviePkt.scale, 1u, "movie frame falls back to scale 1");
             t.IsFalse(moviePkt.oddField, "even vsyncTick must flag oddField=false");
+            t.IsFalse(moviePkt.camera.valid, "movie frame must clear latched camera");
+            t.IsTrue(std::fabs(moviePkt.contentAspect - (4.0f / 3.0f)) < 1e-4f, "movie frame must reset contentAspect to 4:3");
+        });
+
+        tc.Run("AspectMode helpers, letterboxAspect, computeUiAnchorRect, and setDrawTagXScale", [](TestCase &t)
+        {
+            ps2post::resetDefaults();
+            t.IsTrue(ps2post::aspectByName("auto") == ps2post::AspectMode::Auto, "parse auto");
+            t.IsTrue(ps2post::aspectByName("4:3") == ps2post::AspectMode::FourThree, "parse 4:3");
+            t.IsTrue(ps2post::aspectByName("16:9") == ps2post::AspectMode::SixteenNine, "parse 16:9");
+            t.IsTrue(ps2post::aspectByName("21:9") == ps2post::AspectMode::TwentyOneNine, "parse 21:9");
+            t.IsTrue(ps2post::aspectByName("unknown") == ps2post::AspectMode::Auto, "unknown falls back to Auto");
+
+            ps2post::hostWindowAspect.store(16.0f / 9.0f, std::memory_order_relaxed);
+            t.IsTrue(std::fabs(ps2post::resolveTargetAspect() - (16.0f / 9.0f)) < 1e-4f, "Auto follows 16:9 window");
+            t.IsTrue(ps2post::isWidescreenRequested(), "16:9 Auto requests widescreen");
+            t.IsTrue(ps2post::isUiSeparationActive(), "SeparateUI Auto activates for widescreen");
+
+            ps2post::hostWindowAspect.store(1.0f, std::memory_order_relaxed);
+            t.IsTrue(std::fabs(ps2post::resolveTargetAspect() - (4.0f / 3.0f)) < 1e-4f, "Auto clamps narrow window to 4:3");
+            t.IsFalse(ps2post::isWidescreenRequested(), "4:3 clamped Auto does not request widescreen");
+
+            ps2post::aspectMode.store(static_cast<int>(ps2post::AspectMode::TwentyOneNine), std::memory_order_relaxed);
+            t.IsTrue(std::fabs(ps2post::resolveTargetAspect() - (21.0f / 9.0f)) < 1e-4f, "21:9 resolves 21/9");
+
+            const OutputRect r169 = letterboxAspect(1920.0f, 1080.0f, 16.0f / 9.0f);
+            t.IsTrue(std::fabs(r169.x) < 0.5f && std::fabs(r169.y) < 0.5f &&
+                         std::fabs(r169.w - 1920.0f) < 0.5f && std::fabs(r169.h - 1080.0f) < 0.5f,
+                     "16:9 fills 1920x1080");
+            const OutputRect r43 = letterboxAspect(1920.0f, 1080.0f, 4.0f / 3.0f);
+            t.IsTrue(std::fabs(r43.x - 240.0f) < 0.5f && std::fabs(r43.w - 1440.0f) < 0.5f,
+                     "4:3 pillarboxes in 1920x1080");
+
+            float anchor43[4]{};
+            computeUiAnchorRect(4.0f / 3.0f, anchor43);
+            t.IsTrue(std::fabs(anchor43[0]) < 1e-4f && std::fabs(anchor43[2] - 1.0f) < 1e-4f,
+                     "4:3 anchorRect covers full normalized rect");
+            float anchor169[4]{};
+            computeUiAnchorRect(16.0f / 9.0f, anchor169);
+            t.IsTrue(std::fabs(anchor169[0] - 0.125f) < 1e-4f && std::fabs(anchor169[2] - 0.75f) < 1e-4f &&
+                         std::fabs(anchor169[3] - 1.0f) < 1e-4f,
+                     "16:9 anchorRect centers 4:3 width (0.75 at x0=0.125)");
+
+            // Verify GS::setDrawTagXScale scales Background primitives horizontally around centerPx.
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x1ull;
+            regs.dispfb1 = 0ull | (3ull << 9u);
+            regs.display1 = (191ull << 32u) | (63ull << 44u);
+            regs.smode2 = 0x3ull;
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.setDrawTagXScale(GSDrawTag::Background, 0.5f, 80.0f);
+
+            const uint8_t prevTag = g_gsDrawTag.tag;
+            const bool prevExp = g_gsDrawTag.explicitTag;
+            g_gsDrawTag.tag = static_cast<uint8_t>(GSDrawTag::Background);
+            g_gsDrawTag.explicitTag = true;
+
+            auto write64 = [](uint8_t *p, uint64_t v) { std::memcpy(p, &v, 8u); };
+            std::vector<uint8_t> gif(10u * 16u, 0u);
+            write64(gif.data() + 0, 9ull | (1ull << 15u) | (1ull << 60u));
+            write64(gif.data() + 8, 0xEull);
+            auto emitAD = [&](size_t idx, uint64_t val, uint64_t reg) {
+                write64(gif.data() + (1u + idx) * 16u, val);
+                write64(gif.data() + (1u + idx) * 16u + 8u, reg);
+            };
+            emitAD(0, 0ull | (3ull << 16u) | (0ull << 24u), 0x4Cu);                    // FRAME_1 (fbp=0, fbw=3, PSMCT32)
+            emitAD(1, 100ull | (1ull << 32u), 0x4Eu);                                   // ZBUF_1 (zbp=100, zmsk=1)
+            emitAD(2, (2048ull << 4u) | (uint64_t{2048ull << 4u} << 32u), 0x18u);        // XYOFFSET_1 (2048, 2048)
+            emitAD(3, 0ull | (191ull << 16u) | (0ull << 32u) | (63ull << 48u), 0x40u);  // SCISSOR_1
+            emitAD(4, (1ull << 16u) | (1ull << 17u), 0x47u);                            // TEST_1 (ZTE=1, ZTST=ALWAYS)
+            emitAD(5, 6ull, 0x00u);                                                     // PRIM = SPRITE (untextured)
+            emitAD(6, 0x800000FFull, 0x01u);                                            // RGBAQ red
+            emitAD(7, (2048ull << 4u) | (uint64_t{2048ull << 4u} << 16u), 0x05u);       // XYZ2 (0,0) -> scaled to x=40
+            emitAD(8, ((2048ull + 160ull) << 4u) | (uint64_t{(2048ull + 64ull) << 4u} << 16u), 0x05u); // (160,64) -> x=120
+            gs.processGIFPacket(gif.data(), static_cast<uint32_t>(gif.size()));
+
+            g_gsDrawTag.tag = prevTag;
+            g_gsDrawTag.explicitTag = prevExp;
+
+            std::vector<uint8_t> rgba;
+            uint32_t fw = 0u, fh = 0u;
+            gs.latchHostPresentationFrame(0u);
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(rgba, fw, fh), "copy CPU scaled frame");
+            t.Equals(fw, 192u, "scaled test frame width");
+            const size_t y = 32u;
+            t.Equals(rgba[(y * fw + 20u) * 4u + 0u], static_cast<uint8_t>(0u), "pillar left at x=20 untouched");
+            t.Equals(rgba[(y * fw + 80u) * 4u + 0u], static_cast<uint8_t>(255u), "scaled sprite center at x=80 drawn");
+            t.Equals(rgba[(y * fw + 140u) * 4u + 0u], static_cast<uint8_t>(0u), "pillar right at x=140 untouched");
+
+            ps2post::resetDefaults();
         });
     });
 }

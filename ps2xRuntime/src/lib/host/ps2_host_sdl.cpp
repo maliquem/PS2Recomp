@@ -223,6 +223,16 @@ namespace ps2host
         }
         if (!g_presenter && !openRendererFallback(vsync))
             return false;
+        {
+            int pw = 0, ph = 0;
+            SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+            if (pw > 0 && ph > 0)
+                ps2post::hostWindowAspect.store(static_cast<float>(pw) / static_cast<float>(ph),
+                                                std::memory_order_relaxed);
+            else if (width > 0 && height > 0)
+                ps2post::hostWindowAspect.store(static_cast<float>(width) / static_cast<float>(height),
+                                                std::memory_order_relaxed);
+        }
 
         const SDL_AudioSpec spec{SDL_AUDIO_S16, 2, 48000};
         g_audio = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec);
@@ -295,6 +305,14 @@ namespace ps2host
                 break;
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             case SDL_EVENT_WINDOW_RESTORED:
+                if (g_window)
+                {
+                    int pw = 0, ph = 0;
+                    SDL_GetWindowSizeInPixels(g_window, &pw, &ph);
+                    if (pw > 0 && ph > 0)
+                        ps2post::hostWindowAspect.store(static_cast<float>(pw) / static_cast<float>(ph),
+                                                        std::memory_order_relaxed);
+                }
                 if (g_presenter)
                     g_presenter->requestResize();
                 break;

@@ -320,6 +320,22 @@ public:
 
     using RecompiledFunction = void (*)(uint8_t *, R5900Context *, PS2Runtime *);
 
+    struct Vu1KickInfo
+    {
+        const uint8_t *vu1Code = nullptr;
+        uint32_t vu1CodeSize = 0u;
+        uint8_t *vu1Data = nullptr;
+        uint32_t vu1DataSize = 0u;
+        uint32_t startPC = 0u;
+        uint32_t top = 0u;
+        uint32_t itop = 0u;
+        bool isContinue = false; // false = MSCAL, true = MSCNT
+        uint8_t drawTag = 0u;
+        bool drawTagExplicit = false;
+    };
+    using Vu1KickCallback = std::function<void(PS2Runtime &, const Vu1KickInfo &)>;
+    void setVu1KickCallback(Vu1KickCallback cb) { m_vu1KickCallback = std::move(cb); }
+
     enum class GuestBranchKind
     {
         DirectJump,
@@ -557,6 +573,7 @@ private:
     DebugUiCallback m_debugUiShutdownCallback = nullptr;
     void *m_debugUiUserData = nullptr;
     bool m_debugUiInitialized = false;
+    Vu1KickCallback m_vu1KickCallback;
 
 public:
     std::atomic<uint32_t> m_debugPc{0};

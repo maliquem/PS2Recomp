@@ -162,6 +162,10 @@ void GS::reset()
     m_preferredDisplaySourceFrame = {};
     m_preferredDisplayDestFbp = 0;
     m_hasPreferredDisplaySource = false;
+    m_frameCamera = {};
+    m_frameContentAspect = 0.0f;
+    m_drawTagScaleX = {1.0f, 1.0f, 1.0f, 1.0f};
+    m_drawTagCenterX = {320.0f, 320.0f, 320.0f, 320.0f};
     if (m_backend)
     {
         m_backend->Flush();
@@ -634,13 +638,28 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
 {
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     out = GSGpuFrame{};
+    GSCameraData latchedCamera{};
+    float latchedAspect = 0.0f;
     GSPresentationRequest request{};
     {
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
+        m_frameCount.fetch_add(1u, std::memory_order_relaxed);
         if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
             return false;
         if (vsyncTickOverride.has_value())
             request.vsyncTick = *vsyncTickOverride;
+
+        if (movie)
+        {
+            m_frameCamera = {};
+            m_frameContentAspect = 0.0f;
+            latchedAspect = 4.0f / 3.0f;
+        }
+        else
+        {
+            latchedCamera = m_frameCamera;
+            latchedAspect = m_frameContentAspect;
+        }
 
         {
             std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
@@ -653,6 +672,12 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
             }
         }
         releaseStateOnCommit(&stateLock);
+    }
+
+    if (static_cast<bool>(out))
+    {
+        out.camera = latchedCamera;
+        out.contentAspect = latchedAspect;
     }
 
     // The pixels stay on the GPU, so the stored frame is empty and copyLatchedHostPresentationFrame returns nothing.
@@ -821,6 +846,28 @@ void GS::notifyDisplayFbp(uint32_t fbpBlock)
     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
     if (m_backend)
         m_backend->NotifyDisplayFbp(fbpBlock);
+}
+
+void GS::setFrameCamera(const GSCameraData &camera)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_frameCamera = camera;
+}
+
+void GS::setFrameContentAspect(float aspect)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_frameContentAspect = aspect;
+}
+
+void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)
+{
+    const uint8_t idx = static_cast<uint8_t>(tag);
+    if (idx >= m_drawTagScaleX.size())
+        return;
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_drawTagScaleX[idx] = (scaleX > 0.05f && scaleX < 4.0f) ? scaleX : 1.0f;
+    m_drawTagCenterX[idx] = centerPx;
 }
 
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
@@ -2006,6 +2053,21 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     batch.state.spriteFieldBlend = m_spriteFieldBlend;
     batch.state.drawTag = static_cast<GSDrawTag>(g_gsDrawTag.tag);
     batch.state.drawTagExplicit = g_gsDrawTag.explicitTag;
+    const uint8_t tagIdx = static_cast<uint8_t>(batch.state.drawTag);
+    if (tagIdx < m_drawTagScaleX.size())
+    {
+        const float k = m_drawTagScaleX[tagIdx];
+        if (std::fabs(k - 1.0f) > 1e-5f)
+        {
+            const float ofxPx = static_cast<float>(batch.state.context.xyoffset.ofx) * (1.0f / 16.0f);
+            const float centerAbsX = ofxPx + m_drawTagCenterX[tagIdx];
+            for (int i = 0; i < batch.vertexCount; ++i)
+            {
+                const float xNew = centerAbsX + (batch.vertices[i].x - centerAbsX) * k;
+                batch.vertices[i].x = std::clamp(xNew, 0.0f, 4095.9375f);
+            }
+        }
+    }
     return batch;
 }
 

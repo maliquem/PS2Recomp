@@ -243,6 +243,21 @@ namespace
             ps2cfg::save();
         }));
         display.items.push_back(toggle({"FPS counter (F3)", "Contador de FPS (F3)"}, ps2host::showFps, ps2host::setShowFps));
+        {
+            Item it{Kind::Choice, {"Aspect ratio", "Proporção"}};
+            it.choices = {{"Auto", "Automático"}, {"4:3", "4:3"}, {"16:9", "16:9"}, {"21:9", "21:9"}};
+            it.getIndex = [] {
+                return std::clamp(ps2post::aspectMode.load(std::memory_order_relaxed), 0,
+                                  static_cast<int>(ps2post::AspectMode::Count) - 1);
+            };
+            it.setIndex = [](int i) {
+                const int clamped = std::clamp(i, 0, static_cast<int>(ps2post::AspectMode::Count) - 1);
+                ps2post::aspectMode.store(clamped, std::memory_order_relaxed);
+                ps2cfg::setString("display.aspect_ratio", ps2post::kAspectNames[clamped]);
+                ps2cfg::save();
+            };
+            display.items.push_back(std::move(it));
+        }
         display.items.push_back(info({"Internal resolution", "Resolução interna"}, {"-"})); // bindRenderScale fills it
         display.items.push_back(info({"High scales need a strong GPU", "Escalas altas pedem uma GPU forte"}, {}));
         // Movies (plan 4.1): the menu writes the same atomics the decoder and the presenter read.

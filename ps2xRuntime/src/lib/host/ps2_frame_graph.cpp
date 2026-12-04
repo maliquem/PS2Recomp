@@ -1,4 +1,5 @@
 #include "ps2_frame_graph.h"
+#include "ps2_vk_presenter.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
 
 #include <algorithm>
@@ -846,16 +847,23 @@ namespace ps2vk
             // 7. Separated premultiplied UI composition (runs cleanly after CRT/Tonemap/FXAA/CAS/LUT).
             passes.push_back(FramePass{
                 "ui_compose",
-                false,
+                true,
                 [](const FramePacket &pkt) {
                     return !pkt.movie && pkt.ui.valid && pkt.ui.width > 0u && pkt.ui.height > 0u;
                 },
-                nullptr,
+                [](const FramePassContext &ctx, uint32_t &outW, uint32_t &outH) {
+                    if (ctx.packet.contentAspect > (4.0f / 3.0f) + 0.01f &&
+                        ctx.targetWidth > 0u && ctx.targetHeight > 0u)
+                    {
+                        outW = std::max(outW, ctx.targetWidth);
+                        outH = std::max(outH, ctx.targetHeight);
+                    }
+                },
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
                     if (ctx.uiView == VK_NULL_HANDLE || !ensureSampler() ||
                         !ensureComputePass(uiComposePass, ps2vk_shaders::kPpUiComposeSpv,
                                            sizeof(ps2vk_shaders::kPpUiComposeSpv),
-                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
                                            sizeof(UiComposePush)))
                         return false;
@@ -866,7 +874,7 @@ namespace ps2vk
                         uiComposePass.boundSampler != linearSampler)
                     {
                         const VkDescriptorImageInfo imgs[3] = {
-                            {VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_GENERAL},
+                            {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                             {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL},
                             {linearSampler, ctx.uiView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                         };
@@ -877,8 +885,8 @@ namespace ps2vk
                             wr[i].dstSet = uiComposePass.set;
                             wr[i].dstBinding = i;
                             wr[i].descriptorCount = 1;
-                            wr[i].descriptorType = (i < 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                                            : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                            wr[i].descriptorType = (i == 1u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                             : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                             wr[i].pImageInfo = &imgs[i];
                         }
                         vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
@@ -890,13 +898,14 @@ namespace ps2vk
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, uiComposePass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, uiComposePass.pipeLayout,
                                                0, 1, &uiComposePass.set, 0, nullptr);
-                    const UiComposePush push{
+                    UiComposePush push{
                         static_cast<int32_t>(dst.width),
                         static_cast<int32_t>(dst.height),
                         1.0f,
                         0u,
                         {0.0f, 0.0f, 1.0f, 1.0f},
                     };
+                    computeUiAnchorRect(ctx.packet.contentAspect, push.anchorRect);
                     vk.vkCmdPushConstants(ctx.cmd, uiComposePass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (dst.width + 15u) / 16u, (dst.height + 7u) / 8u, 1u);

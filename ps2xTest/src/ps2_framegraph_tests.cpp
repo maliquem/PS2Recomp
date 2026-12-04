@@ -1141,5 +1141,54 @@ void register_ps2_framegraph_tests()
             t.Equals(oh, h, "Bypassed movie frame keeps input height");
             t.IsTrue(out == scene, "Bypassed movie frame preserves exact input pixels");
         });
+
+        tc.Run("ui_compose scales to target width and centers 4:3 UI via anchorRect in widescreen", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            const uint32_t inW = 16u, inH = 12u;
+            const uint32_t tgtW = 32u, tgtH = 18u; // exact 16:9
+            std::vector<uint8_t> scene(inW * inH * 4u, 0u);
+            for (size_t i = 0; i < scene.size(); i += 4u)
+            {
+                scene[i + 2] = 200u; // blue scene
+                scene[i + 3] = 255u;
+            }
+            std::vector<uint8_t> ui(inW * inH * 4u, 0u);
+            for (size_t i = 0; i < ui.size(); i += 4u)
+            {
+                ui[i + 0] = 220u; // red opaque UI
+                ui[i + 1] = 30u;
+                ui[i + 2] = 20u;
+                ui[i + 3] = 255u;
+            }
+
+            ps2post::resetDefaults();
+            FramePacket pkt{};
+            pkt.nativeWidth = inW;
+            pkt.nativeHeight = inH;
+            pkt.scale = 1u;
+            pkt.contentAspect = 16.0f / 9.0f;
+
+            std::vector<uint8_t> out;
+            uint32_t ow = 0u, oh = 0u;
+            bool proc = false;
+            t.IsTrue(vk.runPass(inW, inH, tgtW, tgtH, scene, pkt, true, out, ow, oh, proc, &ui, inW, inH) && proc,
+                     "widescreen ui_compose must execute");
+            t.Equals(ow, tgtW, "widescreen ui_compose expands output width to targetWidth");
+            t.Equals(oh, tgtH, "widescreen ui_compose expands output height to targetHeight");
+
+            // In 32x18 at 16:9, 4:3 anchorRect spans x in [4..28); sides x=1 and x=30 show blue scene, center x=16 shows red UI.
+            const size_t row = 9u * tgtW;
+            const size_t leftIdx = (row + 1u) * 4u;
+            const size_t midIdx = (row + 16u) * 4u;
+            const size_t rightIdx = (row + 30u) * 4u;
+            t.IsTrue(out[leftIdx + 2] > 150u && out[leftIdx + 0] < 30u, "left widescreen margin shows scene without UI");
+            t.IsTrue(out[midIdx + 0] > 180u && out[midIdx + 2] < 50u, "center 4:3 region shows anchored opaque UI");
+            t.IsTrue(out[rightIdx + 2] > 150u && out[rightIdx + 0] < 30u, "right widescreen margin shows scene without UI");
+        });
     });
 }

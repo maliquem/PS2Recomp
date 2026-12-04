@@ -2,6 +2,7 @@
 #define PS2_GS_FRONTEND_H
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -130,6 +131,10 @@ public:
     void registerDrawTagTextureHash(uint64_t hash, GSDrawTag tag);
     void clearDrawTagTextureHashes();
     void notifyDisplayFbp(uint32_t fbpBlock);
+    void setFrameCamera(const GSCameraData &camera);
+    void setFrameContentAspect(float aspect);
+    void setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx = 320.0f);
+    uint64_t frameCount() const { return m_frameCount.load(std::memory_order_relaxed); }
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
     bool processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes);
@@ -308,6 +313,12 @@ private:
     bool m_hdEnabled = false;
     std::string m_hdPackDir;
     std::string m_hdGameId;
+
+    GSCameraData m_frameCamera{};
+    float m_frameContentAspect = 0.0f;
+    std::array<float, 4> m_drawTagScaleX{1.0f, 1.0f, 1.0f, 1.0f};
+    std::array<float, 4> m_drawTagCenterX{320.0f, 320.0f, 320.0f, 320.0f};
+    std::atomic<uint64_t> m_frameCount{0u};
 
     std::unique_ptr<GSRasterBackend> m_backend;
 };

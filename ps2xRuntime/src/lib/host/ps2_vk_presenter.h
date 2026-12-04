@@ -2,27 +2,54 @@
 
 #include "runtime/gs/gs_types.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 
 struct SDL_Window;
 struct ImDrawData;
 
-// The 4:3 output rect centered in a w x h target; both presenters draw the field into it.
-// The GS output is meant for a 4:3 TV; C2 turns this into the widescreen/scale setting.
+// The fitted output rect centered in a w x h target; both presenters draw the field into it.
 struct OutputRect
 {
     float x, y, w, h;
 };
-inline OutputRect letterbox43(float w, float h)
+inline OutputRect letterboxAspect(float w, float h, float aspect)
 {
-    float dw = w, dh = w * 3.0f / 4.0f;
+    if (w <= 0.0f || h <= 0.0f)
+        return {};
+    const float a = (aspect > 0.01f) ? aspect : (4.0f / 3.0f);
+    float dw = w;
+    float dh = w / a;
     if (dh > h)
     {
         dh = h;
-        dw = h * 4.0f / 3.0f;
+        dw = h * a;
     }
     return {(w - dw) * 0.5f, (h - dh) * 0.5f, dw, dh};
+}
+
+inline OutputRect letterbox43(float w, float h)
+{
+    return letterboxAspect(w, h, 4.0f / 3.0f);
+}
+
+inline void computeUiAnchorRect(float contentAspect, float outAnchor[4])
+{
+    constexpr float kBaseAspect = 4.0f / 3.0f;
+    if (contentAspect <= kBaseAspect + 1e-3f)
+    {
+        outAnchor[0] = 0.0f;
+        outAnchor[1] = 0.0f;
+        outAnchor[2] = 1.0f;
+        outAnchor[3] = 1.0f;
+        return;
+    }
+    const float w43 = std::clamp(kBaseAspect / contentAspect, 0.1f, 1.0f);
+    outAnchor[0] = (1.0f - w43) * 0.5f;
+    outAnchor[1] = 0.0f;
+    outAnchor[2] = w43;
+    outAnchor[3] = 1.0f;
 }
 
 // PS2X_PRESENT_DUMP_REQ: the prefix a test wrote in the request file, empty when nothing is asked. An empty or

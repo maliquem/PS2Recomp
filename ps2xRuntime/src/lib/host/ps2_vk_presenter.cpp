@@ -8,6 +8,7 @@
 #include "imgui_impl_vulkan.h"
 #include "ps2_fmv.h"
 #include "ps2_frame_graph.h"
+#include "ps2_postprocess.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
 
 #include <algorithm>
@@ -250,6 +251,8 @@ struct VkPresenter::Impl
         }
         if (want.width == 0 || want.height == 0)
             return false;
+        ps2post::hostWindowAspect.store(static_cast<float>(want.width) / static_cast<float>(want.height),
+                                        std::memory_order_relaxed);
 
         {
             auto lock = lockQueue();
@@ -818,9 +821,12 @@ struct VkPresenter::Impl
             blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
             blit.dstOffsets[0] = {x0, y0, 0};
             blit.dstOffsets[1] = {x0 + static_cast<int32_t>(dw), y0 + static_cast<int32_t>(dh), 1};
-            // Point filtering, as the raylib path drew it; FMV/CRT passes already target the output rect (1:1).
+            // Point filtering, as the raylib path drew it; FMV/CRT/wide UI-compose passes already target the output rect (1:1).
+            const bool wideScaled = (lastPacket.contentAspect > (4.0f / 3.0f) + 0.01f) &&
+                                    (postOut.width != static_cast<uint32_t>(dw) || postOut.height != static_cast<uint32_t>(dh));
             vk.vkCmdBlitImage(cmd, postOut.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, target,
-                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_NEAREST);
+                              VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit,
+                              wideScaled ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
         }
         else
         {
@@ -1065,8 +1071,10 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
     }
     else if (packet)
         p.sceneValid = false; // a latched tick without a field shows black, as the raylib path did
-    const OutputRect rect = p.sceneValid ? letterbox43(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height))
-                                         : OutputRect{};
+    const float targetAspect = (p.lastPacket.contentAspect > 0.1f) ? p.lastPacket.contentAspect : (4.0f / 3.0f);
+    const OutputRect rect = p.sceneValid
+                                ? letterboxAspect(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height), targetAspect)
+                                : OutputRect{};
     const ps2vk::FrameGraphOutput postOut = p.recordPostProcess(rect, fresh);
     p.recordLetterbox(p.images[index], rect, postOut);
 

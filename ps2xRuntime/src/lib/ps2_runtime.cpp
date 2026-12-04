@@ -778,6 +778,22 @@ bool PS2Runtime::syncCoreSubsystems()
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
                                      ps2x::prof::Scope profScope(ps2x::prof::PhaseVu1);
                                      g_vu1ProgPc = startPC;
+                                     if (m_vu1KickCallback)
+                                     {
+                                         const Vu1KickInfo info{
+                                             m_memory.getVU1Code(),
+                                             PS2_VU1_CODE_SIZE,
+                                             m_memory.getVU1Data(),
+                                             PS2_VU1_DATA_SIZE,
+                                             startPC,
+                                             top,
+                                             itop,
+                                             false,
+                                             g_gsDrawTag.tag,
+                                             g_gsDrawTag.explicitTag,
+                                         };
+                                         m_vu1KickCallback(*this, info);
+                                     }
                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                    m_gs, &m_memory, startPC, top, itop, 65536);
@@ -797,6 +813,22 @@ bool PS2Runtime::syncCoreSubsystems()
                                      m_vu1.state().tBitEnabled =
                                          (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
                                      ps2x::prof::Scope profScope(ps2x::prof::PhaseVu1);
+                                     if (m_vu1KickCallback)
+                                     {
+                                         const Vu1KickInfo info{
+                                             m_memory.getVU1Code(),
+                                             PS2_VU1_CODE_SIZE,
+                                             m_memory.getVU1Data(),
+                                             PS2_VU1_DATA_SIZE,
+                                             g_vu1ProgPc,
+                                             top,
+                                             itop,
+                                             true,
+                                             g_gsDrawTag.tag,
+                                             g_gsDrawTag.explicitTag,
+                                         };
+                                         m_vu1KickCallback(*this, info);
+                                     }
                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
                                                   m_gs, &m_memory, top, itop, 65536);

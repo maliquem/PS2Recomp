@@ -49,6 +49,16 @@ namespace ps2post
     };
     inline constexpr const char *kSeparateUiNames[] = {"auto", "off", "on"};
 
+    enum class AspectMode : int
+    {
+        Auto = 0,
+        FourThree = 1,
+        SixteenNine = 2,
+        TwentyOneNine = 3,
+        Count
+    };
+    inline constexpr const char *kAspectNames[] = {"auto", "4:3", "16:9", "21:9"};
+
     struct Lut3D
     {
         uint32_t size = 0u;
@@ -71,11 +81,16 @@ namespace ps2post
     inline std::atomic<bool> crt{false};
     inline std::atomic<int> lut{static_cast<int>(LutPreset::Off)};
     inline std::atomic<int> separateUi{static_cast<int>(SeparateUiMode::Auto)};
+    inline std::atomic<int> aspectMode{static_cast<int>(AspectMode::Auto)};
+    inline std::atomic<float> hostWindowAspect{4.0f / 3.0f};
 
     DeinterlaceMode deinterlaceByName(const char *name);
     TonemapMode tonemapByName(const char *name);
     LutPreset lutByName(const char *name);
     SeparateUiMode separateUiByName(const char *name);
+    AspectMode aspectByName(const char *name);
+    float resolveTargetAspect();
+    bool isWidescreenRequested();
     bool isUiSeparationActive();
 
     void setLutPath(const std::string &path);

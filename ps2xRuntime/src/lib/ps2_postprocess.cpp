@@ -120,6 +120,33 @@ namespace ps2post
         return enumByName(name, kSeparateUiNames, SeparateUiMode::Auto);
     }
 
+    AspectMode aspectByName(const char *name)
+    {
+        return enumByName(name, kAspectNames, AspectMode::Auto);
+    }
+
+    float resolveTargetAspect()
+    {
+        constexpr float kFourThree = 4.0f / 3.0f;
+        switch (static_cast<AspectMode>(aspectMode.load(std::memory_order_relaxed)))
+        {
+        case AspectMode::FourThree:
+            return kFourThree;
+        case AspectMode::SixteenNine:
+            return 16.0f / 9.0f;
+        case AspectMode::TwentyOneNine:
+            return 21.0f / 9.0f;
+        case AspectMode::Auto:
+        default:
+            return std::clamp(hostWindowAspect.load(std::memory_order_relaxed), kFourThree, 32.0f / 9.0f);
+        }
+    }
+
+    bool isWidescreenRequested()
+    {
+        return resolveTargetAspect() > (4.0f / 3.0f) + 0.01f;
+    }
+
     bool isUiSeparationActive()
     {
         const auto mode = static_cast<SeparateUiMode>(separateUi.load(std::memory_order_relaxed));
@@ -127,7 +154,8 @@ namespace ps2post
             return false;
         if (mode == SeparateUiMode::On)
             return true;
-        return tonemap.load(std::memory_order_relaxed) != static_cast<int>(TonemapMode::Off) ||
+        return isWidescreenRequested() ||
+               tonemap.load(std::memory_order_relaxed) != static_cast<int>(TonemapMode::Off) ||
                fxaa.load(std::memory_order_relaxed) ||
                cas.load(std::memory_order_relaxed) ||
                crt.load(std::memory_order_relaxed) ||
@@ -170,12 +198,34 @@ namespace ps2post
         crt.store(false, std::memory_order_relaxed);
         lut.store(static_cast<int>(LutPreset::Off), std::memory_order_relaxed);
         separateUi.store(static_cast<int>(SeparateUiMode::Auto), std::memory_order_relaxed);
+        aspectMode.store(static_cast<int>(AspectMode::Auto), std::memory_order_relaxed);
+        hostWindowAspect.store(4.0f / 3.0f, std::memory_order_relaxed);
         setLutPath("");
         bumpLutGeneration();
     }
 
     void loadFromUserConfig()
     {
+        const char *aspectEnv = std::getenv("PS2X_ASPECT");
+        if (aspectEnv && *aspectEnv)
+        {
+            aspectMode.store(static_cast<int>(aspectByName(aspectEnv)), std::memory_order_relaxed);
+        }
+        else
+        {
+            const char *hidden = std::getenv("PS2X_HIDDEN_WINDOW");
+            const char *chosen = std::getenv("PS2X_CONFIG");
+            const bool hiddenDefault = hidden && *hidden && std::strcmp(hidden, "0") != 0 && !(chosen && *chosen);
+            if (hiddenDefault)
+            {
+                aspectMode.store(static_cast<int>(AspectMode::FourThree), std::memory_order_relaxed);
+            }
+            else
+            {
+                const std::string aspectStr = ps2cfg::getString("display.aspect_ratio", "auto");
+                aspectMode.store(static_cast<int>(aspectByName(aspectStr.c_str())), std::memory_order_relaxed);
+            }
+        }
         const std::string deintStr = ps2cfg::envString("PS2X_DEINTERLACE", "video.deinterlace", "auto");
         deinterlace.store(static_cast<int>(deinterlaceByName(deintStr.c_str())), std::memory_order_relaxed);
 
