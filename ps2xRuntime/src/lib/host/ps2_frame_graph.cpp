@@ -121,6 +121,7 @@ namespace
         float uiGain;
         uint32_t flags;
         float anchorRect[4];
+        int32_t srcW, srcH, pad0, pad1;
     };
 
     uint32_t findMemoryType(const FgVk &vk, VkPhysicalDevice phys, uint32_t typeBits, VkMemoryPropertyFlags want)
@@ -855,8 +856,8 @@ namespace ps2vk
                     if (ctx.packet.contentAspect > (4.0f / 3.0f) + 0.01f &&
                         ctx.targetWidth > 0u && ctx.targetHeight > 0u)
                     {
-                        outW = std::max(outW, ctx.targetWidth);
-                        outH = std::max(outH, ctx.targetHeight);
+                        outW = ctx.targetWidth;
+                        outH = ctx.targetHeight;
                     }
                 },
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
@@ -904,6 +905,10 @@ namespace ps2vk
                         1.0f,
                         0u,
                         {0.0f, 0.0f, 1.0f, 1.0f},
+                        static_cast<int32_t>(src.width),
+                        static_cast<int32_t>(src.height),
+                        0,
+                        0,
                     };
                     computeUiAnchorRect(ctx.packet.contentAspect, push.anchorRect);
                     vk.vkCmdPushConstants(ctx.cmd, uiComposePass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,

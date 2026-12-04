@@ -343,6 +343,7 @@ struct GSCameraData
     float proj[16]{};
     float viewport[4]{};
     bool valid = false;
+    bool clipSpace = true; // true: view + proj from engine; false: fused VU1 screen/clip matrix in proj
 };
 
 // A presented field that stays on the GPU: rows of `rowPixels` RGBA8 texels in a device buffer.

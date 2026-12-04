@@ -128,6 +128,8 @@ namespace ps2post
     float resolveTargetAspect()
     {
         constexpr float kFourThree = 4.0f / 3.0f;
+        if (!widescreenSupported.load(std::memory_order_relaxed))
+            return kFourThree;
         switch (static_cast<AspectMode>(aspectMode.load(std::memory_order_relaxed)))
         {
         case AspectMode::FourThree:

@@ -261,9 +261,13 @@ namespace
                      bool &outProcessed,
                      const std::vector<uint8_t> *uiRgba = nullptr,
                      uint32_t uiW = 0u,
-                     uint32_t uiH = 0u)
+                     uint32_t uiH = 0u,
+                     uint32_t backingW = 0u,
+                     uint32_t backingH = 0u)
         {
-            const VkDeviceSize inBytes = VkDeviceSize(inW) * inH * 4u;
+            const uint32_t imgW = std::max(inW, backingW);
+            const uint32_t imgH = std::max(inH, backingH);
+            const VkDeviceSize inBytes = VkDeviceSize(imgW) * imgH * 4u;
             const bool hasUi = uiRgba && uiW > 0u && uiH > 0u &&
                                uiRgba->size() >= size_t(uiW) * uiH * 4u;
             const VkDeviceSize uiBytes = hasUi ? VkDeviceSize(uiW) * uiH * 4u : 0u;
@@ -322,7 +326,7 @@ namespace
             VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
             ii.imageType = VK_IMAGE_TYPE_2D;
             ii.format = VK_FORMAT_R8G8B8A8_UNORM;
-            ii.extent = {inW, inH, 1};
+            ii.extent = {imgW, imgH, 1};
             ii.mipLevels = 1;
             ii.arrayLayers = 1;
             ii.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -411,7 +415,7 @@ namespace
 
             VkBufferImageCopy reg{};
             reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            reg.imageExtent = {inW, inH, 1};
+            reg.imageExtent = {imgW, imgH, 1};
             vkCopyBufToImg(cmd, stg, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &reg);
 
             b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1189,6 +1193,31 @@ void register_ps2_framegraph_tests()
             t.IsTrue(out[leftIdx + 2] > 150u && out[leftIdx + 0] < 30u, "left widescreen margin shows scene without UI");
             t.IsTrue(out[midIdx + 0] > 180u && out[midIdx + 2] < 50u, "center 4:3 region shows anchored opaque UI");
             t.IsTrue(out[rightIdx + 2] > 150u && out[rightIdx + 0] < 30u, "right widescreen margin shows scene without UI");
+
+            // Oversized backing scene image (32x24, magenta garbage outside active 16x12 top-left) must clamp to inW x inH.
+            const uint32_t bgW = 32u, bgH = 24u;
+            std::vector<uint8_t> oversized(bgW * bgH * 4u, 0u);
+            for (uint32_t y = 0u; y < bgH; ++y)
+                for (uint32_t x = 0u; x < bgW; ++x)
+                {
+                    const size_t i = (size_t(y) * bgW + x) * 4u;
+                    const bool active = (x < inW && y < inH);
+                    oversized[i + 0] = active ? 0u : 255u;
+                    oversized[i + 1] = 0u;
+                    oversized[i + 2] = 200u;
+                    oversized[i + 3] = 255u;
+                }
+            std::vector<uint8_t> outOver;
+            uint32_t ovW = 0u, ovH = 0u;
+            bool ovProc = false;
+            t.IsTrue(vk.runPass(inW, inH, tgtW, tgtH, oversized, pkt, true, outOver, ovW, ovH, ovProc,
+                                &ui, inW, inH, bgW, bgH) && ovProc,
+                     "oversized backing ui_compose must execute");
+            t.Equals(ovW, tgtW, "oversized backing ui_compose outputs targetWidth");
+            t.Equals(ovH, tgtH, "oversized backing ui_compose outputs targetHeight");
+            const size_t botLeftIdx = (size_t(tgtH - 1u) * tgtW + 1u) * 4u;
+            t.IsTrue(outOver[botLeftIdx + 0] < 30u && outOver[botLeftIdx + 2] > 150u,
+                     "oversized backing ui_compose must not leak stale pixels outside active srcSize");
         });
     });
 }

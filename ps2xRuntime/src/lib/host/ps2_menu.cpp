@@ -243,6 +243,7 @@ namespace
             ps2cfg::save();
         }));
         display.items.push_back(toggle({"FPS counter (F3)", "Contador de FPS (F3)"}, ps2host::showFps, ps2host::setShowFps));
+        if (ps2host::gpuPresent())
         {
             Item it{Kind::Choice, {"Aspect ratio", "Proporção"}};
             it.choices = {{"Auto", "Automático"}, {"4:3", "4:3"}, {"16:9", "16:9"}, {"21:9", "21:9"}};

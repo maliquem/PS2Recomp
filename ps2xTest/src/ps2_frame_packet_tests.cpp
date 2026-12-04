@@ -109,8 +109,14 @@ void register_ps2_frame_packet_tests()
             t.Equals(progPkt.smode2, 0x3ull, "FramePacket must preserve progressive SMODE2=0x3");
             t.IsFalse(progPkt.fieldMode, "INT=1, FFMD=1 must set fieldMode=false");
             t.IsTrue(progPkt.camera.valid, "FramePacket must latch valid GSCameraData");
+            t.IsTrue(progPkt.camera.clipSpace, "FramePacket camera defaults to clipSpace=true");
             t.IsTrue(std::fabs(progPkt.camera.proj[0] - 2.5f) < 1e-4f, "FramePacket must copy latched camera proj[0]");
             t.IsTrue(std::fabs(progPkt.contentAspect - (16.0f / 9.0f)) < 1e-4f, "FramePacket must copy contentAspect");
+
+            // A subsequent non-movie frame without setFrameCamera() must not reuse stale camera matrices.
+            FramePacket noCamPkt{};
+            t.IsTrue(gs.latchHostFramePacketGpu(0u, noCamPkt, false, 10ull), "second FramePacket must succeed");
+            t.IsFalse(noCamPkt.camera.valid, "camera must clear after latch so 2D frames do not read stale 3D matrices");
 
             // Movie frames present at 1x, carry movie=true, and reset camera / widescreen aspect.
             FramePacket moviePkt{};
@@ -142,6 +148,10 @@ void register_ps2_frame_packet_tests()
 
             ps2post::aspectMode.store(static_cast<int>(ps2post::AspectMode::TwentyOneNine), std::memory_order_relaxed);
             t.IsTrue(std::fabs(ps2post::resolveTargetAspect() - (21.0f / 9.0f)) < 1e-4f, "21:9 resolves 21/9");
+            ps2post::widescreenSupported.store(false, std::memory_order_relaxed);
+            t.IsTrue(std::fabs(ps2post::resolveTargetAspect() - (4.0f / 3.0f)) < 1e-4f,
+                     "resolveTargetAspect forces 4:3 when widescreenSupported is false");
+            ps2post::widescreenSupported.store(true, std::memory_order_relaxed);
 
             const OutputRect r169 = letterboxAspect(1920.0f, 1080.0f, 16.0f / 9.0f);
             t.IsTrue(std::fabs(r169.x) < 0.5f && std::fabs(r169.y) < 0.5f &&
@@ -202,7 +212,9 @@ void register_ps2_frame_packet_tests()
 
             std::vector<uint8_t> rgba;
             uint32_t fw = 0u, fh = 0u;
+            const uint64_t prevCpuFrames = gs.frameCount();
             gs.latchHostPresentationFrame(0u);
+            t.Equals(gs.frameCount(), prevCpuFrames + 1u, "CPU latchHostPresentationFrame must increment frameCount");
             t.IsTrue(gs.copyLatchedHostPresentationFrame(rgba, fw, fh), "copy CPU scaled frame");
             t.Equals(fw, 192u, "scaled test frame width");
             const size_t y = 32u;

@@ -83,6 +83,7 @@ namespace ps2post
     inline std::atomic<int> separateUi{static_cast<int>(SeparateUiMode::Auto)};
     inline std::atomic<int> aspectMode{static_cast<int>(AspectMode::Auto)};
     inline std::atomic<float> hostWindowAspect{4.0f / 3.0f};
+    inline std::atomic<bool> widescreenSupported{true}; // false only when SDL_Renderer CPU fallback is active
 
     DeinterlaceMode deinterlaceByName(const char *name);
     TonemapMode tonemapByName(const char *name);

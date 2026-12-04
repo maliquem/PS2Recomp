@@ -223,6 +223,7 @@ namespace ps2host
         }
         if (!g_presenter && !openRendererFallback(vsync))
             return false;
+        ps2post::widescreenSupported.store(static_cast<bool>(g_presenter), std::memory_order_relaxed);
         {
             int pw = 0, ph = 0;
             SDL_GetWindowSizeInPixels(g_window, &pw, &ph);

@@ -612,6 +612,10 @@ void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie, std::o
     PresentationFrame frame{};
     {
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
+        m_frameCount.fetch_add(1u, std::memory_order_relaxed);
+        m_frameCamera = {};
+        if (movie)
+            m_frameContentAspect = 0.0f;
         if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
             return;
         if (vsyncTickOverride.has_value())
@@ -651,7 +655,6 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
 
         if (movie)
         {
-            m_frameCamera = {};
             m_frameContentAspect = 0.0f;
             latchedAspect = 4.0f / 3.0f;
         }
@@ -660,6 +663,7 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
             latchedCamera = m_frameCamera;
             latchedAspect = m_frameContentAspect;
         }
+        m_frameCamera = {};
 
         {
             std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
