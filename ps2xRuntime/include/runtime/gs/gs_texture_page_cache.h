@@ -46,9 +46,9 @@ namespace GSMem
         }
 
     private:
-        alignas(64) std::array<std::array<uint8_t, kBlockSize>, kSlotCount> m_bytes{};
-        std::array<uint32_t, kSlotCount> m_blockBases{};
-        std::array<uint32_t, kSlotCount> m_slotGen{};
+        alignas(64) std::array<std::array<uint8_t, kBlockSize>, kSlotCount> m_bytes;
+        std::array<uint32_t, kSlotCount> m_blockBases;
+        std::array<uint32_t, kSlotCount> m_slotGen;
         uint32_t m_generation = 1u;
     };
 }

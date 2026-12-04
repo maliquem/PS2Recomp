@@ -229,7 +229,6 @@ namespace ps2gs
 
         std::call_once(g_lookupTablesOnce, [] { GSMem::InitLookupTables(); });
 
-        GSMem::TexturePageCache pageCache;
         const uint32_t strideBlocks = std::max(tbw, 1u);
         outRgba32.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4u);
 
@@ -249,7 +248,7 @@ namespace ps2gs
             uint8_t *dstRow = outRgba32.data() + static_cast<size_t>(y) * width * 4u;
             for (uint32_t x = 0u; x < width; ++x)
             {
-                const uint32_t raw = GSMem::ReadTexture(pageCache, vram, tpsm, tbp0, strideBlocks, srcX + x, srcY + y);
+                const uint32_t raw = GSMem::ReadTextureDirect(vram, tpsm, tbp0, strideBlocks, srcX + x, srcY + y);
                 uint32_t rgba = 0u;
                 if (indexed)
                     rgba = palette[raw & idxMask];

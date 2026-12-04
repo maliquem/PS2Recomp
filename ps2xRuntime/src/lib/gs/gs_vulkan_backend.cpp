@@ -4617,93 +4617,80 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
     const uint32_t strideBw = std::max(dbw, 1u);
     uint8_t *vram = m_hdShadowVram.data();
     const bool rmwActive = m_hdTransferRmwActive && hdActiveUnlocked();
-    GSMem::TexturePageCache rmwCache;
-    for (uint32_t i = 0u; i < pixelCount; ++i)
-    {
-        const uint32_t p = startPixel + i;
-        const uint32_t x = dsax + (p % rrw);
-        const uint32_t y = dsay + (p / rrw);
-        switch (dpsm)
+    const auto forEachPixel = [&](auto &&fn) {
+        uint32_t col = startPixel % rrw;
+        uint32_t y = dsay + (startPixel / rrw);
+        for (uint32_t i = 0u; i < pixelCount; ++i)
         {
-        case GS_PSM_CT32:
-        {
+            fn(i, dsax + col, y);
+            if (++col == rrw)
+            {
+                col = 0u;
+                ++y;
+            }
+        }
+    };
+    using WriteFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    auto write32 = [&](WriteFn writeFn) {
+        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
             uint32_t v = 0u;
             std::memcpy(&v, bytes + i * 4u, 4u);
-            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != v)
+            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != v)
                 ++m_hdTransferRmwChangedPx;
-            GSMem::WriteCT32(vram, dbp, strideBw, x, y, v);
-            break;
-        }
-        case GS_PSM_Z32:
-        {
-            uint32_t v = 0u;
-            std::memcpy(&v, bytes + i * 4u, 4u);
-            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != v)
-                ++m_hdTransferRmwChangedPx;
-            GSMem::WriteZ32(vram, dbp, strideBw, x, y, v);
-            break;
-        }
-        case GS_PSM_CT24:
-        case GS_PSM_Z24:
-        {
+            writeFn(vram, dbp, strideBw, x, y, v);
+        });
+    };
+    auto write24 = [&](WriteFn writeFn) {
+        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
             const uint32_t v = static_cast<uint32_t>(bytes[i * 3u + 0u]) |
                                (static_cast<uint32_t>(bytes[i * 3u + 1u]) << 8u) |
                                (static_cast<uint32_t>(bytes[i * 3u + 2u]) << 16u);
-            if (rmwActive && (GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) & 0x00FFFFFFu) != v)
+            if (rmwActive && (GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) & 0x00FFFFFFu) != v)
                 ++m_hdTransferRmwChangedPx;
-            if (dpsm == GS_PSM_CT24)
-                GSMem::WriteCT24(vram, dbp, strideBw, x, y, v);
-            else
-                GSMem::WriteZ24(vram, dbp, strideBw, x, y, v);
-            break;
-        }
-        case GS_PSM_CT16:
-        case GS_PSM_CT16S:
-        case GS_PSM_Z16:
-        case GS_PSM_Z16S:
-        {
+            writeFn(vram, dbp, strideBw, x, y, v);
+        });
+    };
+    auto write16 = [&](WriteFn writeFn) {
+        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
             uint16_t v = 0u;
             std::memcpy(&v, bytes + i * 2u, 2u);
-            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != v)
+            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != v)
                 ++m_hdTransferRmwChangedPx;
-            if (dpsm == GS_PSM_CT16)
-                GSMem::WriteCT16(vram, dbp, strideBw, x, y, v);
-            else if (dpsm == GS_PSM_CT16S)
-                GSMem::WriteCT16S(vram, dbp, strideBw, x, y, v);
-            else if (dpsm == GS_PSM_Z16)
-                GSMem::WriteZ16(vram, dbp, strideBw, x, y, v);
-            else
-                GSMem::WriteZ16S(vram, dbp, strideBw, x, y, v);
-            break;
-        }
-        case GS_PSM_T8:
-        case GS_PSM_T8H:
-            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != bytes[i])
+            writeFn(vram, dbp, strideBw, x, y, v);
+        });
+    };
+    auto write8 = [&](WriteFn writeFn) {
+        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
+            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != bytes[i])
                 ++m_hdTransferRmwChangedPx;
-            if (dpsm == GS_PSM_T8)
-                GSMem::WriteP8(vram, dbp, strideBw, x, y, bytes[i]);
-            else
-                GSMem::WriteP8H(vram, dbp, strideBw, x, y, bytes[i]);
-            break;
-        case GS_PSM_T4:
-        case GS_PSM_T4HL:
-        case GS_PSM_T4HH:
-        {
+            writeFn(vram, dbp, strideBw, x, y, bytes[i]);
+        });
+    };
+    auto write4 = [&](WriteFn writeFn) {
+        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
             const uint8_t b = bytes[i >> 1u];
             const uint32_t val = ((i & 1u) != 0u) ? ((b >> 4u) & 0x0Fu) : (b & 0x0Fu);
-            if (rmwActive && GSMem::ReadTexture(rmwCache, vram, dpsm, dbp, strideBw, x, y) != val)
+            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != val)
                 ++m_hdTransferRmwChangedPx;
-            if (dpsm == GS_PSM_T4)
-                GSMem::WriteP4(vram, dbp, strideBw, x, y, val);
-            else if (dpsm == GS_PSM_T4HL)
-                GSMem::WriteP4HL(vram, dbp, strideBw, x, y, val);
-            else
-                GSMem::WriteP4HH(vram, dbp, strideBw, x, y, val);
-            break;
-        }
-        default:
-            break;
-        }
+            writeFn(vram, dbp, strideBw, x, y, val);
+        });
+    };
+    switch (dpsm)
+    {
+    case GS_PSM_CT32: write32(&GSMem::WriteCT32); break;
+    case GS_PSM_Z32:  write32(&GSMem::WriteZ32); break;
+    case GS_PSM_CT24: write24(&GSMem::WriteCT24); break;
+    case GS_PSM_Z24:  write24(&GSMem::WriteZ24); break;
+    case GS_PSM_CT16: write16(&GSMem::WriteCT16); break;
+    case GS_PSM_CT16S: write16(&GSMem::WriteCT16S); break;
+    case GS_PSM_Z16:  write16(&GSMem::WriteZ16); break;
+    case GS_PSM_Z16S: write16(&GSMem::WriteZ16S); break;
+    case GS_PSM_T8:   write8(&GSMem::WriteP8); break;
+    case GS_PSM_T8H:  write8(&GSMem::WriteP8H); break;
+    case GS_PSM_T4:   write4(&GSMem::WriteP4); break;
+    case GS_PSM_T4HL: write4(&GSMem::WriteP4HL); break;
+    case GS_PSM_T4HH: write4(&GSMem::WriteP4HH); break;
+    default: break;
     }
 
     uint32_t firstPage = 0u, lastPage = 0u;
@@ -4817,7 +4804,6 @@ void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) co
         return;
     }
 
-    GSMem::TexturePageCache cache;
     uint8_t *vram = m_hdShadowVram.data();
 
     for (uint32_t row = 0u; row < rrh; ++row)
@@ -4828,7 +4814,7 @@ void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) co
         {
             const uint32_t sx = cmd.trxpos.ssax + ((cmd.trxpos.dir & 2u) ? (rrw - col - 1u) : col);
             const uint32_t dx = cmd.trxpos.dsax + ((cmd.trxpos.dir & 2u) ? (rrw - col - 1u) : col);
-            const uint32_t v = GSMem::ReadTexture(cache, vram, spsm, sbp, sbw, sx, sy);
+            const uint32_t v = GSMem::ReadTextureDirect(vram, spsm, sbp, sbw, sx, sy);
             switch (dpsm)
             {
             case GS_PSM_CT32: GSMem::WriteCT32(vram, dbp, dbw, dx, dy, v); break;
@@ -4879,7 +4865,6 @@ void GSVulkanBackend::hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTe
     const bool loadCsm1Suffix = (tex0.csm == 0u && thirtyTwoBit && !fourBit);
     const uint32_t firstEntry = loadCsm1Suffix ? destinationBase : 0u;
 
-    GSMem::TexturePageCache cache;
     const uint8_t *vram = m_hdShadowVram.data();
     auto writeClutU16 = [&](uint32_t idx, uint16_t val) {
         const uint32_t clamped = idx & 0x1FFu;
@@ -4901,7 +4886,7 @@ void GSVulkanBackend::hdMirrorLoadClutUnlocked(const GSTex0Reg &tex0, const GSTe
             sourceX = (static_cast<uint32_t>(texclut.cou) << 4u) + entry;
             sourceY = static_cast<uint32_t>(texclut.cov);
         }
-        const uint32_t raw = GSMem::ReadTexture(cache, vram, tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY);
+        const uint32_t raw = GSMem::ReadTextureDirect(vram, tex0.cpsm, tex0.cbp, sourceWidth, sourceX, sourceY);
         const uint32_t destination = (loadCsm1Suffix ? entry : destinationBase + entry) & (sixteenBit ? 0x1FFu : 0x0FFu);
         if (sixteenBit)
         {
