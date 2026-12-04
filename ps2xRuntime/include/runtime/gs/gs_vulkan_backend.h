@@ -2,6 +2,7 @@
 
 #include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#include "runtime/gs/gs_hd_texture_manager.h"
 #include "runtime/gs/gs_vulkan_loader.h"
 #include "runtime/gs/gs_vulkan_hw.h"
 
@@ -94,6 +95,7 @@ public:
     void RegisterDrawTagTextureHash(uint64_t hash, GSDrawTag tag) override;
     void ClearDrawTagTextureHashes() override;
     void NotifyDisplayFbp(uint32_t fbpBlock) override;
+    ps2gs::HdWidescreenResidency QueryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing = true) const;
     uint32_t LastDrawTagMaskForTests() const { return m_lastDrawTagMask; }
     bool LastUiValidForTests() const { return m_lastUiValid; }
     // Scaled planes in use (pages with a slot) and the pool's size; for measurements and tests.
@@ -397,11 +399,13 @@ private:
     int hwResolveTextureUnlocked(const GSDrawState &st, uint32_t stagingTexOff, uint32_t stagingTexRect,
                                  uint64_t stagingHash, uint32_t stagingRrh, int key,
                                  bool uiBatch, uint32_t &slot,
-                                 const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr) const;
+                                 const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
+                                 uint64_t *outCanonicalKey = nullptr) const;
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
                             uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                             uint32_t &slot,
-                            const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr) const;
+                            const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
+                            uint64_t *outCanonicalKey = nullptr) const;
     int hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
                               uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                               bool &outUsesVramTex, uint32_t &outTexFirst, uint32_t &outTexLast,
@@ -815,4 +819,6 @@ private:
     mutable bool m_uiPendingSubmit = false;
     mutable uint32_t m_frameDrawTagMask = 0u;
     mutable uint32_t m_lastDrawTagMask = 0u;
+    mutable bool m_frameHasNonSolidScene = false;
+    mutable bool m_frameHasWidescreen2d = false;
 };

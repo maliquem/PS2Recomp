@@ -23,6 +23,9 @@ namespace ps2gs
     // Computes "PS2T" v1 key over row-major width*height*4 RGBA8 pixels. Returns 0 on invalid arguments.
     uint64_t computeCanonicalTextureKey(uint32_t width, uint32_t height, const uint8_t *rgba32);
 
+    // Computes "PS2W" v1 widescreen scene key: XXH3-64 (seed 0) over "PS2W\x01" + sceneId.
+    uint64_t computeCanonicalWidescreenSceneKey(std::string_view sceneId);
+
     // Bijective PS2 0..128 <-> disk 0..255 alpha mapping for ps2_128 mode.
     uint8_t ps2AlphaToDisk(uint8_t a);
     uint8_t diskAlphaToPs2(uint8_t d);

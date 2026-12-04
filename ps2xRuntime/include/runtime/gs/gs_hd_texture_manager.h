@@ -24,7 +24,18 @@ namespace ps2gs
         uint64_t key = 0u;
         uint16_t origW = 0u;
         uint16_t origH = 0u;
+        bool isWidescreen = false;
         HdDecodedImage image;
+    };
+
+    struct HdWidescreenResidency
+    {
+        int32_t hdId = -1;
+        uint8_t layerTag = 0u;
+        uint16_t origW = 0u;
+        uint16_t origH = 0u;
+        uint16_t wideW = 0u;
+        uint16_t anchorX = 0u;
     };
 
     struct HdStatsSnapshot
@@ -50,13 +61,17 @@ namespace ps2gs
         void shutdown();
 
         bool active() const { return m_active.load(std::memory_order_acquire); }
-        size_t entryCount() const { return m_pack.size(); }
+        size_t entryCount() const { return m_pack.size() + m_pack.widescreenSize(); }
+        size_t widescreenEntryCount() const { return m_pack.widescreenSize(); }
 
         // Returns resident hdId (> 0), or 0 if not yet resident.
         int32_t lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr) const;
 
         // Returns: > 0 resident hdId, 0 pending/enqueued, -1 not in pack or failed/inactive.
         int32_t lookupOrRequest(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr);
+
+        HdWidescreenResidency widescreenLookupResident(uint64_t canonicalKey) const;
+        HdWidescreenResidency widescreenLookupOrRequest(uint64_t canonicalKey);
 
         void touchLayersMask(uint32_t bc7Mask, uint32_t rgbaMask);
 
@@ -65,8 +80,8 @@ namespace ps2gs
                             size_t maxBytes = 12u * 1024u * 1024u);
         void requeueCompleted(std::vector<CompletedHdImage> &items);
 
-        void markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7);
-        void markFailed(uint64_t key);
+        void markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen = false);
+        void markFailed(uint64_t key, bool isWidescreen = false);
         uint32_t pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer,
                                    uint32_t nonEmptyMask = 0xFFFFFFFFu) const;
         void evictLayer(uint32_t layer, bool isBc7);
@@ -98,10 +113,20 @@ namespace ps2gs
         mutable std::array<uint64_t, kMaxTrackedLayers> m_layerTouchBc7{};
         mutable std::array<uint64_t, kMaxTrackedLayers> m_layerTouchRgba{};
 
-        std::deque<HdTextureEntry> m_queue;
+        struct QueueItem
+        {
+            bool isWidescreen = false;
+            HdTextureEntry tex{};
+            HdWidescreenEntry ws{};
+        };
+
+        std::deque<QueueItem> m_queue;
         std::deque<CompletedHdImage> m_completed;
         std::unordered_set<uint64_t> m_pending;
         std::unordered_set<uint64_t> m_failed;
         std::unordered_map<uint64_t, ResidentInfo> m_resident;
+        std::unordered_set<uint64_t> m_wsPending;
+        std::unordered_set<uint64_t> m_wsFailed;
+        std::unordered_map<uint64_t, ResidentInfo> m_wsResident;
     };
 } // namespace ps2gs

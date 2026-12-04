@@ -60,6 +60,20 @@ namespace ps2gs
         std::string relPath;
     };
 
+    struct HdWidescreenEntry
+    {
+        uint64_t key = 0u;
+        uint64_t fileXxh3 = 0u;
+        uint16_t origW = 0u;
+        uint16_t origH = 0u;
+        uint16_t wideW = 0u;
+        uint16_t scale = 0u;
+        uint16_t anchorX = 0u;
+        HdTexFormat format = HdTexFormat::Png;
+        HdAlphaMode alphaMode = HdAlphaMode::Ps2_128;
+        std::string relPath;
+    };
+
     struct HdDecodedImage
     {
         HdTexFormat format = HdTexFormat::Png;
@@ -77,6 +91,7 @@ namespace ps2gs
         std::string gameId;
         std::string hashSpec;
         std::string indexPath;
+        std::string widescreenIndexPath;
         std::string name;
         std::string author;
         std::string version;
@@ -134,9 +149,13 @@ namespace ps2gs
         const HdTextureEntry *find(uint64_t canonicalKey) const;
         bool decodeEntry(const HdTextureEntry &entry, HdDecodedImage &out, std::string *err = nullptr) const;
 
+        const HdWidescreenEntry *findWidescreen(uint64_t canonicalKey) const;
+        bool decodeWidescreenEntry(const HdWidescreenEntry &entry, HdDecodedImage &out, std::string *err = nullptr) const;
+
         const HdPackManifestInfo &manifest() const { return m_manifest; }
         const std::filesystem::path &packDir() const { return m_packDir; }
         size_t size() const { return m_entries.size(); }
+        size_t widescreenSize() const { return m_widescreenEntries.size(); }
         bool empty() const { return m_entries.empty(); }
 
     private:
@@ -144,5 +163,7 @@ namespace ps2gs
         HdPackManifestInfo m_manifest;
         std::vector<HdTextureEntry> m_entries;
         std::unordered_map<uint64_t, size_t> m_byKey;
+        std::vector<HdWidescreenEntry> m_widescreenEntries;
+        std::unordered_map<uint64_t, size_t> m_widescreenByKey;
     };
 } // namespace ps2gs

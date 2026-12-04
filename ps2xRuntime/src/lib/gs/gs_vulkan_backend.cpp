@@ -3135,7 +3135,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 const bool isBc7 = (c.image.format == ps2gs::HdTexFormat::DdsBc7);
                 if ((isBc7 && !bcOk) || c.image.width > maxDim || c.image.height > maxDim || c.image.data.empty())
                 {
-                    m_hdMgr->markFailed(c.key);
+                    m_hdMgr->markFailed(c.key, c.isWidescreen);
                     continue;
                 }
                 gshw::HdUpload u{};
@@ -3147,6 +3147,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 u.mipCount = std::max(1u, c.image.mipCount);
                 u.isBc7 = isBc7;
                 u.alphaFull255 = (c.image.alphaMode == ps2gs::HdAlphaMode::Full_255);
+                u.isWidescreen = c.isWidescreen;
                 u.data = c.image.data.data();
                 u.dataBytes = c.image.data.size();
                 if (isBc7 && !c.image.mips.empty())
@@ -3177,13 +3178,13 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                                              static_cast<uint32_t>(uploads.size()), batchRes);
                 m_hdStageParity ^= 1u;
                 for (const gshw::HdUploaded &done : batchRes.uploaded)
-                    m_hdMgr->markResident(done.key, done.hdId, done.layer, done.isBc7);
+                    m_hdMgr->markResident(done.key, done.hdId, done.layer, done.isBc7, done.isWidescreen);
                 std::vector<ps2gs::CompletedHdImage> retry;
                 for (size_t ui = 0u; ui < batchRes.statuses.size(); ++ui)
                 {
                     const auto st = batchRes.statuses[ui];
                     if (st == gshw::HdUploadStatus::Failed)
-                        m_hdMgr->markFailed(uploads[ui].key);
+                        m_hdMgr->markFailed(uploads[ui].key, uploads[ui].isWidescreen);
                     else if (st == gshw::HdUploadStatus::Retry)
                         retry.push_back(std::move(completed[uploadToCompletedIdx[ui]]));
                 }
@@ -5096,6 +5097,8 @@ void GSVulkanBackend::Reset()
     resetUiTargetsUnlocked();
     m_frameDrawTagMask = 0u;
     m_lastDrawTagMask = 0u;
+    m_frameHasNonSolidScene = false;
+    m_frameHasWidescreen2d = false;
     m_cpuFallback.Reset();
     m_clutCbp.fill(0u);
     m_transfer = {};
@@ -5907,6 +5910,17 @@ void GSVulkanBackend::ClearDrawTagTextureHashes()
     m_drawTagHashCache.clear();
 }
 
+ps2gs::HdWidescreenResidency GSVulkanBackend::QueryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing) const
+{
+    if (canonicalKey == 0u)
+        return {};
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!hdActiveUnlocked() || m_scale.load(std::memory_order_relaxed) <= 1u || !m_hwRaster || !m_hdMgr)
+        return {};
+    return requestIfMissing ? m_hdMgr->widescreenLookupOrRequest(canonicalKey)
+                            : m_hdMgr->widescreenLookupResident(canonicalKey);
+}
+
 bool GSVulkanBackend::movieActiveUnlocked() const
 {
     bool (*const checker)() = m_movieActiveChecker.load(std::memory_order_relaxed);
@@ -6096,6 +6110,29 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     const GSPrimitiveBatch *submitBatch = &batch;
     const GSDrawTag resolvedTag = classifyBatchDrawTagUnlocked(batch);
     m_frameDrawTagMask |= drawTagBit(resolvedTag);
+    if ((resolvedTag == GSDrawTag::Scene || resolvedTag == GSDrawTag::Background) &&
+        batch.state.overrideHdId == 0u)
+    {
+        bool nonSolid = batch.state.prim.tme ||
+                        batch.state.prim.type == GS_PRIM_POINT ||
+                        batch.state.prim.type == GS_PRIM_LINE ||
+                        batch.state.prim.type == GS_PRIM_LINESTRIP;
+        if (!nonSolid && batch.state.prim.iip && batch.vertexCount > 1u)
+        {
+            const GSVertex &ref = batch.vertices[0];
+            for (uint8_t vi = 1u; vi < batch.vertexCount; ++vi)
+            {
+                const GSVertex &v = batch.vertices[vi];
+                if (v.r != ref.r || v.g != ref.g || v.b != ref.b)
+                {
+                    nonSolid = true;
+                    break;
+                }
+            }
+        }
+        if (nonSolid)
+            m_frameHasNonSolidScene = true;
+    }
     if (resolvedTag != batch.state.drawTag)
     {
         localBatch = batch;
@@ -6136,11 +6173,14 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1,
                                          uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash,
                                          uint32_t stagingRrh, uint32_t &slot,
-                                         const HdUvRect *uvRect, uint32_t *outHdSubRect) const
+                                         const HdUvRect *uvRect, uint32_t *outHdSubRect,
+                                         uint64_t *outCanonicalKey) const
 {
     slot = 0u;
     if (outHdSubRect)
         *outHdSubRect = 0u;
+    if (outCanonicalKey)
+        *outCanonicalKey = 0u;
     if (!m_hwRaster)
         return -1;
     const GSContext &c = st.context;
@@ -6179,7 +6219,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
     if (m_batchHw != 1)
         hwOpenBatchUnlocked(st, false);
     return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
-                                    uvRect, outHdSubRect);
+                                    uvRect, outHdSubRect, outCanonicalKey);
 }
 
 namespace
@@ -6382,6 +6422,8 @@ void GSVulkanBackend::commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiD
     m_sceneFrameHasDraws = false;
     m_uiPendingSubmit = false;
     m_frameDrawTagMask = 0u;
+    m_frameHasNonSolidScene = false;
+    m_frameHasWidescreen2d = false;
 }
 
 void GSVulkanBackend::hwOpenBatchUnlocked(const GSDrawState &st, bool ui, int uiIdx) const
@@ -6602,13 +6644,21 @@ void GSVulkanBackend::closeUiBatchUnlocked() const
 int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t stagingTexOff, uint32_t stagingTexRect,
                                               uint64_t stagingHash, uint32_t stagingRrh, int key,
                                               bool uiBatch, uint32_t &slot,
-                                              const HdUvRect *uvRect, uint32_t *outHdSubRect) const
+                                              const HdUvRect *uvRect, uint32_t *outHdSubRect,
+                                              uint64_t *outCanonicalKey) const
 {
     if (outHdSubRect)
         *outHdSubRect = 0u;
+    if (outCanonicalKey)
+        *outCanonicalKey = 0u;
     const GSContext &c = st.context;
     if (!st.prim.tme)
         return key;
+    if (st.overrideHdId != 0u)
+    {
+        slot = 0x80000000u | st.overrideHdId;
+        return key;
+    }
 
     // The decoded rect: the texture, or the region a REGION_CLAMP / REGION_REPEAT reaches (as the bench).
     int32_t w = 0, h = 0;
@@ -6738,6 +6788,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 }
 #endif
                 slot = it->second.slot;
+                if (outCanonicalKey)
+                    *outCanonicalKey = it->second.canonicalKey;
                 m_hwTexSeen.emplace(f, slot);
                 ++m_hwTexHitsTotal;
                 if (g_stats.on)
@@ -6889,6 +6941,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 slot = 0x80000000u | static_cast<uint32_t>(hdStatus);
                 if (outHdSubRect)
                     *outHdSubRect = subRectPacked;
+                if (outCanonicalKey)
+                    *outCanonicalKey = hdCanonicalKey;
                 m_hwTexSeen.emplace(f, slot);
                 if (cacheable)
                 {
@@ -6897,6 +6951,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 }
                 return key;
             }
+            if (outCanonicalKey)
+                *outCanonicalKey = hdCanonicalKey;
             if (hdStatus == 0)
                 g_stats.hdPending += g_stats.on;
             else
@@ -7579,11 +7635,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
     const uint32_t fbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
     const uint32_t zbpBlock = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
-    const bool linear = state.linearFilter;
+    bool linear = state.linearFilter;
 
     float u0f = 0.0f, v0f = 0.0f, u1f = 0.0f, v1f = 0.0f;
-    const int texW = state.textureWidth;
-    const int texH = state.textureHeight;
+    int texW = state.textureWidth;
+    int texH = state.textureHeight;
     if (state.prim.tme)
     {
         if (state.prim.fst)
@@ -7645,7 +7701,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     }
 
     HdUvRect spriteUv{};
-    if (state.prim.tme)
+    if (state.prim.tme && state.overrideHdId == 0u)
     {
         const uint8_t wrapU = static_cast<uint8_t>(ctx.clamp & 3u);
         const uint8_t wrapV = static_cast<uint8_t>((ctx.clamp >> 2u) & 3u);
@@ -7684,7 +7740,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             }
         }
 
-        if ((stagingTexOff & 0x80000000u) == 0u)
+        if ((stagingTexOff & 0x80000000u) == 0u && state.overrideHdId == 0u)
         {
             usesVramTex = true;
             computePsmPageRange(ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, 0u, 0u,
@@ -7696,6 +7752,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     uint32_t hwSlot = 0u;
     uint32_t hdSubRect = 0u;
+    uint64_t hdCanonKey = 0u;
     int hwKey = -1;
     bool routedUi = false;
     if (wantsUiOnly)
@@ -7757,15 +7814,48 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                 reduceUnlocked(tex, kRTex);
         }
         hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
-                                    hwSlot, &spriteUv, &hdSubRect);
+                                    hwSlot, &spriteUv, &hdSubRect, &hdCanonKey);
     }
 
     uint32_t spriteStagingOff = stagingTexOff;
     uint32_t spriteStagingRect = stagingTexRect;
+    if (state.overrideHdId != 0u)
+        linear = true;
     if ((hwSlot & 0x80000000u) != 0u && spriteStagingOff == 0u && (hdSubRect & 0x40000000u) != 0u)
     {
         spriteStagingOff = 0x40000000u;
         spriteStagingRect = hdSubRect & 0x003FFFFFu;
+    }
+
+    int32_t finalUBaseFixed = uBaseFixed;
+    int32_t finalUStepFixed = uStepFixed;
+    float finalV0f = v0f;
+    float finalV1f = v1f;
+    float finalInvH = invH;
+    if (state.overrideHdId == 0u && state.prim.tme && !routedUi &&
+        (state.drawTag == GSDrawTag::Scene || state.drawTag == GSDrawTag::Background) &&
+        m_hdMgr && hdActiveUnlocked() && m_hwRaster &&
+        drawX0 <= 2 && drawY0 <= 2 && drawW >= 636 && drawH >= 444 &&
+        texW >= 320 && texH >= 224 && hdCanonKey != 0u)
+    {
+        const ps2gs::HdWidescreenResidency ws = m_hdMgr->widescreenLookupOrRequest(hdCanonKey);
+            if (ws.hdId > 0 && ws.wideW > ws.origW && ws.origH > 0u)
+            {
+                hwSlot = 0x80000000u | static_cast<uint32_t>(ws.hdId);
+                spriteStagingOff = 0u;
+                spriteStagingRect = 0u;
+                linear = true;
+                texW = static_cast<int>(ws.wideW);
+                texH = static_cast<int>(ws.origH);
+                const float wsDuPerPx = static_cast<float>(ws.wideW) / static_cast<float>(std::max(spanX, 1));
+                const float wsUStart = (static_cast<float>(drawX0 - unclippedX0) + 0.5f) * wsDuPerPx;
+                finalUBaseFixed = static_cast<int32_t>((wsUStart - 0.5f) * 65536.0f);
+                finalUStepFixed = static_cast<int32_t>(wsDuPerPx * 65536.0f);
+                finalV0f = 0.0f;
+                finalV1f = static_cast<float>(ws.origH);
+                finalInvH = 1.0f / static_cast<float>(std::max(spanY, 1));
+                m_frameHasWidescreen2d = true;
+            }
     }
 
     GpuSpriteDraw d{};
@@ -7775,11 +7865,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     d.drawH = drawH;
     d.unclippedX0 = unclippedX0;
     d.unclippedY0 = unclippedY0;
-    d.uBaseFixed = uBaseFixed;
-    d.uStepFixed = uStepFixed;
-    d.v0f = v0f;
-    d.v1f = v1f;
-    d.invH = invH;
+    d.uBaseFixed = finalUBaseFixed;
+    d.uStepFixed = finalUStepFixed;
+    d.v0f = finalV0f;
+    d.v1f = finalV1f;
+    d.invH = finalInvH;
     d.zVal = static_cast<uint32_t>(v1.z);
     d.rgba = static_cast<uint32_t>(v1.r) |
              (static_cast<uint32_t>(v1.g) << 8u) |
@@ -9130,6 +9220,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         m_presentHoldOwner = std::this_thread::get_id();
     }
     const uint32_t frameTagMask = m_frameDrawTagMask;
+    const bool frameSolidSceneOnly = !m_frameHasNonSolidScene;
+    const bool frameWidescreen2d = m_frameHasWidescreen2d;
     const bool uiCopied = (uiCopy.buffer != nullptr);
     if (hold || !mayFallback)
     {
@@ -9228,7 +9320,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             {
                 PresentationFrame fb = presentCpuFallbackUnlocked(request, gpuOut);
                 if (gpuOut)
+                {
                     gpuOut->drawTagMask = frameTagMask;
+                    gpuOut->solidSceneOnly = frameSolidSceneOnly;
+                    gpuOut->widescreen2dBackdrop = frameWidescreen2d;
+                }
                 return fb;
             }
         }
@@ -9366,6 +9462,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         gpuOut->fieldMode = fieldMode;
         gpuOut->oddField = oddField;
         gpuOut->drawTagMask = frameTagMask;
+        gpuOut->solidSceneOnly = frameSolidSceneOnly;
+        gpuOut->widescreen2dBackdrop = frameWidescreen2d;
         gpuOut->uiValid = uiCopied;
         if (gpuOut->uiValid)
         {

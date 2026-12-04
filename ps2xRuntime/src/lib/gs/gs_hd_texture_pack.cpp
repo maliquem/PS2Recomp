@@ -32,6 +32,8 @@ namespace ps2gs
         constexpr const char *kExpectedHashSpec = "ps2t-v1-xxh3-64";
         constexpr const char *kExpectedTsvHeader =
             "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path";
+        constexpr const char *kExpectedWidescreenTsvHeader =
+            "key\torig_w\torig_h\twide_w\tscale\tanchor_x\tformat\talpha_mode\tfile_xxh3\trel_path";
         constexpr uint64_t kMaxManifestBytes = 1024ull * 1024ull;
         constexpr size_t kMaxTsvLineBytes = 8192u;
         constexpr uint32_t kDdsMagic = 0x20534444u;       // "DDS "
@@ -178,10 +180,12 @@ namespace ps2gs
             return true;
         }
 
-        bool splitExactTabs(std::string_view line, std::string_view (&cols)[9])
+        template <size_t N>
+        bool splitExactTabs(std::string_view line, std::string_view (&cols)[N])
         {
+            static_assert(N >= 1u);
             size_t start = 0u;
-            for (size_t i = 0u; i < 8u; ++i)
+            for (size_t i = 0u; i + 1u < N; ++i)
             {
                 const size_t tab = line.find('\t', start);
                 if (tab == std::string_view::npos)
@@ -191,7 +195,7 @@ namespace ps2gs
             }
             if (line.find('\t', start) != std::string_view::npos)
                 return false;
-            cols[8] = line.substr(start);
+            cols[N - 1u] = line.substr(start);
             return true;
         }
 
@@ -391,6 +395,8 @@ namespace ps2gs
         m_manifest = {};
         m_entries.clear();
         m_byKey.clear();
+        m_widescreenEntries.clear();
+        m_widescreenByKey.clear();
     }
 
     const HdTextureEntry *HdTexturePack::find(uint64_t canonicalKey) const
@@ -402,6 +408,176 @@ namespace ps2gs
             return nullptr;
         return &m_entries[it->second];
     }
+
+    const HdWidescreenEntry *HdTexturePack::findWidescreen(uint64_t canonicalKey) const
+    {
+        if (canonicalKey == 0u)
+            return nullptr;
+        const auto it = m_widescreenByKey.find(canonicalKey);
+        if (it == m_widescreenByKey.end())
+            return nullptr;
+        return &m_widescreenEntries[it->second];
+    }
+
+    namespace
+    {
+        bool verifyPackImageFile(const fs::path &packDir,
+                                 std::string_view relPath,
+                                 HdTexFormat format,
+                                 uint64_t expectedXxh3,
+                                 uint64_t expectedW,
+                                 uint64_t expectedH,
+                                 size_t lineNo,
+                                 uint64_t &totalBytes,
+                                 std::string &outErr)
+        {
+            std::error_code ec;
+            fs::path fullPath;
+            if (!resolveNoSymlinkPath(packDir, relPath, fullPath, &outErr))
+            {
+                outErr = "file resolve error at line " + std::to_string(lineNo) + ": " + outErr;
+                return false;
+            }
+            if (!fs::is_regular_file(fullPath, ec))
+            {
+                outErr = "not a regular file at line " + std::to_string(lineNo);
+                return false;
+            }
+
+            uint64_t fbytes = 0u;
+            bool hashOk = false;
+            const uint64_t gotHash = xxh3_64_file(fullPath, kHdPackMaxFileBytes, &fbytes, &hashOk);
+            if (!hashOk)
+            {
+                outErr = "failed to read/hash file at line " + std::to_string(lineNo);
+                return false;
+            }
+            if (gotHash != expectedXxh3)
+            {
+                outErr = "file_xxh3 mismatch at line " + std::to_string(lineNo);
+                return false;
+            }
+            if (totalBytes + fbytes > kHdPackMaxTotalBytes)
+            {
+                outErr = "pack total bytes exceed MAX_TOTAL_BYTES (64 GiB)";
+                return false;
+            }
+            totalBytes += fbytes;
+
+            std::vector<uint8_t> hdr;
+            if (format == HdTexFormat::Png)
+            {
+                if (!readPrefixBytes(fullPath, 33u, hdr, &outErr))
+                    return false;
+                uint32_t pw = 0u, ph = 0u;
+                if (!inspectPngHeader(hdr.data(), hdr.size(), pw, ph, &outErr))
+                {
+                    outErr = "line " + std::to_string(lineNo) + ": " + outErr;
+                    return false;
+                }
+                if (pw != expectedW || ph != expectedH)
+                {
+                    outErr = "PNG dimension mismatch at line " + std::to_string(lineNo);
+                    return false;
+                }
+            }
+            else
+            {
+                if (!readPrefixBytes(fullPath, kDdsBc7HeaderBytes, hdr, &outErr))
+                    return false;
+                DdsBc7Header ddsHdr{};
+                if (!parseDdsBc7HeaderPrefix(hdr.data(), hdr.size(), fbytes, ddsHdr, &outErr))
+                {
+                    outErr = "line " + std::to_string(lineNo) + ": " + outErr;
+                    return false;
+                }
+                if (ddsHdr.width != expectedW || ddsHdr.height != expectedH)
+                {
+                    outErr = "DDS dimension mismatch at line " + std::to_string(lineNo);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool decodePackImageFile(const fs::path &packDir,
+                                 std::string_view relPath,
+                                 HdTexFormat format,
+                                 HdAlphaMode alphaMode,
+                                 uint64_t expectedXxh3,
+                                 uint32_t expectedW,
+                                 uint32_t expectedH,
+                                 HdDecodedImage &out,
+                                 std::string *err)
+        {
+            out = {};
+            if (packDir.empty())
+                return setErr(err, "pack is not loaded");
+
+            fs::path fullPath;
+            if (!resolveNoSymlinkPath(packDir, relPath, fullPath, err))
+                return false;
+
+            std::vector<uint8_t> fileBytes;
+            if (!readFileBounded(fullPath, kHdPackMaxFileBytes, fileBytes, err))
+                return false;
+
+            if (xxh3_64(fileBytes.data(), fileBytes.size()) != expectedXxh3)
+                return setErr(err, "file_xxh3 mismatch on decode");
+
+            if (format == HdTexFormat::Png)
+            {
+                uint32_t hdrW = 0u, hdrH = 0u;
+                if (!inspectPngHeader(fileBytes.data(), fileBytes.size(), hdrW, hdrH, err))
+                    return false;
+                if (hdrW != expectedW || hdrH != expectedH)
+                    return setErr(err, "PNG header dimensions mismatch manifest");
+
+                int w = 0, h = 0, comp = 0;
+                if (fileBytes.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
+                    return setErr(err, "PNG exceeds stbi size limit");
+                stbi_uc *pixels = stbi_load_from_memory(
+                    fileBytes.data(), static_cast<int>(fileBytes.size()), &w, &h, &comp, 4);
+                if (!pixels)
+                    return setErr(err, "stbi_load_from_memory failed");
+
+                if (w <= 0 || h <= 0 || static_cast<uint32_t>(w) != expectedW || static_cast<uint32_t>(h) != expectedH)
+                {
+                    stbi_image_free(pixels);
+                    return setErr(err, "decoded PNG dimensions mismatch manifest");
+                }
+
+                const size_t byteCount = static_cast<size_t>(expectedW) * expectedH * 4u;
+                out.data.resize(byteCount);
+                std::memcpy(out.data.data(), pixels, byteCount);
+                stbi_image_free(pixels);
+
+                out.format = HdTexFormat::Png;
+                out.alphaMode = alphaMode;
+                out.width = expectedW;
+                out.height = expectedH;
+                out.mipCount = 1u;
+                return true;
+            }
+
+            DdsBc7Header ddsHdr{};
+            if (!parseDdsBc7Header(fileBytes.data(), fileBytes.size(), ddsHdr, err))
+                return false;
+            if (ddsHdr.width != expectedW || ddsHdr.height != expectedH)
+                return setErr(err, "decoded DDS dimensions mismatch manifest");
+
+            out.format = HdTexFormat::DdsBc7;
+            out.alphaMode = alphaMode;
+            out.width = ddsHdr.width;
+            out.height = ddsHdr.height;
+            out.mipCount = ddsHdr.mipCount;
+            out.data.assign(fileBytes.begin() + static_cast<std::ptrdiff_t>(kDdsBc7HeaderBytes), fileBytes.end());
+            out.mips = std::move(ddsHdr.mips);
+            for (auto &m : out.mips)
+                m.offset -= kDdsBc7HeaderBytes;
+            return true;
+        }
+    } // namespace
 
     HdPackVerifyResult HdTexturePack::load(const fs::path &packDir, const HdPackVerifyOptions &opts)
     {
@@ -460,6 +636,12 @@ namespace ps2gs
         manifest.indexPath = root.contains("index") && root.at("index").is_string()
                                  ? root.at("index").as_string()
                                  : std::string("textures.tsv");
+        if (root.contains("widescreen_index"))
+        {
+            if (!root.at("widescreen_index").is_string())
+                return fail("pack.toml widescreen_index must be a string");
+            manifest.widescreenIndexPath = root.at("widescreen_index").as_string();
+        }
         if (root.contains("name") && root.at("name").is_string())
             manifest.name = root.at("name").as_string();
         if (root.contains("author") && root.at("author").is_string())
@@ -559,47 +741,10 @@ namespace ps2gs
             if (!seenPathsLower.emplace(lowerRel).second)
                 return fail("case-insensitive duplicate rel_path at line " + std::to_string(lineNo));
 
-            if (opts.verifyFiles)
-            {
-                fs::path fullPath;
-                if (!resolveNoSymlinkPath(packDir, entry.relPath, fullPath, &err))
-                    return fail("file resolve error at line " + std::to_string(lineNo) + ": " + err);
-                if (!fs::is_regular_file(fullPath, ec))
-                    return fail("not a regular file at line " + std::to_string(lineNo));
-
-                uint64_t fbytes = 0u;
-                bool hashOk = false;
-                const uint64_t gotHash = xxh3_64_file(fullPath, kHdPackMaxFileBytes, &fbytes, &hashOk);
-                if (!hashOk)
-                    return fail("failed to read/hash file at line " + std::to_string(lineNo));
-                if (gotHash != entry.fileXxh3)
-                    return fail("file_xxh3 mismatch at line " + std::to_string(lineNo));
-                if (totalBytes + fbytes > kHdPackMaxTotalBytes)
-                    return fail("pack total bytes exceed MAX_TOTAL_BYTES (64 GiB)");
-                totalBytes += fbytes;
-
-                std::vector<uint8_t> hdr;
-                if (entry.format == HdTexFormat::Png)
-                {
-                    if (!readPrefixBytes(fullPath, 33u, hdr, &err))
-                        return fail(err);
-                    uint32_t pw = 0u, ph = 0u;
-                    if (!inspectPngHeader(hdr.data(), hdr.size(), pw, ph, &err))
-                        return fail("line " + std::to_string(lineNo) + ": " + err);
-                    if (pw != hdW64 || ph != hdH64)
-                        return fail("PNG dimension mismatch at line " + std::to_string(lineNo));
-                }
-                else
-                {
-                    if (!readPrefixBytes(fullPath, kDdsBc7HeaderBytes, hdr, &err))
-                        return fail(err);
-                    DdsBc7Header ddsHdr{};
-                    if (!parseDdsBc7HeaderPrefix(hdr.data(), hdr.size(), fbytes, ddsHdr, &err))
-                        return fail("line " + std::to_string(lineNo) + ": " + err);
-                    if (ddsHdr.width != hdW64 || ddsHdr.height != hdH64)
-                        return fail("DDS dimension mismatch at line " + std::to_string(lineNo));
-                }
-            }
+            if (opts.verifyFiles &&
+                !verifyPackImageFile(packDir, entry.relPath, entry.format, entry.fileXxh3,
+                                     hdW64, hdH64, lineNo, totalBytes, err))
+                return fail(err);
 
             byKey.emplace(entry.key, entries.size());
             entries.push_back(std::move(entry));
@@ -608,87 +753,143 @@ namespace ps2gs
         if (tooLong)
             return fail("textures.tsv line exceeds max length at line " + std::to_string(lineNo + 1u));
 
+        std::vector<HdWidescreenEntry> wsEntries;
+        std::unordered_map<uint64_t, size_t> wsByKey;
+        if (!manifest.widescreenIndexPath.empty())
+        {
+            fs::path wsFullPath;
+            if (!resolveNoSymlinkPath(packDir, manifest.widescreenIndexPath, wsFullPath, &err))
+                return fail("widescreen_index path error: " + err);
+            std::vector<uint8_t> wsBytes;
+            if (!readFileBounded(wsFullPath, kHdPackMaxIndexBytes, wsBytes, &err))
+                return fail("widescreen index error: " + err);
+            if (wsBytes.empty())
+                return fail("widescreen index is empty");
+
+            const char *wsCur = reinterpret_cast<const char *>(wsBytes.data());
+            const char *const wsEnd = wsCur + wsBytes.size();
+            std::string_view wsLine;
+            bool wsTooLong = false;
+            if (!nextTsvLine(wsCur, wsEnd, kMaxTsvLineBytes, wsLine, wsTooLong))
+                return fail(wsTooLong ? "widescreen index header exceeds max length" : "widescreen index is empty");
+            if (wsLine != kExpectedWidescreenTsvHeader)
+                return fail("widescreen index header mismatch");
+
+            std::unordered_set<std::string> wsSeenPathsLower;
+            size_t wsLineNo = 1u;
+            while (nextTsvLine(wsCur, wsEnd, kMaxTsvLineBytes, wsLine, wsTooLong))
+            {
+                ++wsLineNo;
+                if (wsLine.empty())
+                    continue;
+                if (entries.size() + wsEntries.size() >= kHdPackMaxEntries)
+                    return fail("entry count exceeds MAX_ENTRIES (2097152)");
+
+                std::string_view cols[10];
+                if (!splitExactTabs(wsLine, cols))
+                    return fail("expected 10 TSV columns in widescreen index at line " + std::to_string(wsLineNo));
+
+                HdWidescreenEntry w{};
+                if (!parseHex64Strict(cols[0], w.key) || w.key == 0u)
+                    return fail("invalid widescreen key hex at line " + std::to_string(wsLineNo));
+                if (wsByKey.find(w.key) != wsByKey.end())
+                    return fail("duplicate widescreen key at line " + std::to_string(wsLineNo));
+
+                uint32_t origW = 0u, origH = 0u, wideW = 0u, scale = 0u, anchorX = 0u;
+                if (!parseUintStrict(cols[1], 1u, 4095u, origW) ||
+                    !parseUintStrict(cols[2], 1u, 4096u, origH) ||
+                    !parseUintStrict(cols[3], origW + 1u, 4096u, wideW) ||
+                    !parseUintStrict(cols[4], 1u, kHdPackMaxDim, scale) ||
+                    !parseUintStrict(cols[5], 0u, wideW - origW, anchorX))
+                    return fail("invalid widescreen dimensions/scale/anchor_x at line " + std::to_string(wsLineNo));
+
+                const uint64_t hdW64 = static_cast<uint64_t>(wideW) * scale;
+                const uint64_t hdH64 = static_cast<uint64_t>(origH) * scale;
+                if (hdW64 > kHdPackMaxDim || hdH64 > kHdPackMaxDim)
+                    return fail("widescreen scaled dimensions exceed MAX_DIM (8192) at line " + std::to_string(wsLineNo));
+
+                w.origW = static_cast<uint16_t>(origW);
+                w.origH = static_cast<uint16_t>(origH);
+                w.wideW = static_cast<uint16_t>(wideW);
+                w.scale = static_cast<uint16_t>(scale);
+                w.anchorX = static_cast<uint16_t>(anchorX);
+
+                if (cols[6] == "png")
+                    w.format = HdTexFormat::Png;
+                else if (cols[6] == "dds_bc7")
+                {
+                    w.format = HdTexFormat::DdsBc7;
+                    if ((hdW64 % 4u) != 0u || (hdH64 % 4u) != 0u)
+                        return fail("widescreen dds_bc7 dimensions must be multiples of 4 at line " + std::to_string(wsLineNo));
+                }
+                else
+                    return fail("unsupported widescreen format at line " + std::to_string(wsLineNo));
+
+                if (cols[7] == "ps2_128")
+                    w.alphaMode = HdAlphaMode::Ps2_128;
+                else if (cols[7] == "full_255")
+                    w.alphaMode = HdAlphaMode::Full_255;
+                else
+                    return fail("invalid widescreen alpha_mode at line " + std::to_string(wsLineNo));
+
+                if (!parseHex64Strict(cols[8], w.fileXxh3))
+                    return fail("invalid widescreen file_xxh3 hex at line " + std::to_string(wsLineNo));
+
+                if (!isSafeRelativePackPath(cols[9], &err))
+                    return fail("unsafe widescreen rel_path at line " + std::to_string(wsLineNo) + ": " + err);
+                w.relPath.assign(cols[9].begin(), cols[9].end());
+                const std::string lowerRel = asciiLower(w.relPath);
+                if (!wsSeenPathsLower.emplace(lowerRel).second)
+                    return fail("case-insensitive duplicate widescreen rel_path at line " + std::to_string(wsLineNo));
+
+                if (opts.verifyFiles &&
+                    !verifyPackImageFile(packDir, w.relPath, w.format, w.fileXxh3,
+                                         hdW64, hdH64, wsLineNo, totalBytes, err))
+                    return fail(err);
+
+                wsByKey.emplace(w.key, wsEntries.size());
+                wsEntries.push_back(std::move(w));
+            }
+            if (wsTooLong)
+                return fail("widescreen index line exceeds max length at line " + std::to_string(wsLineNo + 1u));
+        }
+
         m_packDir = packDir;
         m_manifest = std::move(manifest);
         m_entries = std::move(entries);
         m_byKey = std::move(byKey);
+        m_widescreenEntries = std::move(wsEntries);
+        m_widescreenByKey = std::move(wsByKey);
 
         res.ok = true;
-        res.entryCount = m_entries.size();
+        res.entryCount = m_entries.size() + m_widescreenEntries.size();
         res.totalFileBytes = totalBytes;
         return res;
     }
 
     bool HdTexturePack::decodeEntry(const HdTextureEntry &entry, HdDecodedImage &out, std::string *err) const
     {
-        out = {};
-        if (m_packDir.empty())
-            return setErr(err, "pack is not loaded");
+        return decodePackImageFile(m_packDir,
+                                   entry.relPath,
+                                   entry.format,
+                                   entry.alphaMode,
+                                   entry.fileXxh3,
+                                   static_cast<uint32_t>(entry.origW) * entry.scale,
+                                   static_cast<uint32_t>(entry.origH) * entry.scale,
+                                   out,
+                                   err);
+    }
 
-        fs::path fullPath;
-        if (!resolveNoSymlinkPath(m_packDir, entry.relPath, fullPath, err))
-            return false;
-
-        std::vector<uint8_t> fileBytes;
-        if (!readFileBounded(fullPath, kHdPackMaxFileBytes, fileBytes, err))
-            return false;
-
-        if (xxh3_64(fileBytes.data(), fileBytes.size()) != entry.fileXxh3)
-            return setErr(err, "file_xxh3 mismatch on decode");
-
-        const uint32_t expectedW = static_cast<uint32_t>(entry.origW) * entry.scale;
-        const uint32_t expectedH = static_cast<uint32_t>(entry.origH) * entry.scale;
-
-        if (entry.format == HdTexFormat::Png)
-        {
-            uint32_t hdrW = 0u, hdrH = 0u;
-            if (!inspectPngHeader(fileBytes.data(), fileBytes.size(), hdrW, hdrH, err))
-                return false;
-            if (hdrW != expectedW || hdrH != expectedH)
-                return setErr(err, "PNG header dimensions mismatch manifest");
-
-            int w = 0, h = 0, comp = 0;
-            if (fileBytes.size() > static_cast<size_t>(std::numeric_limits<int>::max()))
-                return setErr(err, "PNG exceeds stbi size limit");
-            stbi_uc *pixels = stbi_load_from_memory(
-                fileBytes.data(), static_cast<int>(fileBytes.size()), &w, &h, &comp, 4);
-            if (!pixels)
-                return setErr(err, "stbi_load_from_memory failed");
-
-            if (w <= 0 || h <= 0 || static_cast<uint32_t>(w) != expectedW || static_cast<uint32_t>(h) != expectedH)
-            {
-                stbi_image_free(pixels);
-                return setErr(err, "decoded PNG dimensions mismatch manifest");
-            }
-
-            const size_t byteCount = static_cast<size_t>(expectedW) * expectedH * 4u;
-            out.data.resize(byteCount);
-            std::memcpy(out.data.data(), pixels, byteCount);
-            stbi_image_free(pixels);
-
-            out.format = HdTexFormat::Png;
-            out.alphaMode = entry.alphaMode;
-            out.width = expectedW;
-            out.height = expectedH;
-            out.mipCount = 1u;
-            return true;
-        }
-
-        DdsBc7Header ddsHdr{};
-        if (!parseDdsBc7Header(fileBytes.data(), fileBytes.size(), ddsHdr, err))
-            return false;
-        if (ddsHdr.width != expectedW || ddsHdr.height != expectedH)
-            return setErr(err, "decoded DDS dimensions mismatch manifest");
-
-        out.format = HdTexFormat::DdsBc7;
-        out.alphaMode = entry.alphaMode;
-        out.width = ddsHdr.width;
-        out.height = ddsHdr.height;
-        out.mipCount = ddsHdr.mipCount;
-        out.data.assign(fileBytes.begin() + static_cast<std::ptrdiff_t>(kDdsBc7HeaderBytes), fileBytes.end());
-        out.mips = std::move(ddsHdr.mips);
-        for (auto &m : out.mips)
-            m.offset -= kDdsBc7HeaderBytes;
-        return true;
+    bool HdTexturePack::decodeWidescreenEntry(const HdWidescreenEntry &entry, HdDecodedImage &out, std::string *err) const
+    {
+        return decodePackImageFile(m_packDir,
+                                   entry.relPath,
+                                   entry.format,
+                                   entry.alphaMode,
+                                   entry.fileXxh3,
+                                   static_cast<uint32_t>(entry.wideW) * entry.scale,
+                                   static_cast<uint32_t>(entry.origH) * entry.scale,
+                                   out,
+                                   err);
     }
 } // namespace ps2gs

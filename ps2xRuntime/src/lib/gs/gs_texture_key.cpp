@@ -183,6 +183,18 @@ namespace ps2gs
         return static_cast<uint64_t>(XXH3_64bits_digest(&state));
     }
 
+    uint64_t computeCanonicalWidescreenSceneKey(std::string_view sceneId)
+    {
+        if (sceneId.empty())
+            return 0u;
+        static constexpr uint8_t kPrefix[5] = {'P', 'S', '2', 'W', 0x01u};
+        XXH3_state_t state;
+        XXH3_64bits_reset(&state);
+        XXH3_64bits_update(&state, kPrefix, sizeof(kPrefix));
+        XXH3_64bits_update(&state, sceneId.data(), sceneId.size());
+        return static_cast<uint64_t>(XXH3_64bits_digest(&state));
+    }
+
     uint8_t ps2AlphaToDisk(uint8_t a)
     {
         if (a >= 128u)

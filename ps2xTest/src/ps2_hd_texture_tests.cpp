@@ -2050,5 +2050,65 @@ void register_ps2_hd_texture_tests()
 
             gs.setRasterBackend(nullptr);
         });
+
+        tc.Run("PS2W v1 scene key and widescreen.tsv manifest validation", [](TestCase &t)
+        {
+            const uint64_t kMps0 = ps2gs::computeCanonicalWidescreenSceneKey("mps:0");
+            const uint64_t kMps12 = ps2gs::computeCanonicalWidescreenSceneKey("mps:12");
+            t.IsTrue(kMps0 != 0u && kMps12 != 0u && kMps0 != kMps12,
+                     "PS2W scene keys must be non-zero and distinct");
+            t.Equals(ps2gs::computeCanonicalWidescreenSceneKey(""), uint64_t{0u},
+                     "empty scene_id must return 0");
+            t.Equals(ps2gs::computeCanonicalWidescreenSceneKey("mps:12"), kMps12,
+                     "PS2W scene key must be deterministic");
+
+            const fs::path baseDir = fs::temp_directory_path() / "ps2_ws_pack_test";
+            std::error_code ec;
+            fs::remove_all(baseDir, ec);
+
+            const std::vector<uint8_t> ddsWs = makeTestDdsBc7(1708u, 896u, 1u, 98u);
+            const uint64_t ddsHash = ps2gs::xxh3_64(ddsWs.data(), ddsWs.size());
+            writeBinaryFile(baseDir / "widescreen/mps_012.dds", ddsWs);
+
+            writeTextFile(baseDir / "pack.toml",
+                          "format_version = 1\n"
+                          "game_id = \"SLUS_203.47\"\n"
+                          "hash = \"ps2t-v1-xxh3-64\"\n"
+                          "index = \"textures.tsv\"\n"
+                          "widescreen_index = \"widescreen.tsv\"\n");
+            writeTextFile(baseDir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n");
+            writeTextFile(baseDir / "widescreen.tsv",
+                          "key\torig_w\torig_h\twide_w\tscale\tanchor_x\tformat\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(kMps12) + "\t640\t448\t854\t2\t107\tdds_bc7\tps2_128\t" +
+                              hex64(ddsHash) + "\twidescreen/mps_012.dds\n");
+
+            ps2gs::HdTexturePack pack;
+            const auto okRes = pack.load(baseDir, {"SLUS_203.47", true});
+            t.IsTrue(okRes.ok, "valid widescreen.tsv pack must load: " + okRes.error);
+            t.Equals(pack.widescreenSize(), size_t{1u}, "widescreenSize must be 1");
+            const ps2gs::HdWidescreenEntry *entry = pack.findWidescreen(kMps12);
+            t.IsTrue(entry != nullptr, "findWidescreen must resolve PS2W key");
+            if (entry)
+            {
+                t.Equals(uint32_t{entry->wideW}, 854u, "wideW must match 854");
+                t.Equals(uint32_t{entry->anchorX}, 107u, "anchorX must match 107");
+                ps2gs::HdDecodedImage dec{};
+                std::string err;
+                t.IsTrue(pack.decodeWidescreenEntry(*entry, dec, &err), "decodeWidescreenEntry must succeed: " + err);
+                t.Equals(dec.width, 1708u, "decoded width must be 854*2");
+                t.Equals(dec.height, 896u, "decoded height must be 448*2");
+            }
+
+            // Reject invalid anchor_x > wide_w - orig_w
+            writeTextFile(baseDir / "widescreen.tsv",
+                          "key\torig_w\torig_h\twide_w\tscale\tanchor_x\tformat\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(kMps12) + "\t640\t448\t854\t2\t300\tdds_bc7\tps2_128\t" +
+                              hex64(ddsHash) + "\twidescreen/mps_012.dds\n");
+            const auto badAnchor = pack.load(baseDir, {"SLUS_203.47", true});
+            t.IsTrue(!badAnchor.ok, "anchor_x > wide_w - orig_w must be rejected");
+
+            fs::remove_all(baseDir, ec);
+        });
     });
 }

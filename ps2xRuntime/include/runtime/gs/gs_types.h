@@ -278,6 +278,7 @@ struct GSDrawState
     bool spriteFieldBlend = false;
     GSDrawTag drawTag = GSDrawTag::Scene;
     bool drawTagExplicit = false;
+    uint32_t overrideHdId = 0u;
 };
 
 struct GSPrimitiveBatch
@@ -374,6 +375,8 @@ struct GSGpuFrame
     uint32_t uiFormat = 0;
     bool uiValid = false;
     uint32_t drawTagMask = 0u;
+    bool solidSceneOnly = false;
+    bool widescreen2dBackdrop = false;
     GSCameraData camera{};
     float contentAspect = 0.0f;
 

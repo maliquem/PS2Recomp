@@ -1,4 +1,6 @@
 #include "runtime/gs/gs_frontend.h"
+#include "runtime/gs/gs_vulkan_backend.h"
+#include "ps2_postprocess.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/ps2_gs_common.h"
 #include "ps2_log.h"
@@ -681,6 +683,21 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     if (static_cast<bool>(out))
     {
         out.camera = latchedCamera;
+        if (!movie)
+        {
+            if (out.widescreen2dBackdrop)
+            {
+                const float target = ps2post::resolveTargetAspect();
+                if (target > (4.0f / 3.0f) + 0.01f)
+                    latchedAspect = std::min(target, 16.0f / 9.0f);
+            }
+            else if (latchedAspect <= 0.0f && out.solidSceneOnly)
+            {
+                const float target = ps2post::resolveTargetAspect();
+                if (target > (4.0f / 3.0f) + 0.01f)
+                    latchedAspect = std::min(target, 16.0f / 9.0f);
+            }
+        }
         out.contentAspect = latchedAspect;
     }
 
@@ -872,6 +889,123 @@ void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_drawTagScaleX[idx] = (scaleX > 0.05f && scaleX < 4.0f) ? scaleX : 1.0f;
     m_drawTagCenterX[idx] = centerPx;
+}
+
+ps2gs::HdWidescreenResidency GS::queryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing) const
+{
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get());
+    return vk ? vk->QueryWidescreenBackdrop(canonicalKey, requestIfMissing) : ps2gs::HdWidescreenResidency{};
+}
+
+bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GSDrawTag tag)
+{
+    if (sceneKey == 0u || viewH <= 0.0f)
+        return false;
+    const ps2gs::HdWidescreenResidency ws = queryWidescreenBackdrop(sceneKey, true);
+    if (ws.hdId <= 0 || ws.wideW <= ws.origW || ws.origH == 0u)
+        return false;
+
+    std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (!m_backend)
+        return false;
+
+    const GSContext &ctx = activeContext();
+    const float wideW = static_cast<float>(ws.wideW);
+    const float origW = static_cast<float>(ws.origW);
+    const float anchorX = static_cast<float>(ws.anchorX);
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+
+    const float leftScreenX1 = 640.0f * (anchorX / wideW);
+    const float rightScreenX0 = 640.0f * ((anchorX + origW) / wideW);
+    const float v0 = std::clamp(scrollY, 0.0f, static_cast<float>(ws.origH));
+    const float v1 = std::clamp(scrollY + viewH, 0.0f, static_cast<float>(ws.origH));
+
+    auto emitWing = [&](float sx0, float sx1, float u0, float u1) {
+        if (sx1 <= sx0 + 0.01f || u1 <= u0 + 0.01f)
+            return;
+        GSPrimitiveBatch batch{};
+        batch.vertexCount = 2u;
+        batch.state.context = ctx;
+        batch.state.context.scissor = GSScissorReg{0u, 639u, 0u, static_cast<uint16_t>(std::max(1, static_cast<int>(viewH) - 1))};
+        batch.state.context.zbuf.zmask = true;
+        batch.state.context.test = 0u;
+        batch.state.context.tex0 = GSTex0Reg{};
+        batch.state.context.tex0.tcc = true;
+        batch.state.context.tex0.tfx = 1u; // decal
+        batch.state.context.clamp = 0x5u;   // CLAMP U & V
+        batch.state.prim = GSPrimReg{};
+        batch.state.prim.type = GS_PRIM_SPRITE;
+        batch.state.prim.tme = true;
+        batch.state.prim.fst = true;
+        batch.state.prim.abe = false;
+        batch.state.textureWidth = ws.wideW;
+        batch.state.textureHeight = ws.origH;
+        batch.state.linearFilter = true;
+        batch.state.drawTag = tag;
+        batch.state.drawTagExplicit = true;
+        batch.state.overrideHdId = static_cast<uint32_t>(ws.hdId);
+
+        batch.vertices[0].x = ofx + sx0;
+        batch.vertices[0].y = ofy + 0.0f;
+        batch.vertices[0].u = static_cast<uint16_t>(std::lround(u0 * 16.0f));
+        batch.vertices[0].v = static_cast<uint16_t>(std::lround(v0 * 16.0f));
+        batch.vertices[0].r = batch.vertices[0].g = batch.vertices[0].b = batch.vertices[0].a = 0x80u;
+
+        batch.vertices[1].x = ofx + sx1;
+        batch.vertices[1].y = ofy + viewH;
+        batch.vertices[1].u = static_cast<uint16_t>(std::lround(u1 * 16.0f));
+        batch.vertices[1].v = static_cast<uint16_t>(std::lround(v1 * 16.0f));
+        batch.vertices[1].r = batch.vertices[1].g = batch.vertices[1].b = batch.vertices[1].a = 0x80u;
+
+        m_backend->Submit(batch);
+    };
+
+    emitWing(0.0f, leftScreenX1, 0.0f, anchorX);
+    emitWing(rightScreenX0, 640.0f, anchorX + origW, wideW);
+    return true;
+}
+
+void GS::submitSolidSceneBackdrop(uint8_t r, uint8_t g, uint8_t b, uint8_t a, float width, float height)
+{
+    std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
+    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    if (!m_backend)
+        return;
+
+    const GSContext &ctx = activeContext();
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
+
+    GSPrimitiveBatch batch{};
+    batch.vertexCount = 2u;
+    batch.state.context = ctx;
+    batch.state.context.scissor = GSScissorReg{
+        0u, static_cast<uint16_t>(std::max(1, static_cast<int>(width) - 1)),
+        0u, static_cast<uint16_t>(std::max(1, static_cast<int>(height) - 1))};
+    batch.state.context.zbuf.zmask = true;
+    batch.state.context.test = 0u;
+    batch.state.prim = GSPrimReg{};
+    batch.state.prim.type = GS_PRIM_SPRITE;
+    batch.state.prim.tme = false;
+    batch.state.prim.abe = false;
+    batch.state.drawTag = GSDrawTag::Scene;
+    batch.state.drawTagExplicit = true;
+
+    batch.vertices[0].x = ofx;
+    batch.vertices[0].y = ofy;
+    batch.vertices[1].x = ofx + width;
+    batch.vertices[1].y = ofy + height;
+    for (int i = 0; i < 2; ++i)
+    {
+        batch.vertices[i].r = r;
+        batch.vertices[i].g = g;
+        batch.vertices[i].b = b;
+        batch.vertices[i].a = a;
+    }
+    m_backend->Submit(batch);
 }
 
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,

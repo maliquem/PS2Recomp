@@ -85,6 +85,7 @@ struct HdUpload
     uint32_t origW = 0u, origH = 0u, hdW = 0u, hdH = 0u, mipCount = 1u;
     bool isBc7 = false;
     bool alphaFull255 = false;
+    bool isWidescreen = false;
     const uint8_t *data = nullptr;
     size_t dataBytes = 0u;
     const HdMip *mips = nullptr;
@@ -96,6 +97,7 @@ struct HdUploaded
     uint32_t hdId = 0u;
     uint32_t layer = 0u;
     bool isBc7 = false;
+    bool isWidescreen = false;
 };
 
 enum class HdUploadStatus : uint8_t

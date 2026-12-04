@@ -186,7 +186,7 @@ public:
     static constexpr uint32_t kHdArrayDim = 4096u;
     static constexpr uint32_t kHdMaxArrayDim = 8192u;
     static constexpr uint32_t kHdMaxIds = 65536u;
-    static constexpr size_t kHdStageBytes = 16u * 1024u * 1024u;
+    static constexpr size_t kHdStageBytes = 32u * 1024u * 1024u;
     static constexpr size_t kHdStageMaxBytes = 136u * 1024u * 1024u;
     struct HdBuf
     {
@@ -1579,7 +1579,7 @@ public:
                       (((usableMips - 1u) & 0xFFu) << 16u);
 
             outResult.statuses[idx] = HdUploadStatus::Uploaded;
-            outResult.uploaded.push_back(HdUploaded{u.key, hdId, poolRef.curLayer, u.isBc7});
+            outResult.uploaded.push_back(HdUploaded{u.key, hdId, poolRef.curLayer, u.isBc7, u.isWidescreen});
         }
 
         if (copies.empty())

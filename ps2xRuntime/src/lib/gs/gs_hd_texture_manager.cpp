@@ -91,12 +91,15 @@ namespace ps2gs
         m_pending.clear();
         m_failed.clear();
         m_resident.clear();
+        m_wsPending.clear();
+        m_wsFailed.clear();
+        m_wsResident.clear();
         m_pack.clear();
     }
 
     bool GsHdTextureManager::isSameLoadedPack(const std::string &packDir, const std::string &gameId) const
     {
-        if (!m_active.load(std::memory_order_acquire) || m_pack.empty())
+        if (!m_active.load(std::memory_order_acquire) || (m_pack.empty() && m_pack.widescreenSize() == 0u))
             return false;
         const fs::path targetDir = resolvePackDirectory(packDir, gameId).lexically_normal();
         if (targetDir != m_loadedDir)
@@ -121,7 +124,7 @@ namespace ps2gs
             m_pack.clear();
             return false;
         }
-        if (m_pack.empty())
+        if (m_pack.empty() && m_pack.widescreenSize() == 0u)
         {
             std::fprintf(stderr, "[gs:hd] disabled (%s): pack contains 0 entries\n",
                          resolvedDir.string().c_str());
@@ -140,8 +143,8 @@ namespace ps2gs
                 m_workers.emplace_back(&GsHdTextureManager::workerLoop, this);
         }
         m_active.store(true, std::memory_order_release);
-        std::fprintf(stderr, "[gs:hd] loaded %zu entries from %s\n",
-                     m_pack.size(), resolvedDir.string().c_str());
+        std::fprintf(stderr, "[gs:hd] loaded %zu entries (%zu widescreen) from %s\n",
+                     m_pack.size(), m_pack.widescreenSize(), resolvedDir.string().c_str());
         return true;
     }
 
@@ -214,10 +217,77 @@ namespace ps2gs
                 return -1;
             if (!m_pending.emplace(canonicalKey).second)
                 return 0;
-            m_queue.push_back(*entry);
+            QueueItem qi{};
+            qi.isWidescreen = false;
+            qi.tex = *entry;
+            m_queue.push_back(std::move(qi));
         }
         m_cv.notify_one();
         return 0;
+    }
+
+    HdWidescreenResidency GsHdTextureManager::widescreenLookupResident(uint64_t canonicalKey) const
+    {
+        HdWidescreenResidency res{};
+        if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
+            return res;
+        const HdWidescreenEntry *entry = m_pack.findWidescreen(canonicalKey);
+        if (!entry)
+            return res;
+        res.origW = entry->origW;
+        res.origH = entry->origH;
+        res.wideW = entry->wideW;
+        res.anchorX = entry->anchorX;
+        std::lock_guard<std::mutex> lock(m_mutex);
+        const auto it = m_wsResident.find(canonicalKey);
+        if (it != m_wsResident.end() && it->second.hdId > 0u)
+        {
+            touchLayerUnlocked(it->second.layer, it->second.isBc7);
+            res.hdId = static_cast<int32_t>(it->second.hdId);
+            res.layerTag = packLayerTag(it->second.layer, it->second.isBc7);
+        }
+        else if (m_wsFailed.find(canonicalKey) == m_wsFailed.end())
+        {
+            res.hdId = 0;
+        }
+        return res;
+    }
+
+    HdWidescreenResidency GsHdTextureManager::widescreenLookupOrRequest(uint64_t canonicalKey)
+    {
+        HdWidescreenResidency res{};
+        if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
+            return res;
+        const HdWidescreenEntry *entry = m_pack.findWidescreen(canonicalKey);
+        if (!entry)
+            return res;
+        res.origW = entry->origW;
+        res.origH = entry->origH;
+        res.wideW = entry->wideW;
+        res.anchorX = entry->anchorX;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stop)
+                return res;
+            if (const auto it = m_wsResident.find(canonicalKey); it != m_wsResident.end() && it->second.hdId > 0u)
+            {
+                touchLayerUnlocked(it->second.layer, it->second.isBc7);
+                res.hdId = static_cast<int32_t>(it->second.hdId);
+                res.layerTag = packLayerTag(it->second.layer, it->second.isBc7);
+                return res;
+            }
+            if (m_wsFailed.find(canonicalKey) != m_wsFailed.end())
+                return res;
+            res.hdId = 0;
+            if (!m_wsPending.emplace(canonicalKey).second)
+                return res;
+            QueueItem qi{};
+            qi.isWidescreen = true;
+            qi.ws = *entry;
+            m_queue.push_back(std::move(qi));
+        }
+        m_cv.notify_one();
+        return res;
     }
 
     void GsHdTextureManager::touchLayersMask(uint32_t bc7Mask, uint32_t rgbaMask)
@@ -266,28 +336,29 @@ namespace ps2gs
         for (size_t i = items.size(); i > 0u; --i)
         {
             CompletedHdImage &item = items[i - 1u];
-            if (item.key != 0u && m_pending.find(item.key) != m_pending.end())
+            const auto &pend = item.isWidescreen ? m_wsPending : m_pending;
+            if (item.key != 0u && pend.find(item.key) != pend.end())
                 m_completed.push_front(std::move(item));
         }
         items.clear();
     }
 
-    void GsHdTextureManager::markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7)
+    void GsHdTextureManager::markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_pending.erase(key);
+        (isWidescreen ? m_wsPending : m_pending).erase(key);
         if (hdId > 0u)
         {
-            m_resident[key] = ResidentInfo{hdId, layer, isBc7};
+            (isWidescreen ? m_wsResident : m_resident)[key] = ResidentInfo{hdId, layer, isBc7};
             touchLayerUnlocked(layer, isBc7);
         }
     }
 
-    void GsHdTextureManager::markFailed(uint64_t key)
+    void GsHdTextureManager::markFailed(uint64_t key, bool isWidescreen)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        m_pending.erase(key);
-        m_failed.insert(key);
+        (isWidescreen ? m_wsPending : m_pending).erase(key);
+        (isWidescreen ? m_wsFailed : m_failed).insert(key);
     }
 
     uint32_t GsHdTextureManager::pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer, uint32_t nonEmptyMask) const
@@ -336,6 +407,13 @@ namespace ps2gs
             else
                 ++it;
         }
+        for (auto it = m_wsResident.begin(); it != m_wsResident.end();)
+        {
+            if (it->second.layer == layer && it->second.isBc7 == isBc7)
+                it = m_wsResident.erase(it);
+            else
+                ++it;
+        }
     }
 
     void GsHdTextureManager::resetResident()
@@ -345,9 +423,12 @@ namespace ps2gs
         m_layerTouchBc7.fill(0u);
         m_layerTouchRgba.fill(0u);
         m_resident.clear();
+        m_wsResident.clear();
         m_completed.clear();
         m_pending.clear();
         m_failed.clear();
+        m_wsPending.clear();
+        m_wsFailed.clear();
         m_queue.clear();
     }
 
@@ -367,35 +448,41 @@ namespace ps2gs
     {
         for (;;)
         {
-            HdTextureEntry entry{};
+            QueueItem item{};
             {
                 std::unique_lock<std::mutex> lock(m_mutex);
                 m_cv.wait(lock, [&] { return m_stop || !m_queue.empty(); });
                 if (m_stop)
                     return;
-                entry = m_queue.front();
+                item = std::move(m_queue.front());
                 m_queue.pop_front();
             }
 
             HdDecodedImage decoded{};
             std::string err;
-            const bool ok = m_pack.decodeEntry(entry, decoded, &err);
+            const bool ok = item.isWidescreen
+                                ? m_pack.decodeWidescreenEntry(item.ws, decoded, &err)
+                                : m_pack.decodeEntry(item.tex, decoded, &err);
+            const uint64_t key = item.isWidescreen ? item.ws.key : item.tex.key;
+            const uint16_t origW = item.isWidescreen ? item.ws.wideW : item.tex.origW;
+            const uint16_t origH = item.isWidescreen ? item.ws.origH : item.tex.origH;
+            const char *relPath = item.isWidescreen ? item.ws.relPath.c_str() : item.tex.relPath.c_str();
 
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stop)
                 return;
             if (ok)
             {
-                m_completed.push_back(CompletedHdImage{entry.key, entry.origW, entry.origH, std::move(decoded)});
+                m_completed.push_back(CompletedHdImage{key, origW, origH, item.isWidescreen, std::move(decoded)});
             }
             else
             {
                 std::fprintf(stderr, "[gs:hd] decode failed for %016llx (%s): %s\n",
-                             static_cast<unsigned long long>(entry.key),
-                             entry.relPath.c_str(),
+                             static_cast<unsigned long long>(key),
+                             relPath,
                              err.c_str());
-                m_pending.erase(entry.key);
-                m_failed.insert(entry.key);
+                (item.isWidescreen ? m_wsPending : m_pending).erase(key);
+                (item.isWidescreen ? m_wsFailed : m_failed).insert(key);
             }
         }
     }

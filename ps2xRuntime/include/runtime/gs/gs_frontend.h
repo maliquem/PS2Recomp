@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_hd_texture_manager.h"
 
 struct GSDebugSnapshot
 {
@@ -134,6 +135,11 @@ public:
     void setFrameCamera(const GSCameraData &camera);
     void setFrameContentAspect(float aspect);
     void setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx = 320.0f);
+    ps2gs::HdWidescreenResidency queryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing = true) const;
+    bool submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH = 448.0f,
+                               GSDrawTag tag = GSDrawTag::Background);
+    void submitSolidSceneBackdrop(uint8_t r, uint8_t g, uint8_t b, uint8_t a = 0x80u,
+                                  float width = 640.0f, float height = 448.0f);
     uint64_t frameCount() const { return m_frameCount.load(std::memory_order_relaxed); }
 
     void processGIFPacket(const uint8_t *data, uint32_t sizeBytes);
