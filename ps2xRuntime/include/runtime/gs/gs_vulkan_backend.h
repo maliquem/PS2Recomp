@@ -815,4 +815,14 @@ private:
     mutable bool m_uiPendingSubmit = false;
     mutable uint32_t m_frameDrawTagMask = 0u;
     mutable uint32_t m_lastDrawTagMask = 0u;
+
+    // Etapa I.2: Smooth Motion redraw draw-list & VRAM/CLUT snapshot.
+    GpuBuffer m_redrawVram{};
+    GpuBuffer m_redrawClut{};
+    mutable std::vector<GSRedrawDraw> m_redrawDraws;
+    mutable uint64_t m_redrawSeq = 0u;
+    mutable bool m_redrawUnsupported = false;
+    mutable uint64_t m_redrawLastHdKey = 0u;
+    mutable uint32_t m_redrawLastHdOrigW = 0u;
+    mutable uint32_t m_redrawLastHdOrigH = 0u;
 };

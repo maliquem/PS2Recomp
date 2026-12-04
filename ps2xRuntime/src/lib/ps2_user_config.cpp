@@ -18,7 +18,7 @@ namespace
     using Value = toml::ordered_value;
 
     constexpr const char *kTemplate = R"(# PS2Recomp player settings. Delete this file to get the defaults back.
-# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_ASPECT, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_GS_SEPARATE_UI, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_DEINTERLACE, PS2X_TONEMAP, PS2X_FXAA, PS2X_CAS*, PS2X_CRT, PS2X_LUT*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
+# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_ASPECT, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_GS_SEPARATE_UI, PS2X_SMOOTH_MOTION*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_DEINTERLACE, PS2X_TONEMAP, PS2X_FXAA, PS2X_CAS*, PS2X_CRT, PS2X_LUT*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
 # The pause menu (Esc, or Guide / Back+Start on a controller) changes most of these and saves them here.
 
 [display]
@@ -69,6 +69,10 @@ lut = "off"
 lut_path = ""
 # Keep UI outside Etapa D post-processing ("auto", "off", "on"). "auto" activates when a post effect is enabled.
 separate_ui = "auto"
+# Smooth Motion: redraw intermediate frames above 60 Hz while keeping game logic at native 60 Hz.
+smooth_motion = false
+# Target display rate for Smooth Motion: "auto" (match monitor refresh), or "90", "120", "144", "165", "240".
+smooth_motion_fps = "auto"
 
 [gs]
 # "vulkan" (default) or "cpu".

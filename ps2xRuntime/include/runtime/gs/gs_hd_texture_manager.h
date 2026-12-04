@@ -47,6 +47,7 @@ namespace ps2gs
 
         bool configure(bool enabled, const std::string &packDir, const std::string &gameId);
         bool isSameLoadedPack(const std::string &packDir, const std::string &gameId) const;
+        static std::filesystem::path resolvePackDir(const std::string &packDir, const std::string &gameId);
         void shutdown();
 
         bool active() const { return m_active.load(std::memory_order_acquire); }

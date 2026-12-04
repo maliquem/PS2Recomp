@@ -111,8 +111,9 @@ namespace ps2host
     void presentFramePacket(const FramePacket &packet, bool fresh);
     void presentGpuFrame(const GSGpuFrame &frame, bool fresh);
     void presentPixels(const uint8_t *rgba, uint32_t rowPixels, uint32_t width, uint32_t height, bool fresh);
-    // 60 Hz host loop pacing, as raylib SetTargetFPS(60) did.
+    // 60 Hz host loop pacing, or display/target cadence when Smooth Motion is active.
     void waitNextFrame();
+    double hostLoopHz();
 
     // Shows "<title> - <suffix>"; null or empty restores the title.
     void setWindowTitleSuffix(const char *suffix);

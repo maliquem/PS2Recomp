@@ -5,6 +5,7 @@
 #include "ps2_user_config.h"
 #include "ps2_fmv.h"
 #include "ps2_postprocess.h"
+#include "ps2_smooth_motion.h"
 #include "ps2_vk_presenter.h"
 
 #include "runtime/gs/gs_frontend.h"
@@ -71,6 +72,25 @@ namespace
     float g_fps = 0.0f, g_vps = 0.0f;
     uint64_t g_nextFrameNs = 0;
     std::string g_baseTitle;
+    ps2host::SmoothMotionPacer g_smoothPacer;
+    bool g_smoothWasActive = false;
+
+    double queryDisplayRefreshHz()
+    {
+        if (const char *env = std::getenv("PS2X_HOST_REFRESH_HZ"))
+        {
+            const double hz = std::atof(env);
+            if (hz >= 24.0 && hz <= 480.0)
+                return hz;
+        }
+        if (g_window)
+        {
+            const SDL_DisplayMode *mode = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(g_window));
+            if (mode && mode->refresh_rate > 1.0f)
+                return static_cast<double>(mode->refresh_rate);
+        }
+        return 60.0;
+    }
 
     bool envFlag(const char *name)
     {
@@ -363,8 +383,48 @@ namespace ps2host
     {
         ImDrawData *ui = g_imguiFrameReady ? ImGui::GetDrawData() : nullptr;
         g_imguiFrameReady = false;
-        if (g_presenter)
+        if (!g_presenter)
+            return;
+
+        const bool smoothOn = ps2post::smoothMotion.load(std::memory_order_relaxed);
+        if (!smoothOn)
+        {
+            if (g_smoothWasActive)
+            {
+                g_smoothPacer.reset();
+                g_presenter->resetSmoothMotion();
+                g_smoothWasActive = false;
+            }
             g_presenter->present(fresh ? &packet : nullptr, ui);
+            return;
+        }
+        g_smoothWasActive = true;
+
+        const double nowS = static_cast<double>(SDL_GetTicksNS()) * 1e-9;
+        if (fresh)
+        {
+            g_presenter->present(&packet, ui);
+            uint64_t vt = packet.vsyncTick;
+            uint64_t seq = packet.redraw ? packet.redraw->drawSequence : 0u;
+            const bool canInterp = g_presenter->canInterpolate(vt, seq);
+            ps2host::SmoothMotionPacerConfig cfg{};
+            cfg.refreshHz = queryDisplayRefreshHz();
+            cfg.targetFps = ps2post::smoothMotionTargetFps.load(std::memory_order_relaxed);
+            g_smoothPacer.onRealFrame(nowS, vt, seq, canInterp, cfg);
+            return;
+        }
+
+        double phaseT = 0.0;
+        if (g_smoothPacer.popDuePhase(nowS, phaseT))
+        {
+            double costS = 0.0;
+            if (g_presenter->presentInterpolated(phaseT, ui, &costS))
+                g_smoothPacer.recordRedrawCost(costS);
+            return;
+        }
+
+        if (ui || !ps2menu::isOpen())
+            g_presenter->present(nullptr, ui);
     }
 
     void presentGpuFrame(const GSGpuFrame &frame, bool fresh)
@@ -429,16 +489,38 @@ namespace ps2host
         SDL_RenderPresent(g_renderer);
     }
 
+    double hostLoopHz()
+    {
+        if (!ps2post::smoothMotion.load(std::memory_order_relaxed) || !g_presenter)
+            return 60.0;
+        const double dispHz = queryDisplayRefreshHz();
+        const int target = ps2post::smoothMotionTargetFps.load(std::memory_order_relaxed);
+        const double eff = (target > 0) ? std::min(dispHz, static_cast<double>(target)) : dispHz;
+        return std::max(60.0, eff);
+    }
+
     void waitNextFrame()
     {
         uint64_t now = SDL_GetTicksNS();
+        const double loopHz = hostLoopHz();
+        uint64_t periodNs = (loopHz > 60.5)
+                                ? static_cast<uint64_t>(1000000000.0 / loopHz)
+                                : kFramePeriodNs;
+        if (ps2post::smoothMotion.load(std::memory_order_relaxed) && g_presenter)
+        {
+            const double nowS = static_cast<double>(now) * 1e-9;
+            const double wakeS = g_smoothPacer.nextWakeupS(nowS, static_cast<double>(periodNs) * 1e-9);
+            const uint64_t wakeNs = static_cast<uint64_t>(wakeS * 1e9);
+            if (wakeNs > now && wakeNs < g_nextFrameNs)
+                g_nextFrameNs = wakeNs;
+        }
         if (g_nextFrameNs > now)
         {
             SDL_DelayPrecise(g_nextFrameNs - now);
             now = g_nextFrameNs;
         }
-        // Keep the 60 Hz cadence after a slightly late frame; restart it after a long stall.
-        g_nextFrameNs = (now > g_nextFrameNs + kFramePeriodNs) ? now + kFramePeriodNs : g_nextFrameNs + kFramePeriodNs;
+        // Keep the cadence after a slightly late frame; restart it after a long stall.
+        g_nextFrameNs = (now > g_nextFrameNs + periodNs) ? now + periodNs : g_nextFrameNs + periodNs;
     }
 
     void setWindowTitleSuffix(const char *suffix)

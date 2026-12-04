@@ -874,6 +874,26 @@ void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)
     m_drawTagCenterX[idx] = centerPx;
 }
 
+void GS::setVu1KickSources(const GSVertexSource *sources, size_t count)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    if (!sources || count == 0u)
+    {
+        m_vu1KickSources.clear();
+        m_vu1KickCursor = 0u;
+        return;
+    }
+    m_vu1KickSources.assign(sources, sources + count);
+    m_vu1KickCursor = 0u;
+}
+
+void GS::clearVu1KickSources()
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_vu1KickSources.clear();
+    m_vu1KickCursor = 0u;
+}
+
 bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
                                           uint32_t &outWidth,
                                           uint32_t &outHeight,
@@ -1844,6 +1864,41 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
 
 void GS::vertexKick(bool drawing)
 {
+    const size_t slotIdx = static_cast<size_t>(m_vtxCount % kMaxVerts);
+    if (!m_vu1KickSources.empty())
+    {
+        const GSVertex &v = m_vtxQueue[slotIdx];
+        const int32_t sx16 = static_cast<int32_t>(std::lround(v.x * 16.0f));
+        const int32_t sy16 = static_cast<int32_t>(std::lround(v.y * 16.0f));
+        auto matches = [&](const GSVertexSource &src) {
+            return std::abs(static_cast<int32_t>(src.screenX16) - sx16) <= 2 &&
+                   std::abs(static_cast<int32_t>(src.screenY16) - sy16) <= 2;
+        };
+        GSVertexSource matched{};
+        if (m_vu1KickCursor < m_vu1KickSources.size() && matches(m_vu1KickSources[m_vu1KickCursor]))
+        {
+            matched = m_vu1KickSources[m_vu1KickCursor++];
+        }
+        else
+        {
+            for (size_t i = 0u; i < m_vu1KickSources.size(); ++i)
+            {
+                const size_t idx = (m_vu1KickCursor + i) % m_vu1KickSources.size();
+                if (matches(m_vu1KickSources[idx]))
+                {
+                    matched = m_vu1KickSources[idx];
+                    m_vu1KickCursor = idx + 1u;
+                    break;
+                }
+            }
+        }
+        m_vtxSourceQueue[slotIdx] = matched;
+    }
+    else
+    {
+        m_vtxSourceQueue[slotIdx] = GSVertexSource{};
+    }
+
     ++m_vtxCount;
     ++m_vtxIndex;
 
@@ -1911,15 +1966,19 @@ void GS::vertexKick(bool drawing)
         break;
     case GS_PRIM_LINESTRIP:
         m_vtxQueue[0] = m_vtxQueue[1];
+        m_vtxSourceQueue[0] = m_vtxSourceQueue[1];
         m_vtxCount = 1;
         break;
     case GS_PRIM_TRISTRIP:
         m_vtxQueue[0] = m_vtxQueue[1];
         m_vtxQueue[1] = m_vtxQueue[2];
+        m_vtxSourceQueue[0] = m_vtxSourceQueue[1];
+        m_vtxSourceQueue[1] = m_vtxSourceQueue[2];
         m_vtxCount = 2;
         break;
     case GS_PRIM_TRIFAN:
         m_vtxQueue[1] = m_vtxQueue[2];
+        m_vtxSourceQueue[1] = m_vtxSourceQueue[2];
         m_vtxCount = 2;
         break;
     default:
@@ -2032,7 +2091,10 @@ GSPrimitiveBatch GS::buildDrawBatch(int vertexCount) const
     GSPrimitiveBatch batch{};
     batch.vertexCount = static_cast<uint8_t>(std::min(vertexCount, 3));
     for (int i = 0; i < batch.vertexCount; ++i)
+    {
         batch.vertices[static_cast<size_t>(i)] = m_vtxQueue[i];
+        batch.vertexSources[static_cast<size_t>(i)] = m_vtxSourceQueue[i];
+    }
     batch.state.context = m_ctx[m_prim.ctxt ? 1 : 0];
     // ZTE=0 also drops the depth write (PCSX2 and paraLLEl-GS do the same).
     if (!(batch.state.context.test & (1ull << 16)))
