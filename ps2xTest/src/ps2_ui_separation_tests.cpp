@@ -1,4 +1,5 @@
 #include "MiniTest.h"
+#include "ps2_postprocess.h"
 #include "ps2_runtime.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ee_scheduler.h"
@@ -1188,6 +1189,72 @@ void register_ps2_ui_separation_tests()
                 t.IsTrue(rawVk->PresentGpu(req, out), "mayFallback PresentGpu succeeds");
                 t.Equals(out.sourceFbp, 0u, "mayFallback keeps displayFbp==0 when UI is valid over black Scene");
                 t.IsTrue(out.uiValid, "mayFallback preserves out.uiValid over black Scene");
+            }
+
+            // 15. HDR additive light box extraction, filtering, 2px clustering, cover erasure, and stateIo load cleanup.
+            rawVk->Reset();
+            {
+                const int oldHdrActive = ps2post::hdrActive.load();
+                const int oldHdrLights = ps2post::hdrLights.load();
+                const float oldHdrLightsOv = ps2post::hdrLightsOverride.load();
+                ps2post::hdrActive.store(true);
+                ps2post::hdrLights.store(static_cast<int>(ps2post::HdrLights::High));
+                ps2post::hdrLightsOverride.store(-1.0f);
+
+                rawVk->NotifyDisplayFbp(0u);
+                // Base scene.
+                rawVk->Submit(makeQuadBatch(0u, 0u, 64u, 64u, 20u, 20u, 20u, 128u));
+                // Two adjacent bright additive light quads (Cs*As + Cd -> alpha=0x48: A=0(Cs), B=2(0), C=0(As), D=1(Cd)) separated by 1px -> merge into 1 cluster.
+                rawVk->Submit(makeQuadBatch(8u, 8u, 16u, 16u, 255u, 180u, 40u, 128u, true, 0x48ull));
+                rawVk->Submit(makeQuadBatch(17u, 8u, 24u, 16u, 255u, 200u, 80u, 128u, true, 0x48ull));
+                // Dim neutral grey smoke (excluded by emit_dim_grey heuristic).
+                rawVk->Submit(makeQuadBatch(30u, 30u, 40u, 40u, 40u, 40u, 40u, 60u, true, 0x48ull));
+                // UI additive quad (excluded by DrawTag::Ui).
+                auto uiGlow = makeQuadBatch(42u, 42u, 52u, 52u, 255u, 255u, 255u, 128u, true, 0x48ull);
+                uiGlow.state.drawTag = GSDrawTag::Ui;
+                uiGlow.state.drawTagExplicit = true;
+                rawVk->Submit(uiGlow);
+                // Additive light that will be covered by an opaque Background quad -> pruned.
+                rawVk->Submit(makeQuadBatch(44u, 8u, 52u, 16u, 255u, 120u, 40u, 128u, true, 0x48ull));
+                auto bgCover = makeQuadBatch(40u, 4u, 56u, 20u, 10u, 10u, 10u, 128u, false, 0x44ull);
+                bgCover.state.drawTag = GSDrawTag::Background;
+                bgCover.state.drawTagExplicit = true;
+                rawVk->Submit(bgCover);
+
+                GSPresentationRequest req{};
+                req.pmode = 0x1ull;
+                req.dispfb1 = 0ull | (1ull << 9u);
+                req.display1 = (uint64_t{64u - 1u} << 32u) | (uint64_t{64u - 1u} << 44u);
+                req.smode2 = 0x3ull;
+                GSGpuFrame out{};
+                t.IsTrue(rawVk->PresentGpu(req, out), "HDR light extraction PresentGpu succeeds");
+                t.Equals(out.hdrLights.size(), size_t(1),
+                         "Two adjacent additive Scene lights cluster into 1 box while grey smoke, UI, and Background-covered light are excluded");
+                if (!out.hdrLights.empty())
+                {
+                    t.IsTrue(out.hdrLights[0].x0 <= 0.14f && out.hdrLights[0].x1 >= 0.36f,
+                             "Merged light cluster bounds span both adjacent quads");
+                }
+
+                // Save clean state, submit a pending light after saving, then reload and verify pre-load lights are discarded.
+                std::vector<uint8_t> saveBytes;
+                {
+                    ps2x::state::Archive saveAr(saveBytes);
+                    rawVk->stateIo(saveAr);
+                }
+                rawVk->Submit(makeQuadBatch(20u, 20u, 32u, 32u, 255u, 255u, 120u, 128u, true, 0x48ull));
+                {
+                    ps2x::state::Archive loadAr(saveBytes.data(), saveBytes.size());
+                    rawVk->stateIo(loadAr);
+                }
+                GSGpuFrame postLoad{};
+                t.IsTrue(rawVk->PresentGpu(req, postLoad), "PresentGpu after stateIo load succeeds");
+                t.Equals(postLoad.hdrLights.size(), size_t(0),
+                         "Loading savestate clears pending pre-load HDR light boxes");
+
+                ps2post::hdrActive.store(oldHdrActive != 0);
+                ps2post::hdrLights.store(oldHdrLights);
+                ps2post::hdrLightsOverride.store(oldHdrLightsOv);
             }
         });
     });

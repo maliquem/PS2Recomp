@@ -1411,8 +1411,6 @@ void register_ps2_framegraph_tests()
                      "FMV movie frame bypasses HDR grading and UI composition");
 
             // Case 4: Dynamic tone mapping compresses full-screen flash highlight vs static boost.
-            const float staticPeak = outF.empty() ? 0.0f : outF[lightPx];
-            (void)staticPeak;
             std::vector<uint8_t> flashScene(w * h * 4u, 255u);
             FramePacket pktFlash{};
             pktFlash.nativeWidth = w;

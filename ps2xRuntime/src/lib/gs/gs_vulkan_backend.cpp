@@ -6071,7 +6071,7 @@ void GSVulkanBackend::noteHdrDrawUnlocked(const GSPrimitiveBatch &batch,
 {
     if (!ps2post::hdrActive.load(std::memory_order_relaxed) || ps2post::hdrLightsValue() <= 0.0f)
         return;
-    if (x1 <= x0 || y1 <= y0)
+    if (x1 <= x0 || y1 <= y0 || batch.vertexCount == 0u)
         return;
 
     const GSDrawState &st = batch.state;
@@ -6079,6 +6079,10 @@ void GSVulkanBackend::noteHdrDrawUnlocked(const GSPrimitiveBatch &batch,
     const GSDrawTag tag = st.drawTag;
     if (tag == GSDrawTag::Ui)
         return;
+
+    // GS sprites and non-IIP primitives are flat-shaded from their provoking last vertex.
+    const bool flatShade = !st.prim.iip || st.prim.type == GS_PRIM_SPRITE;
+    const uint8_t firstVert = flatShade ? static_cast<uint8_t>(batch.vertexCount - 1u) : 0u;
 
     // An opaque or heavy-alpha Background/Transition cover hides additive lights previously drawn on this target.
     if (tag == GSDrawTag::Background || tag == GSDrawTag::Transition)
@@ -6097,7 +6101,7 @@ void GSVulkanBackend::noteHdrDrawUnlocked(const GSPrimitiveBatch &batch,
             }
             else if (c == 0u)
             {
-                for (uint8_t i = 0u; i < batch.vertexCount; ++i)
+                for (uint8_t i = firstVert; i < batch.vertexCount; ++i)
                     minAlpha = std::min(minAlpha, batch.vertices[i].a);
             }
             opaqueCover = (minAlpha >= 112u);
@@ -6131,7 +6135,7 @@ void GSVulkanBackend::noteHdrDrawUnlocked(const GSPrimitiveBatch &batch,
     uint8_t maxA = 0u;
     uint8_t maxR = 0u, maxG = 0u, maxB = 0u;
     uint8_t minR = 255u, minG = 255u, minB = 255u;
-    for (uint8_t i = 0u; i < batch.vertexCount; ++i)
+    for (uint8_t i = firstVert; i < batch.vertexCount; ++i)
     {
         const GSVertex &v = batch.vertices[i];
         maxA = std::max(maxA, v.a);
@@ -9365,7 +9369,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         recordDisplayFbpUnlocked(GSInternal::framePageBaseToBlock(displayFrame2.fbp));
 
     if (fallbackToCpu)
+    {
+        m_hdrLights.clear();
         return presentCpuFallbackUnlocked(request, gpuOut);
+    }
 
     const uint32_t presentWidth = std::clamp(result.width, 1u, kMaxDisplayWidth);
     const uint32_t presentHeight = std::clamp(result.height, 1u, kMaxDisplayHeight);
@@ -9925,6 +9932,14 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 {
                     sourceFbp = candidate.fbp;
                     result.sourceFbp = sourceFbp;
+                    if (gpuOut && !request.movie && !m_hdrLights.empty())
+                    {
+                        frameHdrLights = collectHdrLightsUnlocked(
+                            candPush.crt1.baseBlock, displayFbpBlock, 0, 0, presentWidth, presentHeight);
+                    }
+                    std::erase_if(m_hdrLights, [&](const PendingHdrLight &l) {
+                        return l.fbpBlock == candPush.crt1.baseBlock || l.fbpBlock == displayFbpBlock;
+                    });
                     if (!gpuOut)
                     {
                         result.pixels.resize(bytesScaled);

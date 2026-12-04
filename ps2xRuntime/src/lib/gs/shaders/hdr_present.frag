@@ -13,7 +13,7 @@ layout(push_constant, std430) uniform Params
     vec4 sceneUvScale; // (activeW / texW, activeH / texH, 0.5 / texW, 0.5 / texH)
     float paper;       // paper white in scRGB units (nits / 80.0)
     float shoulderPeak;// soft shoulder peak in scRGB units (0 = disabled)
-    uint flags;        // bit 0: gamma22, bit 1: sceneIsLinearHdr, bit 2: hdr10Output, bit 3: hasOverlay
+    uint flags;        // bit 0: gamma22, bit 1: sceneIsLinearHdr, bit 2: hdr10Output, bit 3: hasOverlay, bit 4: nearestFilter
     uint pad;
 } pc;
 
@@ -53,6 +53,7 @@ void main()
     bool sceneLinear = (pc.flags & 2u) != 0u;
     bool hdr10Out = (pc.flags & 4u) != 0u;
     bool hasOverlay = (pc.flags & 8u) != 0u;
+    bool nearestFilter = (pc.flags & 16u) != 0u;
 
     vec3 sceneHdr = vec3(0.0);
     vec2 rectEnd = pc.rectNorm.xy + pc.rectNorm.zw;
@@ -62,6 +63,13 @@ void main()
         vec2 uvMin = pc.sceneUvScale.zw;
         vec2 uvMax = max(pc.sceneUvScale.xy - pc.sceneUvScale.zw, uvMin);
         vec2 sceneUv = clamp(localUv * pc.sceneUvScale.xy, uvMin, uvMax);
+        if (nearestFilter)
+        {
+            vec2 texDim = max(vec2(textureSize(uScene, 0)), vec2(1.0));
+            vec2 activePx = max(pc.sceneUvScale.xy * texDim, vec2(1.0));
+            vec2 pxIdx = clamp(floor(localUv * activePx), vec2(0.0), activePx - vec2(1.0));
+            sceneUv = (pxIdx + 0.5) / texDim;
+        }
         vec3 s = textureLod(uScene, sceneUv, 0.0).rgb;
         if (sceneLinear)
             sceneHdr = max(s, vec3(0.0));
@@ -69,9 +77,9 @@ void main()
             sceneHdr = hdrEotf(clamp(s, 0.0, 1.0), gamma22) * pc.paper;
     }
 
-    if (pc.shoulderPeak > 0.0)
+    if (pc.shoulderPeak > pc.paper + 1e-4)
     {
-        float ks = 0.8 * pc.shoulderPeak;
+        float ks = max(pc.paper, 0.8 * pc.shoulderPeak);
         float mx = max(sceneHdr.r, max(sceneHdr.g, sceneHdr.b));
         if (mx > ks)
         {

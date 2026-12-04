@@ -229,7 +229,6 @@ struct VkPresenter::Impl
     VkDescriptorPool hdrPresentPool = VK_NULL_HANDLE;
     VkDescriptorSet hdrPresentSet = VK_NULL_HANDLE;
     VkSampler hdrPresentSampler = VK_NULL_HANDLE;
-    std::array<VkImageView, 2> hdrPresentBoundViews{};
     VkImage overlayImg = VK_NULL_HANDLE;
     VkDeviceMemory overlayMemory = VK_NULL_HANDLE;
     VkImageView overlayView = VK_NULL_HANDLE;
@@ -392,7 +391,6 @@ struct VkPresenter::Impl
         destroyImage(overlayImg, overlayMemory, overlayView);
         overlayW = 0u;
         overlayH = 0u;
-        hdrPresentBoundViews = {};
     }
 
     void destroyHdrPresentResources()
@@ -420,7 +418,6 @@ struct VkPresenter::Impl
         hdrPresentSampler = VK_NULL_HANDLE;
         hdrPresentPass = VK_NULL_HANDLE;
         hdrPresentPassFormat = VK_FORMAT_UNDEFINED;
-        hdrPresentBoundViews = {};
     }
 
     void selectSwapchainFormat()
@@ -517,6 +514,8 @@ struct VkPresenter::Impl
     bool ensureRenderPasses()
     {
         const bool wantOverlayRp = (activeHdrFormat != 0);
+        if (!wantOverlayRp && hdrPresentPass)
+            destroyHdrPresentResources();
         if (!renderPass || renderPassIsOverlay != wantOverlayRp ||
             (!wantOverlayRp && hdrPresentPassFormat != format.format))
         {
@@ -605,10 +604,6 @@ struct VkPresenter::Impl
                     return false;
                 hdrPresentPassFormat = format.format;
             }
-        }
-        else if (hdrPresentPass)
-        {
-            destroyHdrPresentResources();
         }
 
         if (imgui && imguiRenderPass != renderPass)
@@ -1972,7 +1967,18 @@ struct VkPresenter::Impl
 
         if (!ensureHdrPresentPipeline())
         {
-            recordLetterbox(images[swapIdx], r, postOut);
+            dumpSceneImage = VK_NULL_HANDLE;
+            dumpSceneW = 0u;
+            dumpSceneH = 0u;
+            dumpSceneFormat = VK_FORMAT_R8G8B8A8_UNORM;
+            VkRenderPassBeginInfo hrb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            hrb.renderPass = hdrPresentPass;
+            hrb.framebuffer = framebuffers[swapIdx];
+            hrb.renderArea.extent = extent;
+            vk.vkCmdBeginRenderPass(cmd, &hrb, VK_SUBPASS_CONTENTS_INLINE);
+            vk.vkCmdEndRenderPass(cmd);
+            ps2post::hdrMode.store(static_cast<int>(ps2post::HdrMode::Off), std::memory_order_relaxed);
+            ps2post::requestHdrSwapchainRefresh();
             return;
         }
 
@@ -2029,7 +2035,6 @@ struct VkPresenter::Impl
         }
 
         const VkImageView activeSceneView = hasScene ? postOut.view : hdrDummyView;
-        if (hdrPresentBoundViews[0] != activeSceneView || hdrPresentBoundViews[1] != activeOverlayView)
         {
             const VkDescriptorImageInfo imgs[2] = {
                 {hdrPresentSampler, activeSceneView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2046,7 +2051,6 @@ struct VkPresenter::Impl
                 wr[i].pImageInfo = &imgs[i];
             }
             vk.vkUpdateDescriptorSets(device, 2u, wr, 0u, nullptr);
-            hdrPresentBoundViews = {activeSceneView, activeOverlayView};
         }
 
         VkRenderPassBeginInfo hrb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -2081,11 +2085,17 @@ struct VkPresenter::Impl
         const float effPeak = ps2post::effectiveHdrPeakNits() / 80.0f;
         const float dispPeak = std::max(ps2post::hdrDisplayPeakNits.load(std::memory_order_relaxed) / 80.0f, paper);
         const bool dyn = ps2post::hdrDynamic.load(std::memory_order_relaxed);
+        const bool sceneLinear = hasScene && (postOut.format == VK_FORMAT_R16G16B16A16_SFLOAT);
         const bool wantShoulder = ps2post::hdrDisplayCapable.load(std::memory_order_relaxed) &&
-                                  (dyn || effPeak > dispPeak * 1.001f);
+                                  (dyn || effPeak > dispPeak * 1.001f ||
+                                   (sceneLinear && ps2post::isHdrGradingActive() && effPeak > paper * 1.001f));
         const float shoulder = wantShoulder ? dispPeak : 0.0f;
         const bool gamma22 = ps2post::hdrGamma22.load(std::memory_order_relaxed);
-        const bool sceneLinear = hasScene && (postOut.format == VK_FORMAT_R16G16B16A16_SFLOAT);
+        const bool scaledToRect = hasScene &&
+                                  (postOut.width != static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w))) ||
+                                   postOut.height != static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h))));
+        const bool wideScaled = (lastPacket.contentAspect > (4.0f / 3.0f) + 0.01f) && scaledToRect;
+        const bool useNearest = scaledToRect && !wideScaled;
 
         const HdrPresentPush push{
             {hasScene ? (r.x / static_cast<float>(extent.width)) : 0.0f,
@@ -2098,7 +2108,8 @@ struct VkPresenter::Impl
              0.5f / static_cast<float>(backingH)},
             paper,
             shoulder,
-            (gamma22 ? 1u : 0u) | (sceneLinear ? 2u : 0u) | ((activeHdrFormat == 2) ? 4u : 0u) | (hasOverlay ? 8u : 0u),
+            (gamma22 ? 1u : 0u) | (sceneLinear ? 2u : 0u) | ((activeHdrFormat == 2) ? 4u : 0u) |
+                (hasOverlay ? 8u : 0u) | (useNearest ? 16u : 0u),
             0u,
         };
         vk.vkCmdPushConstants(cmd, hdrPresentPipeLayout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(push), &push);

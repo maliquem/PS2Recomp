@@ -250,7 +250,7 @@ namespace
                                   ps2post::effectiveHdrPaperNits(), ps2post::effectiveHdrPeakNits());
                     return {buf, buf};
                 }
-                return {"HDR ready (off)", "HDR pronta (desligado)"};
+                return {"HDR ready (off)", "HDR pronto (desligado)"};
             };
             g_hdrSection.items.push_back(std::move(st));
         }
@@ -1575,11 +1575,17 @@ namespace ps2menu::host
     void traceState()
     {
         static std::string last;
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "tab=%d row=%d col=%d capture=%d", g_tab, g_row, g_col, static_cast<int>(g_capture));
+        char buf[128];
+        std::snprintf(buf, sizeof(buf), "tab=%d sub=%s row=%d col=%d capture=%d",
+                      g_tab, g_subpage.empty() ? "-" : g_subpage.c_str(), g_row, g_col, static_cast<int>(g_capture));
         if (last == buf)
             return;
-        const bool layout = last.compare(0, last.find(' '), std::string(buf, std::strchr(buf, ' '))) != 0;
+        const size_t sp1 = last.find(' ');
+        const size_t sp2 = sp1 == std::string::npos ? std::string::npos : last.find(' ', sp1 + 1);
+        const size_t nsp1 = std::string(buf).find(' ');
+        const size_t nsp2 = nsp1 == std::string::npos ? std::string::npos : std::string(buf).find(' ', nsp1 + 1);
+        const bool layout = (sp2 == std::string::npos || nsp2 == std::string::npos) ||
+                            std::string_view(last).substr(0, sp2) != std::string_view(buf, nsp2);
         last = buf;
         std::fprintf(stderr, "[menu] %s\n", buf);
         if (!layout)

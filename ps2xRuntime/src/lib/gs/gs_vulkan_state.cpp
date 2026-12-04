@@ -88,6 +88,7 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_batchEstimatedIndices = 0u;
         hwClearSubmissionUnlocked();
         resetUiTargetsUnlocked();
+        m_hdrLights.clear();
         m_frameDrawTagMask = 0u;
         m_lastDrawTagMask = 0u;
         m_drawTagHashCache.clear();
