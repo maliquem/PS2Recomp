@@ -1854,6 +1854,30 @@ void register_ps2_hd_texture_tests()
                                               std::to_string(pxNonRmw[0]) + "," + std::to_string(pxNonRmw[1]) + "," +
                                               std::to_string(pxNonRmw[2]) + ")");
 
+            // Chunked CPU patch (startPixel=24 crossing rrw=16 row boundary, 4/256=1.6% <=5%): RMW must keep HD green.
+            gs.uploadImageNative((0x1A00ull << 32) | (2ull << 48) | (uint64_t(GS_PSM_T8) << 56),
+                                 0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,
+                                 idxBase.data(), static_cast<uint32_t>(idxBase.size()));
+            t.IsTrue(isGreen(presentSample()), "Chunked baseline upload must hit HD cache green");
+
+            GSTransferCommand chunkUpload{};
+            chunkUpload.bitbltbuf.dbp = 0x1A00u;
+            chunkUpload.bitbltbuf.dbw = 2u;
+            chunkUpload.bitbltbuf.dpsm = GS_PSM_T8;
+            chunkUpload.trxreg.rrw = kTexW;
+            chunkUpload.trxreg.rrh = kTexH;
+            std::vector<uint8_t> idxChunked = idxBase;
+            for (size_t i = 28u; i < 32u; ++i)
+                idxChunked[i] = 2u;
+            vk->BeginTransfer(rb);
+            vk->BeginTransfer(chunkUpload);
+            vk->UploadImage(idxChunked.data(), 24u);
+            vk->UploadImage(idxChunked.data() + 24u, static_cast<uint32_t>(idxChunked.size() - 24u));
+            const std::array<uint8_t, 3> pxChunked = presentSample();
+            t.IsTrue(isGreen(pxChunked), "Chunked startPixel>0 RMW patch (<=5%) must keep HD green (got " +
+                                             std::to_string(pxChunked[0]) + "," + std::to_string(pxChunked[1]) + "," +
+                                             std::to_string(pxChunked[2]) + ")");
+
             // Large CPU patch (64 / 256 = 25% > 14%): RMW exceeds drift threshold and falls back to SD magenta.
             gs.uploadImageNative((0x1A00ull << 32) | (2ull << 48) | (uint64_t(GS_PSM_T8) << 56),
                                  0ull, uint64_t(kTexW) | (uint64_t(kTexH) << 32), 0ull,

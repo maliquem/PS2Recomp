@@ -4607,6 +4607,54 @@ void GSVulkanBackend::hdSyncShadowStateOnLoadUnlocked(const uint8_t *clut1024) c
         hwTexFlushUnlocked();
 }
 
+namespace
+{
+    using GsVramReadFn = uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t);
+    using GsVramWriteFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+
+    GsVramReadFn hdReadFnForPsm(uint8_t psm)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT32:  return &GSMem::ReadCT32;
+        case GS_PSM_Z32:   return &GSMem::ReadZ32;
+        case GS_PSM_CT24:  return &GSMem::ReadCT24;
+        case GS_PSM_Z24:   return &GSMem::ReadZ24;
+        case GS_PSM_CT16:  return &GSMem::ReadCT16;
+        case GS_PSM_CT16S: return &GSMem::ReadCT16S;
+        case GS_PSM_Z16:   return &GSMem::ReadZ16;
+        case GS_PSM_Z16S:  return &GSMem::ReadZ16S;
+        case GS_PSM_T8:    return &GSMem::ReadP8;
+        case GS_PSM_T8H:   return &GSMem::ReadP8H;
+        case GS_PSM_T4:    return &GSMem::ReadP4;
+        case GS_PSM_T4HL:  return &GSMem::ReadP4HL;
+        case GS_PSM_T4HH:  return &GSMem::ReadP4HH;
+        default:           return &GSMem::ReadNull;
+        }
+    }
+
+    GsVramWriteFn hdWriteFnForPsm(uint8_t psm)
+    {
+        switch (psm)
+        {
+        case GS_PSM_CT32:  return &GSMem::WriteCT32;
+        case GS_PSM_Z32:   return &GSMem::WriteZ32;
+        case GS_PSM_CT24:  return &GSMem::WriteCT24;
+        case GS_PSM_Z24:   return &GSMem::WriteZ24;
+        case GS_PSM_CT16:  return &GSMem::WriteCT16;
+        case GS_PSM_CT16S: return &GSMem::WriteCT16S;
+        case GS_PSM_Z16:   return &GSMem::WriteZ16;
+        case GS_PSM_Z16S:  return &GSMem::WriteZ16S;
+        case GS_PSM_T8:    return &GSMem::WriteP8;
+        case GS_PSM_T8H:   return &GSMem::WriteP8H;
+        case GS_PSM_T4:    return &GSMem::WriteP4;
+        case GS_PSM_T4HL:  return &GSMem::WriteP4HL;
+        case GS_PSM_T4HH:  return &GSMem::WriteP4HH;
+        default:           return nullptr;
+        }
+    }
+}
+
 void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uint32_t dbw,
                                                  uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
                                                  uint32_t startPixel, uint32_t pixelCount, const uint8_t *bytes) const
@@ -4617,80 +4665,80 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
     const uint32_t strideBw = std::max(dbw, 1u);
     uint8_t *vram = m_hdShadowVram.data();
     const bool rmwActive = m_hdTransferRmwActive && hdActiveUnlocked();
-    const auto forEachPixel = [&](auto &&fn) {
-        uint32_t col = startPixel % rrw;
-        uint32_t y = dsay + (startPixel / rrw);
-        for (uint32_t i = 0u; i < pixelCount; ++i)
-        {
-            fn(i, dsax + col, y);
-            if (++col == rrw)
-            {
-                col = 0u;
-                ++y;
-            }
-        }
-    };
-    using WriteFn = void (*)(uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    auto write32 = [&](WriteFn writeFn) {
-        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
-            uint32_t v = 0u;
-            std::memcpy(&v, bytes + i * 4u, 4u);
-            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != v)
-                ++m_hdTransferRmwChangedPx;
-            writeFn(vram, dbp, strideBw, x, y, v);
-        });
-    };
-    auto write24 = [&](WriteFn writeFn) {
-        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
-            const uint32_t v = static_cast<uint32_t>(bytes[i * 3u + 0u]) |
-                               (static_cast<uint32_t>(bytes[i * 3u + 1u]) << 8u) |
-                               (static_cast<uint32_t>(bytes[i * 3u + 2u]) << 16u);
-            if (rmwActive && (GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) & 0x00FFFFFFu) != v)
-                ++m_hdTransferRmwChangedPx;
-            writeFn(vram, dbp, strideBw, x, y, v);
-        });
-    };
-    auto write16 = [&](WriteFn writeFn) {
-        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
-            uint16_t v = 0u;
-            std::memcpy(&v, bytes + i * 2u, 2u);
-            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != v)
-                ++m_hdTransferRmwChangedPx;
-            writeFn(vram, dbp, strideBw, x, y, v);
-        });
-    };
-    auto write8 = [&](WriteFn writeFn) {
-        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
-            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != bytes[i])
-                ++m_hdTransferRmwChangedPx;
-            writeFn(vram, dbp, strideBw, x, y, bytes[i]);
-        });
-    };
-    auto write4 = [&](WriteFn writeFn) {
-        forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
-            const uint8_t b = bytes[i >> 1u];
-            const uint32_t val = ((i & 1u) != 0u) ? ((b >> 4u) & 0x0Fu) : (b & 0x0Fu);
-            if (rmwActive && GSMem::ReadTextureDirect(vram, dpsm, dbp, strideBw, x, y) != val)
-                ++m_hdTransferRmwChangedPx;
-            writeFn(vram, dbp, strideBw, x, y, val);
-        });
-    };
-    switch (dpsm)
+    const GsVramWriteFn writeFn = hdWriteFnForPsm(dpsm);
+    const GsVramReadFn readFn = hdReadFnForPsm(dpsm);
+    if (writeFn)
     {
-    case GS_PSM_CT32: write32(&GSMem::WriteCT32); break;
-    case GS_PSM_Z32:  write32(&GSMem::WriteZ32); break;
-    case GS_PSM_CT24: write24(&GSMem::WriteCT24); break;
-    case GS_PSM_Z24:  write24(&GSMem::WriteZ24); break;
-    case GS_PSM_CT16: write16(&GSMem::WriteCT16); break;
-    case GS_PSM_CT16S: write16(&GSMem::WriteCT16S); break;
-    case GS_PSM_Z16:  write16(&GSMem::WriteZ16); break;
-    case GS_PSM_Z16S: write16(&GSMem::WriteZ16S); break;
-    case GS_PSM_T8:   write8(&GSMem::WriteP8); break;
-    case GS_PSM_T8H:  write8(&GSMem::WriteP8H); break;
-    case GS_PSM_T4:   write4(&GSMem::WriteP4); break;
-    case GS_PSM_T4HL: write4(&GSMem::WriteP4HL); break;
-    case GS_PSM_T4HH: write4(&GSMem::WriteP4HH); break;
-    default: break;
+        const auto forEachPixel = [&](auto &&fn) {
+            uint32_t col = startPixel % rrw;
+            uint32_t y = dsay + (startPixel / rrw);
+            for (uint32_t i = 0u; i < pixelCount; ++i)
+            {
+                fn(i, dsax + col, y);
+                if (++col == rrw)
+                {
+                    col = 0u;
+                    ++y;
+                }
+            }
+        };
+        switch (dpsm)
+        {
+        case GS_PSM_CT32:
+        case GS_PSM_Z32:
+            forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
+                uint32_t v = 0u;
+                std::memcpy(&v, bytes + i * 4u, 4u);
+                if (rmwActive && readFn(vram, dbp, strideBw, x, y) != v)
+                    ++m_hdTransferRmwChangedPx;
+                writeFn(vram, dbp, strideBw, x, y, v);
+            });
+            break;
+        case GS_PSM_CT24:
+        case GS_PSM_Z24:
+            forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
+                const uint32_t v = static_cast<uint32_t>(bytes[i * 3u + 0u]) |
+                                   (static_cast<uint32_t>(bytes[i * 3u + 1u]) << 8u) |
+                                   (static_cast<uint32_t>(bytes[i * 3u + 2u]) << 16u);
+                if (rmwActive && (readFn(vram, dbp, strideBw, x, y) & 0x00FFFFFFu) != v)
+                    ++m_hdTransferRmwChangedPx;
+                writeFn(vram, dbp, strideBw, x, y, v);
+            });
+            break;
+        case GS_PSM_CT16:
+        case GS_PSM_CT16S:
+        case GS_PSM_Z16:
+        case GS_PSM_Z16S:
+            forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
+                uint16_t v = 0u;
+                std::memcpy(&v, bytes + i * 2u, 2u);
+                if (rmwActive && readFn(vram, dbp, strideBw, x, y) != v)
+                    ++m_hdTransferRmwChangedPx;
+                writeFn(vram, dbp, strideBw, x, y, v);
+            });
+            break;
+        case GS_PSM_T8:
+        case GS_PSM_T8H:
+            forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
+                if (rmwActive && readFn(vram, dbp, strideBw, x, y) != bytes[i])
+                    ++m_hdTransferRmwChangedPx;
+                writeFn(vram, dbp, strideBw, x, y, bytes[i]);
+            });
+            break;
+        case GS_PSM_T4:
+        case GS_PSM_T4HL:
+        case GS_PSM_T4HH:
+            forEachPixel([&](uint32_t i, uint32_t x, uint32_t y) {
+                const uint8_t b = bytes[i >> 1u];
+                const uint32_t val = ((i & 1u) != 0u) ? ((b >> 4u) & 0x0Fu) : (b & 0x0Fu);
+                if (rmwActive && readFn(vram, dbp, strideBw, x, y) != val)
+                    ++m_hdTransferRmwChangedPx;
+                writeFn(vram, dbp, strideBw, x, y, val);
+            });
+            break;
+        default:
+            break;
+        }
     }
 
     uint32_t firstPage = 0u, lastPage = 0u;
@@ -4805,32 +4853,18 @@ void GSVulkanBackend::hdMirrorLocalCopyUnlocked(const GSTransferCommand &cmd) co
     }
 
     uint8_t *vram = m_hdShadowVram.data();
-
-    for (uint32_t row = 0u; row < rrh; ++row)
+    const GsVramReadFn readFn = hdReadFnForPsm(spsm);
+    if (const GsVramWriteFn writeFn = hdWriteFnForPsm(dpsm))
     {
-        const uint32_t sy = cmd.trxpos.ssay + ((cmd.trxpos.dir & 1u) ? (rrh - row - 1u) : row);
-        const uint32_t dy = cmd.trxpos.dsay + ((cmd.trxpos.dir & 1u) ? (rrh - row - 1u) : row);
-        for (uint32_t col = 0u; col < rrw; ++col)
+        for (uint32_t row = 0u; row < rrh; ++row)
         {
-            const uint32_t sx = cmd.trxpos.ssax + ((cmd.trxpos.dir & 2u) ? (rrw - col - 1u) : col);
-            const uint32_t dx = cmd.trxpos.dsax + ((cmd.trxpos.dir & 2u) ? (rrw - col - 1u) : col);
-            const uint32_t v = GSMem::ReadTextureDirect(vram, spsm, sbp, sbw, sx, sy);
-            switch (dpsm)
+            const uint32_t sy = cmd.trxpos.ssay + ((cmd.trxpos.dir & 1u) ? (rrh - row - 1u) : row);
+            const uint32_t dy = cmd.trxpos.dsay + ((cmd.trxpos.dir & 1u) ? (rrh - row - 1u) : row);
+            for (uint32_t col = 0u; col < rrw; ++col)
             {
-            case GS_PSM_CT32: GSMem::WriteCT32(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_Z32:  GSMem::WriteZ32(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_CT24: GSMem::WriteCT24(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_Z24:  GSMem::WriteZ24(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_CT16: GSMem::WriteCT16(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_CT16S: GSMem::WriteCT16S(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_Z16:  GSMem::WriteZ16(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_Z16S: GSMem::WriteZ16S(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_T8:   GSMem::WriteP8(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_T8H:  GSMem::WriteP8H(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_T4:   GSMem::WriteP4(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_T4HL: GSMem::WriteP4HL(vram, dbp, dbw, dx, dy, v); break;
-            case GS_PSM_T4HH: GSMem::WriteP4HH(vram, dbp, dbw, dx, dy, v); break;
-            default: break;
+                const uint32_t sx = cmd.trxpos.ssax + ((cmd.trxpos.dir & 2u) ? (rrw - col - 1u) : col);
+                const uint32_t dx = cmd.trxpos.dsax + ((cmd.trxpos.dir & 2u) ? (rrw - col - 1u) : col);
+                writeFn(vram, dbp, dbw, dx, dy, readFn(vram, sbp, sbw, sx, sy));
             }
         }
     }

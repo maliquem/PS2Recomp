@@ -25,11 +25,13 @@ namespace
         {
             const auto direct = f.backend.ReadVram(Psm, base, bw, x, y);
             const auto cached = GSMem::ReadTexture(cache, f.vram.data(), Psm, base, bw, x, y);
-            if (cached != direct)
+            const auto uncached = GSMem::ReadTextureDirect(f.vram.data(), Psm, base, bw, x, y);
+            if (cached != direct || uncached != direct)
             {
                 std::ostringstream error;
                 error << "PSM=" << unsigned(Psm) << " BP=" << base << " BW=" << bw << " XY=" << x << ',' << y;
                 expectEqual(cached, direct, error.str());
+                expectEqual(uncached, direct, error.str());
             }
             ++checked;
         };
@@ -81,6 +83,7 @@ namespace
         expectEqual(GSMem::ReadTexture(cache, f.vram.data(), GS_PSM_CT32, 31, 2, 8, 0), kRed, "alias descriptor keeps the same cached bytes");
         cache.Invalidate();
         expectEqual(GSMem::ReadTexture(cache, f.vram.data(), GS_PSM_CT32, 31, 2, 8, 0), kGreen, "alias after flush");
+        expectEqual(GSMem::ReadTextureDirect(f.vram.data(), 0x3Fu, 32, 2, 0, 0), 0u, "invalid PSM returns 0");
     }
 }
 
