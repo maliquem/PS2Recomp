@@ -323,6 +323,9 @@ private:
     void waitForInFlightUnlocked() const;
     bool beginCmdUnlocked(ps2vk::VkCommandBuffer cmd) const;
     void submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst, ps2vk::VkDeviceSize size) const;
+    void submitBufferCopyRegionsUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst,
+                                         const ps2vk::VkBufferCopy *regions, uint32_t regionCount) const;
+    void uploadCpuVramPagesUnlocked(const PageMask &pages) const;
     struct UiCopyRequest
     {
         gshw::Raster *raster = nullptr;

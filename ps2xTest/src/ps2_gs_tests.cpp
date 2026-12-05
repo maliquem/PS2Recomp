@@ -7215,5 +7215,204 @@ void register_ps2_gs_tests()
                      "real GSVulkanBackend GPU latch must never present an EE-cleared black frame across DISPFB flip");
             gs.setRasterBackend(nullptr);
         });
+
+        tc.Run("Vulkan HW scale local-to-local transfers preserve unrelated scaled framebuffer", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk || !vk->HardwareRasterAvailable())
+                return;
+
+            constexpr uint32_t kW = 128u;
+            constexpr uint32_t kH = 64u;
+            constexpr uint32_t kScale = 4u;
+            std::vector<uint8_t> vCpu(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<uint8_t> vVk(PS2_GS_VRAM_SIZE, 0u);
+            GSCpuBackend cpu;
+            cpu.Initialize(vCpu.data(), static_cast<uint32_t>(vCpu.size()));
+            vk->Initialize(vVk.data(), static_cast<uint32_t>(vVk.size()));
+            vk->SetRenderScale(kScale, GSScaleMode::Hardware);
+
+            auto both = [&](auto &&fn)
+            {
+                fn(static_cast<GSRasterBackend &>(cpu));
+                fn(static_cast<GSRasterBackend &>(*vk));
+            };
+
+            // Paint a solid background + diagonal triangle on FBP=0 (128x64, fbw=2) so edge pixels
+            // have non-uniform 4x4 subsample blocks in HW raster mode.
+            GSPrimitiveBatch clearBg{};
+            clearBg.vertexCount = 2u;
+            clearBg.state.prim.type = GS_PRIM_SPRITE;
+            clearBg.state.context.frame = {0u, 2u, GS_PSM_CT32, 0u};
+            clearBg.state.context.zbuf = {100u, GS_PSM_Z16S, true};
+            clearBg.state.context.scissor = {0u, kW - 1u, 0u, kH - 1u};
+            clearBg.state.context.test = (1ull << 17u);
+            clearBg.vertices[0] = {0.0f, 0.0f, 0.0, 16, 32, 96, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            clearBg.vertices[1] = {float(kW), float(kH), 0.0, 16, 32, 96, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+
+            GSPrimitiveBatch diagTri = clearBg;
+            diagTri.vertexCount = 3u;
+            diagTri.state.prim.type = GS_PRIM_TRIANGLE;
+            diagTri.vertices[0] = {8.0f, 8.0f, 0.0, 220, 48, 32, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            diagTri.vertices[1] = {120.0f, 12.0f, 0.0, 220, 48, 32, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            diagTri.vertices[2] = {12.0f, 58.0f, 0.0, 220, 48, 32, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+
+            both([&](GSRasterBackend &b)
+            {
+                b.Submit(clearBg);
+                b.Submit(diagTri);
+            });
+
+            GSPresentationRequest req{};
+            req.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0x80u);
+            req.smode2 = 1ull;
+            req.dispfb2 = makeDispFb(0u, 2u, GS_PSM_CT32, 0u, 0u);
+            req.display2 = makeDisplay(0u, 0u, 0u, 0u, kW - 1u, kH - 1u);
+
+            auto hasNonUniform4x4Block = [&](const PresentationFrame &f) -> bool
+            {
+                if (f.width != kW * kScale || f.height != kH * kScale)
+                    return false;
+                for (uint32_t y = 0u; y < kH; ++y)
+                {
+                    for (uint32_t x = 0u; x < kW; ++x)
+                    {
+                        const uint8_t *ref = &f.pixels[(size_t(y * kScale) * f.width + x * kScale) * 4u];
+                        for (uint32_t sy = 0u; sy < kScale; ++sy)
+                            for (uint32_t sx = 0u; sx < kScale; ++sx)
+                            {
+                                const uint8_t *cur = &f.pixels[(size_t(y * kScale + sy) * f.width + x * kScale + sx) * 4u];
+                                if (cur[0] != ref[0] || cur[1] != ref[1] || cur[2] != ref[2])
+                                    return true;
+                            }
+                    }
+                }
+                return false;
+            };
+
+            const PresentationFrame initialFrame = vk->Present(req);
+            t.IsTrue(hasNonUniform4x4Block(initialFrame),
+                     "initial HW-scaled triangle present must contain sub-pixel 4x edges");
+
+            // A. Same-page block-disjoint doubling blits at bp=0x2000 (Shadow Hearts dialogue font pattern).
+            std::vector<uint8_t> tile16(16u * 16u);
+            for (uint32_t i = 0u; i < tile16.size(); ++i)
+                tile16[i] = static_cast<uint8_t>((i * 7u + 13u) & 0xFFu);
+
+            both([&](GSRasterBackend &b)
+            {
+                GSTransferCommand up{};
+                up.direction = 0u;
+                up.bitbltbuf = {0u, 0u, 0u, 0x2000u, 4u, GS_PSM_T8};
+                up.trxpos = {0u, 0u, 0u, 0u, 0u};
+                up.trxreg = {16u, 16u};
+                b.BeginTransfer(up);
+                b.UploadImage(tile16.data(), static_cast<uint32_t>(tile16.size()));
+            });
+
+            const uint64_t syncsBeforeA = vk->CpuFallbackSyncsForTests();
+            struct BlitSpec { uint16_t dsax, dsay, rrw, rrh; };
+            const BlitSpec kDoublingBlits[] = {
+                {16u, 0u, 16u, 16u},
+                {32u, 0u, 32u, 16u},
+                {64u, 0u, 64u, 16u},
+                {128u, 0u, 128u, 16u},
+                {0u, 16u, 256u, 16u},
+                {0u, 32u, 256u, 32u},
+            };
+            both([&](GSRasterBackend &b)
+            {
+                for (const BlitSpec &bl : kDoublingBlits)
+                {
+                    GSTransferCommand cp{};
+                    cp.direction = 2u;
+                    cp.bitbltbuf = {0x2000u, 4u, GS_PSM_T8, 0x2000u, 4u, GS_PSM_T8};
+                    cp.trxpos = {0u, 0u, bl.dsax, bl.dsay, 0u};
+                    cp.trxreg = {bl.rrw, bl.rrh};
+                    b.BeginTransfer(cp);
+                }
+            });
+
+            const PresentationFrame frameAfterA = vk->Present(req);
+            t.Equals(vk->CpuFallbackSyncsForTests(), syncsBeforeA,
+                     "block-disjoint same-page doubling blits must stay on GPU without CPU sync");
+            t.IsTrue(hasNonUniform4x4Block(frameAfterA),
+                     "block-disjoint doubling blits on bp=0x2000 must preserve 4x HW FBP=0");
+
+            std::vector<uint8_t> snapCpuA, snapVkA;
+            cpu.SnapshotVram(snapCpuA);
+            vk->SnapshotVram(snapVkA);
+            t.IsTrue(snapCpuA == snapVkA, "block-disjoint doubling blits must match CPU VRAM");
+
+            // B. Truly block-overlapping copies on unrelated pages must NOT drop FBP=0 back to 1x.
+            both([&](GSRasterBackend &b)
+            {
+                GSTransferCommand up{};
+                up.direction = 0u;
+                up.bitbltbuf = {0u, 0u, 0u, 0x2200u, 4u, GS_PSM_T8};
+                up.trxpos = {0u, 0u, 0u, 0u, 0u};
+                up.trxreg = {32u, 32u};
+                std::vector<uint8_t> pat(32u * 32u);
+                for (size_t i = 0u; i < pat.size(); ++i)
+                    pat[i] = static_cast<uint8_t>((i * 11u + 3u) & 0xFFu);
+                b.BeginTransfer(up);
+                b.UploadImage(pat.data(), static_cast<uint32_t>(pat.size()));
+            });
+
+            const uint64_t syncsBeforeB = vk->CpuFallbackSyncsForTests();
+            both([&](GSRasterBackend &b)
+            {
+                GSTransferCommand ov1{};
+                ov1.direction = 2u;
+                ov1.bitbltbuf = {0x2000u, 4u, GS_PSM_T8, 0x2000u, 4u, GS_PSM_T8};
+                ov1.trxpos = {0u, 0u, 8u, 0u, 0u};
+                ov1.trxreg = {16u, 16u};
+                b.BeginTransfer(ov1);
+
+                GSTransferCommand ov2{};
+                ov2.direction = 2u;
+                ov2.bitbltbuf = {0x2200u, 4u, GS_PSM_T8, 0x2200u, 4u, GS_PSM_T8};
+                ov2.trxpos = {0u, 0u, 4u, 4u, 3u};
+                ov2.trxreg = {32u, 32u};
+                b.BeginTransfer(ov2);
+            });
+
+            const PresentationFrame frameAfterB = vk->Present(req);
+            t.IsTrue(vk->CpuFallbackSyncsForTests() > syncsBeforeB,
+                     "truly block-overlapping copies must take the CPU overlap fallback");
+            t.IsTrue(hasNonUniform4x4Block(frameAfterB),
+                     "overlapping local-to-local copies on unrelated pages must preserve 4x HW FBP=0");
+
+            std::vector<uint8_t> snapCpuB, snapVkB;
+            cpu.SnapshotVram(snapCpuB);
+            vk->SnapshotVram(snapVkB);
+            t.IsTrue(snapCpuB == snapVkB, "overlapping local-to-local copies must match CPU VRAM");
+
+            // C. Truly overlapping copy targeting FBP=0 itself must invalidate FBP=0 and present the copied pixels.
+            both([&](GSRasterBackend &b)
+            {
+                GSTransferCommand selfOv{};
+                selfOv.direction = 2u;
+                selfOv.bitbltbuf = {0u, 2u, GS_PSM_CT32, 0u, 2u, GS_PSM_CT32};
+                selfOv.trxpos = {8u, 8u, 16u, 8u, 0u};
+                selfOv.trxreg = {16u, 16u};
+                b.BeginTransfer(selfOv);
+            });
+
+            const PresentationFrame cpuAfterC = cpu.Present(req);
+            const PresentationFrame vkAfterC = vk->Present(req);
+            t.Equals(vkAfterC.width, kW * kScale, "FBP=0 self-overlap present width must stay 4x");
+            t.Equals(vkAfterC.height, kH * kScale, "FBP=0 self-overlap present height must stay 4x");
+            bool regionMatches = true;
+            for (uint32_t y = 8u; y < 24u && regionMatches; ++y)
+                for (uint32_t x = 16u; x < 32u && regionMatches; ++x)
+                {
+                    const size_t cOff = (size_t(y) * cpuAfterC.width + x) * 4u;
+                    const size_t vOff = (size_t(y * kScale) * vkAfterC.width + x * kScale) * 4u;
+                    if (std::memcmp(&vkAfterC.pixels[vOff], &cpuAfterC.pixels[cOff], 3u) != 0)
+                        regionMatches = false;
+                }
+            t.IsTrue(regionMatches, "overlapping local-to-local copy into display FBP=0 must update presented pixels");
+        });
     });
 }

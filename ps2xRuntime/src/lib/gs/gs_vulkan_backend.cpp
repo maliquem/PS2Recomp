@@ -2245,11 +2245,19 @@ void GSVulkanBackend::waitPresentHoldUnlocked() const
 
 void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst, ps2vk::VkDeviceSize size) const
 {
+    const ps2vk::VkBufferCopy copy{0u, 0u, size};
+    submitBufferCopyRegionsUnlocked(src, dst, &copy, 1u);
+}
+
+void GSVulkanBackend::submitBufferCopyRegionsUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst,
+                                                      const ps2vk::VkBufferCopy *regions, uint32_t regionCount) const
+{
+    if (!regions || regionCount == 0u)
+        return;
     waitPresentHoldUnlocked();
     if (!beginCmdUnlocked(m_cur.cmdBuf))
         return;
-    const ps2vk::VkBufferCopy copy{0u, 0u, size};
-    m_vk.vkCmdCopyBuffer(m_cur.cmdBuf, src, dst, 1u, &copy);
+    m_vk.vkCmdCopyBuffer(m_cur.cmdBuf, src, dst, regionCount, regions);
     if (m_vk.vkEndCommandBuffer(m_cur.cmdBuf) != ps2vk::VK_SUCCESS)
         return;
     ps2vk::VkSubmitInfo submitInfo{};
@@ -2268,6 +2276,34 @@ void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuf
     m_tileHeaderCount = 0u;
     m_tileIndexCount = 0u;
     hwClearSubmissionUnlocked();
+}
+
+void GSVulkanBackend::uploadCpuVramPagesUnlocked(const PageMask &pages) const
+{
+    if (!m_vram || !m_cur.uploadStaging.mapped)
+        return;
+    std::vector<ps2vk::VkBufferCopy> regions;
+    ps2vk::VkDeviceSize stagingOff = 0u;
+    for (uint32_t p = 0u; p < kScalePageCount;)
+    {
+        if (((pages[p >> 6u] >> (p & 63u)) & 1ull) == 0ull)
+        {
+            ++p;
+            continue;
+        }
+        const uint32_t lo = p;
+        while (p < kScalePageCount && ((pages[p >> 6u] >> (p & 63u)) & 1ull) != 0ull)
+            ++p;
+        const ps2vk::VkDeviceSize byteOff = static_cast<ps2vk::VkDeviceSize>(lo) * kPageBytes;
+        const ps2vk::VkDeviceSize bytes = static_cast<ps2vk::VkDeviceSize>(p - lo) * kPageBytes;
+        std::memcpy(static_cast<uint8_t *>(m_cur.uploadStaging.mapped) + stagingOff,
+                    m_vram + byteOff, static_cast<size_t>(bytes));
+        regions.push_back({stagingOff, byteOff, bytes});
+        stagingOff += bytes;
+    }
+    if (!regions.empty())
+        submitBufferCopyRegionsUnlocked(m_cur.uploadStaging.buffer, m_vramGpu.buffer,
+                                        regions.data(), static_cast<uint32_t>(regions.size()));
 }
 
 // Stamps 256B blocks touched by [x0, x1] x [y0, y1] of buffer (psm, bp, bw) into anyOut (and wholly-covered full-word blocks into fullOut).
@@ -5590,53 +5626,104 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
             m_transferState.direction = 3u;
             return;
         }
+        const uint32_t sbw = std::max<uint32_t>(command.bitbltbuf.sbw, 1u);
+        const uint32_t dbw = std::max<uint32_t>(command.bitbltbuf.dbw, 1u);
+        const uint32_t rrw = command.trxreg.rrw;
+        const uint32_t rrh = command.trxreg.rrh;
         uint32_t srcFirst = 0u, srcLast = 0u, dstFirst = 0u, dstLast = 0u;
-        computePsmPageRange(command.bitbltbuf.spsm, command.bitbltbuf.sbp, command.bitbltbuf.sbw,
+        computePsmPageRange(command.bitbltbuf.spsm, command.bitbltbuf.sbp, sbw,
                             command.trxpos.ssax, command.trxpos.ssay,
-                            command.trxpos.ssax + command.trxreg.rrw - 1u, command.trxpos.ssay + command.trxreg.rrh - 1u,
+                            command.trxpos.ssax + rrw - 1u, command.trxpos.ssay + rrh - 1u,
                             srcFirst, srcLast);
-        computePsmPageRange(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, command.bitbltbuf.dbw,
+        computePsmPageRange(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, dbw,
                             command.trxpos.dsax, command.trxpos.dsay,
-                            command.trxpos.dsax + command.trxreg.rrw - 1u, command.trxpos.dsay + command.trxreg.rrh - 1u,
+                            command.trxpos.dsax + rrw - 1u, command.trxpos.dsay + rrh - 1u,
                             dstFirst, dstLast);
-        const bool overlaps = (srcFirst <= dstLast) && (dstFirst <= srcLast);
+        PageMask srcRange{}, dstRange{};
+        setPageRange(srcRange, srcFirst, srcLast);
+        setPageRange(dstRange, dstFirst, dstLast);
+        bool overlaps = masksOverlap(srcRange, dstRange);
+        if (overlaps &&
+            hdWriteFnForPsm(command.bitbltbuf.spsm) != nullptr &&
+            hdWriteFnForPsm(command.bitbltbuf.dpsm) != nullptr &&
+            command.trxpos.ssax + rrw <= 2048u && command.trxpos.ssay + rrh <= 2048u &&
+            command.trxpos.dsax + rrw <= 2048u && command.trxpos.dsay + rrh <= 2048u)
+        {
+            BlockMask srcBlocks{}, dstBlocks{};
+            stampBlockRect(command.bitbltbuf.spsm, command.bitbltbuf.sbp, sbw,
+                           static_cast<int32_t>(command.trxpos.ssax), static_cast<int32_t>(command.trxpos.ssay),
+                           static_cast<int32_t>(command.trxpos.ssax + rrw - 1u), static_cast<int32_t>(command.trxpos.ssay + rrh - 1u),
+                           &srcBlocks);
+            stampBlockRect(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, dbw,
+                           static_cast<int32_t>(command.trxpos.dsax), static_cast<int32_t>(command.trxpos.dsay),
+                           static_cast<int32_t>(command.trxpos.dsax + rrw - 1u), static_cast<int32_t>(command.trxpos.dsay + rrh - 1u),
+                           &dstBlocks);
+            overlaps = false;
+            for (size_t i = 0u; i < srcBlocks.size(); ++i)
+            {
+                if ((srcBlocks[i] & dstBlocks[i]) != 0u)
+                {
+                    overlaps = true;
+                    break;
+                }
+            }
+        }
         if (g_stats.on)
         {
             g_hw.read(2, srcFirst, srcLast);
             g_hw.overwrite(dstFirst, dstLast);
             g_hwb.transfer(2, command.bitbltbuf.spsm, command.bitbltbuf.sbp, command.bitbltbuf.sbw, int(command.trxpos.ssax),
                            int(command.trxpos.ssay), command.bitbltbuf.dpsm, command.bitbltbuf.dbp, command.bitbltbuf.dbw,
-                           int(command.trxpos.dsax), int(command.trxpos.dsay), int(command.trxreg.rrw), int(command.trxreg.rrh));
+                           int(command.trxpos.dsax), int(command.trxpos.dsay), int(rrw), int(rrh));
         }
+        if (m_cpuVramDirtyForGpu)
+            syncCpuToGpuUnlocked();
         if (overlaps)
         {
+            PageMask dst{};
+            if (!computePsmPageMask(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, dbw, command.trxpos.dsax,
+                                    command.trxpos.dsay, command.trxpos.dsax + rrw - 1u,
+                                    command.trxpos.dsay + rrh - 1u, dst))
+                setPageRange(dst, dstFirst, dstLast);
             noteVramWriteToFbpStateUnlocked(dstFirst, dstLast);
             syncGpuToCpuUnlocked();
             m_cpuFallback.BeginTransfer(command);
             m_transferState = m_cpuFallback.GetTransferSnapshot();
-            markCpuVramDirtyUnlocked();
-            if (uploadRectTrackingUnlocked())
+            // Upload only the modified destination pages so unrelated HW targets and caches stay scaled.
+            uploadCpuVramPagesUnlocked(dst);
+            mergeMasks(m_cmdWritePages, dst);
+            invalidateScaledPagesUnlocked(dst);
+            if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
+                hwPagesWrittenUnlocked(dst, 2u);
+            trackLocalCopyUploadRectsUnlocked(command);
+            if (shadowMirrorActiveUnlocked())
             {
-                hdInvalidateUploadRectsRangeUnlocked(dstFirst, dstLast);
-                hdRecordUploadRectUnlocked(command.bitbltbuf.dbp, command.bitbltbuf.dpsm,
-                                           std::max<uint32_t>(command.bitbltbuf.dbw, 1u),
-                                           command.trxpos.dsax, command.trxpos.dsay,
-                                           command.trxreg.rrw, command.trxreg.rrh, dstFirst, dstLast);
-            }
-            if (hdActiveUnlocked())
-            {
-                for (uint32_t p = dstFirst; p <= dstLast; ++p)
+                const bool dstInRange = (command.trxpos.dsax + rrw <= 2048u && command.trxpos.dsay + rrh <= 2048u);
+                if (dstInRange)
                 {
-                    const size_t off = static_cast<size_t>(p & 511u) * 8192u;
-                    std::memcpy(m_hdShadowVram.data() + off, m_vram + off, 8192u);
+                    BlockMask dstBlk{};
+                    stampBlockRect(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, dbw,
+                                   static_cast<int32_t>(command.trxpos.dsax), static_cast<int32_t>(command.trxpos.dsay),
+                                   static_cast<int32_t>(command.trxpos.dsax + rrw - 1u), static_cast<int32_t>(command.trxpos.dsay + rrh - 1u),
+                                   &dstBlk);
+                    hdInvalidatePatchCacheUnlocked(dst, &dstBlk);
                 }
-                hdTouchShadowPagesUnlocked(dstFirst, dstLast);
-                hdClearGpuWrittenRangeUnlocked(dstFirst, dstLast);
+                else
+                {
+                    hdInvalidatePatchCacheUnlocked(dst, nullptr);
+                }
+                for (uint32_t w = 0u; w < dst.size(); ++w)
+                    for (uint64_t bits = dst[w]; bits; bits &= bits - 1ull)
+                    {
+                        const uint32_t p = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+                        const size_t off = static_cast<size_t>(p) * kPageBytes;
+                        std::memcpy(m_hdShadowVram.data() + off, m_vram + off, kPageBytes);
+                        hdTouchShadowPagesUnlocked(p, p);
+                        hdClearGpuWrittenRangeUnlocked(p, p);
+                    }
             }
             return;
         }
-        if (m_cpuVramDirtyForGpu)
-            syncCpuToGpuUnlocked();
 
         materializeDeferredUploadsUnlocked(srcFirst, srcLast, false);
         materializeDeferredUploadsUnlocked(dstFirst, dstLast, false);
