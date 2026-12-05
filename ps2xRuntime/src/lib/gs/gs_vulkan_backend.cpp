@@ -3107,6 +3107,14 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     if (m_redrawVram[rIdx].buffer && m_redrawClut[rIdx].buffer &&
         ps2post::smoothMotion.load(std::memory_order_relaxed) && countFrame)
     {
+        ps2vk::VkMemoryBarrier redrawBarrier{};
+        redrawBarrier.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        redrawBarrier.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT | ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+        redrawBarrier.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT;
+        m_vk.vkCmdPipelineBarrier(m_presentCmdBuf,
+                                  ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  0u, 1u, &redrawBarrier, 0u, nullptr, 0u, nullptr);
         const ps2vk::VkBufferCopy vramSnap{0u, 0u, kVramBytes};
         const ps2vk::VkBufferCopy clutSnap{0u, 0u, kClutBytes};
         m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_vramGpu.buffer, m_redrawVram[rIdx].buffer, 1u, &vramSnap);
@@ -8152,8 +8160,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             }
         }
         // Check if this sprite can read directly from a deferred linear PSMCT32 upload in staging[].
-        if (!ps2post::smoothMotion.load(std::memory_order_relaxed) &&
-            spriteUv.valid && ctx.tex0.psm == GS_PSM_CT32 && !linear && !m_deferredUploads.empty())
+        if (spriteUv.valid && ctx.tex0.psm == GS_PSM_CT32 && !linear && !m_deferredUploads.empty())
         {
             const uint32_t tbw = std::max<uint32_t>(ctx.tex0.tbw, 1u);
             for (const DeferredUpload &u : m_deferredUploads)
@@ -9797,6 +9804,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                                               ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                               ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                           false);
+        // Materialize and submit any deferred uploads once per present so m_redrawVram has them
+        // without disabling stagingTexOff mid-frame.
+        if (wantRedrawSnap && !m_deferredUploads.empty())
+            submitPendingUnlocked(false, false);
     }
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
@@ -9947,10 +9958,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                         candBlocks.push_back(cb);
                 }
             }
-            std::vector<GSRedrawDraw> remaining;
             snap->draws.reserve(m_redrawDraws.size());
-            for (const GSRedrawDraw &rd : m_redrawDraws)
+            size_t keep = 0u;
+            for (size_t i = 0u; i < m_redrawDraws.size(); ++i)
             {
+                const GSRedrawDraw &rd = m_redrawDraws[i];
                 const bool isCand = !candBlocks.empty() &&
                                     std::find(candBlocks.begin(), candBlocks.end(), rd.fbp) != candBlocks.end();
                 if (isCand)
@@ -9958,12 +9970,9 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 if (rd.fbp == srcBlock || rd.fbp == dispBlock)
                     snap->draws.push_back(rd);
                 else if (!isCand)
-                    remaining.push_back(rd);
+                    m_redrawDraws[keep++] = rd;
             }
-            if (remaining.empty())
-                m_redrawDraws.clear();
-            else
-                m_redrawDraws.swap(remaining);
+            m_redrawDraws.resize(keep);
             m_redrawUnsupported = false;
             frameRedrawSnap = std::move(snap);
         }

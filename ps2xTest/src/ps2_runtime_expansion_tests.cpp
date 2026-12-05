@@ -1851,5 +1851,67 @@ void register_ps2_runtime_expansion_tests()
             t.IsTrue(candOk, "gpuCandFallback concurrent SmoothMotion must update sourceFbp and preserve candidate draws");
             ps2post::resetDefaults();
         });
+
+        tc.Run("SmoothMotion keeps stagingTexOff active and materializes deferred uploads for redraw", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk)
+                return;
+
+            ps2post::resetDefaults();
+            ps2post::smoothMotion.store(true, std::memory_order_relaxed);
+
+            GSVulkanBackend *rawVk = static_cast<GSVulkanBackend *>(vk.get());
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x1ull;
+            regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            regs.display1 = (3ull << 23u) | ((64ull * 4ull - 1ull) << 32u) | (63ull << 44u);
+            regs.smode2 = 0x3ull;
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.setRasterBackend(std::move(vk));
+            rawVk->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            // Upload an 8x8 PSMCT32 texture at tbp0=0x2000 (block 0x2000, page 0x100) via BITBLTBUF/HWREG
+            // so it enters m_deferredUploads.
+            const uint64_t bitblt = (0x2000ull << 32u) | (1ull << 48u) | (static_cast<uint64_t>(GS_PSM_CT32) << 56u);
+            gs.writeRegister(GS_REG_BITBLTBUF, bitblt);
+            gs.writeRegister(GS_REG_TRXPOS, 0ull);
+            gs.writeRegister(GS_REG_TRXREG, 8ull | (8ull << 32u));
+            gs.writeRegister(GS_REG_TRXDIR, 0ull);
+            const uint64_t texQword = 0xFF112233FF112233ull;
+            for (int i = 0; i < 32; ++i)
+                gs.writeRegister(GS_REG_HWREG, texQword);
+
+            // Draw a textured sprite reading that deferred PSMCT32 upload (uses stagingTexOff).
+            GSPrimitiveBatch spr{};
+            spr.vertexCount = 2u;
+            spr.state.prim.type = GS_PRIM_SPRITE;
+            spr.state.prim.tme = true;
+            spr.state.prim.fst = true;
+            spr.state.context.frame.fbp = 0u;
+            spr.state.context.frame.fbw = 10u;
+            spr.state.context.frame.psm = GS_PSM_CT32;
+            spr.state.context.tex0.tbp0 = 0x2000u;
+            spr.state.context.tex0.tbw = 1u;
+            spr.state.context.tex0.psm = GS_PSM_CT32;
+            spr.state.context.tex0.tw = 3u;
+            spr.state.context.tex0.th = 3u;
+            spr.state.context.scissor = {0u, 639u, 0u, 447u};
+            spr.state.drawTag = GSDrawTag::Background;
+            spr.state.drawTagExplicit = true;
+            spr.vertices[0] = {0.0f, 0.0f, 1.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            spr.vertices[1] = {8.0f, 8.0f, 1.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 7 << 4, 7 << 4, 0};
+            rawVk->Submit(spr);
+
+            FramePacket pkt{};
+            t.IsTrue(gs.latchHostFramePacketGpu(0u, pkt, false, 1ull), "present should succeed");
+            t.IsTrue(pkt.redraw != nullptr && !pkt.redraw->draws.empty(), "redraw snapshot should contain sprite draw");
+            t.IsTrue(pkt.redraw && pkt.redraw->vramBuffer != 0u && pkt.redraw->clutBuffer != 0u,
+                     "redraw snapshot should provide VRAM/CLUT buffers after deferred upload materialization");
+            ps2post::resetDefaults();
+        });
     });
 }
