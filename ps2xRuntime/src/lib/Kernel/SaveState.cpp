@@ -333,6 +333,16 @@ void PS2Runtime::stateIo(Archive &ar)
     {
         // Sound already queued belongs to the abandoned timeline.
         m_audioBackend.stopAll();
+        std::vector<StateLoadCallback> cbs;
+        {
+            std::lock_guard<std::mutex> lock(m_eeKernelStateMutex);
+            cbs = m_stateLoadCallbacks;
+        }
+        for (const auto &cb : cbs)
+        {
+            if (cb)
+                cb();
+        }
     }
 }
 

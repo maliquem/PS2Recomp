@@ -296,6 +296,12 @@ public:
     void run();
     // Whole-machine save state (Kernel/SaveState.cpp). Only at the EE scheduler safe point.
     void stateIo(ps2x::state::Archive &ar);
+    using StateLoadCallback = std::function<void()>;
+    void addStateLoadCallback(StateLoadCallback cb)
+    {
+        std::lock_guard<std::mutex> lock(m_eeKernelStateMutex);
+        m_stateLoadCallbacks.push_back(std::move(cb));
+    }
     // Why a save state has to wait (a file or movie in flight), or nullptr.
     [[nodiscard]] const char *stateBusy();
 
@@ -591,6 +597,7 @@ private:
     };
 
     std::vector<LoadedModule> m_loadedModules;
+    std::vector<StateLoadCallback> m_stateLoadCallbacks;
     uint8_t *m_boundRdram = nullptr;
     uint8_t *m_boundGSVram = nullptr;
 };

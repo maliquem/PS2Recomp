@@ -5265,7 +5265,6 @@ void GSVulkanBackend::Reset()
     }
     m_hdShadowClut.fill(0u);
     m_hdUploadRects.clear();
-    m_fbpSceneState.clear();
     m_redrawDraws.clear();
     m_redrawUnsupported = false;
     hdClearAllGpuWrittenUnlocked();
@@ -6488,14 +6487,14 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     const GSPrimitiveBatch *submitBatch = &batch;
     const GSDrawTag resolvedTag = classifyBatchDrawTagUnlocked(batch);
     m_frameDrawTagMask |= drawTagBit(resolvedTag);
-    if ((resolvedTag == GSDrawTag::Scene || resolvedTag == GSDrawTag::Background) &&
-        batch.state.overrideHdId == 0u)
+    const uint32_t rgbMask = batch.state.context.frame.fbmsk & 0x00FFFFFFu;
+    if ((resolvedTag == GSDrawTag::Scene || resolvedTag == GSDrawTag::Background ||
+         resolvedTag == GSDrawTag::Transition) &&
+        batch.state.overrideHdId == 0u && rgbMask != 0x00FFFFFFu)
     {
-        bool nonSolid = batch.state.prim.tme ||
-                        batch.state.prim.type == GS_PRIM_POINT ||
-                        batch.state.prim.type == GS_PRIM_LINE ||
-                        batch.state.prim.type == GS_PRIM_LINESTRIP;
-        if (!nonSolid && batch.state.prim.iip && batch.vertexCount > 1u)
+        const GSContext &ctx = batch.state.context;
+        bool uniformColor = true;
+        if (batch.state.prim.iip && batch.vertexCount > 1u)
         {
             const GSVertex &ref = batch.vertices[0];
             for (uint8_t vi = 1u; vi < batch.vertexCount; ++vi)
@@ -6503,23 +6502,55 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
                 const GSVertex &v = batch.vertices[vi];
                 if (v.r != ref.r || v.g != ref.g || v.b != ref.b)
                 {
-                    nonSolid = true;
+                    uniformColor = false;
                     break;
                 }
             }
         }
+        const uint64_t test = ctx.test;
+        const bool ate = (test & 1ull) != 0ull;
+        const uint32_t atst = static_cast<uint32_t>((test >> 1u) & 7u);
+        const bool date = ((test >> 14u) & 1ull) != 0ull;
+        const bool zte = ((test >> 16u) & 1ull) != 0ull;
+        const uint32_t ztst = static_cast<uint32_t>((test >> 17u) & 3u);
+        const bool noDiscard = (!ate || atst == 1u) && !date && (!zte || ztst == 1u);
+
+        bool coversScreen = false;
+        if (!batch.state.prim.tme && batch.state.prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2u)
+        {
+            int sx0 = GSInternal::spriteEdge(batch.vertices[0].x, ctx.xyoffset.ofx);
+            int sy0 = GSInternal::spriteEdge(batch.vertices[0].y, ctx.xyoffset.ofy);
+            int sx1 = GSInternal::spriteEdge(batch.vertices[1].x, ctx.xyoffset.ofx);
+            int sy1 = GSInternal::spriteEdge(batch.vertices[1].y, ctx.xyoffset.ofy);
+            if (sx0 > sx1) std::swap(sx0, sx1);
+            if (sy0 > sy1) std::swap(sy0, sy1);
+            const int effX0 = std::max(sx0, static_cast<int>(ctx.scissor.x0));
+            const int effX1 = std::min(sx1, static_cast<int>(ctx.scissor.x1) + 1);
+            const int effY0 = std::max(sy0, static_cast<int>(ctx.scissor.y0));
+            const int effY1 = std::min(sy1, static_cast<int>(ctx.scissor.y1) + 1);
+            coversScreen = (effX1 - effX0) >= 636 && (effY1 - effY0) >= 220;
+        }
+        const bool isFullSolid = !batch.state.prim.tme &&
+                                 batch.state.prim.type == GS_PRIM_SPRITE &&
+                                 uniformColor && rgbMask == 0u && noDiscard && coversScreen;
+        const uint32_t fbpBlk = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+        FbpSceneState &fbpSt = m_fbpSceneState[fbpBlk];
+        if (isFullSolid && !batch.state.prim.abe)
+            fbpSt.hasNonSolidDraw = false;
+        else if (!(isFullSolid && batch.state.prim.abe))
+            fbpSt.hasNonSolidDraw = true;
+        fbpSt.hasSceneDraw = true;
+    }
+    else if (resolvedTag == GSDrawTag::Ui &&
+             batch.state.overrideHdId == 0u &&
+             rgbMask != 0x00FFFFFFu &&
+             (batch.state.prim.type == GS_PRIM_POINT ||
+              batch.state.prim.type == GS_PRIM_LINE ||
+              batch.state.prim.type == GS_PRIM_LINESTRIP))
+    {
         const uint32_t fbpBlk = GSInternal::framePageBaseToBlock(batch.state.context.frame.fbp);
         FbpSceneState &fbpSt = m_fbpSceneState[fbpBlk];
-        const bool fullSolidClear = !nonSolid &&
-                                    batch.state.prim.type == GS_PRIM_SPRITE &&
-                                    !batch.state.prim.abe &&
-                                    batch.vertexCount >= 2u &&
-                                    std::fabs(batch.vertices[1].x - batch.vertices[0].x) >= 636.0f &&
-                                    std::fabs(batch.vertices[1].y - batch.vertices[0].y) >= 444.0f;
-        if (fullSolidClear)
-            fbpSt.hasNonSolidDraw = false;
-        else if (nonSolid)
-            fbpSt.hasNonSolidDraw = true;
+        fbpSt.hasNonSolidDraw = true;
         fbpSt.hasSceneDraw = true;
     }
     if (resolvedTag != batch.state.drawTag)
@@ -6820,15 +6851,22 @@ void GSVulkanBackend::commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiD
     m_frameBgPs2tKeys.clear();
 }
 
-bool GSVulkanBackend::resolveFbpSolidSceneOnlyUnlocked(uint32_t fbpPage, bool commit) const
+bool GSVulkanBackend::resolveFbpSolidSceneOnlyBlockUnlocked(uint32_t fbpBlock, bool commit) const
 {
-    const auto it = m_fbpSceneState.find(GSInternal::framePageBaseToBlock(fbpPage));
+    const auto it = m_fbpSceneState.find(fbpBlock);
     if (it == m_fbpSceneState.end())
         return false;
     FbpSceneState &st = it->second;
-    const bool solid = st.hasSceneDraw ? !st.hasNonSolidDraw : (st.committedValid ? st.committedSolidOnly : false);
-    if (commit && st.hasSceneDraw)
+    if (!st.hasSceneDraw)
+        return st.committedValid ? st.committedSolidOnly : false;
+    const bool rawSolid = !st.hasNonSolidDraw;
+    // Require 2 consecutive solid presents before promoting a previously non-solid FBP,
+    // suppressing single-frame 16:9 flashes when async LatchHostFrame catches a frame mid-clear.
+    const bool promoteBlocked = rawSolid && st.committedValid && !st.committedSolidOnly && st.solidStreak == 0u;
+    const bool solid = rawSolid && !promoteBlocked;
+    if (commit)
     {
+        st.solidStreak = rawSolid ? static_cast<uint8_t>(std::min<uint32_t>(st.solidStreak + 1u, 2u)) : 0u;
         st.committedSolidOnly = solid;
         st.committedValid = true;
         st.hasSceneDraw = false;
@@ -8240,6 +8278,12 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     if (!routedUi)
     {
+        if (state.drawTag == GSDrawTag::Ui && state.overrideHdId == 0u && (ctx.frame.fbmsk & 0x00FFFFFFu) != 0x00FFFFFFu)
+        {
+            FbpSceneState &st = m_fbpSceneState[fbpBlock];
+            st.hasNonSolidDraw = true;
+            st.hasSceneDraw = true;
+        }
         if (m_batchHw == 2)
             closeTileBatchUnlocked();
         if (wantsUiOnly)
@@ -8747,6 +8791,12 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
 
     if (!routedUi)
     {
+        if (state.drawTag == GSDrawTag::Ui && state.overrideHdId == 0u && (ctx.frame.fbmsk & 0x00FFFFFFu) != 0x00FFFFFFu)
+        {
+            FbpSceneState &st = m_fbpSceneState[fbpBlock];
+            st.hasNonSolidDraw = true;
+            st.hasSceneDraw = true;
+        }
         if (m_batchHw == 2)
             closeTileBatchUnlocked();
         if (wantsUiOnly)
@@ -9080,6 +9130,19 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     g_hw.clears += g_stats.on;
     captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
     const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(context.frame.fbp);
+    const uint32_t rgbMask = context.frame.fbmsk & 0x00FFFFFFu;
+    if (rgbMask == 0u && (x1 - x0 + 1u) >= 636u && (y1 - y0 + 1u) >= 220u)
+    {
+        FbpSceneState &st = m_fbpSceneState[fbpBlock];
+        st.hasNonSolidDraw = false;
+        st.hasSceneDraw = true;
+    }
+    else if (rgbMask != 0x00FFFFFFu)
+    {
+        FbpSceneState &st = m_fbpSceneState[fbpBlock];
+        st.hasNonSolidDraw = true;
+        st.hasSceneDraw = true;
+    }
     std::erase_if(m_hdrLights, [&](const PendingHdrLight &l) { return l.fbpBlock == fbpBlock; });
     if (const int uidx = uiTargetForFbpUnlocked(fbpBlock, false); uidx >= 0)
     {
@@ -9240,6 +9303,18 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
         gpuOut->scale = scale;
         gpuOut->fieldMode = ((request.smode2 & 0x1ull) != 0ull) && (((request.smode2 >> 1u) & 0x1ull) == 0ull);
         gpuOut->oddField = (request.vsyncTick & 1ull) != 0ull;
+        const uint32_t fbBlock = frame.usedPreferred
+                                     ? frame.sourceFbp
+                                     : GSInternal::framePageBaseToBlock(frame.sourceFbp);
+        if (view)
+        {
+            std::lock_guard<std::mutex> lk(m_mutex);
+            gpuOut->solidSceneOnly = resolveFbpSolidSceneOnlyBlockUnlocked(fbBlock, true);
+        }
+        else
+        {
+            gpuOut->solidSceneOnly = resolveFbpSolidSceneOnlyBlockUnlocked(fbBlock, true);
+        }
         return frame;
     }
     if (scale > 1u)
@@ -9919,7 +9994,17 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         m_presentHoldOwner = std::this_thread::get_id();
     }
     const uint32_t frameTagMask = m_frameDrawTagMask;
-    bool frameSolidSceneOnly = resolveFbpSolidSceneOnlyUnlocked(sourceFbp, false);
+    auto resolvePresentedSolidSceneOnly = [&](bool commit) -> bool
+    {
+        if (valid1 && valid2)
+        {
+            const bool s1 = resolveFbpSolidSceneOnlyBlockUnlocked(push.crt1.baseBlock, commit);
+            const bool s2 = resolveFbpSolidSceneOnlyBlockUnlocked(push.crt2.baseBlock, commit);
+            return s1 && s2;
+        }
+        return resolveFbpSolidSceneOnlyBlockUnlocked(push.crt1.baseBlock, commit);
+    };
+    bool frameSolidSceneOnly = resolvePresentedSolidSceneOnly(false);
     const bool frameWidescreen2d = m_frameHasWidescreen2d;
     uint64_t bgSetKey = 0u;
     if (!frameWidescreen2d && m_frameBgPs2tKeys.size() >= 2u)
@@ -10020,7 +10105,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     {
         if (submitted)
         {
-            frameSolidSceneOnly = resolveFbpSolidSceneOnlyUnlocked(sourceFbp, true);
+            frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
             consumeHdrLights();
             consumeRedrawSnap();
             commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
@@ -10113,7 +10198,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         {
             if (submitted)
             {
-                frameSolidSceneOnly = resolveFbpSolidSceneOnlyUnlocked(sourceFbp, true);
+                if (anyNonBlack)
+                    frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
                 consumeHdrLights();
                 consumeRedrawSnap();
                 commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
@@ -10125,7 +10211,6 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 if (gpuOut)
                 {
                     gpuOut->drawTagMask = frameTagMask;
-                    gpuOut->solidSceneOnly = frameSolidSceneOnly;
                     gpuOut->widescreen2dBackdrop = frameWidescreen2d;
                     gpuOut->hdrLights = std::move(frameHdrLights);
                 }
@@ -10217,7 +10302,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 {
                     sourceFbp = candidate.fbp;
                     result.sourceFbp = sourceFbp;
-                    frameSolidSceneOnly = resolveFbpSolidSceneOnlyUnlocked(sourceFbp, true);
+                    frameSolidSceneOnly = resolveFbpSolidSceneOnlyBlockUnlocked(candPush.crt1.baseBlock, true);
                     consumedCandBlock = candPush.crt1.baseBlock;
                     if (frameRedrawSnap)
                     {
@@ -10278,7 +10363,6 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 if (gpuOut)
                 {
                     gpuOut->drawTagMask = frameTagMask;
-                    gpuOut->solidSceneOnly = frameSolidSceneOnly;
                     gpuOut->widescreen2dBackdrop = frameWidescreen2d;
                     gpuOut->hdrLights = std::move(frameHdrLights);
                 }

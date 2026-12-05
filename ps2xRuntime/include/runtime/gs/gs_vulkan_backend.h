@@ -834,9 +834,10 @@ private:
         bool hasNonSolidDraw = false;
         bool committedSolidOnly = false;
         bool committedValid = false;
+        uint8_t solidStreak = 0u;
     };
     mutable std::unordered_map<uint32_t, FbpSceneState> m_fbpSceneState;
-    bool resolveFbpSolidSceneOnlyUnlocked(uint32_t fbpPage, bool commit) const;
+    bool resolveFbpSolidSceneOnlyBlockUnlocked(uint32_t fbpBlock, bool commit) const;
     mutable bool m_frameHasWidescreen2d = false;
     mutable std::vector<uint64_t> m_frameBgPs2tKeys;
     std::atomic<uint64_t> m_prevFrameBgSetKey{0u};

@@ -134,7 +134,7 @@ public:
     void notifyDisplayFbp(uint32_t fbpBlock);
     void setFrameCamera(const GSCameraData &camera);
     void setFrameContentAspect(float aspect);
-    float frameContentAspect() const { return m_frameContentAspect; }
+    float frameContentAspect() const;
     void setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx = 320.0f);
     ps2gs::HdWidescreenResidency queryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing = true) const;
     uint64_t lastBackgroundSetKey() const;

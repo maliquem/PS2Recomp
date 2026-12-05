@@ -883,6 +883,12 @@ void GS::setFrameContentAspect(float aspect)
     m_frameContentAspect = aspect;
 }
 
+float GS::frameContentAspect() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    return m_frameContentAspect;
+}
+
 void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)
 {
     const uint8_t idx = static_cast<uint8_t>(tag);

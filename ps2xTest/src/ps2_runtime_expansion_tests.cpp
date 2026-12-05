@@ -17,6 +17,7 @@
 #include "Stubs/GS.h"
 #include "Stubs/VU.h"
 #include "ps2_postprocess.h"
+#include "ps2x/state_archive.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "../../ps2xRuntime/src/lib/host/ps2_smooth_motion.h"
 
@@ -2019,6 +2020,94 @@ void register_ps2_runtime_expansion_tests()
             GSGpuFrame out4{};
             t.IsTrue(rawVk->PresentGpu(req, out4), "repeated no-draw present on solid fbp=0x46 should succeed");
             t.IsTrue(out4.solidSceneOnly, "repeated no-draw present on solid fbp=0x46 must stay solidSceneOnly");
+
+            // 2. 1-present debounce: textured fbp=0 receiving a single solid clear stays false on 1st present, promotes on 2nd.
+            solidClear.state.context.frame.fbp = 0u;
+            rawVk->Submit(solidClear);
+            req.dispfb1 = regs.dispfb1;
+            req.vsyncTick = 5ull;
+            GSGpuFrame outDeb1{};
+            t.IsTrue(rawVk->PresentGpu(req, outDeb1), "1st solid clear present on fbp=0 should succeed");
+            t.IsFalse(outDeb1.solidSceneOnly, "1st solid clear on previously textured fbp=0 must debounce mid-clear race");
+
+            rawVk->Submit(solidClear);
+            req.vsyncTick = 6ull;
+            GSGpuFrame outDeb2{};
+            t.IsTrue(rawVk->PresentGpu(req, outDeb2), "2nd consecutive solid clear present on fbp=0 should succeed");
+            t.IsTrue(outDeb2.solidSceneOnly, "2nd consecutive solid clear on fbp=0 must promote to solidSceneOnly");
+
+            // 3. Z-clear (fbmask=0xFFFFFFFF) and scissored clear after textured draw must keep solidSceneOnly=false.
+            rawVk->Submit(texDraw);
+            GSPrimitiveBatch zClear = solidClear;
+            zClear.state.context.frame.fbmsk = 0xFFFFFFFFu;
+            rawVk->Submit(zClear);
+            GSPrimitiveBatch scissoredClear = solidClear;
+            scissoredClear.state.context.scissor = {0u, 639u, 0u, 100u};
+            rawVk->Submit(scissoredClear);
+            req.vsyncTick = 7ull;
+            GSGpuFrame outMasked{};
+            t.IsTrue(rawVk->PresentGpu(req, outMasked), "masked/scissored present should succeed");
+            t.IsFalse(outMasked.solidSceneOnly, "fbmask/scissor clear after textured draw must not promote to solidSceneOnly");
+
+            // 4. Non-routed Ui line draw on fbp=0x46 must mark it non-solid.
+            GSPrimitiveBatch uiLine{};
+            uiLine.vertexCount = 2u;
+            uiLine.state.prim.type = GS_PRIM_LINE;
+            uiLine.state.context.frame.fbp = 0x46u;
+            uiLine.state.context.frame.fbw = 10u;
+            uiLine.state.context.frame.psm = GS_PSM_CT32;
+            uiLine.state.context.scissor = {0u, 639u, 0u, 447u};
+            uiLine.state.drawTag = GSDrawTag::Ui;
+            uiLine.state.drawTagExplicit = true;
+            uiLine.vertices[0] = {10.0f, 10.0f, 1.0, 255, 255, 255, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            uiLine.vertices[1] = {50.0f, 50.0f, 1.0, 255, 255, 255, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            rawVk->Submit(uiLine);
+            req.dispfb1 = 0x46ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            req.vsyncTick = 8ull;
+            GSGpuFrame outUiLine{};
+            t.IsTrue(rawVk->PresentGpu(req, outUiLine), "Ui line present on fbp=0x46 should succeed");
+            t.IsFalse(outUiLine.solidSceneOnly, "non-routed Ui line on fbp=0x46 must clear solidSceneOnly");
+
+            // 5. usedPreferred with block-addressed preferredSource and 224-line ClearFramebuffer promotes accurately.
+            GSContext clearCtx{};
+            clearCtx.frame.fbp = 0x8Cu;
+            clearCtx.frame.fbw = 10u;
+            clearCtx.frame.psm = GS_PSM_CT32;
+            clearCtx.scissor = {0u, 639u, 0u, 223u};
+            t.IsTrue(rawVk->ClearFramebuffer(clearCtx, 0x80204060u), "224-line ClearFramebuffer should succeed");
+            GSPresentationRequest reqPref{};
+            reqPref.pmode = regs.pmode;
+            reqPref.smode2 = regs.smode2;
+            reqPref.dispfb1 = regs.dispfb1; // dest page 0
+            reqPref.display1 = regs.display1;
+            reqPref.hasPreferredSource = true;
+            reqPref.preferredDestFbp = 0u;
+            reqPref.preferredSource = {0x8Cu * 32u, 10u, GS_PSM_CT32, 0u};
+            reqPref.vsyncTick = 9ull;
+            GSGpuFrame outPref{};
+            t.IsTrue(rawVk->PresentGpu(reqPref, outPref), "usedPreferred present should succeed");
+            t.IsTrue(outPref.usedPreferred, "expected usedPreferred to be active");
+            t.IsTrue(outPref.solidSceneOnly, "usedPreferred block source with 224-line clear must promote to solidSceneOnly");
+
+            // 6. stateIo save/load clears m_fbpSceneState so stale solid entries do not persist.
+            std::vector<uint8_t> ssBytes;
+            {
+                ps2x::state::Archive saveAr(ssBytes);
+                rawVk->stateIo(saveAr);
+            }
+            // Make fbp=0x46 solid after saving, then reload state where fbpSceneState is reset.
+            solidClear.state.context.frame.fbp = 0x46u;
+            rawVk->Submit(solidClear);
+            rawVk->Submit(solidClear);
+            {
+                ps2x::state::Archive loadAr(ssBytes.data(), ssBytes.size());
+                rawVk->stateIo(loadAr);
+            }
+            req.dispfb1 = 0x46ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            req.vsyncTick = 10ull;
+            GSGpuFrame outPostLoad{};
+            t.IsTrue(rawVk->PresentGpu(req, outPostLoad), "post-stateIo load present should succeed");
+            t.IsFalse(outPostLoad.solidSceneOnly, "stateIo load must clear m_fbpSceneState");
         });
     });
 }

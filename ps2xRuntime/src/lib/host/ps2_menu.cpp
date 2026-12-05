@@ -28,6 +28,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace
@@ -826,6 +827,8 @@ namespace
             ImDrawList *dl = ImGui::GetForegroundDrawList();
             dl->PushClipRect(m_scissor ? m_clipMin : ImVec2(0, 0), m_scissor ? m_clipMax : display, false);
             auto *tex = reinterpret_cast<ImTextureData *>(texture);
+            if (tex)
+                m_usedThisFrame.insert(tex);
             // Untextured geometry samples the white pixel of ImGui's font atlas.
             dl->PushTexture(tex ? tex->GetTexRef() : ImGui::GetIO().Fonts->TexRef);
             const ImVec2 white = dl->_Data->TexUvWhitePixel;
@@ -865,9 +868,21 @@ namespace
         void ReleaseTexture(Rml::TextureHandle texture) override
         {
             auto *tex = reinterpret_cast<ImTextureData *>(texture);
-            if (shuttingDown)
+            if (!tex || shuttingDown)
                 return; // freeTextures() deletes them after the ImGui backend released the GPU side
             m_textures.erase(std::remove(m_textures.begin(), m_textures.end(), tex), m_textures.end());
+            if (tex->Status == ImTextureStatus_WantCreate)
+            {
+                if (m_usedThisFrame.count(tex) == 0u)
+                {
+                    ImGui::UnregisterUserTexture(tex);
+                    delete tex;
+                    return;
+                }
+                // Drawn earlier this frame before release: keep Pixels intact until ImGui::Render() uploads it.
+                m_dying.push_back(tex);
+                return;
+            }
             tex->DestroyPixels(); // without pixels the backend's Destroyed status sticks
             tex->SetStatus(ImTextureStatus_WantDestroy);
             m_dying.push_back(tex);
@@ -884,6 +899,7 @@ namespace
         // Once per drawn frame: the backend destroys a texture after it went unused for a few frames.
         void collect()
         {
+            m_usedThisFrame.clear();
             for (auto it = m_dying.begin(); it != m_dying.end();)
             {
                 ImTextureData *tex = *it;
@@ -893,6 +909,14 @@ namespace
                     delete tex;
                     it = m_dying.erase(it);
                     continue;
+                }
+                if (tex->Status == ImTextureStatus_WantDestroy)
+                    ++tex->UnusedFrames; // ImGui advances UnusedFrames only for FontAtlases, not UserTextures.
+                else if (tex->Status == ImTextureStatus_OK)
+                {
+                    tex->DestroyPixels();
+                    tex->SetStatus(ImTextureStatus_WantDestroy);
+                    tex->UnusedFrames = 0;
                 }
                 ++it;
             }
@@ -906,6 +930,7 @@ namespace
                 delete tex;
             m_textures.clear();
             m_dying.clear();
+            m_usedThisFrame.clear();
         }
 
     private:
@@ -917,6 +942,7 @@ namespace
         bool m_scissor = false;
         ImVec2 m_clipMin{0, 0}, m_clipMax{0, 0};
         std::vector<ImTextureData *> m_textures, m_dying;
+        std::unordered_set<ImTextureData *> m_usedThisFrame;
     };
 
     std::unique_ptr<ImGuiRenderInterface> g_render;
@@ -1599,7 +1625,11 @@ namespace ps2menu::host
     void render()
     {
         if (!g_open.load() || !g_ctx || !g_doc)
+        {
+            if (g_render)
+                g_render->collect();
             return;
+        }
         const ImVec2 size = ImGui::GetIO().DisplaySize;
         const Rml::Vector2i dims(std::max(1, static_cast<int>(size.x)), std::max(1, static_cast<int>(size.y)));
         if (dims != g_ctx->GetDimensions())
