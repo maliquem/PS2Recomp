@@ -326,6 +326,7 @@ struct VkPresenter::Impl
     HostBuf redrawTrisBuf{};
     HostBuf redrawEntriesBuf{};
     HostBuf redrawSlotsBuf{};
+    HostBuf redrawDecodesBuf{};
     HostBuf redrawDummyBuf{};
     HostBuf redrawColorCopyBuf{};
     std::vector<GSRedrawDraw> placedDraws;
@@ -1547,6 +1548,7 @@ struct VkPresenter::Impl
         destroyHostBuf(redrawTrisBuf);
         destroyHostBuf(redrawEntriesBuf);
         destroyHostBuf(redrawSlotsBuf);
+        destroyHostBuf(redrawDecodesBuf);
         destroyHostBuf(redrawDummyBuf);
         destroyHostBuf(redrawColorCopyBuf);
         olderPacket = {};
@@ -1785,10 +1787,12 @@ struct VkPresenter::Impl
 
         const VkBufferUsageFlags ssboUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         const VkDeviceSize neededSlotBytes = (0x100000u + std::max<size_t>(triCount, 1u)) * sizeof(uint32_t);
+        const VkDeviceSize neededDecodeBytes = std::max<size_t>(redrawDecodes.size(), 1u) * sizeof(gshw::Decode);
         if (!ensureHostBuf(redrawSpritesBuf, redrawSpritesCpu.size(), ssboUsage, true) ||
             !ensureHostBuf(redrawTrisBuf, redrawTrisCpu.size(), ssboUsage, true) ||
             !ensureHostBuf(redrawEntriesBuf, redrawEntriesCpu.size() * sizeof(uint32_t), ssboUsage, true) ||
             !ensureHostBuf(redrawSlotsBuf, neededSlotBytes, ssboUsage, true) ||
+            !ensureHostBuf(redrawDecodesBuf, neededDecodeBytes, ssboUsage, true) ||
             !ensureHostBuf(redrawDummyBuf, 256u, ssboUsage, false) ||
             !ensureHostBuf(redrawColorCopyBuf, VkDeviceSize(outW) * outH * 4u,
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false))
@@ -1800,6 +1804,8 @@ struct VkPresenter::Impl
         auto *slotsMapped = static_cast<uint32_t *>(redrawSlotsBuf.mapped);
         std::memcpy(slotsMapped, spriteSlots.data(), spriteSlots.size() * sizeof(uint32_t));
         std::memcpy(slotsMapped + 0x100000u, triSlots.data(), triSlots.size() * sizeof(uint32_t));
+        if (!redrawDecodes.empty())
+            std::memcpy(redrawDecodesBuf.mapped, redrawDecodes.data(), redrawDecodes.size() * sizeof(gshw::Decode));
 
         gshw::Buffers bufs{};
         bufs.vram = snap.vramBuffer;
@@ -1809,7 +1815,8 @@ struct VkPresenter::Impl
         bufs.tris = reinterpret_cast<uint64_t>(redrawTrisBuf.buf);
         bufs.entries = reinterpret_cast<uint64_t>(redrawEntriesBuf.buf);
         bufs.slots = reinterpret_cast<uint64_t>(redrawSlotsBuf.buf);
-        bufs.decodes = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
+        bufs.decodes = redrawDecodes.empty() ? reinterpret_cast<uint64_t>(redrawDummyBuf.buf)
+                                             : reinterpret_cast<uint64_t>(redrawDecodesBuf.buf);
         bufs.scaleTable = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
         bufs.scalePool = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
 
@@ -2377,7 +2384,7 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
                 }
             }
         }
-        else if (!ps2post::smoothMotion.load(std::memory_order_relaxed))
+        else
         {
             p.smoothFitReady = false;
         }

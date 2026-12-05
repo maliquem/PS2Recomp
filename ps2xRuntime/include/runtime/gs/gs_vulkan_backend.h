@@ -336,7 +336,7 @@ private:
     void submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const;
     bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height, uint32_t scale,
                                bool also1x, bool readbackScaled, bool countFrame = true,
-                               const UiCopyRequest *uiCopy = nullptr) const;
+                               const UiCopyRequest *uiCopy = nullptr, bool captureRedraw = false) const;
     void syncGpuToCpuUnlocked() const;
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;

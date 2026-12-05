@@ -1906,11 +1906,34 @@ void register_ps2_runtime_expansion_tests()
             spr.vertices[1] = {8.0f, 8.0f, 1.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 7 << 4, 7 << 4, 0};
             rawVk->Submit(spr);
 
-            FramePacket pkt{};
-            t.IsTrue(gs.latchHostFramePacketGpu(0u, pkt, false, 1ull), "present should succeed");
-            t.IsTrue(pkt.redraw != nullptr && !pkt.redraw->draws.empty(), "redraw snapshot should contain sprite draw");
-            t.IsTrue(pkt.redraw && pkt.redraw->vramBuffer != 0u && pkt.redraw->clutBuffer != 0u,
+            // Also submit an offscreen-FBP draw so m_redrawDraws compaction retains keep > 0.
+            GSPrimitiveBatch offscreen = spr;
+            offscreen.state.context.frame.fbp = 0x46u;
+            offscreen.state.prim.tme = false;
+            rawVk->Submit(offscreen);
+
+            // Call PresentGpu directly (without GS::Flush) so m_deferredUploads is still pending on entry.
+            GSPresentationRequest req{};
+            req.pmode = regs.pmode;
+            req.smode2 = regs.smode2;
+            req.dispfb1 = regs.dispfb1;
+            req.display1 = regs.display1;
+            req.vsyncTick = 1ull;
+            GSGpuFrame gpuOut{};
+            t.IsTrue(rawVk->PresentGpu(req, gpuOut), "PresentGpu should succeed with pending deferred uploads");
+            t.IsTrue(gpuOut.redraw != nullptr && gpuOut.redraw->draws.size() == 1u,
+                     "redraw snapshot should contain only the display FBP sprite draw");
+            t.IsTrue(gpuOut.redraw && gpuOut.redraw->vramBuffer != 0u && gpuOut.redraw->clutBuffer != 0u,
                      "redraw snapshot should provide VRAM/CLUT buffers after deferred upload materialization");
+
+            // Now present the offscreen FBP and verify the retained offscreen draw was preserved by compaction.
+            req.dispfb1 = 0x46ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            req.vsyncTick = 2ull;
+            GSGpuFrame gpuOutOff{};
+            t.IsTrue(rawVk->PresentGpu(req, gpuOutOff), "PresentGpu on offscreen FBP should succeed");
+            t.IsTrue(gpuOutOff.redraw != nullptr && gpuOutOff.redraw->draws.size() == 1u &&
+                         gpuOutOff.redraw->draws.front().fbp == 0x46u * 32u,
+                     "m_redrawDraws in-place compaction must retain unconsumed offscreen draws");
             ps2post::resetDefaults();
         });
     });

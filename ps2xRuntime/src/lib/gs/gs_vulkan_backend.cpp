@@ -2983,7 +2983,7 @@ bool usePresentImage()
 
 bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height,
                                             uint32_t scale, bool also1x, bool readbackScaled, bool countFrame,
-                                            const UiCopyRequest *uiCopy) const
+                                            const UiCopyRequest *uiCopy, bool captureRedraw) const
 {
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
@@ -3104,7 +3104,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         uiCopy->raster->copyColorToBuffer(m_presentCmdBuf, uiCopy->slot, reinterpret_cast<uint64_t>(uiCopy->buffer),
                                           uiCopy->srcX, uiCopy->srcY, uiCopy->width, uiCopy->height);
     const uint32_t rIdx = m_redrawBufIdx & 1u;
-    if (m_redrawVram[rIdx].buffer && m_redrawClut[rIdx].buffer &&
+    if (captureRedraw && m_redrawVram[rIdx].buffer && m_redrawClut[rIdx].buffer &&
         ps2post::smoothMotion.load(std::memory_order_relaxed) && countFrame)
     {
         ps2vk::VkMemoryBarrier redrawBarrier{};
@@ -9804,14 +9804,15 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                                               ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                                               ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                           false);
-        // Materialize and submit any deferred uploads once per present so m_redrawVram has them
+        // Materialize and submit any pending GS work once per present so m_redrawVram has it
         // without disabling stagingTexOff mid-frame.
-        if (wantRedrawSnap && !m_deferredUploads.empty())
+        if (wantRedrawSnap && (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 ||
+                               !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu))
             submitPendingUnlocked(false, false);
     }
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
-                                                 true, uiCopy.buffer ? &uiCopy : nullptr);
+                                                 true, uiCopy.buffer ? &uiCopy : nullptr, wantRedrawSnap);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
     const bool hold = holdable && submitted;
@@ -9970,7 +9971,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                 if (rd.fbp == srcBlock || rd.fbp == dispBlock)
                     snap->draws.push_back(rd);
                 else if (!isCand)
-                    m_redrawDraws[keep++] = rd;
+                {
+                    if (keep != i)
+                        m_redrawDraws[keep] = rd;
+                    ++keep;
+                }
             }
             m_redrawDraws.resize(keep);
             m_redrawUnsupported = false;
