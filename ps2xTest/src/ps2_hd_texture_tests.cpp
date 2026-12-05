@@ -8,7 +8,10 @@
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "runtime/gs/ps2_gs_memory.h"
 #include "runtime/ps2_memory.h"
+#include "ps2_postprocess.h"
 
+#include <chrono>
+#include <cmath>
 #include <thread>
 
 #include <algorithm>
@@ -93,7 +96,7 @@ namespace
         pushU32Be(png, crc32(png.data() + typePos, 4u + payload.size()));
     }
 
-    // Builds a valid uncompressed RGBA PNG (< 64 KiB raw scanlines).
+    // Builds a valid uncompressed RGBA PNG of any size via stored deflate blocks.
     std::vector<uint8_t> makeTestPng(uint32_t w, uint32_t h, const std::vector<uint8_t> &rgba)
     {
         std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
@@ -117,17 +120,25 @@ namespace
                        rgba.begin() + static_cast<std::ptrdiff_t>(rowOff + w * 4u));
         }
 
-        const uint16_t rawLen = static_cast<uint16_t>(raw.size());
-        const uint16_t nlen = static_cast<uint16_t>(~rawLen);
         std::vector<uint8_t> idat;
         idat.push_back(0x78u);
         idat.push_back(0x01u);
-        idat.push_back(0x01u); // BFINAL=1, BTYPE=00 (stored)
-        idat.push_back(static_cast<uint8_t>(rawLen & 0xFFu));
-        idat.push_back(static_cast<uint8_t>(rawLen >> 8u));
-        idat.push_back(static_cast<uint8_t>(nlen & 0xFFu));
-        idat.push_back(static_cast<uint8_t>(nlen >> 8u));
-        idat.insert(idat.end(), raw.begin(), raw.end());
+        for (size_t off = 0u; off < raw.size() || off == 0u;)
+        {
+            const size_t chunk = std::min<size_t>(raw.size() - off, 65535u);
+            const bool finalBlk = (off + chunk >= raw.size());
+            const uint16_t rawLen = static_cast<uint16_t>(chunk);
+            const uint16_t nlen = static_cast<uint16_t>(~rawLen);
+            idat.push_back(finalBlk ? 0x01u : 0x00u);
+            idat.push_back(static_cast<uint8_t>(rawLen & 0xFFu));
+            idat.push_back(static_cast<uint8_t>(rawLen >> 8u));
+            idat.push_back(static_cast<uint8_t>(nlen & 0xFFu));
+            idat.push_back(static_cast<uint8_t>(nlen >> 8u));
+            if (chunk > 0u)
+                idat.insert(idat.end(), raw.begin() + static_cast<std::ptrdiff_t>(off),
+                            raw.begin() + static_cast<std::ptrdiff_t>(off + chunk));
+            off += chunk;
+        }
         pushU32Be(idat, adler32(raw.data(), raw.size()));
         appendPngChunk(png, "IDAT", idat);
         appendPngChunk(png, "IEND", {});
@@ -2313,6 +2324,140 @@ void register_ps2_hd_texture_tests()
             t.IsTrue(kSet != 0u && kSet != kMps12, "PS2W set: key must be non-zero and distinct");
 
             fs::remove_all(baseDir, ec);
+        });
+
+        tc.Run("widescreen.tsv single-texture backdrop expands in 16:9 and crops center in 4:3", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+            gs.setTextureFilter(GSTexFilter::Ps2, 1u);
+
+            constexpr uint32_t kOrigW = 640u, kOrigH = 448u, kWideW = 854u, kAnchorX = 107u;
+            std::vector<uint8_t> src(kOrigW * kOrigH * 4u, 0u);
+            for (size_t i = 0u; i < src.size(); i += 4u)
+            {
+                src[i + 2u] = 255u; // blue fallback if 1x
+                src[i + 3u] = 128u;
+            }
+            const uint64_t texKey = ps2gs::computeCanonicalTextureKey(kOrigW, kOrigH, src.data());
+
+            // Wings [0..107) and [747..854) = red; center [107..747) = green.
+            std::vector<uint8_t> wsRgba(kWideW * kOrigH * 4u, 0u);
+            for (uint32_t y = 0u; y < kOrigH; ++y)
+            {
+                for (uint32_t x = 0u; x < kWideW; ++x)
+                {
+                    const size_t o = (size_t(y) * kWideW + x) * 4u;
+                    const bool inCenter = (x >= kAnchorX && x < kAnchorX + kOrigW);
+                    wsRgba[o + (inCenter ? 1u : 0u)] = 255u;
+                    wsRgba[o + 3u] = 255u;
+                }
+            }
+            const std::vector<uint8_t> wsPng = makeTestPng(kWideW, kOrigH, wsRgba);
+
+            TempDirGuard tmp("ws_single_crop");
+            writeBinaryFile(tmp.dir / "ws.png", wsPng);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\n"
+                          "index = \"textures.tsv\"\nwidescreen_index = \"widescreen.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n");
+            writeTextFile(tmp.dir / "widescreen.tsv",
+                          "key\torig_w\torig_h\twide_w\tscale\tanchor_x\tformat\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(texKey) + "\t640\t448\t854\t1\t107\tpng\tfull_255\t" +
+                              hex64(ps2gs::xxh3_64(wsPng.data(), wsPng.size())) + "\tws.png\n");
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+
+            gs.uploadImageNative((0x2400ull << 32) | (10ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, uint64_t(kOrigW) | (uint64_t(kOrigH) << 32), 0ull,
+                                 src.data(), static_cast<uint32_t>(src.size()));
+            mem.gs().pmode = 0x1ull;
+            mem.gs().smode2 = 0x0ull;
+            mem.gs().dispfb1 = 0ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            mem.gs().display1 = (3ull << 23) | ((640ull * 4ull - 1ull) << 32) | (447ull << 44);
+            // Draw context: 1024x512 CT32 texture (tw=10, th=9)
+            const uint64_t tex0 = 0x2400ull | (10ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                  (10ull << 26) | (9ull << 30) | (1ull << 34) | (1ull << 35);
+            auto drawScreen = [&]() {
+                gs.writeRegister(GS_REG_FRAME_1, 0ull | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (447ull << 48));
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, 0ull);
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, (uint64_t(kOrigW) << 4) | ((uint64_t(kOrigH) << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (uint64_t(kOrigW) << 4) | ((uint64_t(kOrigH) << 4) << 16));
+            };
+
+            ps2post::resetDefaults();
+            ps2post::aspectMode.store(static_cast<int>(ps2post::AspectMode::SixteenNine), std::memory_order_relaxed);
+            bool sawWide = false;
+            for (int i = 0; i < 60; ++i)
+            {
+                drawScreen();
+                gs.latchHostPresentationFrame(0u, false, static_cast<uint64_t>(i + 1));
+                std::vector<uint8_t> px;
+                uint32_t fw = 0u, fh = 0u;
+                if (gs.copyLatchedHostPresentationFrame(px, fw, fh) && fw == 1280u && fh >= 448u)
+                {
+                    const size_t y = size_t(fh / 2u);
+                    const uint8_t *wing = px.data() + (y * fw + 20u) * 4u;
+                    const uint8_t *ctr = px.data() + (y * fw + 640u) * 4u;
+                    if (wing[0] > 200u && wing[1] < 40u && ctr[1] > 200u && ctr[0] < 40u)
+                    {
+                        sawWide = true;
+                        break;
+                    }
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(sawWide, "16:9 mode must expand widescreen.tsv single-texture sprite with red wings and green center");
+
+            // Check 16:9 FramePacket contentAspect too
+            drawScreen();
+            FramePacket widePkt{};
+            t.IsTrue(gs.latchHostFramePacketGpu(0u, widePkt, false, 100ull), "latch 16:9 packet");
+            t.IsTrue(widePkt.color.widescreen2dBackdrop && std::fabs(widePkt.contentAspect - (16.0f / 9.0f)) < 0.02f,
+                     "16:9 widescreen2dBackdrop must promote contentAspect to 16:9");
+
+            // Switch to 4:3 mode -> must crop center [107..747) (all green across 0..640) and not set widescreen2dBackdrop
+            ps2post::aspectMode.store(static_cast<int>(ps2post::AspectMode::FourThree), std::memory_order_relaxed);
+            drawScreen();
+            gs.latchHostPresentationFrame(0u, false, 101ull);
+            std::vector<uint8_t> px43;
+            uint32_t fw43 = 0u, fh43 = 0u;
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(px43, fw43, fh43) && fw43 == 1280u && fh43 >= 448u,
+                     "4:3 cropped present must succeed");
+            const size_t y43 = size_t(fh43 / 2u);
+            const uint8_t *left43 = px43.data() + (y43 * fw43 + 20u) * 4u;
+            const uint8_t *right43 = px43.data() + (y43 * fw43 + 1258u) * 4u;
+            t.IsTrue(left43[1] > 200u && left43[0] < 40u && right43[1] > 200u && right43[0] < 40u,
+                     "4:3 mode must crop widescreen.tsv center so wings do not appear");
+
+            drawScreen();
+            FramePacket pkt43{};
+            t.IsTrue(gs.latchHostFramePacketGpu(0u, pkt43, false, 102ull), "latch 4:3 packet");
+            t.IsFalse(pkt43.color.widescreen2dBackdrop, "4:3 crop must not flag widescreen2dBackdrop");
+            t.Equals(pkt43.contentAspect, 0.0f, "4:3 crop must leave contentAspect unset");
+
+            ps2post::resetDefaults();
+            gs.setRasterBackend(nullptr);
         });
     });
 }

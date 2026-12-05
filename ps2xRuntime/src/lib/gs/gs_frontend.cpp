@@ -683,22 +683,11 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     if (static_cast<bool>(out))
     {
         out.camera = latchedCamera;
-        if (!movie)
+        if (!movie && out.widescreen2dBackdrop)
         {
-            if (out.widescreen2dBackdrop)
-            {
-                const float target = ps2post::resolveTargetAspect();
-                if (target > (4.0f / 3.0f) + 0.01f)
-                    latchedAspect = std::min(target, 16.0f / 9.0f);
-            }
-            else if (out.solidSceneOnly)
-            {
-                const float target = ps2post::resolveTargetAspect();
-                if (target > (4.0f / 3.0f) + 0.01f)
-                    latchedAspect = std::min(target, 16.0f / 9.0f);
-                else if (latchedAspect <= 0.0f)
-                    latchedAspect = 4.0f / 3.0f;
-            }
+            const float target = ps2post::resolveTargetAspect();
+            if (target > (4.0f / 3.0f) + 0.01f)
+                latchedAspect = std::min(target, 16.0f / 9.0f);
         }
         out.contentAspect = latchedAspect;
     }
@@ -983,46 +972,6 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
     emitWing(0.0f, leftScreenX1, 0.0f, anchorX);
     emitWing(rightScreenX0, 640.0f, anchorX + origW, wideW);
     return true;
-}
-
-void GS::submitSolidSceneBackdrop(uint8_t r, uint8_t g, uint8_t b, uint8_t a, float width, float height)
-{
-    std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-    if (!m_backend)
-        return;
-
-    const GSContext &ctx = activeContext();
-    const float ofx = static_cast<float>(ctx.xyoffset.ofx) * (1.0f / 16.0f);
-    const float ofy = static_cast<float>(ctx.xyoffset.ofy) * (1.0f / 16.0f);
-
-    GSPrimitiveBatch batch{};
-    batch.vertexCount = 2u;
-    batch.state.context = ctx;
-    batch.state.context.scissor = GSScissorReg{
-        0u, static_cast<uint16_t>(std::max(1, static_cast<int>(width) - 1)),
-        0u, static_cast<uint16_t>(std::max(1, static_cast<int>(height) - 1))};
-    batch.state.context.zbuf.zmask = true;
-    batch.state.context.test = 0u;
-    batch.state.prim = GSPrimReg{};
-    batch.state.prim.type = GS_PRIM_SPRITE;
-    batch.state.prim.tme = false;
-    batch.state.prim.abe = false;
-    batch.state.drawTag = GSDrawTag::Scene;
-    batch.state.drawTagExplicit = true;
-
-    batch.vertices[0].x = ofx;
-    batch.vertices[0].y = ofy;
-    batch.vertices[1].x = ofx + width;
-    batch.vertices[1].y = ofy + height;
-    for (int i = 0; i < 2; ++i)
-    {
-        batch.vertices[i].r = r;
-        batch.vertices[i].g = g;
-        batch.vertices[i].b = b;
-        batch.vertices[i].a = a;
-    }
-    m_backend->Submit(batch);
 }
 
 void GS::setVu1KickSources(const GSVertexSource *sources, size_t count)
