@@ -5691,8 +5691,13 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
             m_transferState = m_cpuFallback.GetTransferSnapshot();
             // Upload only the modified destination pages so unrelated HW targets and caches stay scaled.
             uploadCpuVramPagesUnlocked(dst);
-            mergeMasks(m_cmdWritePages, dst);
+            const size_t cmdsBefore = m_cmds.size();
             invalidateScaledPagesUnlocked(dst);
+            if (m_cmds.size() > cmdsBefore)
+            {
+                mergeMasks(m_cmdWritePages, dst);
+                mergeMasks(m_gpuWritePages, dst);
+            }
             if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
                 hwPagesWrittenUnlocked(dst, 2u);
             trackLocalCopyUploadRectsUnlocked(command);

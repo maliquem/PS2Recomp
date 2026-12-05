@@ -7403,6 +7403,8 @@ void register_ps2_gs_tests()
             const PresentationFrame vkAfterC = vk->Present(req);
             t.Equals(vkAfterC.width, kW * kScale, "FBP=0 self-overlap present width must stay 4x");
             t.Equals(vkAfterC.height, kH * kScale, "FBP=0 self-overlap present height must stay 4x");
+            t.IsTrue(hasNonUniform4x4Block(vkAfterC),
+                     "FBP=0 pages outside page 0 must keep 4x resolution after page 0 self-overlap");
             bool regionMatches = true;
             for (uint32_t y = 8u; y < 24u && regionMatches; ++y)
                 for (uint32_t x = 16u; x < 32u && regionMatches; ++x)
@@ -7413,6 +7415,92 @@ void register_ps2_gs_tests()
                         regionMatches = false;
                 }
             t.IsTrue(regionMatches, "overlapping local-to-local copy into display FBP=0 must update presented pixels");
+
+            // D. GSScaleMode::Sample: overlapping local-to-local copy on valid scaled page ZBP=10 must queue
+            //    CmdKind::ScaleFill with write barrier before a read-only Z compute draw, while preserving FBP=0 at 4x.
+            auto vkSmp = GSVulkanBackend::CreateIfAvailable();
+            if (!vkSmp)
+                return;
+            std::vector<uint8_t> vCpuSmp(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<uint8_t> vVkSmp(PS2_GS_VRAM_SIZE, 0u);
+            GSCpuBackend cpuSmp;
+            cpuSmp.Initialize(vCpuSmp.data(), static_cast<uint32_t>(vCpuSmp.size()));
+            vkSmp->Initialize(vVkSmp.data(), static_cast<uint32_t>(vVkSmp.size()));
+            vkSmp->SetRenderScale(kScale, GSScaleMode::Sample);
+
+            auto bothSmp = [&](auto &&fn)
+            {
+                fn(static_cast<GSRasterBackend &>(cpuSmp));
+                fn(static_cast<GSRasterBackend &>(*vkSmp));
+            };
+
+            GSPrimitiveBatch smpClearFbp20 = clearBg;
+            smpClearFbp20.state.context.frame = {20u, 1u, GS_PSM_CT32, 0u};
+            smpClearFbp20.state.context.zbuf = {10u, GS_PSM_Z32, false};
+            smpClearFbp20.state.context.scissor = {0u, 63u, 0u, 31u};
+            smpClearFbp20.state.context.test = (1ull << 16u) | (1ull << 17u); // ZTE, ZTST ALWAYS
+            smpClearFbp20.vertices[0] = {0.0f, 0.0f, 100.0, 10, 10, 20, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            smpClearFbp20.vertices[1] = {64.0f, 32.0f, 100.0, 10, 10, 20, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+
+            GSPrimitiveBatch smpHighZ = smpClearFbp20;
+            smpHighZ.state.context.frame = {20u, 1u, GS_PSM_CT32, 0xFFFFFFFFu};
+            smpHighZ.vertices[0] = {0.0f, 0.0f, 1000.0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            smpHighZ.vertices[1] = {16.0f, 16.0f, 1000.0, 0, 0, 0, 0, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+
+            bothSmp([&](GSRasterBackend &b)
+            {
+                b.Submit(clearBg);
+                b.Submit(diagTri);
+                b.Submit(smpClearFbp20);
+                b.Submit(smpHighZ);
+            });
+
+            const PresentationFrame smpInitial0 = vkSmp->Present(req);
+            t.IsTrue(hasNonUniform4x4Block(smpInitial0),
+                     "initial Sample-scaled triangle present must contain sub-pixel 4x edges");
+
+            bothSmp([&](GSRasterBackend &b)
+            {
+                GSTransferCommand zOv{};
+                zOv.direction = 2u;
+                zOv.bitbltbuf = {10u * 32u, 1u, GS_PSM_Z32, 10u * 32u, 1u, GS_PSM_Z32};
+                zOv.trxpos = {0u, 0u, 8u, 0u, 0u};
+                zOv.trxreg = {16u, 16u};
+                b.BeginTransfer(zOv);
+            });
+
+            // Read-only Z-test sprite onto FBP=20 reads ZBP=10 without expanding it, exercising ScaleFill barrier.
+            GSPrimitiveBatch smpZTest = smpClearFbp20;
+            smpZTest.state.context.zbuf = {10u, GS_PSM_Z32, true}; // zmask=true: read-only Z
+            smpZTest.state.context.test = (1ull << 16u) | (2ull << 17u); // ZTE, ZTST GEQUAL
+            smpZTest.vertices[0] = {0.0f, 0.0f, 500.0, 32, 220, 64, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            smpZTest.vertices[1] = {64.0f, 32.0f, 500.0, 32, 220, 64, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            bothSmp([&](GSRasterBackend &b) { b.Submit(smpZTest); });
+
+            const PresentationFrame smpAfter0 = vkSmp->Present(req);
+            t.IsTrue(hasNonUniform4x4Block(smpAfter0),
+                     "Sample-mode scaled FBP=0 must stay 4x across ScaleFill on ZBP=10");
+
+            GSPresentationRequest req20{};
+            req20.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0x80u);
+            req20.smode2 = 1ull;
+            req20.dispfb2 = makeDispFb(20u, 1u, GS_PSM_CT32, 0u, 0u);
+            req20.display2 = makeDisplay(0u, 0u, 0u, 0u, 63u, 63u);
+            const PresentationFrame cpuSmp20 = cpuSmp.Present(req20);
+            const PresentationFrame vkSmp20 = vkSmp->Present(req20);
+            t.Equals(vkSmp20.width, 64u * kScale, "FBP=20 Sample-mode present width must be 4x");
+            t.Equals(vkSmp20.height, 64u * kScale, "FBP=20 Sample-mode present height must be 4x");
+            bool zReadMatches = true;
+            for (uint32_t y = 0u; y < 32u && zReadMatches; ++y)
+                for (uint32_t x = 0u; x < 64u && zReadMatches; ++x)
+                {
+                    const size_t cOff = (size_t(y) * cpuSmp20.width + x) * 4u;
+                    const size_t vOff = (size_t(y * kScale) * vkSmp20.width + x * kScale) * 4u;
+                    if (std::memcmp(&vkSmp20.pixels[vOff], &cpuSmp20.pixels[cOff], 3u) != 0)
+                        zReadMatches = false;
+                }
+            t.IsTrue(zReadMatches,
+                     "read-only Z compute draw after overlapping local-to-local copy must see updated ZBP=10");
         });
     });
 }
