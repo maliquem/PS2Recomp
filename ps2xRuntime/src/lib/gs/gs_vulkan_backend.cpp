@@ -5132,6 +5132,8 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     }
     m_hdShadowClut.fill(0u);
     m_hdUploadRects.clear();
+    m_redrawDraws.clear();
+    m_redrawUnsupported = false;
     hdClearAllGpuWrittenUnlocked();
     m_drawTagHashCache.clear();
     m_drawTagGpuWrittenPages.fill(0ull);
@@ -5173,6 +5175,8 @@ void GSVulkanBackend::Reset()
     }
     m_hdShadowClut.fill(0u);
     m_hdUploadRects.clear();
+    m_redrawDraws.clear();
+    m_redrawUnsupported = false;
     hdClearAllGpuWrittenUnlocked();
     m_drawTagHashCache.clear();
     m_drawTagGpuWrittenPages.fill(0ull);
@@ -9736,11 +9740,55 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             return l.fbpBlock == srcBlk || l.fbpBlock == displayFbpBlock;
         });
     };
+    std::shared_ptr<GSRedrawSnapshot> frameRedrawSnap;
+    auto consumeRedrawSnap = [&]() {
+        if (wantRedrawSnap)
+        {
+            auto snap = std::make_shared<GSRedrawSnapshot>();
+            snap->displayFbp = displayFbp;
+            snap->sourceFbp = sourceFbp;
+            snap->fbw = push.crt1.pitch ? push.crt1.pitch : 10u;
+            snap->psm = push.crt1.psm;
+            snap->width = presentWidth;
+            snap->height = presentHeight;
+            snap->originX = push.crt1.originX;
+            snap->originY = push.crt1.originY;
+            snap->scale = scale;
+            snap->drawSequence = ++m_redrawSeq;
+            snap->hasUnsupportedDraws = m_redrawUnsupported;
+            const uint32_t rIdx = m_redrawBufIdx & 1u;
+            snap->vramBuffer = handleBits(m_redrawVram[rIdx].buffer);
+            snap->clutBuffer = handleBits(m_redrawClut[rIdx].buffer);
+            snap->hdPackDir = m_hdPackDir;
+            snap->hdGameId = m_hdGameId;
+            const uint32_t srcBlock = GSInternal::framePageBaseToBlock(sourceFbp);
+            const uint32_t dispBlock = GSInternal::framePageBaseToBlock(displayFbp);
+            std::vector<GSRedrawDraw> remaining;
+            remaining.reserve(m_redrawDraws.size() / 4u + 1u);
+            snap->draws.reserve(m_redrawDraws.size());
+            for (const GSRedrawDraw &rd : m_redrawDraws)
+            {
+                if (rd.fbp == srcBlock || rd.fbp == dispBlock)
+                    snap->draws.push_back(rd);
+                else
+                    remaining.push_back(rd);
+            }
+            m_redrawDraws.swap(remaining);
+            m_redrawUnsupported = false;
+            frameRedrawSnap = std::move(snap);
+        }
+        else if (!m_redrawDraws.empty())
+        {
+            m_redrawDraws.clear();
+            m_redrawUnsupported = false;
+        }
+    };
     if (hold || !mayFallback)
     {
         if (submitted)
         {
             consumeHdrLights();
+            consumeRedrawSnap();
             commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
         }
         lock.unlock();
@@ -9832,6 +9880,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             if (submitted)
             {
                 consumeHdrLights();
+                consumeRedrawSnap();
                 commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
             }
             // m_mutex was kept through the fence (no copy buffer, or the old path under test).
@@ -9977,46 +10026,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }
     if (gpuOut && submitted)
     {
-        if (wantRedrawSnap)
-        {
-            auto snap = std::make_shared<GSRedrawSnapshot>();
-            snap->displayFbp = displayFbp;
-            snap->sourceFbp = sourceFbp;
-            snap->fbw = push.crt1.pitch ? push.crt1.pitch : 10u;
-            snap->psm = push.crt1.psm;
-            snap->width = presentWidth;
-            snap->height = presentHeight;
-            snap->originX = push.crt1.originX;
-            snap->originY = push.crt1.originY;
-            snap->scale = scale;
-            snap->drawSequence = ++m_redrawSeq;
-            snap->hasUnsupportedDraws = m_redrawUnsupported;
-            const uint32_t rIdx = m_redrawBufIdx & 1u;
-            snap->vramBuffer = handleBits(m_redrawVram[rIdx].buffer);
-            snap->clutBuffer = handleBits(m_redrawClut[rIdx].buffer);
-            snap->hdPackDir = m_hdPackDir;
-            snap->hdGameId = m_hdGameId;
-            const uint32_t srcBlock = GSInternal::framePageBaseToBlock(sourceFbp);
-            const uint32_t dispBlock = GSInternal::framePageBaseToBlock(displayFbp);
-            std::vector<GSRedrawDraw> remaining;
-            remaining.reserve(m_redrawDraws.size() / 4u + 1u);
-            snap->draws.reserve(m_redrawDraws.size());
-            for (const GSRedrawDraw &rd : m_redrawDraws)
-            {
-                if (rd.fbp == srcBlock || rd.fbp == dispBlock)
-                    snap->draws.push_back(rd);
-                else
-                    remaining.push_back(rd);
-            }
-            m_redrawDraws.swap(remaining);
-            m_redrawUnsupported = false;
-            gpuOut->redraw = std::move(snap);
-        }
-        else if (!m_redrawDraws.empty())
-        {
-            m_redrawDraws.clear();
-            m_redrawUnsupported = false;
-        }
+        if (frameRedrawSnap)
+            gpuOut->redraw = std::move(frameRedrawSnap);
         // Packed rows. The scaled frame stays device-local, so it has no mapped pointer.
         gpuOut->buffer = handleBits(scale > 1u ? m_presentScaled.buffer : m_presentOut.buffer);
         gpuOut->mapped = scale > 1u ? nullptr : static_cast<const uint8_t *>(m_presentOut.mapped);
