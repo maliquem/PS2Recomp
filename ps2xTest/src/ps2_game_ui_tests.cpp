@@ -111,6 +111,11 @@ void register_ps2_game_ui_tests()
             const auto spkFmt = ps2gameui::formatShTextToRml("%t0%p1 Rude Hero", ps2input::PromptDevice::PlayStation, nullptr);
             c.Equals(spkFmt.plain, std::string(" Rude Hero"), "%t0 strips trailing digit cleanly");
 
+            // Typewriter maxPlainChars truncation closes opened <span> tags safely.
+            const auto twFmt = ps2gameui::formatShTextToRml("%p2Sombras%#", ps2input::PromptDevice::Xbox, nullptr, 3u);
+            c.Equals(twFmt.plain, std::string("Som"), "typewriter caps visible characters");
+            c.Equals(twFmt.rml, std::string("<span class=\"sh-pal-2\">Som</span>"), "typewriter closes span cleanly");
+
             // Verify non-UTF-8 Shift-JIS punctuation fallback does not emit invalid UTF-8.
             const std::string sjisSample = "\x81\x75" "Shadow" "\x81\x76" "\x82\x4F\x81\x48";
             const auto sjisFmt = ps2gameui::formatShTextToRml(sjisSample, ps2input::PromptDevice::PlayStation, nullptr);

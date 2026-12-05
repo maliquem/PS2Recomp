@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <system_error>
 
@@ -126,6 +127,7 @@ pressure_ramp_ms = 0
 # Key and button bindings live in [input.keyboard] and [input.gamepad]; the menu writes them on the first rebind.
 )";
 
+    std::mutex g_cfgMutex;
     Value g_root{toml::ordered_table{}};
     bool g_loaded = false;
     bool g_noSave = false; // the player's file is left alone (test run, or a file that could not be read)
@@ -171,7 +173,7 @@ pressure_ramp_ms = 0
         return true;
     }
 
-    void ensureLoaded()
+    void ensureLoadedLocked()
     {
         if (g_loaded)
             return;
@@ -213,9 +215,9 @@ pressure_ramp_ms = 0
                      ec ? "-" : bad.string().c_str());
     }
 
-    const Value *find(const char *key)
+    const Value *findLocked(const char *key)
     {
-        ensureLoaded();
+        ensureLoadedLocked();
         const Value *cur = &g_root;
         std::string k = key;
         size_t start = 0;
@@ -232,9 +234,9 @@ pressure_ramp_ms = 0
         }
     }
 
-    Value &slot(const char *key)
+    Value &slotLocked(const char *key)
     {
-        ensureLoaded();
+        ensureLoadedLocked();
         Value *cur = &g_root;
         std::string k = key;
         size_t start = 0;
@@ -268,7 +270,8 @@ namespace ps2cfg
 
     bool getBool(const char *key, bool def)
     {
-        const Value *v = find(key);
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        const Value *v = findLocked(key);
         if (!v)
             return def;
         if (v->is_boolean())
@@ -279,7 +282,8 @@ namespace ps2cfg
 
     int getInt(const char *key, int def)
     {
-        const Value *v = find(key);
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        const Value *v = findLocked(key);
         if (!v)
             return def;
         if (v->is_integer())
@@ -293,7 +297,8 @@ namespace ps2cfg
 
     double getDouble(const char *key, double def)
     {
-        const Value *v = find(key);
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        const Value *v = findLocked(key);
         if (!v)
             return def;
         if (v->is_floating())
@@ -306,7 +311,8 @@ namespace ps2cfg
 
     std::string getString(const char *key, const std::string &def)
     {
-        const Value *v = find(key);
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        const Value *v = findLocked(key);
         if (!v)
             return def;
         if (v->is_string())
@@ -317,7 +323,8 @@ namespace ps2cfg
 
     std::vector<std::string> getStringList(const char *key, const std::vector<std::string> &def)
     {
-        const Value *v = find(key);
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        const Value *v = findLocked(key);
         if (!v)
             return def;
         if (v->is_string())
@@ -340,22 +347,40 @@ namespace ps2cfg
         return def;
     }
 
-    void setBool(const char *key, bool value) { slot(key) = value; }
-    void setInt(const char *key, int value) { slot(key) = static_cast<std::int64_t>(value); }
-    void setDouble(const char *key, double value) { slot(key) = value; }
-    void setString(const char *key, const std::string &value) { slot(key) = value; }
+    void setBool(const char *key, bool value)
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        slotLocked(key) = value;
+    }
+    void setInt(const char *key, int value)
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        slotLocked(key) = static_cast<std::int64_t>(value);
+    }
+    void setDouble(const char *key, double value)
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        slotLocked(key) = value;
+    }
+    void setString(const char *key, const std::string &value)
+    {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        slotLocked(key) = value;
+    }
 
     void setStringList(const char *key, const std::vector<std::string> &value)
     {
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
         toml::ordered_array arr;
         for (const std::string &s : value)
             arr.push_back(Value(s));
-        slot(key) = std::move(arr);
+        slotLocked(key) = std::move(arr);
     }
 
     bool save()
     {
-        ensureLoaded();
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        ensureLoadedLocked();
         if (g_noSave)
             return false;
         const fs::path &p = filePath();
@@ -388,7 +413,8 @@ namespace ps2cfg
 
     void writeTemplateIfMissing()
     {
-        ensureLoaded();
+        std::lock_guard<std::mutex> lock(g_cfgMutex);
+        ensureLoadedLocked();
         const fs::path &p = filePath();
         std::error_code ec;
         if (fs::exists(p, ec) || ec)

@@ -83,7 +83,6 @@ namespace
     Section g_uiSection{"ui", {"Interface (UI)", "Interface (UI)"}};
     std::vector<Section> g_sections;
     bool g_builtins = false;
-    int g_lang = -1; // -1 unknown, 0 en, 1 pt
 
     SDL_Window *g_window = nullptr;
     Rml::Context *g_ctx = nullptr;
@@ -113,25 +112,7 @@ namespace
     int g_navDir = -1;
     uint64_t g_navNextNs = 0;
 
-    bool isPt()
-    {
-        if (g_lang < 0)
-        {
-            const std::string lang = ps2cfg::getString("ui.language", "auto");
-            bool pt = lang == "pt";
-            if (lang != "pt" && lang != "en")
-            {
-                int n = 0;
-                SDL_Locale **loc = SDL_GetPreferredLocales(&n);
-                pt = loc && n > 0 && loc[0] && loc[0]->language && std::string(loc[0]->language) == "pt";
-                SDL_free(loc);
-            }
-            g_lang = pt ? 1 : 0;
-        }
-        return g_lang == 1;
-    }
-
-    const std::string &tr(const Text &t) { return (isPt() && !t.pt.empty()) ? t.pt : t.en; }
+    const std::string &tr(const Text &t) { return (ps2gameui::isPtLanguage() && !t.pt.empty()) ? t.pt : t.en; }
 
     std::string esc(const std::string &s)
     {
@@ -793,7 +774,7 @@ namespace
             it.setIndex = [](int i) {
                 ps2cfg::setString("ui.language", i == 1 ? "en" : i == 2 ? "pt" : "auto");
                 ps2cfg::save();
-                g_lang = -1;
+                ps2gameui::invalidateLanguageCache();
             };
             sys.items.push_back(std::move(it));
         }
@@ -955,7 +936,7 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
 
     std::string valueText(const Item &it, int col)
     {
-        const bool pt = isPt();
+        const bool pt = ps2gameui::isPtLanguage();
         if (it.getValue)
             return esc(tr(it.getValue()));
         switch (it.kind)
@@ -984,7 +965,7 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
         g_lastHdrSig = currentHdrSignature();
         if (!g_doc)
             return;
-        const bool pt = isPt();
+        const bool pt = ps2gameui::isPtLanguage();
         const char *titleText = nullptr;
         if (g_subpage == "hdr")
             titleText = pt ? "Pausado · Vídeo · HDR" : "Paused · Display · HDR";
@@ -1066,7 +1047,7 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
         std::fill(std::begin(g_dpad), std::end(g_dpad), false);
         g_stickX = g_stickY = 0;
         g_navDir = -1;
-        g_lang = -1; // follow a system language change
+        ps2gameui::invalidateLanguageCache(); // follow a system language change
         g_dirty = true;
         if (open)
             g_scrollToSelection = true;

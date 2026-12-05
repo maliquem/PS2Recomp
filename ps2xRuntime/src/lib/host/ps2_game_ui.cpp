@@ -309,8 +309,6 @@ namespace
 
             const bool hasUserTex = (tex != nullptr);
             ImTextureRef bindRef = hasUserTex ? tex->GetTexRef() : ImTextureRef();
-            if (!hasUserTex && ImGui::GetCurrentContext())
-                bindRef = ImGui::GetIO().Fonts->TexRef;
             dl->PushTexture(bindRef);
 
             const ImVec2 whiteUv = (tex == m_whiteTex && tex)
@@ -405,8 +403,7 @@ namespace
             }
             if (tex->Status == ImTextureStatus_WantCreate)
             {
-                if (ImGui::GetCurrentContext())
-                    ImGui::UnregisterUserTexture(tex);
+                eraseTextureFromImGui(tex);
                 delete tex;
                 return;
             }
@@ -431,8 +428,7 @@ namespace
                 ImTextureData *tex = *it;
                 if (tex->Status == ImTextureStatus_Destroyed)
                 {
-                    if (ImGui::GetCurrentContext())
-                        ImGui::UnregisterUserTexture(tex);
+                    eraseTextureFromImGui(tex);
                     delete tex;
                     it = m_dying.erase(it);
                     continue;
@@ -449,6 +445,18 @@ namespace
                 }
                 ++it;
             }
+        }
+
+        bool hasPendingTextureOps() const
+        {
+            if (!m_dying.empty())
+                return true;
+            for (const ImTextureData *t : m_textures)
+            {
+                if (t && t->Status != ImTextureStatus_OK)
+                    return true;
+            }
+            return m_whiteTex && m_whiteTex->Status != ImTextureStatus_OK;
         }
 
         // Ensures ImGui::GetPlatformIO().Textures knows about every tracked texture so Vulkan/SDL
@@ -481,30 +489,32 @@ namespace
 
         void freeAll()
         {
-            auto eraseFromImGui = [](ImTextureData *tex) {
+            auto eraseAndDelete = [](ImTextureData *tex) {
                 if (!tex)
                     return;
-                if (ImGui::GetCurrentContext() && tex->RefCount > 0)
-                    ImGui::UnregisterUserTexture(tex);
+                eraseTextureFromImGui(tex);
                 delete tex;
             };
-            eraseFromImGui(m_whiteTex);
+            eraseAndDelete(m_whiteTex);
             m_whiteTex = nullptr;
             for (ImTextureData *tex : m_textures)
-                eraseFromImGui(tex);
+                eraseAndDelete(tex);
             for (ImTextureData *tex : m_dying)
-                eraseFromImGui(tex);
+                eraseAndDelete(tex);
             m_textures.clear();
             m_dying.clear();
             m_usedThisFrame.clear();
         }
 
-        size_t liveTextureCount() const
-        {
-            return m_textures.size() + (m_whiteTex ? 1u : 0u);
-        }
-
     private:
+        static void eraseTextureFromImGui(ImTextureData *tex)
+        {
+            if (!tex || !ImGui::GetCurrentContext())
+                return;
+            if (tex->RefCount > 0)
+                ImGui::UnregisterUserTexture(tex);
+            ImGui::GetPlatformIO().Textures.find_erase(tex);
+        }
         struct Geometry
         {
             std::vector<ImDrawVert> vertices;
@@ -883,11 +893,11 @@ span { display: inline; }
   width: 100%;
   margin-bottom: 5dp;
   white-space: nowrap;
-  background-color: #16120fe0;
-  border-top: 1dp #c8aa6e88;
-  border-bottom: 1dp #c8aa6e88;
+  background-color: #14100de8;
+  border-top: 1dp #c8aa6e55;
+  border-bottom: 1dp #8a6c3c44;
   padding: 3dp 9dp;
-  border-radius: 4dp;
+  border-radius: 1dp;
   font-size: 12.5dp;
 }
 
@@ -919,10 +929,10 @@ span { display: inline; }
   right: 12dp;
   top: 6dp;
   padding: 9dp 14dp;
-  background-color: #271e16ee;
-  border-top: 2dp #b8985caa;
-  border-bottom: 2dp #8a6c3caa;
-  border-radius: 5dp;
+  background-color: #292016ee;
+  border-top: 2dp #b8985c66;
+  border-bottom: 2dp #7a5e3266;
+  border-radius: 1dp;
 }
 
 #dialog-wrap.hidden {
@@ -996,15 +1006,15 @@ span { display: inline; }
   display: block;
   padding: 6dp 9dp;
   margin-top: 4dp;
-  background-color: #191410e6;
+  background-color: #16110ee8;
   border-left: 3dp #8a734a;
-  border-bottom: 1dp #c8aa6e55;
-  border-radius: 3dp;
+  border-bottom: 1dp #c8aa6e44;
+  border-radius: 1dp;
 }
 
 .char-card.active {
   border-left: 4dp #ffd200;
-  background-color: #241b13ee;
+  background-color: #211912ee;
 }
 
 #hud-root.hc .char-card {
@@ -1060,8 +1070,8 @@ span { display: inline; }
 .bar-track {
   width: 100%;
   height: 7dp;
-  background-color: #0d0a08;
-  border: 1dp #5d4b31;
+  background-color: #14121b;
+  border: 1dp #4c3d28aa;
 }
 
 .bar-fill {
@@ -1070,10 +1080,10 @@ span { display: inline; }
 }
 
 .bar-hp { background-color: #4fffc7; }
-.bar-hp.low { background-color: #ff5d5d; }
-.bar-mp { background-color: #5fb8ff; }
+.bar-hp.low { background-color: #df0029; }
+.bar-mp { background-color: #f4a0bd; }
 .bar-sp { background-color: #ffd200; }
-.bar-sp.low { background-color: #d94b4b; }
+.bar-sp.low { background-color: #df0029; }
 
 /* Colorblind high-legibility tints & markers */
 #hud-root.cb .bar-hp { background-color: #36c9ff; }
@@ -1088,9 +1098,9 @@ span { display: inline; }
   width: 100%;
   margin-bottom: 5dp;
   padding: 3dp 9dp;
-  background-color: #16120fe0;
-  border-bottom: 1dp #c8aa6e88;
-  border-radius: 4dp;
+  background-color: #14100de8;
+  border-bottom: 1dp #c8aa6e55;
+  border-radius: 1dp;
 }
 
 #prompt-bar.hidden {
@@ -1141,11 +1151,38 @@ span { display: inline; }
     std::unique_ptr<ImDrawList> g_hudDrawList;
     ImDrawData g_hudDrawData;
     bool g_hudDrawDataValid = false;
+    bool g_hudDrawDataPendingTex = false;
 
     std::mutex g_snapshotMutex;
     ps2gameui::HudSnapshot g_snapshot;
     uint64_t g_snapshotVersion = 1u;
-    uint64_t g_lastRenderedSig = 0u;
+    uint64_t g_lastRootSig = 0u;
+    uint64_t g_lastTopSig = 0u;
+    uint64_t g_lastPromptSig = 0u;
+    uint64_t g_lastPartySig = 0u;
+    uint64_t g_lastDialogSig = 0u;
+
+    std::atomic<int> g_cachedPtLang{-1};
+
+    std::mutex g_inputCbMutex;
+    ps2gameui::HudInputCallback g_inputCb = nullptr;
+    void *g_inputCbUser = nullptr;
+    bool g_confirmHeld = false;
+    uint64_t g_lastFrameStepNs = 0u;
+
+    // Typewriter state (host thread only)
+    std::string g_twLastRaw;
+    size_t g_twTotalChars = 0u;
+    uint64_t g_twStartNs = 0u;
+
+    void resetCachedSignatures()
+    {
+        g_lastRootSig = 0u;
+        g_lastTopSig = 0u;
+        g_lastPromptSig = 0u;
+        g_lastPartySig = 0u;
+        g_lastDialogSig = 0u;
+    }
 
     uint64_t hashCombine(uint64_t seed, uint64_t val)
     {
@@ -1158,6 +1195,38 @@ span { display: inline; }
         for (unsigned char c : s)
             seed = hashCombine(seed * 1099511628211ull, c);
         return seed;
+    }
+
+    bool snapshotsEqual(const ps2gameui::HudSnapshot &a, const ps2gameui::HudSnapshot &b)
+    {
+        if (a.visible != b.visible || a.inBattle != b.inBattle || a.dialogActive != b.dialogActive ||
+            a.hasButtonMap != b.hasButtonMap || a.buttonMap != b.buttonMap ||
+            a.modeBadge != b.modeBadge || a.speaker != b.speaker || a.dialogText != b.dialogText ||
+            a.focusHint != b.focusHint || std::fabs(a.holdProgress - b.holdProgress) > 0.005f ||
+            a.party.size() != b.party.size() || a.prompts.size() != b.prompts.size())
+        {
+            return false;
+        }
+        for (size_t i = 0; i < a.party.size(); ++i)
+        {
+            const auto &pa = a.party[i];
+            const auto &pb = b.party[i];
+            if (pa.active != pb.active || pa.isActiveActor != pb.isActiveActor || pa.name != pb.name ||
+                pa.hp != pb.hp || pa.maxHp != pb.maxHp || pa.mp != pb.mp || pa.maxMp != pb.maxMp ||
+                pa.sp != pb.sp || pa.maxSp != pb.maxSp)
+            {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < a.prompts.size(); ++i)
+        {
+            if (a.prompts[i].actionType != b.prompts[i].actionType ||
+                a.prompts[i].actionLabel != b.prompts[i].actionLabel)
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool resolveMenuPtLanguage()
@@ -1185,6 +1254,39 @@ span { display: inline; }
         return pt;
     }
 
+    size_t computeTypewriterLimit(const std::string &rawDialog,
+                                  ps2input::PromptDevice promptDev,
+                                  const uint8_t *btnMap,
+                                  bool allowProgressiveReveal)
+    {
+        if (rawDialog.empty())
+        {
+            g_twLastRaw.clear();
+            g_twTotalChars = 0u;
+            g_twStartNs = 0u;
+            return std::string::npos;
+        }
+        if (rawDialog != g_twLastRaw)
+        {
+            g_twLastRaw = rawDialog;
+            g_twTotalChars = ps2gameui::formatShTextToRml(rawDialog, promptDev, btnMap).plain.size();
+            g_twStartNs = SDL_GetTicksNS();
+        }
+        if (!allowProgressiveReveal)
+            return std::string::npos;
+
+        const auto spd = static_cast<ps2post::UiTextSpeed>(ps2post::uiTextSpeed.load(std::memory_order_relaxed));
+        if (spd == ps2post::UiTextSpeed::Instant)
+            return std::string::npos;
+        const double cps = (spd == ps2post::UiTextSpeed::Slow)   ? 38.0
+                         : (spd == ps2post::UiTextSpeed::Fast)   ? 180.0
+                                                                 : 85.0;
+        const uint64_t nowNs = SDL_GetTicksNS();
+        const double elapsedSec = (nowNs >= g_twStartNs) ? (static_cast<double>(nowNs - g_twStartNs) / 1e9) : 0.0;
+        const size_t chars = static_cast<size_t>(elapsedSec * cps) + 1u;
+        return (chars >= g_twTotalChars) ? std::string::npos : chars;
+    }
+
     int snapTextScaleClass(int pct)
     {
         int best = ps2post::kUiTextScaleChoices[0];
@@ -1208,21 +1310,10 @@ span { display: inline; }
                               bool subtitleBg,
                               bool colorblind,
                               bool pt,
-                              uint64_t snapVer)
+                              bool progressiveReveal)
     {
         if (!g_hudDoc)
             return;
-
-        uint64_t sig = snapVer;
-        sig = hashCombine(sig, static_cast<uint64_t>(promptDev));
-        sig = hashCombine(sig, static_cast<uint64_t>(scalePct));
-        sig = hashCombine(sig, highContrast ? 1u : 0u);
-        sig = hashCombine(sig, subtitleBg ? 1u : 0u);
-        sig = hashCombine(sig, colorblind ? 1u : 0u);
-        sig = hashCombine(sig, pt ? 1u : 0u);
-        if (sig == g_lastRenderedSig)
-            return;
-        g_lastRenderedSig = sig;
 
         Rml::Element *root = g_hudDoc->GetElementById("hud-root");
         Rml::Element *topStrip = g_hudDoc->GetElementById("top-strip");
@@ -1234,159 +1325,225 @@ span { display: inline; }
         if (!root || !topStrip || !promptBar || !partyPanel || !dialogWrap || !dialogHead || !dialogText)
             return;
 
+        // 1. Root classes
         const int snappedScale = snapTextScaleClass(scalePct);
-        std::string cls = "scale-" + std::to_string(snappedScale);
-        if (highContrast)
-            cls += " hc";
-        if (subtitleBg)
-            cls += " subbg";
-        if (colorblind)
-            cls += " cb";
-        root->SetAttribute("class", cls);
+        uint64_t rootSig = hashCombine(1u, static_cast<uint64_t>(snappedScale));
+        rootSig = hashCombine(rootSig, highContrast ? 1u : 0u);
+        rootSig = hashCombine(rootSig, subtitleBg ? 2u : 0u);
+        rootSig = hashCombine(rootSig, colorblind ? 4u : 0u);
+        if (rootSig != g_lastRootSig)
+        {
+            g_lastRootSig = rootSig;
+            std::string cls = "scale-" + std::to_string(snappedScale);
+            if (highContrast)
+                cls += " hc";
+            if (subtitleBg)
+                cls += " subbg";
+            if (colorblind)
+                cls += " cb";
+            root->SetAttribute("class", cls);
+        }
 
-        // Top badge + filigree SVG ornament
-        std::string topRml =
-            "<svg class=\"prompt-svg\" width=\"18dp\" height=\"18dp\" viewBox=\"0 0 24 24\">"
-            "<polygon points=\"12,2 22,12 12,22 2,12\" fill=\"none\" stroke=\"#ffd200\" stroke-width=\"1.8\"/>"
-            "<circle cx=\"12\" cy=\"12\" r=\"3\" fill=\"#4fffc7\"/>"
-            "</svg><span class=\"mode-badge\">";
+        // 2. Top badge + filigree SVG ornament (only rebuilds if badge/focus/hold actually change)
         const std::string badge = snap.modeBadge.empty() ? (pt ? "UI NOVA · HD" : "NOVA UI · HD") : snap.modeBadge;
-        appendXmlEscaped(topRml, badge);
-        topRml += "</span>";
-        if (!snap.focusHint.empty())
+        const int holdPct = (snap.holdProgress > 0.01f)
+                                ? std::clamp(static_cast<int>(std::lround(snap.holdProgress * 100.0f)), 0, 100)
+                                : 0;
+        uint64_t topSig = hashString(1u, badge);
+        topSig = hashString(topSig, snap.focusHint);
+        topSig = hashCombine(topSig, static_cast<uint64_t>(holdPct));
+        if (topSig != g_lastTopSig)
         {
-            topRml += "<span class=\"focus-pill\">";
-            appendXmlEscaped(topRml, snap.focusHint);
-            if (snap.holdProgress > 0.01f)
-            {
-                const int pct = std::clamp(static_cast<int>(std::lround(snap.holdProgress * 100.0f)), 0, 100);
-                topRml += " (" + std::to_string(pct) + "%)";
-            }
+            g_lastTopSig = topSig;
+            std::string topRml =
+                "<svg class=\"prompt-svg\" width=\"18dp\" height=\"18dp\" viewBox=\"0 0 24 24\">"
+                "<polygon points=\"12,2 22,12 12,22 2,12\" fill=\"none\" stroke=\"#ffd200\" stroke-width=\"1.8\"/>"
+                "<circle cx=\"12\" cy=\"12\" r=\"3\" fill=\"#4fffc7\"/>"
+                "</svg><span class=\"mode-badge\">";
+            appendXmlEscaped(topRml, badge);
             topRml += "</span>";
+            if (!snap.focusHint.empty())
+            {
+                topRml += "<span class=\"focus-pill\">";
+                appendXmlEscaped(topRml, snap.focusHint);
+                if (holdPct > 0)
+                    topRml += " (" + std::to_string(holdPct) + "%)";
+                topRml += "</span>";
+            }
+            topStrip->SetInnerRML(topRml);
         }
-        topStrip->SetInnerRML(topRml);
 
-        // Prompt bar
+        // 3. Prompt bar (keeps SVG glyph textures warm unless prompt device, map, or labels change)
         const uint8_t *btnMap = snap.hasButtonMap ? snap.buttonMap.data() : nullptr;
-        if (snap.prompts.empty())
+        uint64_t promptSig = hashCombine(1u, static_cast<uint64_t>(promptDev));
+        promptSig = hashCombine(promptSig, snap.hasButtonMap ? 1u : 0u);
+        for (uint8_t b : snap.buttonMap)
+            promptSig = hashCombine(promptSig, b);
+        promptSig = hashCombine(promptSig, highContrast ? 1u : 0u);
+        promptSig = hashCombine(promptSig, colorblind ? 2u : 0u);
+        promptSig = hashCombine(promptSig, snap.prompts.size());
+        for (const auto &entry : snap.prompts)
         {
-            promptBar->SetAttribute("class", "hidden");
-            promptBar->SetInnerRML("");
+            promptSig = hashCombine(promptSig, static_cast<uint64_t>(entry.actionType));
+            promptSig = hashString(promptSig, entry.actionLabel);
         }
-        else
+        if (promptSig != g_lastPromptSig)
         {
-            std::string prRml;
-            for (const auto &entry : snap.prompts)
+            g_lastPromptSig = promptSig;
+            if (snap.prompts.empty())
             {
-                const ps2gameui::PromptGlyph glyph =
-                    ps2gameui::resolvePromptGlyph(entry.actionType, promptDev, btnMap, highContrast, colorblind);
-                prRml += "<span class=\"prompt-item\"><span class=\"prompt-svg\">";
-                prRml += glyph.svgMarkup;
-                prRml += "</span><span class=\"prompt-txt\">";
-                if (promptDev == ps2input::PromptDevice::Keyboard || entry.actionType >= 4)
-                {
-                    prRml += "[";
-                    appendXmlEscaped(prRml, glyph.shortLabel);
-                    prRml += "] ";
-                }
-                appendXmlEscaped(prRml, entry.actionLabel.empty() ? glyph.label : entry.actionLabel);
-                prRml += "</span></span>";
-            }
-            promptBar->SetAttribute("class", "");
-            promptBar->SetInnerRML(prRml);
-        }
-
-        // Party battle status cards
-        std::string partyRml;
-        for (const auto &m : snap.party)
-        {
-            if (!m.active)
-                continue;
-            const auto pctOf = [](int cur, int maxV) -> int {
-                if (maxV <= 0)
-                    return 0;
-                return std::clamp(cur * 100 / maxV, 0, 100);
-            };
-            const int hpPct = pctOf(m.hp, m.maxHp);
-            const int mpPct = pctOf(m.mp, m.maxMp);
-            const int spPct = pctOf(m.sp, m.maxSp);
-            const bool lowHp = hpPct <= 25;
-            const bool lowSp = m.sp <= 2;
-
-            partyRml += "<div class=\"char-card";
-            if (m.isActiveActor)
-                partyRml += " active";
-            partyRml += "\"><div class=\"char-head\"><span class=\"char-name\">";
-            if (colorblind && m.isActiveActor)
-                partyRml += "* ";
-            appendXmlEscaped(partyRml, m.name.empty() ? "---" : m.name);
-            partyRml += "</span>";
-            if (m.isActiveActor)
-            {
-                partyRml += "<span class=\"char-turn\">";
-                partyRml += pt ? "TURNO" : "TURN";
-                partyRml += "</span>";
-            }
-            partyRml += "</div><div class=\"bars-row\">";
-
-            partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
-            if (colorblind)
-                partyRml += (lowHp ? "[!] " : "[+] ");
-            partyRml += "HP " + std::to_string(m.hp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-hp";
-            if (lowHp)
-                partyRml += " low";
-            partyRml += "\" style=\"width: " + std::to_string(hpPct) + "%;\"></div></div></div>";
-
-            partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
-            if (colorblind)
-                partyRml += "[~] ";
-            partyRml += "MP " + std::to_string(m.mp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-mp\" style=\"width: " +
-                        std::to_string(mpPct) + "%;\"></div></div></div>";
-
-            partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
-            if (colorblind)
-                partyRml += (lowSp ? "[!!] " : "[^] ");
-            partyRml += "SP " + std::to_string(m.sp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-sp";
-            if (lowSp)
-                partyRml += " low";
-            partyRml += "\" style=\"width: " + std::to_string(spPct) + "%;\"></div></div></div>";
-
-            partyRml += "</div></div>";
-        }
-        if (partyRml.empty())
-        {
-            partyPanel->SetAttribute("class", "hidden");
-            partyPanel->SetInnerRML("");
-        }
-        else
-        {
-            partyPanel->SetAttribute("class", "");
-            partyPanel->SetInnerRML(partyRml);
-        }
-
-        // Dialog box
-        if (!snap.dialogActive && snap.dialogText.empty())
-        {
-            dialogWrap->SetAttribute("class", "hidden");
-            dialogHead->SetInnerRML("");
-            dialogText->SetInnerRML("");
-        }
-        else
-        {
-            dialogWrap->SetAttribute("class", "");
-            if (snap.speaker.empty())
-            {
-                dialogHead->SetInnerRML("");
+                promptBar->SetAttribute("class", "hidden");
+                promptBar->SetInnerRML("");
             }
             else
             {
-                std::string spk = "<span id=\"speaker-pill\">";
-                appendXmlEscaped(spk, snap.speaker);
-                spk += "</span>";
-                dialogHead->SetInnerRML(spk);
+                std::string prRml;
+                for (const auto &entry : snap.prompts)
+                {
+                    const ps2gameui::PromptGlyph glyph =
+                        ps2gameui::resolvePromptGlyph(entry.actionType, promptDev, btnMap, highContrast, colorblind);
+                    prRml += "<span class=\"prompt-item\"><span class=\"prompt-svg\">";
+                    prRml += glyph.svgMarkup;
+                    prRml += "</span><span class=\"prompt-txt\">";
+                    if (promptDev == ps2input::PromptDevice::Keyboard || entry.actionType >= 4)
+                    {
+                        prRml += "[";
+                        appendXmlEscaped(prRml, glyph.shortLabel);
+                        prRml += "] ";
+                    }
+                    appendXmlEscaped(prRml, entry.actionLabel.empty() ? glyph.label : entry.actionLabel);
+                    prRml += "</span></span>";
+                }
+                promptBar->SetAttribute("class", "");
+                promptBar->SetInnerRML(prRml);
             }
-            const ps2gameui::ShFormattedText fmt = ps2gameui::formatShTextToRml(snap.dialogText, promptDev, btnMap);
-            dialogText->SetInnerRML(fmt.rml);
+        }
+
+        // 4. Party battle status cards
+        uint64_t partySig = hashCombine(1u, pt ? 1u : 0u);
+        partySig = hashCombine(partySig, colorblind ? 2u : 0u);
+        partySig = hashCombine(partySig, snap.party.size());
+        for (const auto &m : snap.party)
+        {
+            partySig = hashCombine(partySig, m.active ? 1u : 0u);
+            partySig = hashCombine(partySig, m.isActiveActor ? 1u : 0u);
+            partySig = hashString(partySig, m.name);
+            partySig = hashCombine(partySig, static_cast<uint64_t>(m.hp));
+            partySig = hashCombine(partySig, static_cast<uint64_t>(m.maxHp));
+            partySig = hashCombine(partySig, static_cast<uint64_t>(m.mp));
+            partySig = hashCombine(partySig, static_cast<uint64_t>(m.maxMp));
+            partySig = hashCombine(partySig, static_cast<uint64_t>(m.sp));
+            partySig = hashCombine(partySig, static_cast<uint64_t>(m.maxSp));
+        }
+        if (partySig != g_lastPartySig)
+        {
+            g_lastPartySig = partySig;
+            std::string partyRml;
+            for (const auto &m : snap.party)
+            {
+                if (!m.active)
+                    continue;
+                const auto pctOf = [](int cur, int maxV) -> int {
+                    if (maxV <= 0)
+                        return 0;
+                    return std::clamp(cur * 100 / maxV, 0, 100);
+                };
+                const int hpPct = pctOf(m.hp, m.maxHp);
+                const int mpPct = pctOf(m.mp, m.maxMp);
+                const int spPct = pctOf(m.sp, m.maxSp);
+                const bool lowHp = hpPct <= 25;
+                const bool lowSp = m.sp <= 2;
+
+                partyRml += "<div class=\"char-card";
+                if (m.isActiveActor)
+                    partyRml += " active";
+                partyRml += "\"><div class=\"char-head\"><span class=\"char-name\">";
+                if (colorblind && m.isActiveActor)
+                    partyRml += "* ";
+                appendXmlEscaped(partyRml, m.name.empty() ? "---" : m.name);
+                partyRml += "</span>";
+                if (m.isActiveActor)
+                {
+                    partyRml += "<span class=\"char-turn\">";
+                    partyRml += pt ? "TURNO" : "TURN";
+                    partyRml += "</span>";
+                }
+                partyRml += "</div><div class=\"bars-row\">";
+
+                partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
+                if (colorblind)
+                    partyRml += (lowHp ? "[!] " : "[+] ");
+                partyRml += "HP " + std::to_string(m.hp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-hp";
+                if (lowHp)
+                    partyRml += " low";
+                partyRml += "\" style=\"width: " + std::to_string(hpPct) + "%;\"></div></div></div>";
+
+                partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
+                if (colorblind)
+                    partyRml += "[~] ";
+                partyRml += "MP " + std::to_string(m.mp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-mp\" style=\"width: " +
+                            std::to_string(mpPct) + "%;\"></div></div></div>";
+
+                partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
+                if (colorblind)
+                    partyRml += (lowSp ? "[!!] " : "[^] ");
+                partyRml += "SP " + std::to_string(m.sp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-sp";
+                if (lowSp)
+                    partyRml += " low";
+                partyRml += "\" style=\"width: " + std::to_string(spPct) + "%;\"></div></div></div>";
+
+                partyRml += "</div></div>";
+            }
+            if (partyRml.empty())
+            {
+                partyPanel->SetAttribute("class", "hidden");
+                partyPanel->SetInnerRML("");
+            }
+            else
+            {
+                partyPanel->SetAttribute("class", "");
+                partyPanel->SetInnerRML(partyRml);
+            }
+        }
+
+        // 5. Dialog box (respects uiTextSpeed progressively)
+        const bool showDialog = snap.dialogActive || !snap.dialogText.empty();
+        const size_t revealLimit = showDialog ? computeTypewriterLimit(snap.dialogText, promptDev, btnMap, progressiveReveal)
+                                              : std::string::npos;
+        uint64_t dialogSig = hashCombine(1u, showDialog ? 1u : 0u);
+        dialogSig = hashString(dialogSig, snap.speaker);
+        dialogSig = hashString(dialogSig, snap.dialogText);
+        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(promptDev));
+        for (uint8_t b : snap.buttonMap)
+            dialogSig = hashCombine(dialogSig, b);
+        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(revealLimit));
+        if (dialogSig != g_lastDialogSig)
+        {
+            g_lastDialogSig = dialogSig;
+            if (!showDialog)
+            {
+                dialogWrap->SetAttribute("class", "hidden");
+                dialogHead->SetInnerRML("");
+                dialogText->SetInnerRML("");
+            }
+            else
+            {
+                dialogWrap->SetAttribute("class", "");
+                if (snap.speaker.empty())
+                {
+                    dialogHead->SetInnerRML("");
+                }
+                else
+                {
+                    std::string spk = "<span id=\"speaker-pill\">";
+                    appendXmlEscaped(spk, snap.speaker);
+                    spk += "</span>";
+                    dialogHead->SetInnerRML(spk);
+                }
+                const ps2gameui::ShFormattedText fmt =
+                    ps2gameui::formatShTextToRml(snap.dialogText, promptDev, btnMap, revealLimit);
+                dialogText->SetInnerRML(fmt.rml);
+            }
         }
     }
 
@@ -1399,7 +1556,7 @@ span { display: inline; }
                                     bool subtitleBg,
                                     bool colorblind,
                                     bool pt,
-                                    uint64_t snapVer)
+                                    bool progressiveReveal)
     {
         if (!g_hudCtx || !g_hudDoc || width <= 1.0f || height <= 1.0f)
             return false;
@@ -1412,7 +1569,7 @@ span { display: inline; }
         if (std::fabs(g_hudCtx->GetDensityIndependentPixelRatio() - baseDip) > 0.001f)
             g_hudCtx->SetDensityIndependentPixelRatio(baseDip);
 
-        updateHudDomIfNeeded(snap, promptDev, scalePct, highContrast, subtitleBg, colorblind, pt, snapVer);
+        updateHudDomIfNeeded(snap, promptDev, scalePct, highContrast, subtitleBg, colorblind, pt, progressiveReveal);
 
         ImDrawListSharedData *shared = ImGui::GetCurrentContext() ? ImGui::GetDrawListSharedData() : &g_fallbackSharedData;
         if (shared->CurveTessellationTol <= 0.0f)
@@ -1528,34 +1685,10 @@ namespace ps2gameui
     Rml::RenderInterface *sharedRenderInterface() { return g_renderInterface.get(); }
     Rml::FileInterface *sharedFileInterface() { return g_fileInterface.get(); }
 
-    bool loadFontFile(const std::string &path, bool fallbackFace)
-    {
-        if (!g_rmlInitialised || path.empty())
-            return false;
-        return Rml::LoadFontFace(path, fallbackFace);
-    }
-
-    bool loadFontMemory(const uint8_t *data, size_t size, const std::string &family, bool fallbackFace)
-    {
-        if (!g_rmlInitialised || !data || size == 0)
-            return false;
-        return Rml::LoadFontFace(Rml::Span<const Rml::byte>(data, size),
-                                 family,
-                                 Rml::Style::FontStyle::Normal,
-                                 Rml::Style::FontWeight::Auto,
-                                 fallbackFace);
-    }
-
     void registerVirtualFile(const std::string &virtualPath, std::string bytes)
     {
         std::lock_guard<std::mutex> lock(g_virtualFileMutex);
         g_virtualFiles[virtualPath] = std::move(bytes);
-    }
-
-    void unregisterVirtualFile(const std::string &virtualPath)
-    {
-        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
-        g_virtualFiles.erase(virtualPath);
     }
 
     void clearVirtualFiles()
@@ -1566,14 +1699,26 @@ namespace ps2gameui
 
     bool isPtLanguage()
     {
-        return resolveMenuPtLanguage();
+        int cached = g_cachedPtLang.load(std::memory_order_acquire);
+        if (cached < 0)
+        {
+            cached = resolveMenuPtLanguage() ? 1 : 0;
+            g_cachedPtLang.store(cached, std::memory_order_release);
+        }
+        return cached == 1;
+    }
+
+    void invalidateLanguageCache()
+    {
+        g_cachedPtLang.store(-1, std::memory_order_release);
     }
 
     // ---- Text sanitization & Shadow Hearts tag conversion ----
 
     ShFormattedText formatShTextToRml(std::string_view raw,
                                       ps2input::PromptDevice promptDevice,
-                                      const uint8_t *buttonMap0x100030)
+                                      const uint8_t *buttonMap0x100030,
+                                      size_t maxPlainChars)
     {
         ShFormattedText out;
         out.rml.reserve(raw.size() + 32u);
@@ -1581,6 +1726,7 @@ namespace ps2gameui
 
         const bool treatAsUtf8 = isStrictValidUtf8(raw);
         bool spanOpen = false;
+        size_t visibleCount = 0u;
         auto closeSpan = [&]() {
             if (spanOpen)
             {
@@ -1590,6 +1736,7 @@ namespace ps2gameui
         };
         auto appendEscapedChar = [&](char c) {
             out.plain.push_back(c);
+            ++visibleCount;
             switch (c)
             {
             case '&': out.rml.append("&amp;"); break;
@@ -1601,7 +1748,7 @@ namespace ps2gameui
             }
         };
 
-        for (size_t i = 0; i < raw.size();)
+        for (size_t i = 0; i < raw.size() && visibleCount < maxPlainChars;)
         {
             const unsigned char ch = static_cast<unsigned char>(raw[i]);
             if (ch == 0)
@@ -1729,6 +1876,7 @@ namespace ps2gameui
                     out.rml.append("<span class=\"sh-btn-tag\">[");
                     appendXmlEscaped(out.rml, g.shortLabel);
                     out.rml.append("]</span>");
+                    ++visibleCount;
                     i = j;
                     continue;
                 }
@@ -1740,6 +1888,7 @@ namespace ps2gameui
                 {
                     out.plain.push_back(' ');
                     out.rml.push_back(' ');
+                    ++visibleCount;
                 }
                 ++i;
                 continue;
@@ -1759,6 +1908,7 @@ namespace ps2gameui
                 {
                     out.plain.append(raw.data() + i, n);
                     out.rml.append(raw.data() + i, n);
+                    ++visibleCount;
                     i += n;
                     continue;
                 }
@@ -1771,6 +1921,7 @@ namespace ps2gameui
                 {
                     out.plain.append(decoded);
                     appendXmlEscaped(out.rml, decoded);
+                    visibleCount += decoded.size();
                     i += n;
                     continue;
                 }
@@ -2151,6 +2302,14 @@ namespace ps2gameui
         return st;
     }
 
+    float FocusGraph::holdProgress() const
+    {
+        const FocusNode *cur = focusedNode();
+        if (!cur || !cur->destructive || cur->holdDurationSec <= 0.0f)
+            return 0.0f;
+        return m_holdConsumed ? 1.0f : std::clamp(m_holdAccumSec / cur->holdDurationSec, 0.0f, 1.0f);
+    }
+
     // ---- HUD Runtime Overlay Lifecycle ----
 
     void init(SDL_Window *window)
@@ -2178,7 +2337,7 @@ namespace ps2gameui
                     g_hudDoc->Show();
             }
         }
-        g_lastRenderedSig = 0u;
+        resetCachedSignatures();
     }
 
     void shutdown()
@@ -2186,6 +2345,7 @@ namespace ps2gameui
         g_hudDrawList.reset();
         g_hudDrawData.Clear();
         g_hudDrawDataValid = false;
+        g_hudDrawDataPendingTex = false;
         g_hudDoc = nullptr;
         if (g_hudCtx)
         {
@@ -2198,32 +2358,145 @@ namespace ps2gameui
             g_hudHasRmlRef = false;
         }
         g_hudWindow = nullptr;
-        g_lastRenderedSig = 0u;
+        resetCachedSignatures();
     }
 
     void setHudSnapshot(const HudSnapshot &snapshot)
     {
         std::lock_guard<std::mutex> lock(g_snapshotMutex);
+        if (snapshotsEqual(g_snapshot, snapshot))
+            return;
         g_snapshot = snapshot;
         ++g_snapshotVersion;
-    }
-
-    HudSnapshot hudSnapshot()
-    {
-        std::lock_guard<std::mutex> lock(g_snapshotMutex);
-        return g_snapshot;
     }
 
     void clearHudSnapshot()
     {
         std::lock_guard<std::mutex> lock(g_snapshotMutex);
+        if (!g_snapshot.visible && g_snapshot.dialogText.empty() && g_snapshot.party.empty() && g_snapshot.prompts.empty())
+            return;
         g_snapshot = HudSnapshot{};
         ++g_snapshotVersion;
     }
 
+    void setHudInputCallback(HudInputCallback cb, void *userData)
+    {
+        std::lock_guard<std::mutex> lock(g_inputCbMutex);
+        g_inputCb = cb;
+        g_inputCbUser = userData;
+    }
+
+    static void dispatchHudInput(const HudInputEvent &ev)
+    {
+        HudInputCallback cb = nullptr;
+        void *user = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_inputCbMutex);
+            cb = g_inputCb;
+            user = g_inputCbUser;
+        }
+        if (cb)
+            cb(ev, user);
+    }
+
     bool handleEvent(const SDL_Event &e)
     {
-        (void)e;
+        if (!ps2post::isNovaUiActive() || !g_hudCtx || !shouldRender())
+            return false;
+
+        HudInputEvent ev;
+        bool emit = false;
+        const ps2input::MouseState ms = ps2input::mouseState();
+        const Rml::Vector2i dims = g_hudCtx->GetDimensions();
+        const float toVirtualX = dims.x > 0 ? (1280.0f / static_cast<float>(dims.x)) : 1.0f;
+        const float toVirtualY = dims.y > 0 ? (720.0f / static_cast<float>(dims.y)) : 1.0f;
+
+        switch (e.type)
+        {
+        case SDL_EVENT_MOUSE_MOTION:
+            ev.hasPointer = true;
+            ev.pointerX = ms.x * toVirtualX;
+            ev.pointerY = ms.y * toVirtualY;
+            ev.confirmHeld = g_confirmHeld;
+            emit = true;
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (e.button.button == SDL_BUTTON_LEFT)
+            {
+                ev.hasPointer = true;
+                ev.pointerX = ms.x * toVirtualX;
+                ev.pointerY = ms.y * toVirtualY;
+                g_confirmHeld = true;
+                ev.confirmHeld = true;
+                ev.confirmJustPressed = true;
+                emit = true;
+            }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (e.button.button == SDL_BUTTON_LEFT)
+            {
+                g_confirmHeld = false;
+                ev.confirmHeld = false;
+                emit = true;
+            }
+            break;
+        case SDL_EVENT_KEY_DOWN:
+            if (!e.key.repeat)
+            {
+                switch (e.key.scancode)
+                {
+                case SDL_SCANCODE_UP: ev.moveDir = static_cast<int>(FocusDir::Up); emit = true; break;
+                case SDL_SCANCODE_DOWN: ev.moveDir = static_cast<int>(FocusDir::Down); emit = true; break;
+                case SDL_SCANCODE_LEFT: ev.moveDir = static_cast<int>(FocusDir::Left); emit = true; break;
+                case SDL_SCANCODE_RIGHT: ev.moveDir = static_cast<int>(FocusDir::Right); emit = true; break;
+                case SDL_SCANCODE_RETURN:
+                case SDL_SCANCODE_Z:
+                    g_confirmHeld = true;
+                    ev.confirmHeld = true;
+                    ev.confirmJustPressed = true;
+                    emit = true;
+                    break;
+                default: break;
+                }
+            }
+            break;
+        case SDL_EVENT_KEY_UP:
+            if (e.key.scancode == SDL_SCANCODE_RETURN || e.key.scancode == SDL_SCANCODE_Z)
+            {
+                g_confirmHeld = false;
+                ev.confirmHeld = false;
+                emit = true;
+            }
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            switch (e.gbutton.button)
+            {
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: ev.moveDir = static_cast<int>(FocusDir::Up); emit = true; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: ev.moveDir = static_cast<int>(FocusDir::Down); emit = true; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_LEFT: ev.moveDir = static_cast<int>(FocusDir::Left); emit = true; break;
+            case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: ev.moveDir = static_cast<int>(FocusDir::Right); emit = true; break;
+            case SDL_GAMEPAD_BUTTON_SOUTH:
+                g_confirmHeld = true;
+                ev.confirmHeld = true;
+                ev.confirmJustPressed = true;
+                emit = true;
+                break;
+            default: break;
+            }
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_UP:
+            if (e.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH)
+            {
+                g_confirmHeld = false;
+                ev.confirmHeld = false;
+                emit = true;
+            }
+            break;
+        default:
+            break;
+        }
+        if (emit)
+            dispatchHudInput(ev);
         // Phase 1 HUD overlay intentionally yields all events to gameplay input and pause menu.
         return false;
     }
@@ -2239,19 +2512,46 @@ namespace ps2gameui
     void renderFrame(float width, float height)
     {
         g_hudDrawDataValid = false;
+        g_hudDrawDataPendingTex = false;
+
+        const uint64_t nowNs = SDL_GetTicksNS();
+        const float dtSec = (g_lastFrameStepNs > 0u && nowNs > g_lastFrameStepNs)
+                                ? std::clamp(static_cast<float>(nowNs - g_lastFrameStepNs) / 1e9f, 0.0f, 0.25f)
+                                : (1.0f / 60.0f);
+        g_lastFrameStepNs = nowNs;
+
         if (!shouldRender())
+        {
+            if (g_renderInterface && g_renderInterface->hasPendingTextureOps())
+            {
+                g_renderInterface->syncPlatformTextures();
+                g_hudDrawData.Clear();
+                g_hudDrawData.Valid = true;
+                g_hudDrawData.DisplayPos = ImVec2(0.0f, 0.0f);
+                g_hudDrawData.DisplaySize = ImVec2(width, height);
+                g_hudDrawData.FramebufferScale = ImVec2(1.0f, 1.0f);
+                g_hudDrawData.OwnerViewport = ImGui::GetCurrentContext() ? ImGui::GetMainViewport() : nullptr;
+                g_hudDrawData.Textures = ImGui::GetCurrentContext() ? &ImGui::GetPlatformIO().Textures : nullptr;
+                g_hudDrawDataPendingTex = (g_hudDrawData.Textures != nullptr && g_hudDrawData.OwnerViewport != nullptr);
+            }
             return;
+        }
+        if (g_confirmHeld)
+        {
+            HudInputEvent stepEv;
+            stepEv.confirmHeld = true;
+            stepEv.dtSec = dtSec;
+            dispatchHudInput(stepEv);
+        }
         if (!g_hudCtx && g_hudWindow)
             init(g_hudWindow);
         if (!g_hudCtx || !g_hudDoc)
             return;
 
         HudSnapshot snap;
-        uint64_t ver = 0u;
         {
             std::lock_guard<std::mutex> lock(g_snapshotMutex);
             snap = g_snapshot;
-            ver = g_snapshotVersion;
         }
         const int promptChoice = ps2post::uiPromptMode.load(std::memory_order_relaxed);
         const ps2input::PromptDevice promptDev = ps2input::resolvedPromptDevice(promptChoice);
@@ -2259,14 +2559,16 @@ namespace ps2gameui
         const bool hc = ps2post::uiHighContrast.load(std::memory_order_relaxed);
         const bool subBg = ps2post::uiSubtitleBg.load(std::memory_order_relaxed);
         const bool cb = ps2post::uiColorblindSymbols.load(std::memory_order_relaxed);
-        const bool pt = resolveMenuPtLanguage();
+        const bool pt = isPtLanguage();
 
-        renderHudContextToDrawList(width, height, snap, promptDev, scalePct, hc, subBg, cb, pt, ver);
+        renderHudContextToDrawList(width, height, snap, promptDev, scalePct, hc, subBg, cb, pt, true);
     }
 
     ImDrawData *drawData()
     {
-        return (g_hudDrawDataValid && g_hudDrawData.TotalVtxCount > 0) ? &g_hudDrawData : nullptr;
+        if ((g_hudDrawDataValid && g_hudDrawData.TotalVtxCount > 0) || g_hudDrawDataPendingTex)
+            return &g_hudDrawData;
+        return nullptr;
     }
 
     bool renderSnapshotForTest(const HudSnapshot &snapshot,
@@ -2299,8 +2601,7 @@ namespace ps2gameui
         const bool subBg = ps2post::uiSubtitleBg.load(std::memory_order_relaxed);
         const bool cb = ps2post::uiColorblindSymbols.load(std::memory_order_relaxed);
 
-        const uint64_t sigVer = g_snapshotVersion + 1000u + (snapshot.sourceRevision * 17u);
-        const bool ok = renderHudContextToDrawList(width, height, snapshot, dev, scalePct, hc, subBg, cb, true, sigVer);
+        const bool ok = renderHudContextToDrawList(width, height, snapshot, dev, scalePct, hc, subBg, cb, true, false);
         if (outVtxCount)
             *outVtxCount = static_cast<size_t>(g_hudDrawData.TotalVtxCount);
         if (outCmdCount)
@@ -2311,11 +2612,14 @@ namespace ps2gameui
             g_hudDrawList.reset();
             g_hudDrawData.Clear();
             g_hudDrawDataValid = false;
+            g_hudDrawDataPendingTex = false;
             g_hudDoc = nullptr;
             Rml::RemoveContext("hud-test");
             g_hudCtx = nullptr;
             releaseRmlHost();
-            freeTextures();
+            if (g_rmlHostRefs == 0)
+                freeTextures();
+            resetCachedSignatures();
         }
         return ok;
     }

@@ -1985,7 +1985,8 @@ struct VkPresenter::Impl
                             ImDrawData *drawData,
                             ImDrawData *hudDrawData = nullptr)
     {
-        const bool renderHud = (hudDrawData && hudDrawData->TotalVtxCount > 0 && imgui);
+        const bool hudHasGeom = (hudDrawData && hudDrawData->TotalVtxCount > 0 && imgui);
+        const bool renderHud = (hudDrawData && imgui && (hudDrawData->TotalVtxCount > 0 || hudDrawData->Textures != nullptr));
         const bool renderMenu = (drawData && imgui);
         if (activeHdrFormat == 0)
         {
@@ -2071,8 +2072,8 @@ struct VkPresenter::Impl
             if (renderMenu)
                 ImGui_ImplVulkan_RenderDrawData(drawData, cmd);
             vk.vkCmdEndRenderPass(cmd);
-            hasOverlay = true;
-            activeOverlayView = overlayView;
+            hasOverlay = (renderMenu || hudHasGeom);
+            activeOverlayView = hasOverlay ? overlayView : hdrDummyView;
         }
 
         const VkImageView activeSceneView = hasScene ? postOut.view : hdrDummyView;

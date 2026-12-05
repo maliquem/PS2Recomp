@@ -32,17 +32,13 @@ namespace ps2gameui
     Rml::RenderInterface *sharedRenderInterface();
     Rml::FileInterface *sharedFileInterface();
 
-    // Load extra TrueType / OpenType font faces (e.g., UTF-8 PT-BR fonts) at runtime or from memory.
-    bool loadFontFile(const std::string &path, bool fallbackFace = false);
-    bool loadFontMemory(const uint8_t *data, size_t size, const std::string &family, bool fallbackFace = false);
-
     // Virtual read-only memory files ("mem://name.svg", "mem://icon.png", etc.) for RmlUi SVG / images.
     void registerVirtualFile(const std::string &virtualPath, std::string bytes);
-    void unregisterVirtualFile(const std::string &virtualPath);
     void clearVirtualFiles();
 
-    // Shared UI language query (resolves "ui.language" / SDL locale).
+    // Thread-safe cached UI language query (resolves "ui.language" / SDL locale).
     bool isPtLanguage();
+    void invalidateLanguageCache();
 
     // ---- Text sanitization + Shadow Hearts control tag conversion -> safe RML ----
 
@@ -56,11 +52,12 @@ namespace ps2gameui
 
     // Safely escapes XML/RML special characters, preserves valid UTF-8 (including PT-BR accents),
     // decodes common Shift-JIS fullwidth/punctuation when input is non-UTF-8, converts Shadow Hearts
-    // formatting codes ($, %#, %!, %p0..9, %l, %w, %t, %s, %d, %N<id>, %b<n>, @0/@2/@3), and
-    // closes every opened <span> cleanly.
+    // formatting codes ($, %#, %!, %p0..9, %l, %w, %t<n>, %C, %s, %d, %N<id>, %b<n>, @0/@2/@3), and
+    // closes every opened <span> cleanly (also respecting maxPlainChars typewriter limit).
     ShFormattedText formatShTextToRml(std::string_view raw,
                                       ps2input::PromptDevice promptDevice = ps2input::PromptDevice::Xbox,
-                                      const uint8_t *buttonMap0x100030 = nullptr);
+                                      const uint8_t *buttonMap0x100030 = nullptr,
+                                      size_t maxPlainChars = std::string::npos);
 
     // ---- Dynamic input prompt glyph resolver (0x100030[0..3] + cases 4..14) ----
 
@@ -130,6 +127,7 @@ namespace ps2gameui
         bool move(FocusDir dir);
         bool handlePointerMove(float x, float y);
         FocusActionState updateConfirm(bool heldNow, bool justPressed, float dtSec);
+        float holdProgress() const;
 
     private:
         const FocusNode *findNode(const std::string &id) const;
@@ -181,13 +179,26 @@ namespace ps2gameui
         float holdProgress = 0.0f;
     };
 
+    struct HudInputEvent
+    {
+        float pointerX = 0.0f;
+        float pointerY = 0.0f;
+        bool hasPointer = false;
+        int moveDir = -1; // -1 none, or 0..3 matching FocusDir
+        bool confirmHeld = false;
+        bool confirmJustPressed = false;
+        float dtSec = 1.0f / 60.0f;
+    };
+    using HudInputCallback = void (*)(const HudInputEvent &ev, void *userData);
+
     void init(SDL_Window *window);
     void shutdown();
     void setHudSnapshot(const HudSnapshot &snapshot);
-    HudSnapshot hudSnapshot();
     void clearHudSnapshot();
+    void setHudInputCallback(HudInputCallback cb, void *userData = nullptr);
 
-    // Unified HUD input interception: in Phase 1 HUD overlay mode, passive events return false so game pad works.
+    // Unified HUD input routing: tracks mouse/keyboard/pad focus cleanly, returning false in Phase 1
+    // so gameplay inputs still reach the PS2 title unobstructed.
     bool handleEvent(const SDL_Event &e);
 
     // Builds HUD RmlUi ImDrawData when ps2post::isNovaUiActive() is true and HUD wants drawing.
