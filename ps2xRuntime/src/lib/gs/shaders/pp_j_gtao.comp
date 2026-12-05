@@ -1,0 +1,195 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant, std430) uniform JGtaoPush
+{
+    int w;          // full-res width
+    int h;          // full-res height
+    int halfW;
+    int halfH;
+    uint quality;   // 1: Low (2x2), 2: Medium (3x3), 3: High (4x4)
+    uint sceneClass;
+    float tanHalfFovX;
+    float tanHalfFovY;
+} gtao;
+
+#ifndef J_GTAO_APPLY
+
+layout(set = 0, binding = 0) uniform sampler2D eyeDepthTex;
+layout(set = 0, binding = 1) uniform sampler2D halfDepthTex;
+layout(set = 0, binding = 2) uniform sampler2D normalClassTex;
+layout(set = 0, binding = 3, r8) uniform writeonly image2D aoOut;
+
+float ign(vec2 p)
+{
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+vec3 reconstructViewPos(vec2 uv, float z)
+{
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * gtao.tanHalfFovX * z, ndc.y * gtao.tanHalfFovY * z, z);
+}
+
+void main()
+{
+    ivec2 hpx = ivec2(gl_GlobalInvocationID.xy);
+    if (hpx.x >= gtao.halfW || hpx.y >= gtao.halfH)
+        return;
+
+    ivec2 fpx = min(hpx * 2, ivec2(gtao.w - 1, gtao.h - 1));
+    float zC = texelFetch(eyeDepthTex, fpx, 0).r;
+    vec4 nc = texelFetch(normalClassTex, fpx, 0);
+    if (zC <= 0.0 || nc.w <= 0.01)
+    {
+        imageStore(aoOut, hpx, vec4(1.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 nC = normalize(nc.xyz);
+    vec2 uvC = (vec2(fpx) + 0.5) / vec2(gtao.w, gtao.h);
+    vec3 posC = reconstructViewPos(uvC, zC);
+    vec3 viewDir = normalize(-posC); // camera at origin looking along +z
+
+    int sliceCount = (gtao.quality >= 3u) ? 4 : ((gtao.quality == 2u) ? 3 : 2);
+    int stepCount = (gtao.quality >= 3u) ? 4 : ((gtao.quality == 2u) ? 3 : 2);
+
+    float resScale = max(float(gtao.h) / 448.0, 1.0);
+    float worldRadius = clamp(zC * 0.055, 0.12, 1.6);
+    float screenPxRadius = clamp((worldRadius / (max(gtao.tanHalfFovY * zC, 1e-3))) * float(gtao.h) * 0.5,
+                                 3.5 * resScale, 36.0 * resScale);
+    vec2 pxToUv = 1.0 / vec2(gtao.w, gtao.h);
+
+    float noise = ign(vec2(hpx));
+    float falloffStart = worldRadius * 0.35;
+    float falloffEnd = worldRadius * 1.65;
+    float visSum = 0.0;
+
+    for (int s = 0; s < sliceCount; ++s)
+    {
+        float phi = (3.14159265 / float(sliceCount)) * (float(s) + noise);
+        vec2 dir = vec2(cos(phi), sin(phi));
+        float hPos = -1.0;
+        float hNeg = -1.0;
+
+        for (int step = 1; step <= stepCount; ++step)
+        {
+            float frac = (float(step) - 0.35 * fract(noise * 7.31 + float(s) * 0.618)) / float(stepCount);
+            float distPx = frac * screenPxRadius;
+            vec2 offsetUv = dir * distPx * pxToUv;
+
+            for (int signDir = -1; signDir <= 1; signDir += 2)
+            {
+                vec2 sUv = uvC + offsetUv * float(signDir);
+                if (sUv.x <= 0.0 || sUv.x >= 1.0 || sUv.y <= 0.0 || sUv.y >= 1.0)
+                    continue;
+
+                float sZ = (step >= 2)
+                               ? textureLod(halfDepthTex, sUv, 0.0).r
+                               : texelFetch(eyeDepthTex, clamp(ivec2(sUv * vec2(gtao.w, gtao.h)), ivec2(0), ivec2(gtao.w - 1, gtao.h - 1)), 0).r;
+                if (sZ <= 0.0)
+                    continue;
+                if (gtao.sceneClass == 2u)
+                {
+                    float sClass = textureLod(normalClassTex, sUv, 0.0).w;
+                    if (sClass <= 0.05)
+                        continue;
+                }
+
+                vec3 sPos = reconstructViewPos(sUv, sZ);
+                vec3 delta = sPos - posC;
+                float len = length(delta);
+                if (len < 1e-4)
+                    continue;
+                float cosAngle = dot(delta, viewDir) / len;
+                float weight = clamp((falloffEnd - len) / max(falloffEnd - falloffStart, 1e-4), 0.0, 1.0);
+                cosAngle = mix(-1.0, cosAngle, weight);
+                if (signDir > 0)
+                    hPos = max(hPos, cosAngle);
+                else
+                    hNeg = max(hNeg, cosAngle);
+            }
+        }
+
+        // Integrate projected normal hemisphere along the slice.
+        vec3 sliceDir = vec3(dir.x, dir.y, 0.0);
+        vec3 orthoDir = normalize(cross(sliceDir, viewDir));
+        vec3 projN = nC - orthoDir * dot(nC, orthoDir);
+        float projNLen = length(projN);
+        float sliceVis = 1.0;
+        if (projNLen > 1e-4)
+        {
+            vec3 projNorm = projN / projNLen;
+            vec3 tangent = cross(orthoDir, viewDir);
+            float nAng = atan(dot(projNorm, tangent), clamp(dot(projNorm, viewDir), -1.0, 1.0));
+            float a1 = clamp(acos(clamp(hPos, -1.0, 1.0)), 0.0, 1.5707963);
+            float a2 = clamp(acos(clamp(hNeg, -1.0, 1.0)), 0.0, 1.5707963);
+            float vis1 = 0.25 * (-cos(2.0 * a1 - nAng) + cos(nAng) + 2.0 * a1 * sin(nAng));
+            float vis2 = 0.25 * (-cos(2.0 * (-a2) - nAng) + cos(nAng) + 2.0 * (-a2) * sin(nAng));
+            sliceVis = clamp(projNLen * (vis1 + vis2), 0.0, 1.0);
+        }
+        visSum += sliceVis;
+    }
+
+    float ao = clamp(visSum / float(sliceCount), 0.0, 1.0);
+    imageStore(aoOut, hpx, vec4(ao, 0.0, 0.0, 1.0));
+}
+
+#else
+
+layout(set = 0, binding = 0) uniform sampler2D colorTex;
+layout(set = 0, binding = 1) uniform sampler2D aoRawTex;
+layout(set = 0, binding = 2) uniform sampler2D eyeDepthTex;
+layout(set = 0, binding = 3) uniform sampler2D normalClassTex;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D colorOut;
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= gtao.w || px.y >= gtao.h)
+        return;
+
+    vec4 col = texelFetch(colorTex, px, 0);
+    float zC = texelFetch(eyeDepthTex, px, 0).r;
+    vec4 ncC = texelFetch(normalClassTex, px, 0);
+    if (zC <= 0.0 || ncC.w <= 0.01)
+    {
+        imageStore(colorOut, px, col);
+        return;
+    }
+
+    vec3 nC = normalize(ncC.xyz);
+    ivec2 hBase = px >> 1;
+    float sumAo = 0.0;
+    float sumW = 0.0;
+    float depthSigma = max(0.035 * zC, 1e-3);
+
+    for (int oy = -1; oy <= 1; ++oy)
+    {
+        for (int ox = -1; ox <= 1; ++ox)
+        {
+            ivec2 hp = clamp(hBase + ivec2(ox, oy), ivec2(0), ivec2(gtao.halfW - 1, gtao.halfH - 1));
+            ivec2 fp = clamp(hp * 2, ivec2(0), ivec2(gtao.w - 1, gtao.h - 1));
+            float zS = texelFetch(eyeDepthTex, fp, 0).r;
+            if (zS <= 0.0)
+                continue;
+            vec3 nS = normalize(texelFetch(normalClassTex, fp, 0).xyz);
+            float wZ = exp(-abs(zS - zC) / depthSigma);
+            float wN = pow(max(dot(nC, nS), 0.0), 4.0);
+            float w = wZ * mix(0.25, 1.0, wN) + 1e-4;
+            sumAo += texelFetch(aoRawTex, hp, 0).r * w;
+            sumW += w;
+        }
+    }
+
+    float ao = (sumW > 0.0) ? clamp(sumAo / sumW, 0.0, 1.0) : 1.0;
+    float strength = (gtao.quality >= 3u) ? 0.65 : ((gtao.quality == 2u) ? 0.55 : 0.42);
+    // Preserve emissive/very bright highlights and dark shadow floor gently.
+    float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+    float hiFade = 1.0 - smoothstep(0.72, 0.98, luma) * 0.45;
+    float factor = mix(1.0, max(ao, 0.35), strength * ncC.w * hiFade);
+    imageStore(colorOut, px, vec4(clamp(col.rgb * factor, 0.0, 1.0), col.a));
+}
+
+#endif

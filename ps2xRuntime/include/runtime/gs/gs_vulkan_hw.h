@@ -182,6 +182,10 @@ public:
     // Transitions color image slot into SHADER_READ_ONLY_OPTIMAL before gs_present.comp samples it.
     virtual void prepareColorRead(void *cmd, int slot) = 0;
     virtual bool colorReady(int slot) const = 0;
+    virtual void *depthSet(int zslot) = 0;
+    // Transitions depth image zslot into DEPTH_STENCIL_READ_ONLY_OPTIMAL before gs_depth_resolve.comp samples it.
+    virtual void prepareDepthRead(void *cmd, int zslot) = 0;
+    virtual bool depthReady(int zslot) const = 0;
     virtual void copyColorToBuffer(void *cmd,
                                    int slot,
                                    uint64_t dstBuffer,

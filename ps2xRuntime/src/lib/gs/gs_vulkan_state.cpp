@@ -90,6 +90,10 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         resetUiTargetsUnlocked();
         m_hdrLights.clear();
         m_fbpSceneState.clear();
+        m_zOwners.clear();
+        m_zSnapCmds.clear();
+        invalidateDepthSnapsUnlocked(false);
+        m_sceneZTarget = {};
         m_frameDrawTagMask = 0u;
         m_lastDrawTagMask = 0u;
         m_frameHasWidescreen2d = false;

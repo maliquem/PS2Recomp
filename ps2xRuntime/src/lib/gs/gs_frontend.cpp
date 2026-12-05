@@ -166,6 +166,7 @@ void GS::reset()
     m_hasPreferredDisplaySource = false;
     m_frameCamera = {};
     m_frameContentAspect = 0.0f;
+    m_frameBgSceneKey = 0u;
     m_drawTagScaleX = {1.0f, 1.0f, 1.0f, 1.0f};
     m_drawTagCenterX = {320.0f, 320.0f, 320.0f, 320.0f};
     if (m_backend)
@@ -616,6 +617,7 @@ void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie, std::o
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
         m_frameCount.fetch_add(1u, std::memory_order_relaxed);
         m_frameCamera = {};
+        m_frameBgSceneKey = 0u;
         if (movie)
             m_frameContentAspect = 0.0f;
         if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
@@ -646,6 +648,7 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     out = GSGpuFrame{};
     GSCameraData latchedCamera{};
     float latchedAspect = 0.0f;
+    uint64_t latchedBgSceneKey = 0u;
     GSPresentationRequest request{};
     {
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
@@ -664,8 +667,10 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
         {
             latchedCamera = m_frameCamera;
             latchedAspect = m_frameContentAspect;
+            latchedBgSceneKey = m_frameBgSceneKey;
         }
         m_frameCamera = {};
+        m_frameBgSceneKey = 0u;
 
         {
             std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
@@ -683,8 +688,14 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     if (static_cast<bool>(out))
     {
         out.camera = latchedCamera;
-        if (!movie)
+        if (movie)
         {
+            out.bgSceneKey = 0u;
+        }
+        else
+        {
+            if (latchedBgSceneKey != 0u)
+                out.bgSceneKey = latchedBgSceneKey;
             if (out.widescreen2dBackdrop)
             {
                 const float target = ps2post::resolveTargetAspect();
@@ -874,6 +885,9 @@ void GS::notifyDisplayFbp(uint32_t fbpBlock)
 void GS::setFrameCamera(const GSCameraData &camera)
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    // Keep metric GsScreen/clip-space camera intact if a later VU1 fused-matrix kick runs in the same frame.
+    if (!camera.clipSpace && m_frameCamera.valid && m_frameCamera.clipSpace)
+        return;
     m_frameCamera = camera;
 }
 
@@ -887,6 +901,18 @@ float GS::frameContentAspect() const
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_frameContentAspect;
+}
+
+void GS::setFrameBgSceneKey(uint64_t key)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_frameBgSceneKey = key;
+}
+
+uint64_t GS::frameBgSceneKey() const
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    return m_frameBgSceneKey;
 }
 
 void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)

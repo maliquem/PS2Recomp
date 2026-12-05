@@ -1,0 +1,258 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(push_constant, std430) uniform JDepthPreparePush
+{
+    int w;
+    int h;
+    uint projKind;    // 0: Unknown, 1: GsScreen, 2: ClipNeg1To1, 3: Clip0To1, 4: FusedMatrixNoMetricZ
+    uint zpsm;        // 48=Z32, 49=Z24, 50=Z16, 58=Z16S
+    uint isReverseZ;
+    uint cameraValid; // 1 when camera.valid && clipSpace && projKind in [1..3]
+    uint sceneClass;  // 0: 2D w/o ETE, 1: pure 3D, 2: 2D w/ ETE
+    uint debugMode;   // 0: Off, 1: LinearZ, 2: Normals, 3: SceneClass
+    float proj0;
+    float proj5;
+    float proj10;
+    float proj11;
+    float proj14;
+    float proj15;
+    float zMax;
+    float vpW;
+    float vpH;
+    float nearZ;
+    float farZ;
+    float pad;
+} jp;
+
+#ifndef J_DEPTH_NORMALS_MIP
+
+layout(set = 0, binding = 0) uniform sampler2D rawDepthTex;
+layout(set = 0, binding = 1, r32f) uniform writeonly image2D eyeDepthOut;
+
+float reconstructEyeDepth(float zNorm)
+{
+    uint zpsm = (jp.zpsm & 0x0Fu) | 0x30u;
+    float skyEps = (zpsm == 50u || zpsm == 58u) ? 1e-5 : 1e-6;
+    if (jp.isReverseZ != 0u)
+    {
+        if (zNorm <= skyEps)
+            return 0.0;
+    }
+    else
+    {
+        if (zNorm >= 1.0 - skyEps)
+            return 0.0;
+    }
+
+    if (jp.cameraValid != 0u && (jp.projKind == 1u || jp.projKind == 2u || jp.projKind == 3u))
+    {
+        float zGs = zNorm;
+        if (jp.projKind == 1u)
+            zGs = zNorm * max(jp.zMax, 1.0);
+        else if (jp.projKind == 2u)
+            zGs = 2.0 * zNorm - 1.0;
+
+        float denom = jp.proj11 * zGs - jp.proj10;
+        if (abs(denom) <= 1e-7)
+            return 0.0;
+        float zEye = (jp.proj14 - jp.proj15 * zGs) / denom;
+
+        // Orient sign to match camera forward (+distance at near plane).
+        float zNear = (jp.projKind == 1u)
+                          ? ((jp.isReverseZ != 0u) ? max(jp.zMax, 1.0) : 0.0)
+                          : ((jp.projKind == 2u) ? ((jp.isReverseZ != 0u) ? 1.0 : -1.0)
+                                                 : ((jp.isReverseZ != 0u) ? 1.0 : 0.0));
+        float denomNear = jp.proj11 * zNear - jp.proj10;
+        float signFwd = 1.0;
+        if (abs(denomNear) > 1e-7)
+        {
+            float zEyeNear = (jp.proj14 - jp.proj15 * zNear) / denomNear;
+            signFwd = (zEyeNear < 0.0) ? -1.0 : 1.0;
+        }
+        float dist = zEye * signFwd;
+        if (!(dist > 0.0) || isnan(dist) || isinf(dist))
+            return 0.0;
+        return dist;
+    }
+
+    // Fallback monotonic linearization when metric camera projection is unavailable (FusedMatrixNoMetricZ / Unknown).
+    float depth01 = (jp.isReverseZ != 0u) ? (1.0 - zNorm) : zNorm;
+    if (depth01 >= 1.0 - skyEps)
+        return 0.0;
+    return 0.5 / max(1.01 - depth01, 0.01);
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= jp.w || px.y >= jp.h)
+        return;
+    float zNorm = clamp(texelFetch(rawDepthTex, px, 0).r, 0.0, 1.0);
+    float zEye = reconstructEyeDepth(zNorm);
+    imageStore(eyeDepthOut, px, vec4(zEye, 0.0, 0.0, 1.0));
+}
+
+#else
+
+layout(set = 0, binding = 0) uniform sampler2D eyeDepthTex;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D normalClassOut;
+layout(set = 0, binding = 2, rg32f) uniform writeonly image2D halfDepthOut;
+layout(set = 0, binding = 3) uniform sampler2D colorTex;
+layout(set = 0, binding = 4, rgba8) uniform writeonly image2D debugOut;
+
+float fetchEye(ivec2 p)
+{
+    ivec2 c = clamp(p, ivec2(0), ivec2(jp.w - 1, jp.h - 1));
+    return texelFetch(eyeDepthTex, c, 0).r;
+}
+
+vec2 getTanHalfFov()
+{
+    if (jp.cameraValid != 0u && abs(jp.proj0) > 1e-4 && abs(jp.proj5) > 1e-4)
+    {
+        if (jp.projKind == 1u)
+        {
+            float hx = max(jp.vpW, 1.0) * 0.5;
+            float hy = max(jp.vpH, 1.0) * 0.5;
+            return vec2(hx / abs(jp.proj0), hy / abs(jp.proj5));
+        }
+        if (jp.projKind == 2u || jp.projKind == 3u)
+            return vec2(1.0 / abs(jp.proj0), 1.0 / abs(jp.proj5));
+    }
+    return vec2(0.73, 0.55);
+}
+
+vec3 viewPosFromDepth(ivec2 px, float z, vec2 tanHalf)
+{
+    vec2 uv = (vec2(px) + 0.5) / vec2(jp.w, jp.h);
+    vec2 ndc = uv * 2.0 - 1.0;
+    return vec3(ndc.x * tanHalf.x * z, ndc.y * tanHalf.y * z, z);
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= jp.w || px.y >= jp.h)
+        return;
+
+    float zC = fetchEye(px);
+    vec3 normal = vec3(0.0, 0.0, -1.0);
+    float pixelClass = 0.0;
+
+    if (zC > 0.0 && jp.sceneClass != 0u)
+    {
+        vec2 tanHalf = getTanHalfFov();
+        float zL = fetchEye(px + ivec2(-1, 0));
+        float zR = fetchEye(px + ivec2(1, 0));
+        float zU = fetchEye(px + ivec2(0, -1));
+        float zD = fetchEye(px + ivec2(0, 1));
+
+        float dL = (zL > 0.0) ? abs(zC - zL) : 1e30;
+        float dR = (zR > 0.0) ? abs(zR - zC) : 1e30;
+        float dU = (zU > 0.0) ? abs(zC - zU) : 1e30;
+        float dD = (zD > 0.0) ? abs(zD - zC) : 1e30;
+
+        vec3 pC = viewPosFromDepth(px, zC, tanHalf);
+        vec3 dx = (dL < dR && dL < 1e29)
+                      ? (pC - viewPosFromDepth(px + ivec2(-1, 0), zL, tanHalf))
+                      : ((dR < 1e29) ? (viewPosFromDepth(px + ivec2(1, 0), zR, tanHalf) - pC) : vec3(1.0, 0.0, 0.0));
+        vec3 dy = (dU < dD && dU < 1e29)
+                      ? (pC - viewPosFromDepth(px + ivec2(0, -1), zU, tanHalf))
+                      : ((dD < 1e29) ? (viewPosFromDepth(px + ivec2(0, 1), zD, tanHalf) - pC) : vec3(0.0, 1.0, 0.0));
+
+        vec3 n = cross(dy, dx);
+        float nLen = length(n);
+        if (nLen > 1e-6)
+        {
+            normal = n / nLen;
+            if (normal.z > 0.0)
+                normal = -normal;
+        }
+
+        if (jp.sceneClass == 1u)
+        {
+            pixelClass = 1.0;
+        }
+        else
+        {
+            // Tier 2 (kDrawTagBackgroundMask != 0): restrict AO/contact shadows strictly to continuous
+            // 3D silhouettes/surfaces and reject piecewise-constant 16x8 tile staircases & seams.
+            float contThresh = max(0.025 * zC, 1e-3);
+            float sumRelContSlope = 0.0;
+            float validSlopeSamples = 0.0;
+            for (int oy = -1; oy <= 1; ++oy)
+            {
+                for (int ox = -1; ox <= 1; ++ox)
+                {
+                    ivec2 q = px + ivec2(ox, oy);
+                    float z0 = fetchEye(q);
+                    if (z0 <= 0.0)
+                        continue;
+                    float ct = max(0.025 * z0, 1e-3);
+                    float qL = fetchEye(q + ivec2(-1, 0));
+                    float qR = fetchEye(q + ivec2(1, 0));
+                    float qU = fetchEye(q + ivec2(0, -1));
+                    float qD = fetchEye(q + ivec2(0, 1));
+                    float sx = 0.0;
+                    if (qL > 0.0 && abs(qL - z0) < ct) sx = max(sx, abs(qL - z0));
+                    if (qR > 0.0 && abs(qR - z0) < ct) sx = max(sx, abs(qR - z0));
+                    float sy = 0.0;
+                    if (qU > 0.0 && abs(qU - z0) < ct) sy = max(sy, abs(qU - z0));
+                    if (qD > 0.0 && abs(qD - z0) < ct) sy = max(sy, abs(qD - z0));
+                    sumRelContSlope += sqrt(sx * sx + sy * sy) / max(z0, 1e-3);
+                    validSlopeSamples += 1.0;
+                }
+            }
+            float avgRelContSlope = (validSlopeSamples > 0.0) ? (sumRelContSlope / validSlopeSamples) : 0.0;
+            pixelClass = smoothstep(0.00045, 0.0016, avgRelContSlope);
+        }
+    }
+
+    imageStore(normalClassOut, px, vec4(normal, pixelClass));
+
+    if ((px.x & 1) == 0 && (px.y & 1) == 0)
+    {
+        float minZ = 1e30;
+        float maxZ = 0.0;
+        bool anyValid = false;
+        for (int dy = 0; dy < 2; ++dy)
+        {
+            for (int dx = 0; dx < 2; ++dx)
+            {
+                float s = fetchEye(px + ivec2(dx, dy));
+                if (s > 0.0)
+                {
+                    minZ = min(minZ, s);
+                    maxZ = max(maxZ, s);
+                    anyValid = true;
+                }
+            }
+        }
+        imageStore(halfDepthOut, px >> 1, vec4(anyValid ? minZ : 0.0, anyValid ? maxZ : 0.0, 0.0, 0.0));
+    }
+
+    if (jp.debugMode != 0u)
+    {
+        vec4 srcCol = texelFetch(colorTex, px, 0);
+        vec3 dbg = srcCol.rgb;
+        if (jp.debugMode == 1u)
+        {
+            float normD = (zC > 0.0) ? (1.0 / (1.0 + zC * 0.06)) : 0.0;
+            dbg = vec3(normD, pow(normD, 0.85), sqrt(normD));
+        }
+        else if (jp.debugMode == 2u)
+        {
+            dbg = (zC > 0.0) ? (normal * 0.5 + 0.5) : vec3(0.0);
+        }
+        else
+        {
+            dbg = (zC <= 0.0) ? vec3(0.08, 0.08, 0.12)
+                              : mix(vec3(0.75, 0.25, 0.25), vec3(0.25, 0.85, 0.45), pixelClass);
+        }
+        imageStore(debugOut, px, vec4(dbg, srcCol.a));
+    }
+}
+
+#endif

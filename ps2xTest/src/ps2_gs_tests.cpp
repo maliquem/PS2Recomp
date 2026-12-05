@@ -18,10 +18,14 @@
 #include "Stubs/GS.h"
 #include "ps2_prof.h"
 #include "ps2x/state_archive.h"
+#include "ps2_postprocess.h"
+
+#include <vulkan/vulkan.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -549,6 +553,132 @@ namespace
     {
         return static_cast<uint64_t>(x0) | (static_cast<uint64_t>(x1) << 16) | (static_cast<uint64_t>(y0) << 32) |
                (static_cast<uint64_t>(y1) << 48);
+    }
+
+    bool readGpuFloatBuffer(const GSHostGpuContext *ctx, uint64_t bufHandle, size_t count, std::vector<float> &out)
+    {
+        if (!ctx || !ctx->device || !ctx->instance || !ctx->physicalDevice || !ctx->queue ||
+            !ctx->getInstanceProcAddr || bufHandle == 0u || count == 0u)
+            return false;
+        auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx->getInstanceProcAddr);
+        auto inst = static_cast<VkInstance>(ctx->instance);
+        auto phys = static_cast<VkPhysicalDevice>(ctx->physicalDevice);
+        auto dev = static_cast<VkDevice>(ctx->device);
+        auto queue = static_cast<VkQueue>(ctx->queue);
+        auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(inst, "vkGetDeviceProcAddr"));
+        auto vkGetMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+            gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
+        if (!gdpa || !vkGetMemProps)
+            return false;
+
+#define LOAD_GS_VK(fn) auto p_##fn = reinterpret_cast<PFN_##fn>(gdpa(dev, #fn)); if (!p_##fn) return false;
+        LOAD_GS_VK(vkCreateBuffer)
+        LOAD_GS_VK(vkDestroyBuffer)
+        LOAD_GS_VK(vkGetBufferMemoryRequirements)
+        LOAD_GS_VK(vkAllocateMemory)
+        LOAD_GS_VK(vkFreeMemory)
+        LOAD_GS_VK(vkBindBufferMemory)
+        LOAD_GS_VK(vkMapMemory)
+        LOAD_GS_VK(vkCreateCommandPool)
+        LOAD_GS_VK(vkDestroyCommandPool)
+        LOAD_GS_VK(vkAllocateCommandBuffers)
+        LOAD_GS_VK(vkBeginCommandBuffer)
+        LOAD_GS_VK(vkEndCommandBuffer)
+        LOAD_GS_VK(vkCmdCopyBuffer)
+        LOAD_GS_VK(vkQueueSubmit)
+        LOAD_GS_VK(vkCreateFence)
+        LOAD_GS_VK(vkDestroyFence)
+        LOAD_GS_VK(vkWaitForFences)
+#undef LOAD_GS_VK
+
+        const VkDeviceSize bytes = static_cast<VkDeviceSize>(count) * sizeof(float);
+        VkBuffer stg = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        auto cleanup = [&]() {
+            if (fence) p_vkDestroyFence(dev, fence, nullptr);
+            if (pool) p_vkDestroyCommandPool(dev, pool, nullptr);
+            if (stg) p_vkDestroyBuffer(dev, stg, nullptr);
+            if (mem) p_vkFreeMemory(dev, mem, nullptr);
+        };
+
+        VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        bi.size = bytes;
+        bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (p_vkCreateBuffer(dev, &bi, nullptr, &stg) != VK_SUCCESS)
+        {
+            cleanup();
+            return false;
+        }
+        VkMemoryRequirements req{};
+        p_vkGetBufferMemoryRequirements(dev, stg, &req);
+        VkPhysicalDeviceMemoryProperties props{};
+        vkGetMemProps(phys, &props);
+        uint32_t typeIdx = UINT32_MAX;
+        const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        for (uint32_t i = 0; i < props.memoryTypeCount && typeIdx == UINT32_MAX; ++i)
+            if ((req.memoryTypeBits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want)
+                typeIdx = i;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.allocationSize = req.size;
+        ai.memoryTypeIndex = typeIdx;
+        void *mapped = nullptr;
+        if (typeIdx == UINT32_MAX || p_vkAllocateMemory(dev, &ai, nullptr, &mem) != VK_SUCCESS ||
+            p_vkBindBufferMemory(dev, stg, mem, 0) != VK_SUCCESS ||
+            p_vkMapMemory(dev, mem, 0, bytes, 0, &mapped) != VK_SUCCESS || !mapped)
+        {
+            cleanup();
+            return false;
+        }
+        VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        cpi.queueFamilyIndex = ctx->queueFamily;
+        if (p_vkCreateCommandPool(dev, &cpi, nullptr, &pool) != VK_SUCCESS)
+        {
+            cleanup();
+            return false;
+        }
+        VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cbai.commandPool = pool;
+        cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cbai.commandBufferCount = 1u;
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (p_vkAllocateCommandBuffers(dev, &cbai, &cmd) != VK_SUCCESS ||
+            p_vkCreateFence(dev, &fi, nullptr, &fence) != VK_SUCCESS)
+        {
+            cleanup();
+            return false;
+        }
+        VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        p_vkBeginCommandBuffer(cmd, &cbi);
+        VkBufferCopy cp{0u, 0u, bytes};
+        p_vkCmdCopyBuffer(cmd, reinterpret_cast<VkBuffer>(bufHandle), stg, 1u, &cp);
+        p_vkEndCommandBuffer(cmd);
+
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1u;
+        si.pCommandBuffers = &cmd;
+        VkResult sub = VK_SUCCESS;
+        if (ctx->queueLock)
+        {
+            std::lock_guard<std::mutex> lk(*ctx->queueLock);
+            sub = p_vkQueueSubmit(queue, 1u, &si, fence);
+        }
+        else
+        {
+            sub = p_vkQueueSubmit(queue, 1u, &si, fence);
+        }
+        if (sub != VK_SUCCESS || p_vkWaitForFences(dev, 1u, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS)
+        {
+            cleanup();
+            return false;
+        }
+        out.resize(count);
+        std::memcpy(out.data(), mapped, static_cast<size_t>(bytes));
+        cleanup();
+        return true;
     }
 }
 
@@ -7501,6 +7631,222 @@ void register_ps2_gs_tests()
                 }
             t.IsTrue(zReadMatches,
                      "read-only Z compute draw after overlapping local-to-local copy must see updated ZBP=10");
+        });
+
+        tc.Run("Etapa J depth tracking & dual-path gs_depth_resolve (Z32/Z24/Z16/Z16S, 1x & 4x)", [](TestCase &t)
+        {
+            struct JReset
+            {
+                JReset() { ps2post::resetDefaults(); }
+                ~JReset() { ps2post::resetDefaults(); }
+            } jReset;
+
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk)
+            {
+                std::cout << "  [skip] Vulkan compute unavailable; skipping Etapa J GS depth resolve tests" << std::endl;
+                return;
+            }
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            vk->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+
+            auto makeSprite = [](uint32_t fbp, uint32_t zbp, uint32_t zpsm, uint64_t testReg, bool zmask,
+                                 float x0, float y0, float x1, float y1, double z,
+                                 GSDrawTag tag, bool fge, uint8_t fogR, uint8_t fogG, uint8_t fogB,
+                                 uint32_t overrideHdId = 0u)
+            {
+                GSPrimitiveBatch b{};
+                b.vertexCount = 2u;
+                b.state.context.frame = {fbp, 1u, GS_PSM_CT32, 0u};
+                b.state.context.zbuf = {zbp, static_cast<uint8_t>(zpsm), zmask};
+                b.state.context.scissor = {0u, 63u, 0u, 63u};
+                b.state.context.test = testReg;
+                b.state.prim.type = GS_PRIM_SPRITE;
+                b.state.prim.fge = fge;
+                b.state.fogR = fogR;
+                b.state.fogG = fogG;
+                b.state.fogB = fogB;
+                b.state.drawTag = tag;
+                b.state.drawTagExplicit = true;
+                b.state.overrideHdId = overrideHdId;
+                b.vertices[0] = {x0, y0, z, 64, 64, 64, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                b.vertices[1] = {x1, y1, z, 64, 64, 64, 0x80, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                return b;
+            };
+
+            GSPresentationRequest req{};
+            req.pmode = makePmode(1u, 0u, 0u, 0u, 0u, 0x80u);
+            req.smode2 = 0ull;
+            req.dispfb1 = makeDispFb(0u, 1u, GS_PSM_CT32, 0u, 0u);
+            req.display1 = makeDisplay(0u, 0u, 0u, 0u, 63u, 63u);
+
+            // 1. Regra 1 zero-cost when J options are Off (default).
+            vk->Submit(makeSprite(0u, 30u, GS_PSM_Z24, (1ull << 16u) | (2ull << 17u), false,
+                                  0.0f, 0.0f, 64.0f, 64.0f, 0x100000, GSDrawTag::Scene, false, 0, 0, 0));
+            GSGpuFrame gpu{};
+            vk->PresentGpu(req, gpu);
+            t.IsTrue(!gpu.depthValid && gpu.depthBuffer == 0u,
+                     "Regra 1: PresentGpuWithCommit must not resolve depth when J options are Off");
+            const auto tracked1 = vk->LastSceneZTargetForTests();
+            t.IsTrue(tracked1.valid && tracked1.zbp == GSInternal::framePageBaseToBlock(30u) &&
+                         tracked1.zpsm == GS_PSM_Z24 && tracked1.isReverseZ,
+                     "Z target tracking captures Zbp/Zpsm/isReverseZ even when resolution is gated");
+
+            // 2. ZTE=0 && !zmask, Ui/Wing exclusion, Dominant fog preference, and movie bypass.
+            vk->Reset();
+            ps2post::ao.store(static_cast<int>(ps2post::AoMode::Medium));
+            // ZTE=0, ZTST=ALWAYS (bit17=1), !zmask -> writes Z, isReverseZ=false.
+            vk->Submit(makeSprite(0u, 40u, GS_PSM_Z24, (1ull << 17u), false,
+                                  0.0f, 0.0f, 64.0f, 64.0f, 0x400000, GSDrawTag::Scene, true, 64, 128, 192));
+            // Tiny blended flash without Z write and distinct fog -> loses to Z-writing scene fog.
+            vk->Submit(makeSprite(0u, 40u, GS_PSM_Z24, (1ull << 17u), true,
+                                  0.0f, 0.0f, 4.0f, 4.0f, 0x400000, GSDrawTag::Scene, true, 255, 0, 0));
+            // UI & widescreen wing with !zmask must NOT hijack sceneZTarget.
+            vk->Submit(makeSprite(0u, 80u, GS_PSM_Z32, (1ull << 16u) | (1ull << 17u), false,
+                                  0.0f, 0.0f, 64.0f, 64.0f, 0x1000, GSDrawTag::Ui, false, 0, 0, 0));
+            vk->Submit(makeSprite(0u, 120u, GS_PSM_Z32, (1ull << 16u) | (1ull << 17u), false,
+                                  0.0f, 0.0f, 64.0f, 64.0f, 0x1000, GSDrawTag::Background, false, 0, 0, 0, 777u));
+            vk->PresentGpu(req, gpu);
+            const auto tracked2 = vk->LastSceneZTargetForTests();
+            t.IsTrue(tracked2.valid && tracked2.zbp == GSInternal::framePageBaseToBlock(40u) && !tracked2.isReverseZ,
+                     "ZTE=0 && !zmask captured (isReverseZ=false) while Ui and widescreen wing draws are excluded");
+            t.IsTrue(gpu.depthValid && gpu.depthBuffer != 0u && gpu.depthWidth == 64u && gpu.depthHeight == 64u,
+                     "Active J resolves depth buffer at 1x");
+            t.IsTrue(gpu.fogEnabled && std::fabs(gpu.fogB - (192.0f / 255.0f)) < 0.02f && gpu.fogR < 0.35f,
+                     "Dominant Z-writing fog color wins over small non-Z flash");
+
+            GSPresentationRequest movieReq = req;
+            movieReq.movie = true;
+            vk->PresentGpu(movieReq, gpu);
+            t.IsTrue(!gpu.depthValid && !gpu.fogEnabled && gpu.bgSceneKey == 0u,
+                     "Movie frames bypass depth resolve, fog, and bgSceneKey");
+
+            // 3. Z32, Z24, Z16, Z16S (even x=2 & odd x=10 addrHalf16) readback verification at 1x, 4x Sample, and 4x Hardware.
+            struct ZFmtCase
+            {
+                const char *name;
+                uint32_t zpsm;
+                double zEven;
+                double zOdd;
+                float expEven;
+                float expOdd;
+            };
+            const ZFmtCase cases[] = {
+                {"Z32",  GS_PSM_Z32,  static_cast<double>(0xA0000000u), static_cast<double>(0x40000000u),
+                 static_cast<float>(0xA0000000u) / 4294967295.0f, static_cast<float>(0x40000000u) / 4294967295.0f},
+                {"Z24",  GS_PSM_Z24,  static_cast<double>(0xC08040u),   static_cast<double>(0x304020u),
+                 static_cast<float>(0xC08040u) / 16777215.0f, static_cast<float>(0x304020u) / 16777215.0f},
+                {"Z16",  GS_PSM_Z16,  static_cast<double>(0xA55Au),     static_cast<double>(0x3C3Cu),
+                 static_cast<float>(0xA55Au) / 65535.0f, static_cast<float>(0x3C3Cu) / 65535.0f},
+                {"Z16S", GS_PSM_Z16S, static_cast<double>(0x9182u),     static_cast<double>(0x4567u),
+                 static_cast<float>(0x9182u) / 65535.0f, static_cast<float>(0x4567u) / 65535.0f},
+            };
+            struct ModeCfg
+            {
+                const char *label;
+                uint32_t scale;
+                GSScaleMode mode;
+            };
+            const ModeCfg modes[] = {
+                {"1x", 1u, GSScaleMode::Sample},
+                {"4x-Sample", 4u, GSScaleMode::Sample},
+                {"4x-Hardware", 4u, GSScaleMode::Hardware},
+            };
+
+            for (const ModeCfg &mc : modes)
+            {
+                if (mc.mode == GSScaleMode::Hardware && !vk->HardwareRasterAvailable())
+                    continue;
+                for (const ZFmtCase &zc : cases)
+                {
+                    vk->Reset();
+                    vk->SetRenderScale(mc.scale, mc.mode);
+                    const uint64_t alwaysZ = (1ull << 16u) | (1ull << 17u);
+                    // x=0..8 hits even addrHalf16 (h&1==0); x=8..16 hits odd addrHalf16 (h&1==1).
+                    vk->Submit(makeSprite(0u, 32u, zc.zpsm, alwaysZ, false,
+                                          0.0f, 0.0f, 8.0f, 16.0f, zc.zEven, GSDrawTag::Scene, false, 0, 0, 0));
+                    vk->Submit(makeSprite(0u, 32u, zc.zpsm, alwaysZ, false,
+                                          8.0f, 0.0f, 16.0f, 16.0f, zc.zOdd, GSDrawTag::Scene, false, 0, 0, 0));
+                    vk->PresentGpu(req, gpu);
+                    t.IsTrue(gpu.depthValid && gpu.depthWidth == 64u * mc.scale && gpu.depthHeight == 64u * mc.scale,
+                             std::string(mc.label) + " " + zc.name + " depthValid & extent");
+                    std::vector<float> resolved;
+                    t.IsTrue(readGpuFloatBuffer(vk->HostGpuContext(), gpu.depthBuffer,
+                                                size_t(gpu.depthWidth) * gpu.depthHeight, resolved),
+                             std::string(mc.label) + " " + zc.name + " GPU readback");
+                    const uint32_t ry = 4u * mc.scale;
+                    const float gotEven = resolved[size_t(ry) * gpu.depthWidth + (2u * mc.scale)];
+                    const float gotOdd = resolved[size_t(ry) * gpu.depthWidth + (10u * mc.scale)];
+                    const float tol = (zc.zpsm == GS_PSM_Z32) ? 1e-4f : 5e-5f;
+                    t.IsTrue(std::fabs(gotEven - zc.expEven) < tol,
+                             std::string(mc.label) + " " + zc.name + " even half-word Z");
+                    t.IsTrue(std::fabs(gotOdd - zc.expOdd) < tol,
+                             std::string(mc.label) + " " + zc.name + " odd half-word Z");
+                }
+
+                // 4. Shared-Z double-buffered snapshot preserved when backbuffer clears shared Z before Present.
+                for (int clearKind = 0; clearKind < 2; ++clearKind)
+                {
+                    vk->Reset();
+                    vk->SetRenderScale(mc.scale, mc.mode);
+                    vk->PresentGpu(req, gpu); // latches 64x64 present size as in a real frame loop
+                    const uint64_t revZ = (1ull << 16u) | (2ull << 17u); // ZTE=1, ZTST=GEQUAL
+                    const uint64_t clrZ = (clearKind == 0) ? ((1ull << 16u) | (1ull << 17u)) : 0ull; // ALWAYS or ZTE=0
+                    vk->Submit(makeSprite(0u, 40u, GS_PSM_Z16S, revZ, false,
+                                          0.0f, 0.0f, 32.0f, 32.0f, static_cast<double>(0x9182u),
+                                          GSDrawTag::Scene, false, 0, 0, 0));
+                    vk->Submit(makeSprite(32u, 40u, GS_PSM_Z16S, clrZ, false,
+                                          0.0f, 0.0f, 64.0f, 64.0f, 0.0,
+                                          GSDrawTag::Scene, false, 0, 0, 0));
+                    vk->PresentGpu(req, gpu);
+                    t.IsTrue(gpu.depthValid && gpu.depthWidth == 64u * mc.scale && gpu.depthHeight == 64u * mc.scale,
+                             std::string(mc.label) + " shared-Z snapshot valid (clr=" + std::to_string(clearKind) + ")");
+                    std::vector<float> snapDepth;
+                    t.IsTrue(readGpuFloatBuffer(vk->HostGpuContext(), gpu.depthBuffer,
+                                                size_t(gpu.depthWidth) * gpu.depthHeight, snapDepth),
+                             std::string(mc.label) + " shared-Z readback");
+                    const float gotSnap = snapDepth[size_t(8u * mc.scale) * gpu.depthWidth + (8u * mc.scale)];
+                    const float expSnap = static_cast<float>(0x9182u) / 65535.0f;
+                    t.IsTrue(std::fabs(gotSnap - expSnap) < 5e-5f,
+                             std::string(mc.label) + " shared-Z preserved before clear (clr=" + std::to_string(clearKind) + ")");
+                }
+
+                // 5. Off-screen staleBlocks on an active depth page must not drop clean HW depthImage blocks.
+                if (mc.mode == GSScaleMode::Hardware)
+                {
+                    vk->Reset();
+                    vk->SetRenderScale(mc.scale, mc.mode);
+                    GSPresentationRequest req96 = req;
+                    req96.dispfb1 = makeDispFb(0u, 2u, GS_PSM_CT32, 0u, 0u);
+                    req96.display1 = makeDisplay(0u, 0u, 0u, 0u, 95u, 63u);
+                    GSPrimitiveBatch sp96 = makeSprite(0u, 40u, GS_PSM_Z16S, (1ull << 16u) | (1ull << 17u), false,
+                                                       0.0f, 0.0f, 96.0f, 64.0f, static_cast<double>(0x9182u),
+                                                       GSDrawTag::Scene, false, 0, 0, 0);
+                    sp96.state.context.frame.fbw = 2u;
+                    sp96.state.context.scissor = {0u, 95u, 0u, 63u};
+                    vk->Submit(sp96);
+                    GSTransferCommand offUp{};
+                    offUp.direction = 0u;
+                    offUp.bitbltbuf = {0u, 0u, 0u, 40u * 32u, 2u, GS_PSM_Z16S};
+                    offUp.trxpos = {0u, 0u, 96u, 0u, 0u};
+                    offUp.trxreg = {16u, 8u};
+                    std::vector<uint8_t> zeros(16u * 8u * 2u, 0u);
+                    vk->BeginTransfer(offUp);
+                    vk->UploadImage(zeros.data(), static_cast<uint32_t>(zeros.size()));
+                    vk->PresentGpu(req96, gpu);
+                    t.IsTrue(gpu.depthValid && gpu.depthWidth == 96u * mc.scale && gpu.depthHeight == 64u * mc.scale,
+                             "4x-Hardware offscreen-stale Z16S depth valid");
+                    std::vector<float> z96;
+                    t.IsTrue(readGpuFloatBuffer(vk->HostGpuContext(), gpu.depthBuffer,
+                                                size_t(gpu.depthWidth) * gpu.depthHeight, z96),
+                             "4x-Hardware offscreen-stale Z16S readback");
+                    const float gotOn = z96[size_t(8u * mc.scale) * gpu.depthWidth + (72u * mc.scale)];
+                    const float expOn = static_cast<float>(0x9182u) / 65535.0f;
+                    t.IsTrue(std::fabs(gotOn - expOn) < 5e-5f,
+                             "4x-Hardware offscreen staleBlocks preserve on-screen page 41 HW depth");
+                }
+            }
         });
     });
 }

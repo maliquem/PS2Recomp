@@ -2096,6 +2096,19 @@ public:
     {
         return slot >= 0 && slot < kTotalTargets && colors[slot].ready;
     }
+    void *depthSet(int zslot) override
+    {
+        return zslot >= 0 && zslot < kTotalZTargets && depths[zslot].ready ? static_cast<void *>(depths[zslot].set) : nullptr;
+    }
+    void prepareDepthRead(void *cmd, int zslot) override
+    {
+        if (zslot >= 0 && zslot < kTotalZTargets && depths[zslot].ready)
+            transitionSlot(static_cast<VkCommandBuffer>(cmd), depths[zslot], true, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+    }
+    bool depthReady(int zslot) const override
+    {
+        return zslot >= 0 && zslot < kTotalZTargets && depths[zslot].ready;
+    }
     void copyColorToBuffer(void *cmd,
                            int slot,
                            uint64_t dstBuffer,

@@ -219,6 +219,48 @@ private:
         uint32_t pmode, background, field, parity, scale;
     };
 
+    struct DepthResolvePush
+    {
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t zbp = 0u;
+        uint32_t fbw = 10u;
+        uint32_t zpsm = 49u;
+        uint32_t originX = 0u;
+        uint32_t originY = 0u;
+        uint32_t field = 0u;
+        uint32_t parity = 0u;
+        uint32_t scale = 1u;
+        uint32_t hasImage = 0u;
+        uint32_t pad = 0u;
+    };
+
+    struct DepthResolveRequest
+    {
+        DepthResolvePush push{};
+        int zslot = -1;
+        ps2vk::VkBuffer copyFromBuffer = nullptr;
+        bool isReverseZ = true;
+        bool valid = false;
+    };
+
+    struct SceneZTarget
+    {
+        uint32_t zbp = 0u;
+        uint32_t fbw = 10u;
+        uint32_t zpsm = GS_PSM_Z24;
+        bool isReverseZ = true;
+        bool valid = false;
+    };
+
+    struct SceneFogState
+    {
+        float r = 0.0f;
+        float g = 0.0f;
+        float b = 0.0f;
+        bool enabled = false;
+    };
+
     enum class CmdKind : uint8_t
     {
         Upload,
@@ -229,7 +271,8 @@ private:
         HwDecode,    // GSScaleMode::Hardware: m_hwDecodes[firstTile, firstTile + tileCount) into the atlas (ficha gpu-modo-c 3b)
         Reduce,      // without the 1x pass: m_reduceCopies[firstTile, firstTile + tileCount) (page | slot << 16), each
                      // plane's subsample 0 into its 1x page (ficha imagem-autoridade passo 2)
-        UiBatch,     // Etapa E: separated premultiplied RGBA8 UI raster batch into kUiColorSlot/kUiDepthSlot
+        UiBatch,       // Etapa E: separated premultiplied RGBA8 UI raster batch into kUiColorSlot/kUiDepthSlot
+        SnapshotDepth, // Etapa J: captures completed depth for an FBP before another FBP overwrites shared Z
     };
 
     // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
@@ -339,7 +382,13 @@ private:
     void submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const;
     bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height, uint32_t scale,
                                bool also1x, bool readbackScaled, bool countFrame = true,
-                               const UiCopyRequest *uiCopy = nullptr, bool captureRedraw = false) const;
+                               const UiCopyRequest *uiCopy = nullptr, bool captureRedraw = false,
+                               const DepthResolveRequest *depthReq = nullptr) const;
+    bool ensureDepthResolveUnlocked(uint32_t scale, bool wantImage);
+    DepthResolveRequest prepareDepthResolveUnlocked(uint32_t fbpBlock, uint32_t width, uint32_t height,
+                                                    uint32_t originX, uint32_t originY, uint32_t field,
+                                                    uint32_t parity, uint32_t scale, SceneZTarget &ioZTarget,
+                                                    bool &ioPendingSubmitted);
     void syncGpuToCpuUnlocked() const;
     void syncCpuToGpuUnlocked();
     void readClutUnlocked(uint8_t *out) const;
@@ -638,6 +687,73 @@ private:
     ps2vk::VkBuffer m_presentImagePagesSet = nullptr; // the pages buffer m_presentScaledDescSet holds
     bool m_presentImageTried = false;                 // the pipeline was attempted for this raster
     bool presentImagePipelineUnlocked();
+    // Etapa J: lazy depth resolve pipelines & outputs (Regra 1: stays null/unallocated while J effects are Off).
+    ps2vk::VkDescriptorPool m_depthDescPool = nullptr;
+    ps2vk::VkDescriptorSet m_depthResolve1xSet = nullptr;
+    ps2vk::VkDescriptorSet m_depthResolveScaledSet = nullptr;
+    ps2vk::VkPipelineLayout m_depthResolve1xLayout = nullptr;
+    ps2vk::VkPipeline m_depthResolve1xPipeline = nullptr;
+    ps2vk::VkPipelineLayout m_depthResolveScaledLayout = nullptr;
+    ps2vk::VkPipeline m_depthResolveScaledPipeline = nullptr;
+    ps2vk::VkPipelineLayout m_depthResolveImageLayout = nullptr;
+    ps2vk::VkPipeline m_depthResolveImagePipeline = nullptr;
+    bool m_depthImageTried = false;
+    GpuBuffer m_presentDepth{};
+    GpuBuffer m_depthImagePages{};
+    ps2vk::VkBuffer m_depthBound1xBuf = nullptr;
+    ps2vk::VkBuffer m_depthBoundScaledBuf = nullptr;
+    ps2vk::VkBuffer m_depthBoundPagesBuf = nullptr;
+    uint32_t m_depthScaledSetGen = 0xFFFFFFFFu;
+    static constexpr uint32_t kMaxZSnapSlots = 6u;
+    struct DepthSnapSlot
+    {
+        GpuBuffer buf{};
+        GpuBuffer pages{};
+        ps2vk::VkDescriptorSet set1x = nullptr;
+        ps2vk::VkDescriptorSet setScaled = nullptr;
+        ps2vk::VkBuffer bound1xBuf = nullptr;
+        ps2vk::VkBuffer boundScaledBuf = nullptr;
+        ps2vk::VkBuffer boundPagesBuf = nullptr;
+        uint32_t scaledGen = 0xFFFFFFFFu;
+        uint32_t fbpBlock = UINT32_MAX;
+        uint32_t zbp = 0u;
+        uint32_t fbw = 10u;
+        uint32_t zpsm = GS_PSM_Z24;
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t scale = 1u;
+        bool isReverseZ = true;
+        bool valid = false;
+        bool pendingSubmit = false;
+        uint64_t seq = 0u;
+        uint64_t lastSubmitSerial = 0u;
+    };
+    struct DepthSnapCmd
+    {
+        uint32_t slotIdx = 0u;
+        DepthResolvePush push{};
+        int zslot = -1;
+    };
+    struct ZBufferOwner
+    {
+        uint32_t fbpBlock = UINT32_MAX;
+        uint32_t zbp = 0u;
+        uint32_t fbw = 10u;
+        uint32_t zpsm = GS_PSM_Z24;
+        bool sawZTest = false;
+        bool snapped = false;
+    };
+    mutable std::array<DepthSnapSlot, kMaxZSnapSlots> m_zSnapSlots{};
+    mutable std::vector<DepthSnapCmd> m_zSnapCmds;
+    mutable std::unordered_map<uint32_t, ZBufferOwner> m_zOwners;
+    mutable uint64_t m_zSnapSeq = 0u;
+    mutable std::atomic<uint64_t> m_presentSnapBufBits{0u};
+    mutable uint32_t m_lastPresentW = 640u;
+    mutable uint32_t m_lastPresentH = 224u;
+    mutable uint32_t m_lastPresentOx = 0u;
+    mutable uint32_t m_lastPresentOy = 0u;
+    mutable uint32_t m_lastPresentField = 0u;
+    mutable uint32_t m_lastPresentParity = 0u;
     ps2vk::VkPipelineLayout m_expandLayout = nullptr;
     ps2vk::VkPipeline m_expandPipeline = nullptr;
     GpuBuffer m_scaleTable{};
@@ -840,13 +956,57 @@ private:
         bool tallBuffer = false;
         uint8_t solidStreak = 0u;
         uint32_t endPage = 0u;
+        struct ZCandidate
+        {
+            uint32_t zbp = 0u;
+            uint32_t fbw = 10u;
+            uint32_t zpsm = GS_PSM_Z24;
+            uint64_t areaWeight = 0u;
+            bool sawZTest = false;
+        };
+        std::array<ZCandidate, 4> zCands{};
+        uint32_t zCandCount = 0u;
+        SceneZTarget committedZ{};
+        bool hasNonUiDraw = false;
+        uint64_t fogZWeight = 0u;
+        uint64_t fogZr = 0u, fogZg = 0u, fogZb = 0u;
+        uint64_t fogNzWeight = 0u;
+        uint64_t fogNzr = 0u, fogNzg = 0u, fogNzb = 0u;
+        SceneFogState committedFog{};
     };
     mutable std::unordered_map<uint32_t, FbpSceneState> m_fbpSceneState;
     void noteVramWriteToFbpStateUnlocked(uint32_t dstFirstPage, uint32_t dstLastPage) const;
+    int findCleanHwDepthSlotUnlocked(uint32_t zbp, uint32_t fbw, uint32_t zpsm,
+                                     uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                     const PageMask &zPages, PageMask &outFromImage) const;
+    bool bindDepthResolveBuffersUnlocked(ps2vk::VkDescriptorSet &ioSet1x, ps2vk::VkDescriptorSet &ioSetScaled,
+                                         ps2vk::VkBuffer &ioBound1x, ps2vk::VkBuffer &ioBoundScaled,
+                                         ps2vk::VkBuffer &ioBoundPages, uint32_t &ioScaledGen,
+                                         const GpuBuffer &dstBuf, GpuBuffer &ioPagesBuf,
+                                         const PageMask &fromImage, uint32_t scale);
+    void dispatchDepthResolveCmdUnlocked(ps2vk::VkCommandBuffer cb, const DepthResolvePush &dp, int zslot,
+                                         ps2vk::VkBuffer dstBuf, ps2vk::VkDescriptorSet set1x,
+                                         ps2vk::VkDescriptorSet setScaled, int partSlot,
+                                         bool preBarrier, ps2vk::VkPipeline &ioBoundPipe) const;
+    void queueDepthSnapshotUnlocked(const ZBufferOwner &prev);
+    const DepthSnapSlot *findValidDepthSnapUnlocked(uint32_t fbpBlock, uint32_t zbp, uint32_t width,
+                                                    uint32_t height, uint32_t scale) const;
+    void invalidateDepthSnapsUnlocked(bool destroyBufs);
+    void recordSceneDepthAndFogDrawUnlocked(const GSPrimitiveBatch &batch, uint32_t fbpBlock, uint64_t area);
     bool resolveFbpSolidSceneOnlyBlockUnlocked(uint32_t fbpBlock, bool commit) const;
+    SceneZTarget resolveFbpZTargetBlockUnlocked(uint32_t fbpBlock, bool commit) const;
+    SceneFogState resolveFbpFogBlockUnlocked(uint32_t fbpBlock, bool commit) const;
+    mutable SceneZTarget m_sceneZTarget{};
     mutable bool m_frameHasWidescreen2d = false;
     mutable std::vector<uint64_t> m_frameBgPs2tKeys;
     std::atomic<uint64_t> m_prevFrameBgSetKey{0u};
+
+public:
+    SceneZTarget LastSceneZTargetForTests() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_sceneZTarget;
+    }
 
     // Etapa I.2: Smooth Motion redraw draw-list & VRAM/CLUT snapshot.
     GpuBuffer m_redrawVram[2]{};

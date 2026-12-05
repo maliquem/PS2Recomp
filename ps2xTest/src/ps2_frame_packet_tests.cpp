@@ -224,5 +224,84 @@ void register_ps2_frame_packet_tests()
 
             ps2post::resetDefaults();
         });
+
+        tc.Run("Etapa J contracts (GSDepthProjKind, depth, fog, bgSceneKey) and Regra 1 env parsing", [](TestCase &t)
+        {
+            ps2post::resetDefaults();
+            t.IsTrue(!ps2post::isDepthEffectActive(), "Regra 1: all J depth options must default to Off");
+
+            GSGpuFrame gpu{};
+            gpu.buffer = 0x1000ull;
+            gpu.width = 640u;
+            gpu.height = 448u;
+            gpu.depthBuffer = 0x2000ull;
+            gpu.depthWidth = 640u;
+            gpu.depthHeight = 448u;
+            gpu.depthZpsm = GS_PSM_Z24;
+            gpu.depthValid = true;
+            gpu.depthReverseZ = true;
+            gpu.bgSceneKey = 0xABCDEF0123456789ull;
+            gpu.fogR = 0.25f;
+            gpu.fogG = 0.50f;
+            gpu.fogB = 0.75f;
+            gpu.fogEnabled = true;
+            gpu.widescreen2dBackdrop = true;
+            gpu.camera.valid = true;
+            gpu.camera.clipSpace = true;
+            gpu.camera.depthProjKind = GSDepthProjKind::GsScreen;
+
+            const FramePacket pkt = FramePacket::fromGpuFrame(gpu);
+            t.IsTrue(pkt.depth.valid, "FramePacket::fromGpuFrame copies valid depth flag");
+            t.Equals(pkt.depth.buffer, gpu.depthBuffer, "FramePacket::depth.buffer propagated");
+            t.Equals(pkt.depth.width, 640u, "FramePacket::depth.width propagated");
+            t.Equals(pkt.depth.height, 448u, "FramePacket::depth.height propagated");
+            t.Equals(pkt.depth.zpsm, static_cast<uint32_t>(GS_PSM_Z24), "FramePacket::depth.zpsm propagated");
+            t.IsTrue(pkt.depth.isReverseZ, "FramePacket::depth.isReverseZ propagated");
+            t.Equals(pkt.bgSceneKey, gpu.bgSceneKey, "FramePacket::bgSceneKey propagated");
+            t.IsTrue(pkt.fogEnabled && std::fabs(pkt.fogG - 0.50f) < 1e-5f, "FramePacket::fog propagated");
+            t.IsTrue(pkt.widescreen2dBackdrop, "FramePacket::widescreen2dBackdrop propagated");
+            t.Equals(static_cast<int>(pkt.camera.depthProjKind),
+                     static_cast<int>(GSDepthProjKind::GsScreen),
+                     "GSCameraData::depthProjKind propagated");
+
+            gpu.depthValid = false;
+            const FramePacket pktOff = FramePacket::fromGpuFrame(gpu);
+            t.IsTrue(!pktOff.depth.valid && pktOff.depth.buffer == 0u,
+                     "FramePacket::depth stays invalid when GSGpuFrame::depthValid is false");
+
+            // Check PS2X_J_* env loading & resetDefaults().
+#ifdef _WIN32
+            _putenv_s("PS2X_J_AO", "high");
+            _putenv_s("PS2X_J_DEPTH_FOG", "1");
+            _putenv_s("PS2X_J_CONTACT_SHADOWS", "1");
+            _putenv_s("PS2X_J_DEBUG_Z", "normals");
+#else
+            setenv("PS2X_J_AO", "high", 1);
+            setenv("PS2X_J_DEPTH_FOG", "1", 1);
+            setenv("PS2X_J_CONTACT_SHADOWS", "1", 1);
+            setenv("PS2X_J_DEBUG_Z", "normals", 1);
+#endif
+            ps2post::loadFromUserConfig();
+            t.Equals(ps2post::ao.load(), static_cast<int>(ps2post::AoMode::High), "PS2X_J_AO=high parsed");
+            t.IsTrue(ps2post::depthFog.load(), "PS2X_J_DEPTH_FOG=1 parsed");
+            t.IsTrue(ps2post::contactShadows.load(), "PS2X_J_CONTACT_SHADOWS=1 parsed");
+            t.Equals(ps2post::debugDepth.load(), static_cast<int>(ps2post::DebugDepthMode::Normals),
+                     "PS2X_J_DEBUG_Z=normals parsed");
+            t.IsTrue(ps2post::isDepthEffectActive(), "isDepthEffectActive reflects enabled J options");
+            t.IsTrue(ps2post::isUiSeparationActive(), "Auto separateUi activates when J depth effects are enabled");
+#ifdef _WIN32
+            _putenv_s("PS2X_J_AO", "");
+            _putenv_s("PS2X_J_DEPTH_FOG", "");
+            _putenv_s("PS2X_J_CONTACT_SHADOWS", "");
+            _putenv_s("PS2X_J_DEBUG_Z", "");
+#else
+            unsetenv("PS2X_J_AO");
+            unsetenv("PS2X_J_DEPTH_FOG");
+            unsetenv("PS2X_J_CONTACT_SHADOWS");
+            unsetenv("PS2X_J_DEBUG_Z");
+#endif
+            ps2post::resetDefaults();
+            t.IsTrue(!ps2post::isDepthEffectActive(), "resetDefaults restores Regra 1 default-off J state");
+        });
     });
 }

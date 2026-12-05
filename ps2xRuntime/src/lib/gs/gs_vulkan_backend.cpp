@@ -1959,6 +1959,11 @@ void GSVulkanBackend::destroyVulkan()
         for (FrameSlot *slot : slots)
             if (slot->fence) m_vk.vkDestroyFence(m_device, slot->fence, nullptr);
         if (m_presentFence) m_vk.vkDestroyFence(m_device, m_presentFence, nullptr);
+        if (m_depthDescPool) m_vk.vkDestroyDescriptorPool(m_device, m_depthDescPool, nullptr);
+        if (m_depthResolve1xPipeline) m_vk.vkDestroyPipeline(m_device, m_depthResolve1xPipeline, nullptr);
+        if (m_depthResolve1xLayout) m_vk.vkDestroyPipelineLayout(m_device, m_depthResolve1xLayout, nullptr);
+        if (m_depthResolveScaledPipeline) m_vk.vkDestroyPipeline(m_device, m_depthResolveScaledPipeline, nullptr);
+        if (m_depthResolveScaledLayout) m_vk.vkDestroyPipelineLayout(m_device, m_depthResolveScaledLayout, nullptr);
         if (m_tsPool) m_vk.vkDestroyQueryPool(m_device, m_tsPool, nullptr);
         m_tsPool = nullptr;
         if (m_partPool) m_vk.vkDestroyQueryPool(m_device, m_partPool, nullptr);
@@ -1996,6 +2001,12 @@ void GSVulkanBackend::destroyVulkan()
         destroyBuffer(m_fallbackVram);
         destroyBuffer(m_presentOut);
         destroyBuffer(m_presentUi);
+        destroyBuffer(m_presentDepth);
+        destroyBuffer(m_depthImagePages);
+        invalidateDepthSnapsUnlocked(true);
+        m_zOwners.clear();
+        m_zSnapCmds.clear();
+        m_presentSnapBufBits.store(0u, std::memory_order_relaxed);
         for (uint32_t i = 0u; i < 2u; ++i)
         {
             destroyBuffer(m_redrawClut[i]);
@@ -2037,6 +2048,20 @@ void GSVulkanBackend::destroyVulkan()
     m_presentScaledDescSet = nullptr;
     m_presentScaledPipeline = nullptr;
     m_presentScaledLayout = nullptr;
+    m_depthDescPool = nullptr;
+    m_depthResolve1xSet = nullptr;
+    m_depthResolveScaledSet = nullptr;
+    m_depthResolve1xPipeline = nullptr;
+    m_depthResolve1xLayout = nullptr;
+    m_depthResolveScaledPipeline = nullptr;
+    m_depthResolveScaledLayout = nullptr;
+    m_depthResolveImagePipeline = nullptr;
+    m_depthResolveImageLayout = nullptr;
+    m_depthImageTried = false;
+    m_depthBound1xBuf = nullptr;
+    m_depthBoundScaledBuf = nullptr;
+    m_depthBoundPagesBuf = nullptr;
+    m_depthScaledSetGen = 0xFFFFFFFFu;
     m_tileScaledPipeline = nullptr;
     m_tileScaledLayout = nullptr;
     m_tileSamplePipeline = nullptr;
@@ -3019,7 +3044,8 @@ bool usePresentImage()
 
 bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height,
                                             uint32_t scale, bool also1x, bool readbackScaled, bool countFrame,
-                                            const UiCopyRequest *uiCopy, bool captureRedraw) const
+                                            const UiCopyRequest *uiCopy, bool captureRedraw,
+                                            const DepthResolveRequest *depthReq) const
 {
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
@@ -3136,6 +3162,43 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         }
     }
     // Extension point: post-processing passes over the scaled output go here, on this present-only command buffer.
+    if (depthReq && depthReq->valid && m_presentDepth.buffer)
+    {
+        const DepthResolvePush &dp = depthReq->push;
+        const uint32_t dScale = std::max(dp.scale, 1u);
+        const int partSlot = (dScale <= 1u) ? kPPresent1x : kPPresentS;
+        if (depthReq->copyFromBuffer)
+        {
+            const ps2vk::VkDeviceSize outBytes =
+                static_cast<ps2vk::VkDeviceSize>(dp.width * dScale) * (dp.height * dScale) * sizeof(float);
+            partSwitchUnlocked(m_presentCmdBuf, m_presentParts, partSlot);
+            ps2vk::VkBufferMemoryBarrier srcReady{};
+            srcReady.sType = ps2vk::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+            srcReady.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+            srcReady.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT;
+            srcReady.srcQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
+            srcReady.dstQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
+            srcReady.buffer = depthReq->copyFromBuffer;
+            srcReady.offset = 0u;
+            srcReady.size = outBytes;
+            m_vk.vkCmdPipelineBarrier(m_presentCmdBuf,
+                                      ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                      ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                      0u, 0u, nullptr, 1u, &srcReady, 0u, nullptr);
+            const ps2vk::VkBufferCopy copy{0u, 0u, outBytes};
+            m_vk.vkCmdCopyBuffer(m_presentCmdBuf, depthReq->copyFromBuffer, m_presentDepth.buffer, 1u, &copy);
+            hostBarrier(m_presentDepth.buffer, outBytes,
+                        ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT,
+                        ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT | ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        ps2vk::VK_ACCESS_TRANSFER_READ_BIT | ps2vk::VK_ACCESS_SHADER_READ_BIT);
+        }
+        else
+        {
+            ps2vk::VkPipeline unusedBound = nullptr;
+            dispatchDepthResolveCmdUnlocked(m_presentCmdBuf, dp, depthReq->zslot, m_presentDepth.buffer,
+                                            m_depthResolve1xSet, m_depthResolveScaledSet, partSlot, false, unusedBound);
+        }
+    }
     if (uiCopy && uiCopy->raster && uiCopy->buffer)
         uiCopy->raster->copyColorToBuffer(m_presentCmdBuf, uiCopy->slot, reinterpret_cast<uint64_t>(uiCopy->buffer),
                                           uiCopy->srcX, uiCopy->srcY, uiCopy->width, uiCopy->height);
@@ -3306,6 +3369,26 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         growScalePoolUnlocked(cb);
         if (m_cur.scaleGen != m_scaleGen)
             updateScaledSlotSetsUnlocked(m_cur);
+        for (const DepthSnapCmd &sc : m_zSnapCmds)
+        {
+            DepthSnapSlot &slot = m_zSnapSlots[sc.slotIdx];
+            if (sc.push.scale > 1u && slot.setScaled && slot.scaledGen != m_scaleGen &&
+                slot.buf.buffer && slot.pages.buffer && m_scaleTable.buffer && m_scalePool.buffer)
+            {
+                const ps2vk::VkDescriptorBufferInfo infos[6] = {
+                    {m_vramGpu.buffer, 0u, m_vramGpu.size},
+                    {m_clutGpu.buffer, 0u, m_clutGpu.size},
+                    {slot.buf.buffer, 0u, slot.buf.size},
+                    {m_scaleTable.buffer, 0u, m_scaleTable.size},
+                    {m_scalePool.buffer, 0u, m_scalePool.size},
+                    {slot.pages.buffer, 0u, slot.pages.size},
+                };
+                writeDescriptorSet(m_vk, m_device, slot.setScaled, infos, 6u);
+                slot.scaledGen = m_scaleGen;
+                slot.boundScaledBuf = slot.buf.buffer;
+                slot.boundPagesBuf = slot.pages.buffer;
+            }
+        }
     }
 
     // At S > 1 the stream also has page-table fills (transfer), so barriers order transfer work too.
@@ -3536,6 +3619,16 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             }
 #endif
         }
+        else if (cmd.kind == CmdKind::SnapshotDepth)
+        {
+            if (cmd.firstTile < m_zSnapCmds.size())
+            {
+                const DepthSnapCmd &sc = m_zSnapCmds[cmd.firstTile];
+                DepthSnapSlot &slot = m_zSnapSlots[sc.slotIdx];
+                dispatchDepthResolveCmdUnlocked(cb, sc.push, sc.zslot, slot.buf.buffer,
+                                                slot.set1x, slot.setScaled, -1, true, boundPipeline);
+            }
+        }
     }
     if (m_hwRaster) // the present and the next submission read the images
         m_hwRaster->settle(cb);
@@ -3592,6 +3685,13 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     submitInfo.pCommandBuffers = &m_cur.cmdBuf;
     const ps2vk::VkResult submitRes = m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence);
     ++m_submitSerial;
+    for (const DepthSnapCmd &sc : m_zSnapCmds)
+    {
+        DepthSnapSlot &slot = m_zSnapSlots[sc.slotIdx];
+        slot.pendingSubmit = false;
+        slot.lastSubmitSerial = m_submitSerial;
+    }
+    m_zSnapCmds.clear();
     m_cmds.clear();
     m_reduceCopies.clear();
     m_cmdWritePages.fill(0ull);
@@ -3773,6 +3873,517 @@ bool GSVulkanBackend::presentImagePipelineUnlocked()
            m_presentImagePages.mapped;
 }
 
+bool GSVulkanBackend::ensureDepthResolveUnlocked(uint32_t scale, bool wantImage)
+{
+    if (!m_depthDescPool)
+    {
+        const ps2vk::VkDescriptorPoolSize poolSize{ps2vk::VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 9u * (1u + kMaxZSnapSlots)};
+        ps2vk::VkDescriptorPoolCreateInfo pi{};
+        pi.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pi.maxSets = 2u + 2u * kMaxZSnapSlots;
+        pi.poolSizeCount = 1u;
+        pi.pPoolSizes = &poolSize;
+        if (m_vk.vkCreateDescriptorPool(m_device, &pi, nullptr, &m_depthDescPool) != ps2vk::VK_SUCCESS)
+            return false;
+    }
+    if (scale <= 1u)
+    {
+        if (!m_depthResolve1xPipeline &&
+            !createComputePipeline(ps2vk_shaders::kGsDepthResolve1xSpv,
+                                   std::size(ps2vk_shaders::kGsDepthResolve1xSpv),
+                                   sizeof(DepthResolvePush), m_descLayout3,
+                                   m_depthResolve1xLayout, m_depthResolve1xPipeline))
+            return false;
+        return true;
+    }
+
+    if (!m_descLayout6)
+        return false;
+    if (!m_depthResolveScaledPipeline &&
+        !createComputePipeline(ps2vk_shaders::kGsDepthResolveScaledSpv,
+                               std::size(ps2vk_shaders::kGsDepthResolveScaledSpv),
+                               sizeof(DepthResolvePush), m_descLayout6,
+                               m_depthResolveScaledLayout, m_depthResolveScaledPipeline))
+        return false;
+    if (wantImage && m_hwRaster && !m_depthImageTried)
+    {
+        m_depthImageTried = true;
+        if (!createComputePipeline(ps2vk_shaders::kGsDepthResolveImageSpv,
+                                   std::size(ps2vk_shaders::kGsDepthResolveImageSpv),
+                                   sizeof(DepthResolvePush), m_descLayout6,
+                                   m_depthResolveImageLayout, m_depthResolveImagePipeline,
+                                   reinterpret_cast<ps2vk::VkDescriptorSetLayout>(m_hwRaster->colorSetLayout()), 1u))
+        {
+            if (m_depthResolveImageLayout)
+                m_vk.vkDestroyPipelineLayout(m_device, m_depthResolveImageLayout, nullptr);
+            m_depthResolveImageLayout = nullptr;
+            m_depthResolveImagePipeline = nullptr;
+        }
+    }
+    return true;
+}
+
+int GSVulkanBackend::findCleanHwDepthSlotUnlocked(uint32_t zbp, uint32_t fbw, uint32_t zpsm,
+                                                  uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
+                                                  const PageMask &zPages, PageMask &outFromImage) const
+{
+    outFromImage.fill(0ull);
+    const uint32_t s = m_scale.load(std::memory_order_relaxed);
+    if (s <= 1u || !m_hwRaster)
+        return -1;
+    const bool exactBlocks = (x0 <= x1 && y0 <= y1 && x1 < 2048u && y1 < 2048u);
+    BlockMask zBlocks{};
+    if (exactBlocks)
+        stampBlockRect(zpsm, zbp, fbw, static_cast<int32_t>(x0), static_cast<int32_t>(y0),
+                       static_cast<int32_t>(x1), static_cast<int32_t>(y1), &zBlocks);
+    for (int zi = 0; zi < gshw::kZTargets; ++zi)
+    {
+        const HwTarget &t = m_hwTargets[gshw::kTargets + zi];
+        if (!t.used || t.bp != zbp || t.fbw != fbw ||
+            ((t.psm & 0x0Fu) | 0x30u) != zpsm || !m_hwRaster->depthReady(zi))
+            continue;
+        PageMask clean{};
+        for (uint32_t w = 0u; w < clean.size(); ++w)
+        {
+            uint64_t m = t.fresh[w] & zPages[w];
+            for (uint64_t bits = m; bits; bits &= bits - 1ull)
+            {
+                const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+                const uint32_t mask = exactBlocks ? zBlocks[page] : 0xFFFFFFFFu;
+                if ((t.staleBlocks[page] & mask) != 0u)
+                    m &= ~(1ull << (page & 63u));
+            }
+            clean[w] = m;
+        }
+        bool anyClean = false;
+        for (uint64_t w : clean)
+            if (w != 0ull)
+                anyClean = true;
+        if (anyClean)
+        {
+            outFromImage = clean;
+            return zi;
+        }
+    }
+    return -1;
+}
+
+bool GSVulkanBackend::bindDepthResolveBuffersUnlocked(
+    ps2vk::VkDescriptorSet &ioSet1x, ps2vk::VkDescriptorSet &ioSetScaled,
+    ps2vk::VkBuffer &ioBound1x, ps2vk::VkBuffer &ioBoundScaled,
+    ps2vk::VkBuffer &ioBoundPages, uint32_t &ioScaledGen,
+    const GpuBuffer &dstBuf, GpuBuffer &ioPagesBuf,
+    const PageMask &fromImage, uint32_t scale)
+{
+    if (!m_depthDescPool || !dstBuf.buffer)
+        return false;
+    if (scale <= 1u)
+    {
+        if (!ioSet1x)
+        {
+            ps2vk::VkDescriptorSetAllocateInfo ai{};
+            ai.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+            ai.descriptorPool = m_depthDescPool;
+            ai.descriptorSetCount = 1u;
+            ai.pSetLayouts = &m_descLayout3;
+            if (m_vk.vkAllocateDescriptorSets(m_device, &ai, &ioSet1x) != ps2vk::VK_SUCCESS)
+                return false;
+        }
+        if (ioBound1x != dstBuf.buffer)
+        {
+            const ps2vk::VkDescriptorBufferInfo infos[3] = {
+                {m_vramGpu.buffer, 0u, m_vramGpu.size},
+                {m_clutGpu.buffer, 0u, m_clutGpu.size},
+                {dstBuf.buffer, 0u, dstBuf.size},
+            };
+            writeDescriptorSet(m_vk, m_device, ioSet1x, infos, 3u);
+            ioBound1x = dstBuf.buffer;
+        }
+        return true;
+    }
+
+    if (!m_descLayout6)
+        return false;
+    if (!ioSetScaled)
+    {
+        ps2vk::VkDescriptorSetAllocateInfo ai{};
+        ai.sType = ps2vk::VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = m_depthDescPool;
+        ai.descriptorSetCount = 1u;
+        ai.pSetLayouts = &m_descLayout6;
+        if (m_vk.vkAllocateDescriptorSets(m_device, &ai, &ioSetScaled) != ps2vk::VK_SUCCESS)
+            return false;
+    }
+    if (!ensureHostBuffer(ioPagesBuf, 16u * sizeof(uint32_t),
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          true) ||
+        !ioPagesBuf.mapped)
+        return false;
+    uint32_t *bits = static_cast<uint32_t *>(ioPagesBuf.mapped);
+    for (size_t w = 0u; w < fromImage.size(); ++w)
+    {
+        bits[2u * w] = static_cast<uint32_t>(fromImage[w]);
+        bits[2u * w + 1u] = static_cast<uint32_t>(fromImage[w] >> 32u);
+    }
+    if (ioScaledGen != m_scaleGen || ioBoundScaled != dstBuf.buffer || ioBoundPages != ioPagesBuf.buffer)
+    {
+        const ps2vk::VkBuffer tblBuf = m_scaleTable.buffer ? m_scaleTable.buffer : m_vramGpu.buffer;
+        const ps2vk::VkDeviceSize tblSize = m_scaleTable.buffer ? m_scaleTable.size : m_vramGpu.size;
+        const ps2vk::VkBuffer poolBuf = m_scalePool.buffer ? m_scalePool.buffer : m_vramGpu.buffer;
+        const ps2vk::VkDeviceSize poolSize = m_scalePool.buffer ? m_scalePool.size : m_vramGpu.size;
+        const ps2vk::VkDescriptorBufferInfo infos[6] = {
+            {m_vramGpu.buffer, 0u, m_vramGpu.size},
+            {m_clutGpu.buffer, 0u, m_clutGpu.size},
+            {dstBuf.buffer, 0u, dstBuf.size},
+            {tblBuf, 0u, tblSize},
+            {poolBuf, 0u, poolSize},
+            {ioPagesBuf.buffer, 0u, ioPagesBuf.size},
+        };
+        writeDescriptorSet(m_vk, m_device, ioSetScaled, infos, 6u);
+        ioScaledGen = m_scaleGen;
+        ioBoundScaled = dstBuf.buffer;
+        ioBoundPages = ioPagesBuf.buffer;
+    }
+    return true;
+}
+
+void GSVulkanBackend::dispatchDepthResolveCmdUnlocked(
+    ps2vk::VkCommandBuffer cb, const DepthResolvePush &dp, int zslot,
+    ps2vk::VkBuffer dstBuf, ps2vk::VkDescriptorSet set1x,
+    ps2vk::VkDescriptorSet setScaled, int partSlot,
+    bool preBarrier, ps2vk::VkPipeline &ioBoundPipe) const
+{
+    const uint32_t dScale = std::max(dp.scale, 1u);
+    const uint32_t outW = dp.width * dScale;
+    const uint32_t outH = dp.height * dScale;
+    const ps2vk::VkDeviceSize outBytes = static_cast<ps2vk::VkDeviceSize>(outW) * outH * sizeof(float);
+    const bool fromDepthImage = (dScale > 1u && zslot >= 0 && dp.hasImage != 0u &&
+                                 m_depthResolveImagePipeline && m_hwRaster && m_hwRaster->depthReady(zslot));
+    const ps2vk::VkPipeline pipeD =
+        dScale <= 1u ? m_depthResolve1xPipeline
+                     : (fromDepthImage ? m_depthResolveImagePipeline : m_depthResolveScaledPipeline);
+    const ps2vk::VkPipelineLayout layD =
+        dScale <= 1u ? m_depthResolve1xLayout
+                     : (fromDepthImage ? m_depthResolveImageLayout : m_depthResolveScaledLayout);
+    const ps2vk::VkDescriptorSet setD = dScale <= 1u ? set1x : setScaled;
+    if (!pipeD || !layD || !setD || !dstBuf)
+        return;
+
+    if (partSlot >= 0)
+        partSwitchUnlocked(cb, m_presentParts, partSlot);
+    if (preBarrier)
+    {
+        ps2vk::VkMemoryBarrier mb{};
+        mb.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        mb.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT | ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+        mb.dstAccessMask = ps2vk::VK_ACCESS_SHADER_READ_BIT | ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+        m_vk.vkCmdPipelineBarrier(cb,
+                                  ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                  ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                  0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+    }
+    if (fromDepthImage)
+        m_hwRaster->prepareDepthRead(cb, zslot);
+    if (ioBoundPipe != pipeD)
+    {
+        m_vk.vkCmdBindPipeline(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, pipeD);
+        ioBoundPipe = pipeD;
+    }
+    m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layD, 0u, 1u, &setD, 0u, nullptr);
+    if (fromDepthImage)
+    {
+        const ps2vk::VkDescriptorSet dSet = reinterpret_cast<ps2vk::VkDescriptorSet>(m_hwRaster->depthSet(zslot));
+        m_vk.vkCmdBindDescriptorSets(cb, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layD, 1u, 1u, &dSet, 0u, nullptr);
+    }
+    DepthResolvePush dpRun = dp;
+    dpRun.hasImage = fromDepthImage ? 1u : 0u;
+    m_vk.vkCmdPushConstants(cb, layD, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(DepthResolvePush), &dpRun);
+    m_vk.vkCmdDispatch(cb, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
+
+    ps2vk::VkBufferMemoryBarrier outBarrier{};
+    outBarrier.sType = ps2vk::VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    outBarrier.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+    outBarrier.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT | ps2vk::VK_ACCESS_SHADER_READ_BIT;
+    outBarrier.srcQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
+    outBarrier.dstQueueFamilyIndex = ps2vk::VK_QUEUE_FAMILY_IGNORED;
+    outBarrier.buffer = dstBuf;
+    outBarrier.offset = 0u;
+    outBarrier.size = outBytes;
+    m_vk.vkCmdPipelineBarrier(cb,
+                              ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT | ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                              0u, 0u, nullptr, 1u, &outBarrier, 0u, nullptr);
+}
+
+void GSVulkanBackend::queueDepthSnapshotUnlocked(const ZBufferOwner &prev)
+{
+    closeTileBatchUnlocked();
+    const uint32_t w = std::max(m_lastPresentW, 64u);
+    const uint32_t h = std::max(m_lastPresentH, 64u);
+    const uint32_t s = std::clamp(m_scale.load(std::memory_order_relaxed), 1u, 8u);
+    const uint32_t ox = m_lastPresentOx;
+    const uint32_t oy = m_lastPresentOy;
+    const size_t depthBytes = static_cast<size_t>(w) * h * s * s * sizeof(float);
+
+    uint32_t zp0 = 0u, zp1 = 0u;
+    computePsmPageRange(prev.zpsm, prev.zbp, prev.fbw, ox, oy, ox + w - 1u, oy + h - 1u, zp0, zp1);
+    PageMask zPages{};
+    setPageRange(zPages, zp0, zp1);
+    PageMask fromImage{};
+    const int ziRaw = findCleanHwDepthSlotUnlocked(prev.zbp, prev.fbw, prev.zpsm,
+                                                   ox, oy, ox + w - 1u, oy + h - 1u, zPages, fromImage);
+
+    if (!ensureDepthResolveUnlocked(s, ziRaw >= 0))
+        return;
+
+    const uint64_t presInFlight = m_presentSnapBufBits.load(std::memory_order_acquire);
+    int chosen = -1;
+    for (uint32_t i = 0u; i < kMaxZSnapSlots; ++i)
+    {
+        const DepthSnapSlot &slot = m_zSnapSlots[i];
+        if (!slot.pendingSubmit && slot.lastSubmitSerial != m_submitSerial &&
+            handleBits(slot.buf.buffer) != presInFlight &&
+            slot.fbpBlock == prev.fbpBlock && slot.zbp == prev.zbp)
+        {
+            chosen = static_cast<int>(i);
+            break;
+        }
+    }
+    if (chosen < 0)
+    {
+        uint64_t oldestSeq = UINT64_MAX;
+        for (uint32_t i = 0u; i < kMaxZSnapSlots; ++i)
+        {
+            const DepthSnapSlot &slot = m_zSnapSlots[i];
+            if (slot.pendingSubmit || slot.lastSubmitSerial == m_submitSerial ||
+                (slot.buf.buffer && handleBits(slot.buf.buffer) == presInFlight))
+                continue;
+            if (!slot.valid)
+            {
+                chosen = static_cast<int>(i);
+                break;
+            }
+            if (slot.seq < oldestSeq)
+            {
+                oldestSeq = slot.seq;
+                chosen = static_cast<int>(i);
+            }
+        }
+    }
+    if (chosen < 0)
+        return;
+
+    DepthSnapSlot &slot = m_zSnapSlots[static_cast<size_t>(chosen)];
+    if (!ensureHostBuffer(slot.buf, depthBytes,
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                          false))
+        return;
+    if (!bindDepthResolveBuffersUnlocked(slot.set1x, slot.setScaled, slot.bound1xBuf, slot.boundScaledBuf,
+                                         slot.boundPagesBuf, slot.scaledGen, slot.buf, slot.pages,
+                                         fromImage, s))
+        return;
+
+    const int useZslot = (ziRaw >= 0 && m_depthResolveImagePipeline) ? ziRaw : -1;
+    const DepthResolvePush push{
+        w, h, prev.zbp, prev.fbw, prev.zpsm,
+        ox, oy, m_lastPresentField, m_lastPresentParity,
+        s, useZslot >= 0 ? 1u : 0u, 0u};
+
+    slot.fbpBlock = prev.fbpBlock;
+    slot.zbp = prev.zbp;
+    slot.fbw = prev.fbw;
+    slot.zpsm = prev.zpsm;
+    slot.width = w;
+    slot.height = h;
+    slot.scale = s;
+    slot.isReverseZ = true;
+    slot.valid = true;
+    slot.pendingSubmit = true;
+    slot.seq = ++m_zSnapSeq;
+
+    DepthSnapCmd sc{};
+    sc.slotIdx = static_cast<uint32_t>(chosen);
+    sc.push = push;
+    sc.zslot = useZslot;
+    const uint32_t cmdIdx = static_cast<uint32_t>(m_zSnapCmds.size());
+    m_zSnapCmds.push_back(sc);
+
+    PendingCmd cmd{};
+    cmd.kind = CmdKind::SnapshotDepth;
+    cmd.barrierBefore = true;
+    cmd.firstTile = cmdIdx;
+    m_cmds.push_back(cmd);
+}
+
+const GSVulkanBackend::DepthSnapSlot *GSVulkanBackend::findValidDepthSnapUnlocked(
+    uint32_t fbpBlock, uint32_t zbp, uint32_t width, uint32_t height, uint32_t scale) const
+{
+    const DepthSnapSlot *best = nullptr;
+    for (const DepthSnapSlot &slot : m_zSnapSlots)
+    {
+        if (slot.valid && slot.fbpBlock == fbpBlock && slot.zbp == zbp &&
+            slot.width == width && slot.height == height && slot.scale == scale && slot.buf.buffer)
+        {
+            if (!best || slot.seq > best->seq)
+                best = &slot;
+        }
+    }
+    return best;
+}
+
+void GSVulkanBackend::invalidateDepthSnapsUnlocked(bool destroyBufs)
+{
+    for (DepthSnapSlot &slot : m_zSnapSlots)
+    {
+        if (destroyBufs)
+        {
+            destroyBuffer(slot.buf);
+            destroyBuffer(slot.pages);
+            slot.set1x = nullptr;
+            slot.setScaled = nullptr;
+        }
+        else
+        {
+            if (slot.buf.buffer)
+                m_presentGarbage.push_back(slot.buf);
+            if (slot.pages.buffer)
+                m_presentGarbage.push_back(slot.pages);
+            slot.buf = {};
+            slot.pages = {};
+        }
+        slot.bound1xBuf = nullptr;
+        slot.boundScaledBuf = nullptr;
+        slot.boundPagesBuf = nullptr;
+        slot.scaledGen = 0xFFFFFFFFu;
+        slot.fbpBlock = UINT32_MAX;
+        slot.valid = false;
+        slot.pendingSubmit = false;
+        slot.seq = 0u;
+        slot.lastSubmitSerial = 0u;
+    }
+    if (destroyBufs)
+        m_zSnapSeq = 0u;
+}
+
+GSVulkanBackend::DepthResolveRequest GSVulkanBackend::prepareDepthResolveUnlocked(
+    uint32_t fbpBlock, uint32_t width, uint32_t height, uint32_t originX, uint32_t originY,
+    uint32_t field, uint32_t parity, uint32_t scale,
+    SceneZTarget &ioZTarget, bool &ioPendingSubmitted)
+{
+    DepthResolveRequest req{};
+    if (!ioZTarget.valid || width == 0u || height == 0u)
+        return req;
+    const uint32_t s = std::max(scale, 1u);
+    const size_t depthBytes = static_cast<size_t>(width) * height * s * s * sizeof(float);
+
+    const auto ownerIt = m_zOwners.find(ioZTarget.zbp);
+    const bool isLiveOwner =
+        (ownerIt != m_zOwners.end() && ownerIt->second.fbpBlock == fbpBlock &&
+         ownerIt->second.sawZTest && !ownerIt->second.snapped);
+    if (!isLiveOwner)
+    {
+        const DepthSnapSlot *snap = findValidDepthSnapUnlocked(fbpBlock, ioZTarget.zbp, width, height, s);
+        if (snap)
+        {
+            if (snap->pendingSubmit && !ioPendingSubmitted)
+            {
+                submitPendingUnlocked(false, false);
+                ioPendingSubmitted = true;
+            }
+            if (snap->valid && snap->buf.buffer)
+            {
+                if (!ensureHostBuffer(m_presentDepth, depthBytes,
+                                      ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                      false))
+                    return req;
+                ioZTarget.isReverseZ = snap->isReverseZ;
+                ioZTarget.zpsm = snap->zpsm;
+                ioZTarget.fbw = snap->fbw;
+                req.push = DepthResolvePush{
+                    width, height, snap->zbp, snap->fbw, snap->zpsm,
+                    originX, originY, field, parity, s, 0u, 0u};
+                req.copyFromBuffer = snap->buf.buffer;
+                req.isReverseZ = snap->isReverseZ;
+                req.valid = true;
+                return req;
+            }
+        }
+    }
+
+    uint32_t zp0 = 0u, zp1 = 0u;
+    computePsmPageRange(ioZTarget.zpsm, ioZTarget.zbp, ioZTarget.fbw, originX, originY,
+                        originX + width - 1u, originY + height - 1u, zp0, zp1);
+    PageMask zPages{};
+    setPageRange(zPages, zp0, zp1);
+
+    if (!ioPendingSubmitted)
+    {
+        if ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, zPages))
+            closeTileBatchUnlocked();
+        bool zDirty = masksOverlap(zPages, m_batchWritePages) ||
+                      masksOverlap(zPages, m_gpuWritePages) ||
+                      masksOverlap(zPages, m_cmdWritePages);
+        if (!zDirty)
+        {
+            for (const DeferredUpload &u : m_deferredUploads)
+            {
+                if (maskOverlapsRange(zPages, u.firstPage, u.lastPage))
+                {
+                    zDirty = true;
+                    break;
+                }
+            }
+        }
+        if (zDirty)
+        {
+            submitPendingUnlocked(false, false);
+            ioPendingSubmitted = true;
+        }
+    }
+
+    PageMask fromImage{};
+    const int zslot = findCleanHwDepthSlotUnlocked(ioZTarget.zbp, ioZTarget.fbw, ioZTarget.zpsm,
+                                                   originX, originY, originX + width - 1u, originY + height - 1u,
+                                                   zPages, fromImage);
+
+    if (!ensureHostBuffer(m_presentDepth, depthBytes,
+                          ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                              ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                              ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                          false))
+        return req;
+
+    if (!ensureDepthResolveUnlocked(s, zslot >= 0))
+        return req;
+
+    if (!bindDepthResolveBuffersUnlocked(m_depthResolve1xSet, m_depthResolveScaledSet,
+                                         m_depthBound1xBuf, m_depthBoundScaledBuf,
+                                         m_depthBoundPagesBuf, m_depthScaledSetGen,
+                                         m_presentDepth, m_depthImagePages,
+                                         fromImage, s))
+        return req;
+
+    req.push = DepthResolvePush{
+        width,
+        height,
+        ioZTarget.zbp,
+        ioZTarget.fbw,
+        ioZTarget.zpsm,
+        originX,
+        originY,
+        field,
+        parity,
+        s,
+        (zslot >= 0 && m_depthResolveImagePipeline) ? 1u : 0u,
+        0u};
+    req.zslot = (zslot >= 0 && m_depthResolveImagePipeline) ? zslot : -1;
+    req.isReverseZ = ioZTarget.isReverseZ;
+    req.valid = true;
+    return req;
+}
+
 // Scaled pipelines, layouts and sets, built the first time S > 1 so a 1x run creates none of it.
 bool GSVulkanBackend::ensureScalePipelinesUnlocked()
 {
@@ -3926,6 +4537,13 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     m_presentImagePipeline = nullptr;
     m_presentImageLayout = nullptr;
     m_presentImageTried = false;
+    if (m_depthResolveImagePipeline)
+        m_vk.vkDestroyPipeline(m_device, m_depthResolveImagePipeline, nullptr);
+    if (m_depthResolveImageLayout)
+        m_vk.vkDestroyPipelineLayout(m_device, m_depthResolveImageLayout, nullptr);
+    m_depthResolveImagePipeline = nullptr;
+    m_depthResolveImageLayout = nullptr;
+    m_depthImageTried = false;
     hwResetTargetsUnlocked();
     for (GpuBuffer &b : m_scaleGarbage)
         destroyBuffer(b);
@@ -3935,12 +4553,20 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     destroyBuffer(m_scaleCpuCopy);
     destroyBuffer(m_presentImagePages);
     // The host may still be copying the last scaled frame; the outputs go after the next present (presentImpl).
-    for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback, &m_presentUi})
+    for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback, &m_presentUi, &m_presentDepth, &m_depthImagePages})
         if (b->buffer)
             m_presentGarbage.push_back(*b);
     m_presentScaled = {};
     m_presentScaledReadback = {};
     m_presentUi = {};
+    m_presentDepth = {};
+    m_depthImagePages = {};
+    m_depthBoundScaledBuf = nullptr;
+    m_depthBoundPagesBuf = nullptr;
+    m_depthScaledSetGen = 0xFFFFFFFFu;
+    invalidateDepthSnapsUnlocked(false);
+    m_zSnapCmds.clear();
+    m_zOwners.clear();
     m_scalePages.fill(ScalePage{});
     m_batchScaleExpand.fill(0ull);
     m_dirty1x.fill(0ull); // the caller reduced them (SetRenderScale)
@@ -5256,8 +5882,11 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
         m_hwClutSig.fill(mix64(++m_hwClutResets));
     }
     m_hdShadowClut.fill(0u);
-    m_hdUploadRects.clear();
     m_fbpSceneState.clear();
+    m_zOwners.clear();
+    m_zSnapCmds.clear();
+    invalidateDepthSnapsUnlocked(true);
+    m_sceneZTarget = {};
     m_redrawDraws.clear();
     m_redrawUnsupported = false;
     hdClearAllGpuWrittenUnlocked();
@@ -5279,9 +5908,11 @@ void GSVulkanBackend::Reset()
         m_activeTransferContiguous || m_gpuInFlight)
         submitPendingUnlocked(false, true);
     resetUiTargetsUnlocked();
-    m_frameDrawTagMask = 0u;
-    m_lastDrawTagMask = 0u;
     m_fbpSceneState.clear();
+    m_zOwners.clear();
+    m_zSnapCmds.clear();
+    invalidateDepthSnapsUnlocked(false);
+    m_sceneZTarget = {};
     m_frameHasWidescreen2d = false;
     m_frameBgPs2tKeys.clear();
     m_hdrLights.clear();
@@ -7007,6 +7638,196 @@ bool GSVulkanBackend::resolveFbpSolidSceneOnlyBlockUnlocked(uint32_t fbpBlock, b
     return solid;
 }
 
+void GSVulkanBackend::recordSceneDepthAndFogDrawUnlocked(const GSPrimitiveBatch &batch, uint32_t fbpBlock, uint64_t area)
+{
+    const GSDrawState &st = batch.state;
+    if (st.drawTag == GSDrawTag::Ui || st.overrideHdId != 0u)
+        return;
+    const uint64_t weight = std::max<uint64_t>(area, 1ull);
+    FbpSceneState &fbpSt = m_fbpSceneState[fbpBlock];
+    if (st.drawTag != GSDrawTag::Transition)
+        fbpSt.hasNonUiDraw = true;
+
+    const GSContext &ctx = st.context;
+    const bool zte = ((ctx.test >> 16u) & 1ull) != 0ull;
+    const uint32_t ztst = static_cast<uint32_t>((ctx.test >> 17u) & 3u);
+    const bool writesDepth = !ctx.zbuf.zmask && (!zte || ztst != 0u);
+    if (writesDepth)
+    {
+        const uint32_t zbp = GSInternal::framePageBaseToBlock(ctx.zbuf.zbp);
+        const uint32_t zbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
+        const uint32_t zpsm = (static_cast<uint32_t>(ctx.zbuf.psm) & 0x0Fu) | 0x30u;
+        const bool zTestRev = zte && ztst >= 2u;
+
+        ZBufferOwner &owner = m_zOwners[zbp];
+        if (owner.fbpBlock != fbpBlock)
+        {
+            if (owner.fbpBlock != UINT32_MAX && owner.sawZTest && !owner.snapped)
+            {
+                if (ps2post::isDepthEffectActive())
+                    queueDepthSnapshotUnlocked(owner);
+                owner.snapped = true;
+            }
+            owner.fbpBlock = fbpBlock;
+            owner.zbp = zbp;
+            owner.fbw = zbw;
+            owner.zpsm = zpsm;
+            owner.sawZTest = zTestRev;
+            owner.snapped = false;
+        }
+        else
+        {
+            const uint64_t presArea = static_cast<uint64_t>(std::max(m_lastPresentW, 64u)) * std::max(m_lastPresentH, 64u);
+            const bool isFullClear = !st.prim.tme && !zTestRev && area >= (presArea / 2u);
+            if (isFullClear && owner.sawZTest && !owner.snapped)
+            {
+                if (ps2post::isDepthEffectActive())
+                    queueDepthSnapshotUnlocked(owner);
+                owner.snapped = true;
+                owner.sawZTest = false;
+            }
+            owner.fbw = zbw;
+            owner.zpsm = zpsm;
+            if (zTestRev)
+            {
+                owner.sawZTest = true;
+                owner.snapped = false;
+            }
+        }
+        if (zTestRev)
+        {
+            for (DepthSnapSlot &s : m_zSnapSlots)
+            {
+                if (s.valid && s.fbpBlock == fbpBlock && s.zbp == zbp)
+                    s.valid = false;
+            }
+        }
+
+        uint32_t match = UINT32_MAX;
+        for (uint32_t i = 0u; i < fbpSt.zCandCount; ++i)
+        {
+            const auto &c = fbpSt.zCands[i];
+            if (c.zbp == zbp && c.fbw == zbw && c.zpsm == zpsm)
+            {
+                match = i;
+                break;
+            }
+        }
+        if (match == UINT32_MAX)
+        {
+            if (fbpSt.zCandCount < fbpSt.zCands.size())
+            {
+                match = fbpSt.zCandCount++;
+            }
+            else
+            {
+                match = 0u;
+                for (uint32_t i = 1u; i < fbpSt.zCands.size(); ++i)
+                    if (fbpSt.zCands[i].areaWeight < fbpSt.zCands[match].areaWeight)
+                        match = i;
+            }
+            fbpSt.zCands[match] = FbpSceneState::ZCandidate{zbp, zbw, zpsm, 0u, false};
+        }
+        fbpSt.zCands[match].areaWeight += weight;
+        fbpSt.zCands[match].sawZTest = fbpSt.zCands[match].sawZTest || zTestRev;
+    }
+
+    if (st.drawTag == GSDrawTag::Scene && st.prim.fge)
+    {
+        if (writesDepth)
+        {
+            fbpSt.fogZWeight += weight;
+            fbpSt.fogZr += static_cast<uint64_t>(st.fogR) * weight;
+            fbpSt.fogZg += static_cast<uint64_t>(st.fogG) * weight;
+            fbpSt.fogZb += static_cast<uint64_t>(st.fogB) * weight;
+        }
+        else
+        {
+            fbpSt.fogNzWeight += weight;
+            fbpSt.fogNzr += static_cast<uint64_t>(st.fogR) * weight;
+            fbpSt.fogNzg += static_cast<uint64_t>(st.fogG) * weight;
+            fbpSt.fogNzb += static_cast<uint64_t>(st.fogB) * weight;
+        }
+    }
+}
+
+GSVulkanBackend::SceneZTarget GSVulkanBackend::resolveFbpZTargetBlockUnlocked(uint32_t fbpBlock, bool commit) const
+{
+    const auto it = m_fbpSceneState.find(fbpBlock);
+    if (it == m_fbpSceneState.end())
+        return {};
+    FbpSceneState &st = it->second;
+    SceneZTarget out{};
+    if (st.zCandCount > 0u)
+    {
+        uint32_t best = 0u;
+        uint64_t bestScore = 0u;
+        for (uint32_t i = 0u; i < st.zCandCount; ++i)
+        {
+            const auto &c = st.zCands[i];
+            const uint64_t score = c.sawZTest ? (c.areaWeight <= (UINT64_MAX >> 4u) ? (c.areaWeight << 4u) : UINT64_MAX)
+                                              : c.areaWeight;
+            if (score > bestScore)
+            {
+                bestScore = score;
+                best = i;
+            }
+        }
+        const auto &b = st.zCands[best];
+        out = SceneZTarget{b.zbp, b.fbw, b.zpsm, b.sawZTest, b.areaWeight > 0u};
+        if (commit)
+        {
+            st.committedZ = out;
+            st.zCandCount = 0u;
+        }
+        return out;
+    }
+    if (st.hasNonUiDraw)
+    {
+        if (commit)
+            st.committedZ = {};
+        return {};
+    }
+    return st.committedZ;
+}
+
+GSVulkanBackend::SceneFogState GSVulkanBackend::resolveFbpFogBlockUnlocked(uint32_t fbpBlock, bool commit) const
+{
+    const auto it = m_fbpSceneState.find(fbpBlock);
+    if (it == m_fbpSceneState.end())
+        return {};
+    FbpSceneState &st = it->second;
+    SceneFogState out{};
+    if (st.fogZWeight > 0u)
+    {
+        const double inv = 1.0 / (255.0 * static_cast<double>(st.fogZWeight));
+        out = {static_cast<float>(st.fogZr * inv),
+               static_cast<float>(st.fogZg * inv),
+               static_cast<float>(st.fogZb * inv),
+               true};
+    }
+    else if (st.fogNzWeight > 0u)
+    {
+        const double inv = 1.0 / (255.0 * static_cast<double>(st.fogNzWeight));
+        out = {static_cast<float>(st.fogNzr * inv),
+               static_cast<float>(st.fogNzg * inv),
+               static_cast<float>(st.fogNzb * inv),
+               true};
+    }
+    else if (!st.hasNonUiDraw)
+    {
+        out = st.committedFog;
+    }
+    if (commit)
+    {
+        st.committedFog = out;
+        st.fogZWeight = st.fogZr = st.fogZg = st.fogZb = 0u;
+        st.fogNzWeight = st.fogNzr = st.fogNzg = st.fogNzb = 0u;
+        st.hasNonUiDraw = false;
+    }
+    return out;
+}
+
 void GSVulkanBackend::hwOpenBatchUnlocked(const GSDrawState &st, bool ui, int uiIdx) const
 {
     const GSContext &c = st.context;
@@ -8457,6 +9278,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             if (any)
                 reduceUnlocked(tex, kRTex);
         }
+        recordSceneDepthAndFogDrawUnlocked(batch, fbpBlock, static_cast<uint64_t>(std::max(drawW, 1)) * std::max(drawH, 1));
         hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
                                     hwSlot, &spriteUv, &hdSubRect, &hdCanonKey, &hdSubDim);
     }
@@ -8969,6 +9791,9 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
             if (any)
                 reduceUnlocked(tex, kRTex);
         }
+        recordSceneDepthAndFogDrawUnlocked(
+            batch, fbpBlock,
+            static_cast<uint64_t>(std::max(maxX - binX0 + 1, 1)) * static_cast<uint64_t>(std::max(maxY - binY0 + 1, 1)));
         hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, 0u, hwSlot,
                                     &triUv, &triSubRect, nullptr, &triSubDim);
     }
@@ -9447,11 +10272,30 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
         {
             std::lock_guard<std::mutex> lk(m_mutex);
             gpuOut->solidSceneOnly = resolveFbpSolidSceneOnlyBlockUnlocked(fbBlock, true);
+            m_sceneZTarget = request.movie ? SceneZTarget{} : resolveFbpZTargetBlockUnlocked(fbBlock, true);
+            const SceneFogState fog = request.movie ? SceneFogState{} : resolveFbpFogBlockUnlocked(fbBlock, true);
+            gpuOut->fogR = fog.r;
+            gpuOut->fogG = fog.g;
+            gpuOut->fogB = fog.b;
+            gpuOut->fogEnabled = fog.enabled;
         }
         else
         {
             gpuOut->solidSceneOnly = resolveFbpSolidSceneOnlyBlockUnlocked(fbBlock, true);
+            m_sceneZTarget = request.movie ? SceneZTarget{} : resolveFbpZTargetBlockUnlocked(fbBlock, true);
+            const SceneFogState fog = request.movie ? SceneFogState{} : resolveFbpFogBlockUnlocked(fbBlock, true);
+            gpuOut->fogR = fog.r;
+            gpuOut->fogG = fog.g;
+            gpuOut->fogB = fog.b;
+            gpuOut->fogEnabled = fog.enabled;
         }
+        gpuOut->depthBuffer = 0u;
+        gpuOut->depthWidth = 0u;
+        gpuOut->depthHeight = 0u;
+        gpuOut->depthZpsm = 0u;
+        gpuOut->depthValid = false;
+        gpuOut->depthReverseZ = false;
+        gpuOut->bgSceneKey = 0u;
         return frame;
     }
     if (scale > 1u)
@@ -9799,6 +10643,15 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
 
     const uint32_t presentWidth = std::clamp(result.width, 1u, kMaxDisplayWidth);
     const uint32_t presentHeight = std::clamp(result.height, 1u, kMaxDisplayHeight);
+    if (!request.movie)
+    {
+        m_lastPresentW = presentWidth;
+        m_lastPresentH = presentHeight;
+        m_lastPresentOx = push.crt1.originX;
+        m_lastPresentOy = push.crt1.originY;
+        m_lastPresentField = push.field;
+        m_lastPresentParity = push.parity;
+    }
     const uint32_t scale = presentScaleUnlocked(request, presentWidth, presentHeight);
     // PS2X_GS_SCALE_CHECK=1 (tests): each scaled present also runs the 1x pass, and every SxS block must equal its 1x
     // pixel (mode A) or have its subsample 0 equal it (mode B). Mode B also counts presents with sub-pixel detail.
@@ -9950,8 +10803,56 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }
 
     // Pending work that touches the display goes first; queue order puts the present after it.
+    bool pendingSubmitted = false;
     if (displayDirtyInPending)
+    {
         submitPendingUnlocked(false, false);
+        pendingSubmitted = true;
+    }
+    const auto resolvePresentedZ = [&](bool commit, uint32_t *outFbp = nullptr) -> SceneZTarget
+    {
+        if (request.movie)
+            return {};
+        uint32_t zf = push.crt1.baseBlock;
+        SceneZTarget z = resolveFbpZTargetBlockUnlocked(push.crt1.baseBlock, commit);
+        if (!z.valid && valid2 && push.crt2.baseBlock != push.crt1.baseBlock)
+        {
+            SceneZTarget z2 = resolveFbpZTargetBlockUnlocked(push.crt2.baseBlock, commit);
+            if (z2.valid)
+            {
+                z = z2;
+                zf = push.crt2.baseBlock;
+            }
+        }
+        else if (commit && valid2 && push.crt2.baseBlock != push.crt1.baseBlock)
+        {
+            (void)resolveFbpZTargetBlockUnlocked(push.crt2.baseBlock, true);
+        }
+        if (outFbp)
+            *outFbp = zf;
+        return z;
+    };
+    const auto resolvePresentedFog = [&](bool commit) -> SceneFogState
+    {
+        if (request.movie)
+            return {};
+        SceneFogState f = resolveFbpFogBlockUnlocked(push.crt1.baseBlock, commit);
+        if (!f.enabled && valid2 && push.crt2.baseBlock != push.crt1.baseBlock)
+        {
+            SceneFogState f2 = resolveFbpFogBlockUnlocked(push.crt2.baseBlock, commit);
+            if (f2.enabled)
+                f = f2;
+        }
+        else if (commit && valid2 && push.crt2.baseBlock != push.crt1.baseBlock)
+        {
+            (void)resolveFbpFogBlockUnlocked(push.crt2.baseBlock, true);
+        }
+        return f;
+    };
+    uint32_t frameZFbp = push.crt1.baseBlock;
+    SceneZTarget frameZ = resolvePresentedZ(false, &frameZFbp);
+    SceneFogState frameFog = resolvePresentedFog(false);
+    const bool wantDepthResolve = !request.movie && gpuOut && ps2post::isDepthEffectActive();
     // The black-output fallback below must read this field's VRAM: m_presentHold keeps the EE's submissions out
     // until it is decided.
     const size_t bytes1x = static_cast<size_t>(presentWidth) * presentHeight * 4u;
@@ -10049,11 +10950,20 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         // without disabling stagingTexOff mid-frame.
         if (wantRedrawSnap && (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 ||
                                !m_deferredUploads.empty() || m_activeTransferContiguous || m_cpuVramDirtyForGpu))
+        {
             submitPendingUnlocked(false, false);
+            pendingSubmitted = true;
+        }
     }
+    DepthResolveRequest depthReq{};
+    if (wantDepthResolve && frameZ.valid && outputsReady)
+        depthReq = prepareDepthResolveUnlocked(frameZFbp, presentWidth, presentHeight,
+                                               push.crt1.originX, push.crt1.originY,
+                                               push.field, push.parity, scale, frameZ, pendingSubmitted);
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
-                                                 true, uiCopy.buffer ? &uiCopy : nullptr, wantRedrawSnap);
+                                                 true, uiCopy.buffer ? &uiCopy : nullptr, wantRedrawSnap,
+                                                 depthReq.valid ? &depthReq : nullptr);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
     const bool hold = holdable && submitted;
@@ -10243,11 +11153,18 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         if (submitted)
         {
             if (!mayFallback)
+            {
                 frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
+                frameZ = resolvePresentedZ(true);
+                frameFog = resolvePresentedFog(true);
+                m_sceneZTarget = request.movie ? SceneZTarget{} : frameZ;
+            }
             consumeHdrLights();
             consumeRedrawSnap();
             commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
         }
+        if (submitted && depthReq.copyFromBuffer)
+            m_presentSnapBufBits.store(handleBits(depthReq.copyFromBuffer), std::memory_order_release);
         lock.unlock();
         if (onCommitted)
             onCommitted(commitCtx);
@@ -10257,6 +11174,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     if (StatWait w{1}; submitted &&
         m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
         m_vk.vkResetFences(m_device, 1u, &m_presentFence);
+    m_presentSnapBufBits.store(0u, std::memory_order_release);
     if (submitted && m_presentParts.n)
         partReadUnlocked(m_presentParts);
 
@@ -10359,7 +11277,12 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         {
             lock.lock();
             if (submitted)
+            {
                 frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
+                frameZ = resolvePresentedZ(true);
+                frameFog = resolvePresentedFog(true);
+                m_sceneZTarget = request.movie ? SceneZTarget{} : frameZ;
+            }
             m_presentHold = false;
             lock.unlock();
             m_presentHoldCv.notify_all();
@@ -10423,11 +11346,27 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                     bits[2 * w] = static_cast<uint32_t>(candFromImage[w]);
                     bits[2 * w + 1] = static_cast<uint32_t>(candFromImage[w] >> 32u);
                 }
-                const bool candOk = submitPresentUnlocked(candPush, presentWidth, presentHeight, scale, false, readbackScaled, false);
+                DepthResolveRequest candDepthReq{};
+                if (wantDepthResolve)
+                {
+                    SceneZTarget candZ = resolveFbpZTargetBlockUnlocked(candPush.crt1.baseBlock, false);
+                    if (candZ.valid)
+                    {
+                        bool candSub = true;
+                        candDepthReq = prepareDepthResolveUnlocked(candPush.crt1.baseBlock, presentWidth, presentHeight, 0u, 0u,
+                                                                   candPush.field, candPush.parity, scale, candZ, candSub);
+                    }
+                }
+                const bool candOk = submitPresentUnlocked(candPush, presentWidth, presentHeight, scale, false,
+                                                          readbackScaled, false, nullptr, false,
+                                                          candDepthReq.valid ? &candDepthReq : nullptr);
+                if (candOk && candDepthReq.copyFromBuffer)
+                    m_presentSnapBufBits.store(handleBits(candDepthReq.copyFromBuffer), std::memory_order_release);
                 lock.unlock();
                 if (StatWait w{1}; candOk &&
                     m_vk.vkWaitForFences(m_device, 1u, &m_presentFence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
                     m_vk.vkResetFences(m_device, 1u, &m_presentFence);
+                m_presentSnapBufBits.store(0u, std::memory_order_release);
                 lock.lock();
                 if (!candOk)
                     continue;
@@ -10443,6 +11382,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                     sourceFbp = candidate.fbp;
                     result.sourceFbp = sourceFbp;
                     frameSolidSceneOnly = resolveFbpSolidSceneOnlyBlockUnlocked(candPush.crt1.baseBlock, true);
+                    frameZ = resolveFbpZTargetBlockUnlocked(candPush.crt1.baseBlock, true);
+                    frameFog = resolveFbpFogBlockUnlocked(candPush.crt1.baseBlock, true);
+                    m_sceneZTarget = request.movie ? SceneZTarget{} : frameZ;
+                    depthReq = candDepthReq;
                     consumedCandBlock = candPush.crt1.baseBlock;
                     if (frameRedrawSnap)
                     {
@@ -10514,6 +11457,9 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             {
                 std::lock_guard<std::mutex> stateLk(m_mutex);
                 frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
+                frameZ = resolvePresentedZ(true);
+                frameFog = resolvePresentedFog(true);
+                m_sceneZTarget = request.movie ? SceneZTarget{} : frameZ;
             }
         }
     }
@@ -10547,6 +11493,28 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         gpuOut->drawTagMask = frameTagMask;
         gpuOut->solidSceneOnly = frameSolidSceneOnly;
         gpuOut->widescreen2dBackdrop = frameWidescreen2d;
+        gpuOut->bgSceneKey = request.movie ? 0u : bgSetKey;
+        gpuOut->fogR = (!request.movie && frameFog.enabled) ? frameFog.r : 0.0f;
+        gpuOut->fogG = (!request.movie && frameFog.enabled) ? frameFog.g : 0.0f;
+        gpuOut->fogB = (!request.movie && frameFog.enabled) ? frameFog.b : 0.0f;
+        gpuOut->fogEnabled = !request.movie && frameFog.enabled;
+        gpuOut->depthValid = !request.movie && depthReq.valid && m_presentDepth.buffer != nullptr;
+        if (gpuOut->depthValid)
+        {
+            gpuOut->depthBuffer = handleBits(m_presentDepth.buffer);
+            gpuOut->depthWidth = presentWidth * scale;
+            gpuOut->depthHeight = presentHeight * scale;
+            gpuOut->depthZpsm = depthReq.push.zpsm;
+            gpuOut->depthReverseZ = depthReq.isReverseZ;
+        }
+        else
+        {
+            gpuOut->depthBuffer = 0u;
+            gpuOut->depthWidth = 0u;
+            gpuOut->depthHeight = 0u;
+            gpuOut->depthZpsm = 0u;
+            gpuOut->depthReverseZ = false;
+        }
         gpuOut->hdrLights = std::move(frameHdrLights);
         gpuOut->uiValid = uiCopied;
         if (gpuOut->uiValid)

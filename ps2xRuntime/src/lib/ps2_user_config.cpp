@@ -18,7 +18,7 @@ namespace
     using Value = toml::ordered_value;
 
     constexpr const char *kTemplate = R"(# PS2Recomp player settings. Delete this file to get the defaults back.
-# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_ASPECT, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_GS_SEPARATE_UI, PS2X_SMOOTH_MOTION*, PS2X_HDR*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_DEINTERLACE, PS2X_TONEMAP, PS2X_FXAA, PS2X_CAS*, PS2X_CRT, PS2X_LUT*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
+# An environment variable set explicitly (PS2X_VSYNC, PS2X_SHOW_FPS, PS2X_ASPECT, PS2X_GS_BACKEND, PS2X_GS_SCALE*, PS2X_GS_SEPARATE_UI, PS2X_SMOOTH_MOTION*, PS2X_HDR*, PS2X_J_*, PS2X_TEX_FILTER, PS2X_TEX_ANISOTROPY, PS2X_HD_TEXTURES*, PS2X_DEINTERLACE, PS2X_TONEMAP, PS2X_FXAA, PS2X_CAS*, PS2X_CRT, PS2X_LUT*, PS2X_MUSIC_TURBO, PS2X_FMV*) wins over this file.
 # The pause menu (Esc, or Guide / Back+Start on a controller) changes most of these and saves them here.
 
 [display]
@@ -85,6 +85,15 @@ hdr_dynamic = false
 hdr_paper_nits = 0
 # HDR peak brightness in nits: 0 = Auto (display max luminance), or 400..2000.
 hdr_peak_nits = 0
+# Depth-based lighting enhancements (all off by default).
+# Screen-space ambient occlusion: "off", "low", "medium" or "high".
+ao = "off"
+# Subtle depth fog guided by GS FOGCOL.
+depth_fog = false
+# Short-range screen-space contact shadows on 3D silhouettes.
+contact_shadows = false
+# Depth debug visualization: "off", "z", "normals" or "class".
+debug_z = "off"
 
 [gs]
 # "vulkan" (default) or "cpu".
