@@ -4356,11 +4356,34 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     }
 }
 
+void gshw::clearRedrawSubRect(bool isTriangle, void *gpuDraw)
+{
+    if (!gpuDraw)
+        return;
+    if (isTriangle)
+    {
+        reinterpret_cast<GSVulkanBackend::GpuTriangleDraw *>(gpuDraw)->hdSubRect = 0u;
+        return;
+    }
+    auto *spr = reinterpret_cast<GSVulkanBackend::GpuSpriteDraw *>(gpuDraw);
+    spr->stagingTexOff = 0u;
+    spr->stagingTexRect = 0u;
+    spr->depthInfo &= 0x001FFFFFu;
+}
+
 void GSVulkanBackend::SetTextureFilter(GSTexFilter filter, uint32_t anisotropy)
 {
     std::lock_guard<std::mutex> lock(m_mutex);
+    const uint32_t clampedAniso = gsClampAnisotropy(static_cast<int>(anisotropy));
+    if (filter == m_texFilter && clampedAniso == m_texAnisotropy)
+        return;
+    if (m_device && filter != m_texFilter &&
+        (!m_cmds.empty() || !m_batchDraws.empty() || !m_deferredUploads.empty() || m_activeTransferContiguous))
+    {
+        submitPendingUnlocked(false, false);
+    }
     m_texFilter = filter;
-    m_texAnisotropy = gsClampAnisotropy(static_cast<int>(anisotropy));
+    m_texAnisotropy = clampedAniso;
 #if PS2X_GS_HW
     if (m_hwRaster)
         m_hwRaster->setTextureFilter(static_cast<uint32_t>(m_texFilter), m_texAnisotropy);
@@ -7023,6 +7046,9 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     texBlockExtent(st, w, h);
     const bool staging = (stagingTexOff & 0x80000000u) != 0u;
     const bool isPs2 = (m_texFilter == GSTexFilter::Ps2);
+    const uint32_t wrapU = static_cast<uint32_t>(c.clamp & 3u);
+    const uint32_t wrapV = static_cast<uint32_t>((c.clamp >> 2u) & 3u);
+    const bool allowNonHdSub = staging || (wrapU <= 1u && wrapV <= 1u);
     uint32_t origW = std::max<uint32_t>(st.textureWidth, 1u);
     uint32_t origH = std::max<uint32_t>(st.textureHeight, 1u);
     uint32_t subX = 0u, subY = 0u, subRectPacked = 0u;
@@ -7039,8 +7065,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     }
     else if (hdActiveUnlocked() || !isPs2)
     {
-        const uint32_t wrapU = static_cast<uint32_t>(c.clamp & 3u);
-        const uint32_t wrapV = static_cast<uint32_t>((c.clamp >> 2u) & 3u);
+        const uint32_t tbw = std::max<uint32_t>(c.tex0.tbw, 1u);
         if (const auto rIt = m_hdUploadRects.find(c.tex0.tbp0); rIt != m_hdUploadRects.end())
         {
             const auto &vec = rIt->second;
@@ -7048,7 +7073,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             {
                 for (auto rit = vec.rbegin(); rit != vec.rend(); ++rit)
                 {
-                    if (rit->psm == c.tex0.psm &&
+                    if (rit->psm == c.tex0.psm && rit->bw == tbw &&
                         static_cast<uint32_t>(rit->dsax) + rit->w <= origW &&
                         static_cast<uint32_t>(rit->dsay) + rit->h <= origH &&
                         uvRect->minU >= static_cast<int32_t>(rit->dsax) &&
@@ -7065,22 +7090,24 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 }
             }
             else if (vec.size() == 1u && vec[0].dsax == 0u && vec[0].dsay == 0u &&
-                     vec[0].psm == c.tex0.psm && vec[0].w <= origW && vec[0].h <= origH &&
-                     (hdActiveUnlocked() || (wrapU <= 1u && wrapV <= 1u)))
+                     vec[0].psm == c.tex0.psm && vec[0].bw == tbw &&
+                     vec[0].w <= origW && vec[0].h <= origH &&
+                     (hdActiveUnlocked() || allowNonHdSub))
             {
                 origW = vec[0].w;
                 origH = vec[0].h;
             }
         }
-        if ((subX | subY) != 0u || (!isPs2 && (origW < static_cast<uint32_t>(w) || origH < static_cast<uint32_t>(h))))
+        if ((subX | subY) != 0u ||
+            (!isPs2 && allowNonHdSub && (origW < static_cast<uint32_t>(w) || origH < static_cast<uint32_t>(h))))
             subRectPacked = 0x40000000u | (subX & 0x7FFu) | ((subY & 0x7FFu) << 11u);
     }
 #endif
-    const bool atlasSubShift = staging || (!isPs2 && (subRectPacked & 0x40000000u) != 0u);
+    const bool atlasSubShift = staging || (!isPs2 && allowNonHdSub && (subRectPacked & 0x40000000u) != 0u);
     const uint32_t subDimPacked = (origW & 0xFFFFu) | (origH << 16u);
     auto writeSubOutputs = [&](uint32_t resolvedSlot) {
         const bool isHd = (resolvedSlot & 0x80000000u) != 0u;
-        if (isHd || (!staging && !isPs2 && (subRectPacked & 0x40000000u) != 0u))
+        if (isHd || (!staging && !isPs2 && allowNonHdSub && (subRectPacked & 0x40000000u) != 0u))
         {
             if (outHdSubRect)
                 *outHdSubRect = subRectPacked;
@@ -7091,7 +7118,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     const uint32_t texDim = (static_cast<uint32_t>(st.textureWidth) & 0xFFFFu) | (static_cast<uint32_t>(st.textureHeight) << 16u);
     const uint32_t f6 = staging ? stagingTexOff : (subRectPacked | (atlasSubShift ? 0x20000000u : 0u));
     const uint32_t f7 = staging ? stagingTexRect
-                                : (((subX | subY) != 0u || origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h))
+                                : ((atlasSubShift || (subX | subY) != 0u ||
+                                    origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h))
                                        ? subDimPacked
                                        : 0u);
     const std::array<uint32_t, 8> f{c.tex0.tbp0, packTexMeta(c.tex0) & 0x07FF8FFFu, texDim, packTexa(st.texa),

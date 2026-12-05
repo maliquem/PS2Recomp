@@ -143,6 +143,11 @@ def find_shaderc_library():
     local_fallback = Path(r'K:\Emulation\PS2\shaderc_shared.dll')
     if local_fallback.is_file():
         return local_fallback
+    nsight_root = Path(r'C:\Program Files\NVIDIA Corporation')
+    if nsight_root.is_dir():
+        for cand in sorted(nsight_root.glob('Nsight Graphics */samples/applications/*/shaderc_shared.dll'), reverse=True):
+            if cand.is_file():
+                return cand
     return None
 
 
@@ -209,6 +214,7 @@ def compile_shader(filename, define=None):
         return spv
     glslang = find_glslang_validator()
     if glslang is not None:
+        print(f'WARNING: compiling {filename} with unoptimized glslangValidator (install glslc or shaderc_shared.dll)', file=sys.stderr)
         with tempfile.NamedTemporaryFile(suffix='.spv', delete=False) as tf:
             tmp_out = Path(tf.name)
         try:

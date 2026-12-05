@@ -404,7 +404,13 @@ int wrapTexCoord(int coord, int texSize, uint mode, uint rMin, uint rMax)
 {
     uint m = mode & 3u;
     if (m == 0u)
-        return int(uint(coord) & uint(texSize - 1));
+    {
+        int n = max(texSize, 1);
+        if ((n & (n - 1)) == 0)
+            return int(uint(coord) & uint(n - 1));
+        int r = coord % n;
+        return r < 0 ? r + n : r;
+    }
     if (m == 1u)
         return clamp(coord, 0, texSize - 1);
     if (m == 2u)

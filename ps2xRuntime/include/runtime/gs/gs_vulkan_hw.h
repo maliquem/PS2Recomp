@@ -190,4 +190,6 @@ public:
                                    uint32_t width,
                                    uint32_t height) = 0;
 };
+
+void clearRedrawSubRect(bool isTriangle, void *gpuDraw);
 } // namespace gshw

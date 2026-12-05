@@ -126,6 +126,7 @@ public:
     };
     // Two outlines share an inner point (touching does not count): a two-pass raster run splits there.
     static bool hwShapesOverlap(const HwShape &a, const HwShape &b);
+    friend void gshw::clearRedrawSubRect(bool isTriangle, void *gpuDraw);
 
 private:
     struct GpuBuffer

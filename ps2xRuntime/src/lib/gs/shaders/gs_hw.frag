@@ -198,6 +198,28 @@ void gsShadeTriangleMin(TriangleDraw d, ivec2 p, ivec2 a, ivec2 b, ivec2 c, vec2
     s.fogColor = ivec3(d.fogColor & 255u, (d.fogColor >> 8u) & 255u, (d.fogColor >> 16u) & 255u);
 }
 #endif
+#ifdef GS_HW_GAME
+bool gsSpriteSubRect(SpriteDraw d, out ivec2 subOrigin, out uvec2 subSize)
+{
+    if ((d.stagingTexOff & 0x80000000u) != 0u)
+    {
+        uint rrw = (d.stagingTexRect >> 22u) & 0x3FFu;
+        subOrigin = ivec2(int(d.stagingTexRect & 0x7FFu), int((d.stagingTexRect >> 11u) & 0x7FFu));
+        subSize = uvec2(rrw != 0u ? rrw : 1024u, ((d.depthInfo >> 21u) & 0x7FFu) + 1u);
+        return true;
+    }
+    if ((d.stagingTexOff & 0x40000000u) != 0u)
+    {
+        subOrigin = ivec2(int(d.stagingTexRect & 0x7FFu), int((d.stagingTexRect >> 11u) & 0x7FFu));
+        subSize = uvec2((d.stagingTexOff & 0x3FFu) + 1u, ((d.stagingTexOff >> 10u) & 0x3FFu) + 1u);
+        return true;
+    }
+    subOrigin = ivec2(0);
+    subSize = uvec2(0u);
+    return false;
+}
+#endif
+
 layout(location = 0, index = 0) out vec4 o0;
 #ifndef GS_HW_SINGLE
 layout(location = 0, index = 1) out vec4 o1;
@@ -306,14 +328,13 @@ void main()
                 SpriteDraw d = sprites[idx];
                 ivec2 l = clamp(px - ivec2(d.drawX0, d.drawY0), ivec2(0), ivec2(d.drawW - 1, d.drawH - 1));
                 gsShadeSpriteTex(d, l.x, d.drawY0 + l.y, linear, ((flags >> 23u) & 1u) != 0u, s);
-                if ((d.stagingTexOff & 0x80000000u) != 0u)
+                ivec2 subOrigin;
+                uvec2 subSize;
+                if (gsSpriteSubRect(d, subOrigin, subSize))
                 {
-                    uint rrw = (d.stagingTexRect >> 22u) & 0x3FFu;
-                    uint subW = rrw != 0u ? rrw : 1024u;
-                    uint subH = ((d.depthInfo >> 21u) & 0x7FFu) + 1u;
-                    s.u0 -= int(d.stagingTexRect & 0x7FFu);
-                    s.v0 -= int((d.stagingTexRect >> 11u) & 0x7FFu);
-                    s.texDim = subW | (subH << 16u);
+                    s.u0 -= subOrigin.x;
+                    s.v0 -= subOrigin.y;
+                    s.texDim = subSize.x | (subSize.y << 16u);
                 }
             }
             gsTexture(s);
@@ -347,22 +368,13 @@ void main()
                 float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
                 float texUf = uStart + (sx - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
                 float texVf = d.v0f + (d.v1f - d.v0f) * ((sy - float(d.unclippedY0)) * d.invH);
-                if ((d.stagingTexOff & 0x80000000u) != 0u)
+                ivec2 subOrigin;
+                uvec2 subSize;
+                if (gsSpriteSubRect(d, subOrigin, subSize))
                 {
-                    texUf -= float(d.stagingTexRect & 0x7FFu);
-                    texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
-                    uint rrw = (d.stagingTexRect >> 22u) & 0x3FFu;
-                    uint subW = rrw != 0u ? rrw : 1024u;
-                    uint subH = ((d.depthInfo >> 21u) & 0x7FFu) + 1u;
-                    s.texDim = subW | (subH << 16u);
-                }
-                else if ((d.stagingTexOff & 0x40000000u) != 0u)
-                {
-                    texUf -= float(d.stagingTexRect & 0x7FFu);
-                    texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
-                    uint subW = (d.stagingTexOff & 0x3FFu) + 1u;
-                    uint subH = ((d.stagingTexOff >> 10u) & 0x3FFu) + 1u;
-                    s.texDim = subW | (subH << 16u);
+                    texUf -= float(subOrigin.x);
+                    texVf -= float(subOrigin.y);
+                    s.texDim = subSize.x | (subSize.y << 16u);
                 }
                 texUV = vec2(texUf, texVf);
             }

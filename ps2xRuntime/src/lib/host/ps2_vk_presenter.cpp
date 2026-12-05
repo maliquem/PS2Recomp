@@ -1698,6 +1698,7 @@ struct VkPresenter::Impl
         for (const GSRedrawDraw &d : placedDraws)
         {
             uint32_t texSlot = 0u;
+            bool usedHd = false;
             const bool isTextured = (d.hwKey & gshw::kKeyTex) != 0;
             if (isTextured)
             {
@@ -1705,6 +1706,7 @@ struct VkPresenter::Impl
                 if (hdIt != hdUploadedCache.end())
                 {
                     texSlot = hdIt->second;
+                    usedHd = true;
                 }
                 else
                 {
@@ -1739,14 +1741,20 @@ struct VkPresenter::Impl
             uint32_t encodedIdx = 0u;
             if (d.isTriangle)
             {
-                std::memcpy(redrawTrisCpu.data() + size_t(tIdx) * kDrawStride, d.gpuDraw, kDrawStride);
+                void *dst = redrawTrisCpu.data() + size_t(tIdx) * kDrawStride;
+                std::memcpy(dst, d.gpuDraw, kDrawStride);
+                if (!usedHd)
+                    gshw::clearRedrawSubRect(true, dst);
                 triSlots[tIdx] = texSlot;
                 encodedIdx = 0x80000000u | tIdx;
                 ++tIdx;
             }
             else
             {
-                std::memcpy(redrawSpritesCpu.data() + size_t(sIdx) * kDrawStride, d.gpuDraw, kDrawStride);
+                void *dst = redrawSpritesCpu.data() + size_t(sIdx) * kDrawStride;
+                std::memcpy(dst, d.gpuDraw, kDrawStride);
+                if (!usedHd)
+                    gshw::clearRedrawSubRect(false, dst);
                 spriteSlots[sIdx] = texSlot;
                 encodedIdx = sIdx;
                 ++sIdx;

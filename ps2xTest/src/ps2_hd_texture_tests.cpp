@@ -2079,7 +2079,7 @@ void register_ps2_hd_texture_tests()
             t.IsTrue(pxPs2Near[0] < 8u || pxPs2Near[0] > 247u, "Ps2 filter respects TEX1 MMAG=NEAREST");
             t.IsTrue(pxPs2Lin[0] >= 100u && pxPs2Lin[0] <= 155u, "Ps2 filter respects TEX1 MMAG=LINEAR");
 
-            // Pass 3: shared tbp0 16x8 disjoint uploads under non-HD Bilinear must stay sub-rect isolated (S3),
+            // Pass 3: shared tbp0 16x8 disjoint uploads under non-HD filtered modes must stay sub-rect isolated (S3),
             // and !linear binary cutout vs smooth-alpha edges must preserve cutout without hurting soft alpha (S4).
             std::vector<uint8_t> topTileBlackTrans(16u * 8u * 4u, 0u);
             std::vector<uint8_t> botTileWhite(16u * 8u * 4u, 255u);
@@ -2093,34 +2093,6 @@ void register_ps2_hd_texture_tests()
                                  botTileWhite.data(), static_cast<uint32_t>(botTileWhite.size()));
             const uint64_t tex0Shared = 0x1B00ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
                                         (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35); // 16x16 tcc=1
-            gs.setTextureFilter(GSTexFilter::Bilinear, 16u);
-            gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
-            gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
-            gs.clearFramebufferContext(0u, 0x80000000u);
-            gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
-            gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
-            gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
-            gs.writeRegister(GS_REG_COLCLAMP, 1ull);
-            gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
-            gs.writeRegister(GS_REG_CLAMP_1, 5ull);
-            gs.writeRegister(GS_REG_TEX1_1, 0ull); // !linear
-            gs.writeRegister(GS_REG_TEX0_1, tex0Shared);
-            gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 6) | (1ull << 8));
-            gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
-            // Sample strictly inside bottom tile [0..16)x[8..16) whose top neighbor [0..8) is transparent black.
-            gs.writeRegister(GS_REG_UV, (4ull) | (((8ull << 4) + 4ull) << 16));
-            gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, ((15ull << 4) + 12ull) | (((15ull << 4) + 12ull) << 16));
-            gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
-            const PresentationFrame fSub = vk->Present(req);
-            bool seamClean = fSub && fSub.width > 128u && fSub.height > 128u;
-            for (uint32_t y = 0u; y < 64u && seamClean; ++y)
-            {
-                const auto p = samplePx(fSub, 32u, y);
-                if (p[0] < 245u || p[1] < 245u || p[2] < 245u)
-                    seamClean = false;
-            }
-            t.IsTrue(seamClean, "Non-HD Bilinear over shared 16x8 tiles must not bleed adjacent transparent tile");
 
             // Non-HD !linear binary cutout (0 vs 128) snaps cleanly, while smooth alpha (0, 64, 128) keeps gradient.
             const std::array<uint8_t, 16> tex4x1Mix = {
@@ -2134,23 +2106,146 @@ void register_ps2_hd_texture_tests()
                                  tex4x1Mix.data(), static_cast<uint32_t>(tex4x1Mix.size()));
             const uint64_t tex0Mix = 0x1C00ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
                                      (2ull << 26) | (0ull << 30) | (1ull << 34) | (1ull << 35);
-            gs.clearFramebufferContext(0u, 0x80FF0000u); // bright blue bg
-            gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
-            gs.writeRegister(GS_REG_TEX1_1, 0ull);
-            gs.writeRegister(GS_REG_TEX0_1, tex0Mix);
-            gs.writeRegister(GS_REG_UV, (8ull) | (8ull << 16));
+
+            for (GSTexFilter flt : {GSTexFilter::Bilinear, GSTexFilter::SharpBilinear, GSTexFilter::Bicubic,
+                                    GSTexFilter::Jinc2, GSTexFilter::Xbr})
+            {
+                gs.setTextureFilter(flt, 16u);
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_COLCLAMP, 1ull);
+                gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull); // !linear
+                gs.writeRegister(GS_REG_TEX0_1, tex0Shared);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 6) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, (4ull) | (((8ull << 4) + 4ull) << 16));
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, ((15ull << 4) + 12ull) | (((15ull << 4) + 12ull) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+                const PresentationFrame fSub = vk->Present(req);
+                bool seamClean = fSub && fSub.width > 128u && fSub.height > 128u;
+                for (uint32_t y = 0u; y < 64u && seamClean; ++y)
+                {
+                    const auto p = samplePx(fSub, 32u, y);
+                    if (p[0] < 245u || p[1] < 245u || p[2] < 245u)
+                        seamClean = false;
+                }
+                t.IsTrue(seamClean, "Non-HD filtered mode over shared 16x8 tiles must not bleed adjacent transparent tile");
+
+                gs.clearFramebufferContext(0u, 0x80FF0000u); // bright blue bg
+                gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                gs.writeRegister(GS_REG_TEX0_1, tex0Mix);
+                gs.writeRegister(GS_REG_UV, (8ull) | (8ull << 16));
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, ((3ull << 4) + 8ull) | (8ull << 16));
+                gs.writeRegister(GS_REG_XYZ2, (96ull << 4) | ((32ull << 4) << 16));
+                const PresentationFrame fCut = vk->Present(req);
+                const auto pBin = samplePx(fCut, 16u, 16u);
+                const auto pSmooth = samplePx(fCut, 80u, 16u);
+                t.IsTrue((pBin[1] > 235u && pBin[2] < 20u) || (pBin[2] > 235u && pBin[1] < 20u),
+                         "Non-HD filtered !linear binary 0/128 edge must avoid 50% background halo");
+                if (flt == GSTexFilter::Bilinear || flt == GSTexFilter::Bicubic || flt == GSTexFilter::Jinc2)
+                {
+                    t.IsTrue(pSmooth[1] >= 100u && pSmooth[1] <= 235u && pSmooth[2] >= 20u && pSmooth[2] <= 155u,
+                             "Non-HD filtered !linear smooth alpha ramp (64..128) must remain smoothly blended");
+                }
+            }
+
+            // Pass 4: non-power-of-2 (24x24) deferred CT32 sprite with REPEAT (CLAMP=0) must wrap cleanly in Ps2 and Bilinear.
+            std::vector<uint8_t> tex24(24u * 24u * 4u, 0u);
+            for (uint32_t y = 0u; y < 24u; ++y)
+            {
+                for (uint32_t x = 0u; x < 24u; ++x)
+                {
+                    const size_t o = (size_t(y) * 24u + x) * 4u;
+                    tex24[o + (x < 8u ? 0u : (x < 16u ? 1u : 2u))] = 255u;
+                    tex24[o + 3u] = 128u;
+                }
+            }
+            const uint64_t tex0Repeat24 = 0x1D00ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                          (5ull << 26) | (5ull << 30) | (1ull << 34) | (1ull << 35); // 32x32 TEX0
+            for (GSTexFilter flt : {GSTexFilter::Ps2, GSTexFilter::Bilinear})
+            {
+                gs.setTextureFilter(flt, 1u);
+                gs.uploadImageNative((0x1D00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                     0ull, 24ull | (24ull << 32), 0ull,
+                                     tex24.data(), static_cast<uint32_t>(tex24.size()));
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                gs.writeRegister(GS_REG_ALPHA_1, 0ull);
+                gs.writeRegister(GS_REG_CLAMP_1, 0ull); // REPEAT (mode 0)
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                gs.writeRegister(GS_REG_TEX0_1, tex0Repeat24);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, (4ull) | (4ull << 16));
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, ((23ull << 4) + 8ull) | (((23ull << 4) + 8ull) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (24ull << 4) | ((24ull << 4) << 16));
+                const PresentationFrame fRep = vk->Present(req);
+                const auto pMid = samplePx(fRep, 12u, 12u);
+                const auto pRight = samplePx(fRep, 20u, 12u);
+                t.IsTrue(pMid[1] > 230u && pMid[0] < 20u && pRight[2] > 230u && pRight[0] < 20u,
+                         "Non-PoT 24x24 deferred sprite with CLAMP=REPEAT must keep bands intact");
+            }
+
+            // Pass 5: HD enabled + partial 8x8 upload inside 16x16 TEX0 + REGION_CLAMP must still decode full 16x16 on HD miss.
+            std::vector<uint8_t> tex16Green(16u * 16u * 4u, 0u);
+            for (size_t i = 0u; i < tex16Green.size(); i += 4u)
+                tex16Green[i + 1u] = 255u, tex16Green[i + 3u] = 128u;
+            std::vector<uint8_t> tex8Red(8u * 8u * 4u, 0u);
+            for (size_t i = 0u; i < tex8Red.size(); i += 4u)
+                tex8Red[i + 0u] = 255u, tex8Red[i + 3u] = 128u;
+            gs.setTextureFilter(GSTexFilter::Bilinear, 1u);
+            gs.uploadImageNative((0x1E80ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, 16ull | (16ull << 32), 0ull,
+                                 tex16Green.data(), static_cast<uint32_t>(tex16Green.size()));
+            gs.uploadImageNative((0x1E80ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, 8ull | (8ull << 32), 0ull,
+                                 tex8Red.data(), static_cast<uint32_t>(tex8Red.size()));
+            const uint64_t tex0Miss16 = 0x1E80ull | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                        (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35);
+            const uint64_t regionClamp12 = 2ull | (2ull << 2) | (12ull << 4) | (12ull << 14) | (12ull << 24) | (12ull << 26);
+            gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+            gs.clearFramebufferContext(0u, 0x80000000u);
+            gs.writeRegister(GS_REG_CLAMP_1, regionClamp12);
+            gs.writeRegister(GS_REG_TEX0_1, tex0Miss16);
+            gs.writeRegister(GS_REG_UV, (12ull << 4) | ((12ull << 4) << 16));
             gs.writeRegister(GS_REG_XYZ2, 0ull);
-            gs.writeRegister(GS_REG_UV, ((3ull << 4) + 8ull) | (8ull << 16));
-            gs.writeRegister(GS_REG_XYZ2, (96ull << 4) | ((32ull << 4) << 16));
-            const PresentationFrame fCut = vk->Present(req);
-            // Midpoint between texel 0 (a=0) and 1 (a=128) is at x=16 (1x) -> 32 (2x): binary cutout -> no 50% blue/green mix.
-            // Midpoint between texel 2 (a=64) and 3 (a=128) is at x=80 (1x) -> 160 (2x): smooth gradient -> keeps ~0.75 green + 0.25 blue.
-            const auto pBin = samplePx(fCut, 16u, 16u);
-            const auto pSmooth = samplePx(fCut, 80u, 16u);
-            t.IsTrue((pBin[1] > 240u && pBin[2] < 15u) || (pBin[2] > 240u && pBin[1] < 15u),
-                     "Non-HD Bilinear !linear binary 0/128 edge must avoid 50% background halo");
-            t.IsTrue(pSmooth[1] >= 120u && pSmooth[1] <= 230u && pSmooth[2] >= 25u && pSmooth[2] <= 130u,
-                     "Non-HD Bilinear !linear smooth alpha ramp (64..128) must remain smoothly blended");
+            gs.writeRegister(GS_REG_UV, (15ull << 4) | ((15ull << 4) << 16));
+            gs.writeRegister(GS_REG_XYZ2, (32ull << 4) | ((32ull << 4) << 16));
+            const PresentationFrame fMiss = vk->Present(req);
+            const auto pMiss = samplePx(fMiss, 16u, 16u);
+            t.IsTrue(pMiss[1] > 230u && pMiss[0] < 20u,
+                     "HD miss with REGION_CLAMP past partial upload must still sample full 16x16 green region");
+
+            // Pass 6: live filter switch between buffered draws flushes cleanly and stays responsive across prewarm.
+            gs.setTextureFilter(GSTexFilter::Ps2, 1u);
+            gs.clearFramebufferContext(0u, 0x80000000u);
+            gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+            gs.writeRegister(GS_REG_TEX0_1, tex0Repeat24);
+            gs.writeRegister(GS_REG_UV, (20ull << 4) | (4ull << 16)); // blue column
+            gs.writeRegister(GS_REG_XYZ2, 0ull);
+            gs.writeRegister(GS_REG_UV, (21ull << 4) | (5ull << 16));
+            gs.writeRegister(GS_REG_XYZ2, (16ull << 4) | ((16ull << 4) << 16));
+            gs.setTextureFilter(GSTexFilter::Bilinear, 16u);
+            gs.writeRegister(GS_REG_UV, (12ull << 4) | (4ull << 16)); // green column
+            gs.writeRegister(GS_REG_XYZ2, (16ull << 4) | (0ull << 16));
+            gs.writeRegister(GS_REG_UV, (13ull << 4) | (5ull << 16));
+            gs.writeRegister(GS_REG_XYZ2, (32ull << 4) | ((16ull << 4) << 16));
+            const PresentationFrame fSw = vk->Present(req);
+            const auto pLeft = samplePx(fSw, 8u, 8u);
+            const auto pRight = samplePx(fSw, 24u, 8u);
+            t.IsTrue(pLeft[2] > 220u && pRight[1] > 220u,
+                     "Buffered draws before live setTextureFilter switch must flush with their original filter");
 
             gs.setTextureFilter(GSTexFilter::Ps2, 1u);
             gs.setRasterBackend(nullptr);

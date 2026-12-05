@@ -545,24 +545,24 @@ bool gsTryHardwareBilinear(int texW, int texH, vec2 sampleUv, vec2 gradX, vec2 g
     if (wrapU > 1u || wrapV > 1u)
         return false;
     vec2 footprint = useGrad ? (abs(gradX) + abs(gradY)) : vec2(1.0);
+    if (useAlpha && (footprint.x > 1.0 || footprint.y > 1.0))
+        return false;
     vec2 margin = max(vec2(1.0), footprint * 0.5 + 0.5);
     if (sampleUv.x < margin.x || sampleUv.x > float(texW) - margin.x ||
         sampleUv.y < margin.y || sampleUv.y > float(texH) - margin.y)
         return false;
     vec2 sz = vec2(textureSize(gsTexSmp, 0));
     vec2 normUv = (vec2(gsTexOrigin) + sampleUv) / sz;
-    vec4 smp = useGrad ? textureGrad(gsTexSmp, normUv, gradX / sz, gradY / sz)
-                       : textureLod(gsTexSmp, normUv, 0.0);
     if (useAlpha)
     {
-        if (footprint.x > 1.5 || footprint.y > 1.5)
-            return false;
         vec4 a4 = textureGather(gsTexSmp, normUv, 3);
         float minA = min(min(a4.x, a4.y), min(a4.z, a4.w));
         float maxA = max(max(a4.x, a4.y), max(a4.z, a4.w));
         if (maxA - minA >= 0.002)
             return false;
     }
+    vec4 smp = useGrad ? textureGrad(gsTexSmp, normUv, gradX / sz, gradY / sz)
+                       : textureLod(gsTexSmp, normUv, 0.0);
     outColor = clamp(ivec4(smp * 255.0 + 0.5), 0, 255);
     return true;
 }
