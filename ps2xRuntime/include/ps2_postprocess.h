@@ -61,6 +61,36 @@ namespace ps2post
     inline constexpr int kSmoothMotionFpsChoices[] = {0, 90, 120, 144, 165, 240};
     inline constexpr const char *kSmoothMotionFpsNames[] = {"auto", "90", "120", "144", "165", "240"};
 
+    enum class UiMode : int
+    {
+        Original = 0,
+        Nova = 1,
+        Count
+    };
+    inline constexpr const char *kUiModeNames[] = {"original", "nova"};
+
+    enum class UiTextSpeed : int
+    {
+        Normal = 0,
+        Slow = 1,
+        Fast = 2,
+        Instant = 3,
+        Count
+    };
+    inline constexpr const char *kUiTextSpeedNames[] = {"normal", "slow", "fast", "instant"};
+
+    enum class UiPromptMode : int
+    {
+        Auto = 0,
+        Xbox = 1,
+        PlayStation = 2,
+        Nintendo = 3,
+        Keyboard = 4,
+        Count
+    };
+    inline constexpr const char *kUiPromptNames[] = {"auto", "xbox", "playstation", "nintendo", "keyboard"};
+    inline constexpr int kUiTextScaleChoices[] = {80, 90, 100, 110, 125, 140, 150};
+
     enum class HdrMode : int
     {
         Auto = 0,
@@ -125,6 +155,15 @@ namespace ps2post
     inline std::atomic<bool> smoothMotion{false};
     inline std::atomic<int> smoothMotionTargetFps{0}; // 0 = auto (display refresh)
 
+    // Nova UI (Fase 1): defaults preserve Original (PS2) fidelity cleanly.
+    inline std::atomic<int> uiMode{static_cast<int>(UiMode::Original)};
+    inline std::atomic<int> uiTextScalePct{100};
+    inline std::atomic<int> uiTextSpeed{static_cast<int>(UiTextSpeed::Normal)};
+    inline std::atomic<int> uiPromptMode{static_cast<int>(UiPromptMode::Auto)};
+    inline std::atomic<bool> uiHighContrast{false};
+    inline std::atomic<bool> uiSubtitleBg{false};
+    inline std::atomic<bool> uiColorblindSymbols{false};
+
     // Etapa N: Native HDR output & scene grading (UI stays at paper white).
     inline std::atomic<int> hdrMode{static_cast<int>(HdrMode::Auto)};
     inline std::atomic<int> hdrContrast{static_cast<int>(HdrContrast::Off)};
@@ -154,6 +193,13 @@ namespace ps2post
     LutPreset lutByName(const char *name);
     SeparateUiMode separateUiByName(const char *name);
     AspectMode aspectByName(const char *name);
+    UiMode uiModeByName(const char *name);
+    UiTextSpeed uiTextSpeedByName(const char *name);
+    UiPromptMode uiPromptModeByName(const char *name);
+    int clampUiTextScalePct(int pct);
+    int uiTextScaleChoiceIndex(int pct);
+    float uiTextScaleFactor();
+    bool isNovaUiActive();
     HdrMode hdrModeByName(const char *name);
     HdrContrast hdrContrastByName(const char *name);
     HdrLights hdrLightsByName(const char *name);

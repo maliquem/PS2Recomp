@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -88,6 +89,22 @@ namespace
     std::set<std::string> g_simHeld;
     SDL_Joystick *g_simJoy = nullptr;
     float g_simMouseX = 0, g_simMouseY = 0;
+
+    std::mutex g_mouseMutex;
+    ps2input::MouseState g_mouseState;
+    std::atomic<uint8_t> g_lastDevice{static_cast<uint8_t>(ps2input::InputDeviceKind::KeyboardMouse)};
+    std::atomic<uint8_t> g_padFamily{static_cast<uint8_t>(ps2input::GamepadTypeFamily::Unknown)};
+    std::atomic<bool> g_padConnected{false};
+
+    void refreshPrimaryPadState()
+    {
+        const bool connected = !g_pads.empty();
+        g_padConnected.store(connected, std::memory_order_release);
+        const auto family = connected
+                                ? ps2input::classifyGamepadType(SDL_GetGamepadType(g_pads[0]))
+                                : ps2input::GamepadTypeFamily::Unknown;
+        g_padFamily.store(static_cast<uint8_t>(family), std::memory_order_release);
+    }
 
     std::string configKey(const char *section, int action) { return std::string("input.") + section + "." + kDefs[action].id; }
 
@@ -394,6 +411,7 @@ namespace ps2input
             SDL_CloseGamepad(pad);
         }
         g_pads.clear();
+        refreshPrimaryPadState();
         if (g_simJoy)
         {
             const SDL_JoystickID id = SDL_GetJoystickID(g_simJoy);
@@ -426,6 +444,17 @@ namespace ps2input
         g_simHeld = std::move(held);
     }
 
+    void beginFrameEvents()
+    {
+        std::lock_guard<std::mutex> lock(g_mouseMutex);
+        g_mouseState.wheelY = 0.0f;
+        g_mouseState.moved = false;
+        g_mouseState.leftPressed = false;
+        g_mouseState.leftReleased = false;
+        g_mouseState.rightPressed = false;
+        g_mouseState.rightReleased = false;
+    }
+
     void handleEvent(const SDL_Event &e)
     {
         switch (e.type)
@@ -434,9 +463,67 @@ namespace ps2input
         case SDL_EVENT_KEY_UP:
             if (e.key.scancode < SDL_SCANCODE_COUNT)
                 g_keyDown[e.key.scancode] = e.key.down;
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)
+                g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            {
+                std::lock_guard<std::mutex> lock(g_mouseMutex);
+                g_mouseState.x = e.motion.x;
+                g_mouseState.y = e.motion.y;
+                g_mouseState.moved = true;
+            }
+            if (std::fabs(e.motion.xrel) >= 1.0f || std::fabs(e.motion.yrel) >= 1.0f)
+                g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            {
+                std::lock_guard<std::mutex> lock(g_mouseMutex);
+                g_mouseState.x = e.button.x;
+                g_mouseState.y = e.button.y;
+                if (e.button.button == SDL_BUTTON_LEFT)
+                {
+                    g_mouseState.leftDown = e.button.down;
+                    if (e.button.down)
+                        g_mouseState.leftPressed = true;
+                    else
+                        g_mouseState.leftReleased = true;
+                }
+                else if (e.button.button == SDL_BUTTON_RIGHT)
+                {
+                    g_mouseState.rightDown = e.button.down;
+                    if (e.button.down)
+                        g_mouseState.rightPressed = true;
+                    else
+                        g_mouseState.rightReleased = true;
+                }
+            }
+            g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            {
+                std::lock_guard<std::mutex> lock(g_mouseMutex);
+                g_mouseState.wheelY += e.wheel.y;
+                g_mouseState.x = e.wheel.mouse_x;
+                g_mouseState.y = e.wheel.mouse_y;
+            }
+            g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             std::fill(std::begin(g_keyDown), std::end(g_keyDown), false);
+            {
+                std::lock_guard<std::mutex> lock(g_mouseMutex);
+                g_mouseState.leftDown = false;
+                g_mouseState.rightDown = false;
+            }
+            break;
+        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::Gamepad), std::memory_order_relaxed);
+            break;
+        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
+            if (std::abs(static_cast<int>(e.gaxis.value)) > 8192)
+                g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::Gamepad), std::memory_order_relaxed);
             break;
         case SDL_EVENT_GAMEPAD_ADDED:
             for (SDL_Gamepad *pad : g_pads)
@@ -445,6 +532,8 @@ namespace ps2input
             if (SDL_Gamepad *pad = SDL_OpenGamepad(e.gdevice.which))
             {
                 g_pads.push_back(pad);
+                refreshPrimaryPadState();
+                g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::Gamepad), std::memory_order_relaxed);
                 const char *name = SDL_GetGamepadName(pad);
                 std::fprintf(stderr, "[input] controller %zu: %s\n", g_pads.size(), name ? name : "?");
             }
@@ -455,6 +544,7 @@ namespace ps2input
                 {
                     SDL_CloseGamepad(*it);
                     g_pads.erase(it);
+                    refreshPrimaryPadState();
                     std::fprintf(stderr, "[input] controller removed (%zu left)\n", g_pads.size());
                     break;
                 }
@@ -604,6 +694,107 @@ namespace ps2input
         g_rampMs = std::clamp(ms, 0, 2000);
         ps2cfg::setInt("input.pressure_ramp_ms", g_rampMs);
         ps2cfg::save();
+    }
+
+    MouseState mouseState()
+    {
+        std::lock_guard<std::mutex> lock(g_mouseMutex);
+        return g_mouseState;
+    }
+
+    InputDeviceKind lastActiveDevice()
+    {
+        return static_cast<InputDeviceKind>(g_lastDevice.load(std::memory_order_acquire));
+    }
+
+    GamepadTypeFamily activeGamepadFamily()
+    {
+        return static_cast<GamepadTypeFamily>(g_padFamily.load(std::memory_order_acquire));
+    }
+
+    bool hasConnectedGamepad()
+    {
+        return g_padConnected.load(std::memory_order_acquire);
+    }
+
+    GamepadTypeFamily classifyGamepadType(SDL_GamepadType type)
+    {
+        switch (type)
+        {
+        case SDL_GAMEPAD_TYPE_PS3:
+        case SDL_GAMEPAD_TYPE_PS4:
+        case SDL_GAMEPAD_TYPE_PS5:
+            return GamepadTypeFamily::PlayStation;
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR:
+            return GamepadTypeFamily::Nintendo;
+        case SDL_GAMEPAD_TYPE_XBOX360:
+        case SDL_GAMEPAD_TYPE_XBOXONE:
+        case SDL_GAMEPAD_TYPE_STANDARD:
+            return GamepadTypeFamily::Xbox;
+        case SDL_GAMEPAD_TYPE_UNKNOWN:
+        default:
+            return GamepadTypeFamily::Unknown;
+        }
+    }
+
+    PromptDevice resolvePromptDevice(int promptModeChoice,
+                                     InputDeviceKind lastDevice,
+                                     GamepadTypeFamily padFamily,
+                                     bool padConnected)
+    {
+        switch (promptModeChoice)
+        {
+        case 1:
+            return PromptDevice::Xbox;
+        case 2:
+            return PromptDevice::PlayStation;
+        case 3:
+            return PromptDevice::Nintendo;
+        case 4:
+            return PromptDevice::Keyboard;
+        case 0:
+        default:
+            break;
+        }
+        if (lastDevice == InputDeviceKind::KeyboardMouse || !padConnected)
+            return PromptDevice::Keyboard;
+        switch (padFamily)
+        {
+        case GamepadTypeFamily::PlayStation:
+            return PromptDevice::PlayStation;
+        case GamepadTypeFamily::Nintendo:
+            return PromptDevice::Nintendo;
+        case GamepadTypeFamily::Xbox:
+        case GamepadTypeFamily::Unknown:
+        default:
+            return PromptDevice::Xbox;
+        }
+    }
+
+    PromptDevice resolvedPromptDevice(int promptModeChoice)
+    {
+        return resolvePromptDevice(promptModeChoice,
+                                   lastActiveDevice(),
+                                   activeGamepadFamily(),
+                                   hasConnectedGamepad());
+    }
+
+    void injectInputStateForTest(InputDeviceKind lastDevice,
+                                 GamepadTypeFamily padFamily,
+                                 bool padConnected,
+                                 const MouseState *mouse)
+    {
+        g_lastDevice.store(static_cast<uint8_t>(lastDevice), std::memory_order_release);
+        g_padFamily.store(static_cast<uint8_t>(padFamily), std::memory_order_release);
+        g_padConnected.store(padConnected, std::memory_order_release);
+        if (mouse)
+        {
+            std::lock_guard<std::mutex> lock(g_mouseMutex);
+            g_mouseState = *mouse;
+        }
     }
 }
 

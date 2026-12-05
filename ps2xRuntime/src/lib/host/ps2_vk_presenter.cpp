@@ -1979,8 +1979,14 @@ struct VkPresenter::Impl
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
 
-    void recordFinalPresent(uint32_t swapIdx, const OutputRect &r, const ps2vk::FrameGraphOutput &postOut, ImDrawData *drawData)
+    void recordFinalPresent(uint32_t swapIdx,
+                            const OutputRect &r,
+                            const ps2vk::FrameGraphOutput &postOut,
+                            ImDrawData *drawData,
+                            ImDrawData *hudDrawData = nullptr)
     {
+        const bool renderHud = (hudDrawData && hudDrawData->TotalVtxCount > 0 && imgui);
+        const bool renderMenu = (drawData && imgui);
         if (activeHdrFormat == 0)
         {
             recordLetterbox(images[swapIdx], r, postOut);
@@ -1989,7 +1995,9 @@ struct VkPresenter::Impl
             rb.framebuffer = framebuffers[swapIdx];
             rb.renderArea.extent = extent;
             vk.vkCmdBeginRenderPass(cmd, &rb, VK_SUBPASS_CONTENTS_INLINE);
-            if (drawData && imgui)
+            if (renderHud)
+                ImGui_ImplVulkan_RenderDrawData(hudDrawData, cmd);
+            if (renderMenu)
                 ImGui_ImplVulkan_RenderDrawData(drawData, cmd);
             vk.vkCmdEndRenderPass(cmd);
             return;
@@ -2048,7 +2056,7 @@ struct VkPresenter::Impl
 
         bool hasOverlay = false;
         VkImageView activeOverlayView = hdrDummyView;
-        if (drawData && imgui && ensureOverlayTarget(extent.width, extent.height))
+        if ((renderHud || renderMenu) && ensureOverlayTarget(extent.width, extent.height))
         {
             const VkClearValue clearZero{{{0.0f, 0.0f, 0.0f, 0.0f}}};
             VkRenderPassBeginInfo orb{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
@@ -2058,7 +2066,10 @@ struct VkPresenter::Impl
             orb.clearValueCount = 1u;
             orb.pClearValues = &clearZero;
             vk.vkCmdBeginRenderPass(cmd, &orb, VK_SUBPASS_CONTENTS_INLINE);
-            ImGui_ImplVulkan_RenderDrawData(drawData, cmd);
+            if (renderHud)
+                ImGui_ImplVulkan_RenderDrawData(hudDrawData, cmd);
+            if (renderMenu)
+                ImGui_ImplVulkan_RenderDrawData(drawData, cmd);
             vk.vkCmdEndRenderPass(cmd);
             hasOverlay = true;
             activeOverlayView = overlayView;
@@ -2323,7 +2334,7 @@ void VkPresenter::waitFrame()
         m->waitFence();
 }
 
-void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
+void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawData *gameHud)
 {
     Impl &p = *m;
     if (!p.device)
@@ -2399,7 +2410,7 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui)
 
     // Shared queue: ImGui's texture uploads submit on it too, so hold the lock from here.
     auto lock = p.lockQueue();
-    p.recordFinalPresent(index, rect, postOut, imgui);
+    p.recordFinalPresent(index, rect, postOut, imgui, gameHud);
     const bool dumpNow = p.dumpAt && ++p.presentCount == p.dumpAt;
     // dumpAt is zero when the swapchain cannot be read back. A request that cannot be served this present
     // (no scene, no host memory) stays in its file for the next one.
@@ -2472,7 +2483,7 @@ void VkPresenter::resetSmoothMotion()
     m->smoothFitReady = false;
 }
 
-bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *outRedrawCostS)
+bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *outRedrawCostS, ImDrawData *gameHud)
 {
     Impl &p = *m;
     if (!p.device || !p.smoothFitReady || !p.newerPacket.redraw)
@@ -2535,7 +2546,7 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
     p.dumpSceneH = p.redrawSceneH;
     p.dumpSceneFormat = postOut.image ? postOut.format : VK_FORMAT_R8G8B8A8_UNORM;
     auto lock = p.lockQueue();
-    p.recordFinalPresent(index, rect, postOut, imgui);
+    p.recordFinalPresent(index, rect, postOut, imgui, gameHud);
 
     const std::string request = (p.dumpAt && !p.dumpReq.empty()) ? readDumpRequest(p.dumpReq.c_str()) : std::string();
     const uint32_t activeDumpW = p.dumpSceneW;

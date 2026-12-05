@@ -158,9 +158,22 @@ else()
 
         set(PS2X_SAVED_BUILD_SHARED_LIBS ${BUILD_SHARED_LIBS})
         set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+        set(LUNASVG_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(
+            lunasvg
+            GIT_REPOSITORY https://github.com/sammycage/lunasvg.git
+            GIT_TAG v3.5.0
+            GIT_SHALLOW TRUE
+            GIT_SUBMODULES "plutovg"
+        )
+        FetchContent_MakeAvailable(lunasvg)
+        if(TARGET lunasvg AND NOT TARGET lunasvg::lunasvg)
+            add_library(lunasvg::lunasvg ALIAS lunasvg)
+        endif()
+
         set(RMLUI_SAMPLES OFF CACHE BOOL "" FORCE)
         set(RMLUI_LUA_BINDINGS OFF CACHE BOOL "" FORCE)
-        set(RMLUI_SVG_PLUGIN OFF CACHE BOOL "" FORCE)
+        set(RMLUI_SVG_PLUGIN ON CACHE BOOL "" FORCE)
         set(RMLUI_LOTTIE_PLUGIN OFF CACHE BOOL "" FORCE)
         set(RMLUI_HARFBUZZ_SAMPLE OFF CACHE BOOL "" FORCE)
         set(RMLUI_FONT_ENGINE "freetype" CACHE STRING "" FORCE)
@@ -584,6 +597,7 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/host/ps2_frame_graph.cpp
         src/lib/host/ps2_smooth_motion.cpp
         src/lib/host/ps2_input.cpp
+        src/lib/host/ps2_game_ui.cpp
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp
         src/lib/ps2_postprocess.cpp
@@ -592,11 +606,13 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/gs/gs_vulkan_hw.cpp # ficha gs-hibrido-b: the GPU raster path (Khronos headers)
     )
     target_compile_definitions(ps2_runtime PRIVATE PS2X_GS_HW=1)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_RMLUI_HAS_SVG=1)
     target_include_directories(ps2_runtime PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/lib/host
         ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(ps2_runtime PUBLIC toml11::toml11 RmlUi::Core Vulkan::Headers)
+    target_link_libraries(ps2_runtime PRIVATE lunasvg::lunasvg)
     # Portuguese UI literals: UTF-8 source, kept out of unity batches so /utf-8 stays per file.
-    set_source_files_properties(src/lib/host/ps2_input.cpp src/lib/host/ps2_menu.cpp PROPERTIES
+    set_source_files_properties(src/lib/host/ps2_input.cpp src/lib/host/ps2_game_ui.cpp src/lib/host/ps2_menu.cpp PROPERTIES
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>" SKIP_UNITY_BUILD_INCLUSION TRUE)
     set_source_files_properties(src/lib/host/ps2_frame_graph.cpp src/lib/host/ps2_vk_presenter.cpp PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION TRUE)

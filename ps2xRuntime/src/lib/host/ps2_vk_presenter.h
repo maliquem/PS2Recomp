@@ -69,10 +69,10 @@ public:
 
     // Waits until the last present stopped reading the GS buffer; call before the GS writes it again.
     void waitFrame();
-    // `packet` null or not fresh = draw the last scene again. `imgui` may be null.
-    void present(const FramePacket *packet, ImDrawData *imgui);
+    // `packet` null or not fresh = draw the last scene again. `imgui` and `gameHud` may be null.
+    void present(const FramePacket *packet, ImDrawData *imgui, ImDrawData *gameHud = nullptr);
     // Re-renders the scene at intermediate phase t in (0, 1) using the last two real snapshots.
-    bool presentInterpolated(double phaseT, ImDrawData *imgui, double *outRedrawCostS = nullptr);
+    bool presentInterpolated(double phaseT, ImDrawData *imgui, double *outRedrawCostS = nullptr, ImDrawData *gameHud = nullptr);
     bool canInterpolate(uint64_t &outVsyncTick, uint64_t &outDrawSequence) const;
     void resetSmoothMotion();
     void requestResize() { m_resizePending = true; }

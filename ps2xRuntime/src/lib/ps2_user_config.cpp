@@ -104,6 +104,18 @@ music_normal_speed_in_turbo = true
 [ui]
 # Menu language: "auto" (system), "en" or "pt".
 language = "auto"
+# HUD UI mode: "original" (PS2 faithful default) or "nova" (HD RmlUi / SVG overlay).
+mode = "original"
+# HUD text scale percentage (80 to 150).
+text_scale = 100
+# Dialogue text reveal speed: "normal", "slow", "fast", or "instant".
+text_speed = "normal"
+# Controller/keyboard prompt icons: "auto", "xbox", "playstation", "nintendo", or "keyboard".
+prompts = "auto"
+# Accessibility helpers (all off by default to preserve original look).
+high_contrast = false
+subtitle_bg = false
+colorblind_symbols = false
 
 [input]
 # Controller vibration (DualShock 2 motors).

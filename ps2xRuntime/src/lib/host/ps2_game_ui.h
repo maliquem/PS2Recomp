@@ -1,0 +1,201 @@
+#pragma once
+
+#include "ps2_input.h"
+
+#include <array>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <vector>
+
+struct SDL_Window;
+union SDL_Event;
+struct ImDrawList;
+struct ImDrawData;
+
+namespace Rml
+{
+    class RenderInterface;
+    class FileInterface;
+} // namespace Rml
+
+namespace ps2gameui
+{
+    // ---- Shared RmlUi / ImGui host bridge (shared by ps2_menu and ps2_game_ui) ----
+
+    bool acquireRmlHost();
+    void releaseRmlHost();
+    void setRenderTargetDrawList(ImDrawList *dl, float width, float height);
+    void collectTextures();
+    void prepareShutdownTextures();
+    void freeTextures();
+    Rml::RenderInterface *sharedRenderInterface();
+    Rml::FileInterface *sharedFileInterface();
+
+    // Load extra TrueType / OpenType font faces (e.g., UTF-8 PT-BR fonts) at runtime or from memory.
+    bool loadFontFile(const std::string &path, bool fallbackFace = false);
+    bool loadFontMemory(const uint8_t *data, size_t size, const std::string &family, bool fallbackFace = false);
+
+    // Virtual read-only memory files ("mem://name.svg", "mem://icon.png", etc.) for RmlUi SVG / images.
+    void registerVirtualFile(const std::string &virtualPath, std::string bytes);
+    void unregisterVirtualFile(const std::string &virtualPath);
+    void clearVirtualFiles();
+
+    // Shared UI language query (resolves "ui.language" / SDL locale).
+    bool isPtLanguage();
+
+    // ---- Text sanitization + Shadow Hearts control tag conversion -> safe RML ----
+
+    struct ShFormattedText
+    {
+        std::string rml;
+        std::string plain;
+        int waitTagCount = 0;
+        bool hasLineBreak = false;
+    };
+
+    // Safely escapes XML/RML special characters, preserves valid UTF-8 (including PT-BR accents),
+    // decodes common Shift-JIS fullwidth/punctuation when input is non-UTF-8, converts Shadow Hearts
+    // formatting codes ($, %#, %!, %p0..9, %l, %w, %t, %s, %d, %N<id>, %b<n>, @0/@2/@3), and
+    // closes every opened <span> cleanly.
+    ShFormattedText formatShTextToRml(std::string_view raw,
+                                      ps2input::PromptDevice promptDevice = ps2input::PromptDevice::Xbox,
+                                      const uint8_t *buttonMap0x100030 = nullptr);
+
+    // ---- Dynamic input prompt glyph resolver (0x100030[0..3] + cases 4..14) ----
+
+    struct PromptGlyph
+    {
+        std::string keyId;
+        std::string label;
+        std::string shortLabel;
+        std::string colorHex;
+        std::string svgMarkup; // inline <svg ...>...</svg> rendered by RmlUi SVG plugin
+    };
+
+    // actionType mirrors SH GetKeyIconTexPos(type):
+    // 0=Circle/Cancel, 1=Cross/Confirm, 2=Triangle/Menu, 3=Square/Info (remapped via buttonMap0x100030[0..3]),
+    // 4=L1, 5=R1, 6=L2, 7=R2, 8=Up/Down, 9=Left/Right, 10=L-Stick, 11=R-Stick, 12=Select, 13=Start, 14=D-pad.
+    PromptGlyph resolvePromptGlyph(int actionType,
+                                   ps2input::PromptDevice device,
+                                   const uint8_t *buttonMap0x100030 = nullptr,
+                                   bool highContrast = false,
+                                   bool colorblindSymbols = false);
+
+    // ---- Spatial & explicit-neighbor focus graph (independent from ImGui nav) ----
+
+    enum class FocusDir : uint8_t
+    {
+        Up = 0,
+        Down = 1,
+        Left = 2,
+        Right = 3,
+    };
+
+    struct FocusNode
+    {
+        std::string id;
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        bool enabled = true;
+        bool destructive = false;
+        float holdDurationSec = 0.65f;
+        std::array<std::string, 4> neighbors{}; // Up, Down, Left, Right explicit IDs (optional)
+    };
+
+    struct FocusActionState
+    {
+        bool triggered = false;
+        bool holding = false;
+        float holdProgress = 0.0f;
+        std::string nodeId;
+    };
+
+    class FocusGraph
+    {
+    public:
+        void setScreen(const std::string &screenId,
+                       std::vector<FocusNode> nodes,
+                       const std::string &defaultId = {});
+        void clearRememberedFocus(const std::string &screenId);
+        void resetAll();
+
+        bool setFocusedId(const std::string &id);
+        const std::string &focusedId() const { return m_focusedId; }
+        const std::string &activeScreen() const { return m_screenId; }
+        const FocusNode *focusedNode() const;
+
+        bool move(FocusDir dir);
+        bool handlePointerMove(float x, float y);
+        FocusActionState updateConfirm(bool heldNow, bool justPressed, float dtSec);
+
+    private:
+        const FocusNode *findNode(const std::string &id) const;
+        int findNodeIndex(const std::string &id) const;
+
+        std::string m_screenId;
+        std::string m_focusedId;
+        std::vector<FocusNode> m_nodes;
+        std::vector<std::pair<std::string, std::string>> m_rememberedByScreen;
+        float m_holdAccumSec = 0.0f;
+        bool m_holdConsumed = false;
+    };
+
+    // ---- Game HUD snapshot & RmlUi overlay lifecycle (independent from pause menu g_open) ----
+
+    struct PartyMemberHud
+    {
+        bool active = false;
+        bool isActiveActor = false;
+        std::string name;
+        int hp = 0;
+        int maxHp = 0;
+        int mp = 0;
+        int maxMp = 0;
+        int sp = 0;
+        int maxSp = 0;
+    };
+
+    struct PromptEntryHud
+    {
+        int actionType = 1;
+        std::string actionLabel;
+    };
+
+    struct HudSnapshot
+    {
+        bool visible = false;
+        bool inBattle = false;
+        bool dialogActive = false;
+        uint64_t sourceRevision = 0;
+        std::string modeBadge;
+        std::string speaker;
+        std::string dialogText;
+        std::vector<PartyMemberHud> party;
+        bool hasButtonMap = false;
+        std::array<uint8_t, 4> buttonMap{0x0Cu, 0x0Du, 0x0Eu, 0x0Fu};
+        std::vector<PromptEntryHud> prompts;
+        std::string focusHint;
+        float holdProgress = 0.0f;
+    };
+
+    void init(SDL_Window *window);
+    void shutdown();
+    void setHudSnapshot(const HudSnapshot &snapshot);
+    HudSnapshot hudSnapshot();
+    void clearHudSnapshot();
+
+    // Unified HUD input interception: in Phase 1 HUD overlay mode, passive events return false so game pad works.
+    bool handleEvent(const SDL_Event &e);
+
+    // Builds HUD RmlUi ImDrawData when ps2post::isNovaUiActive() is true and HUD wants drawing.
+    // Returns false (zero GPU work) when UI Original is selected.
+    bool shouldRender();
+    void renderFrame(float width, float height);
+    ImDrawData *drawData();
+
+    // Testability helper: render an arbitrary snapshot directly into a standalone ImDrawData without an SDL window.
+    bool renderSnapshotForTest(const HudSnapshot &snapshot, float width, float height, size_t *outVtxCount = nullptr, size_t *outCmdCount = nullptr);
+} // namespace ps2gameui
