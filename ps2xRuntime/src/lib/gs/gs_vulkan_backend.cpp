@@ -8363,6 +8363,19 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     float finalV0f = v0f;
     float finalV1f = v1f;
     float finalInvH = invH;
+    uint32_t finalClampLo = static_cast<uint32_t>(ctx.clamp & 0xFFFFFFFFull);
+    uint32_t finalClampHi = static_cast<uint32_t>(ctx.clamp >> 32u);
+    uint64_t redrawHdKey = m_redrawLastHdKey;
+    uint32_t redrawHdOrigW = m_redrawLastHdOrigW;
+    uint32_t redrawHdOrigH = m_redrawLastHdOrigH;
+    bool redrawIsWs = false;
+    if (state.overrideHdId != 0u && state.overrideHdKey != 0u)
+    {
+        redrawHdKey = state.overrideHdKey;
+        redrawHdOrigW = state.textureWidth;
+        redrawHdOrigH = state.textureHeight;
+        redrawIsWs = true;
+    }
     if (state.overrideHdId == 0u && state.drawTag == GSDrawTag::Background && hdCanonKey != 0u &&
         m_frameBgPs2tKeys.size() < 16u &&
         std::find(m_frameBgPs2tKeys.begin(), m_frameBgPs2tKeys.end(), hdCanonKey) == m_frameBgPs2tKeys.end())
@@ -8389,7 +8402,9 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                 else
                     m_hdTouchedRgbaMask |= bit;
             }
-            const float srcTexH = static_cast<float>(std::max(texH, 1));
+            const float subY = ((hdSubRect & 0x40000000u) != 0u)
+                                   ? static_cast<float>((hdSubRect >> 11u) & 0x7FFu)
+                                   : 0.0f;
             hwSlot = 0x80000000u | static_cast<uint32_t>(ws.hdId);
             spriteStagingOff = 0u;
             spriteStagingRect = 0u;
@@ -8403,9 +8418,15 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             const float wsUStart = sampleBaseU + (static_cast<float>(drawX0 - unclippedX0) + 0.5f) * wsDuPerPx;
             finalUBaseFixed = static_cast<int32_t>((wsUStart - 0.5f) * 65536.0f);
             finalUStepFixed = static_cast<int32_t>(wsDuPerPx * 65536.0f);
-            finalV0f = (v0f / srcTexH) * static_cast<float>(ws.origH);
-            finalV1f = (v1f / srcTexH) * static_cast<float>(ws.origH);
+            finalV0f = v0f - subY;
+            finalV1f = v1f - subY;
             finalInvH = 1.0f / static_cast<float>(std::max(spanY, 1));
+            finalClampLo = 0x5u; // CLAMP U & V: override any 4:3 REGION_CLAMP/REPEAT bounds
+            finalClampHi = 0u;
+            redrawHdKey = hdCanonKey;
+            redrawHdOrigW = ws.wideW;
+            redrawHdOrigH = ws.origH;
+            redrawIsWs = true;
             if (wantWide2d)
                 m_frameHasWidescreen2d = true;
         }
@@ -8452,8 +8473,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     d.tbp0 = ctx.tex0.tbp0;
     d.texMeta = packTexMeta(ctx.tex0) | (fieldBlend ? (1u << 27u) : 0u); // bit 27: shader field blend
     d.texDim = (static_cast<uint32_t>(texW) & 0xFFFFu) | (static_cast<uint32_t>(texH) << 16u);
-    d.clampLo = static_cast<uint32_t>(ctx.clamp & 0xFFFFFFFFull);
-    d.clampHi = static_cast<uint32_t>(ctx.clamp >> 32u);
+    d.clampLo = finalClampLo;
+    d.clampHi = finalClampHi;
     d.texaPacked = packTexa(state.texa);
     d.stagingTexOff = spriteStagingOff;
     d.stagingTexRect = spriteStagingRect;
@@ -8505,10 +8526,11 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             rd.scissorY0 = ctx.scissor.y0;
             rd.scissorX1 = ctx.scissor.x1;
             rd.scissorY1 = ctx.scissor.y1;
-            rd.hdKey = m_redrawLastHdKey;
-            rd.hdOrigW = m_redrawLastHdOrigW;
-            rd.hdOrigH = m_redrawLastHdOrigH;
+            rd.hdKey = redrawHdKey;
+            rd.hdOrigW = redrawHdOrigW;
+            rd.hdOrigH = redrawHdOrigH;
             rd.hdSubRect = hdSubRect;
+            rd.isWidescreen = redrawIsWs;
             rd.texDim = d.texDim;
             rd.texMeta = d.texMeta;
             rd.texaPacked = d.texaPacked;
@@ -8829,8 +8851,15 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
             if (any)
                 reduceUnlocked(tex, kRTex);
         }
+        uint64_t triCanonKey = 0u;
         hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, 0u, hwSlot,
-                                    &triUv, &triSubRect, nullptr, &triSubDim);
+                                    &triUv, &triSubRect, &triCanonKey, &triSubDim);
+        if (state.overrideHdId == 0u && state.drawTag == GSDrawTag::Background && triCanonKey != 0u &&
+            m_frameBgPs2tKeys.size() < 16u &&
+            std::find(m_frameBgPs2tKeys.begin(), m_frameBgPs2tKeys.end(), triCanonKey) == m_frameBgPs2tKeys.end())
+        {
+            m_frameBgPs2tKeys.push_back(triCanonKey);
+        }
     }
 
     auto packVtxColor = [](const GSVertex &v) -> uint32_t

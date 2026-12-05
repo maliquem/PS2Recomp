@@ -687,7 +687,7 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
         {
             const float target = ps2post::resolveTargetAspect();
             if (target > (4.0f / 3.0f) + 0.01f)
-                latchedAspect = std::min(target, 16.0f / 9.0f);
+                latchedAspect = 16.0f / 9.0f;
         }
         out.contentAspect = latchedAspect;
     }
@@ -953,6 +953,7 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
         batch.state.drawTag = tag;
         batch.state.drawTagExplicit = true;
         batch.state.overrideHdId = static_cast<uint32_t>(ws.hdId);
+        batch.state.overrideHdKey = sceneKey;
 
         batch.vertices[0].x = ofx + sx0;
         batch.vertices[0].y = ofy + 0.0f;

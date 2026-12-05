@@ -10,13 +10,10 @@
 #include "runtime/ps2_memory.h"
 #include "ps2_postprocess.h"
 
-#include <chrono>
-#include <cmath>
-#include <thread>
-
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -24,6 +21,7 @@
 #include <fstream>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 namespace
@@ -123,7 +121,8 @@ namespace
         std::vector<uint8_t> idat;
         idat.push_back(0x78u);
         idat.push_back(0x01u);
-        for (size_t off = 0u; off < raw.size() || off == 0u;)
+        size_t off = 0u;
+        do
         {
             const size_t chunk = std::min<size_t>(raw.size() - off, 65535u);
             const bool finalBlk = (off + chunk >= raw.size());
@@ -138,7 +137,7 @@ namespace
                 idat.insert(idat.end(), raw.begin() + static_cast<std::ptrdiff_t>(off),
                             raw.begin() + static_cast<std::ptrdiff_t>(off + chunk));
             off += chunk;
-        }
+        } while (off < raw.size());
         pushU32Be(idat, adler32(raw.data(), raw.size()));
         appendPngChunk(png, "IDAT", idat);
         appendPngChunk(png, "IEND", {});
@@ -2342,7 +2341,7 @@ void register_ps2_hd_texture_tests()
             gs.setRenderScale(2u, GSScaleMode::Hardware);
             gs.setTextureFilter(GSTexFilter::Ps2, 1u);
 
-            constexpr uint32_t kOrigW = 640u, kOrigH = 448u, kWideW = 854u, kAnchorX = 107u;
+            static constexpr uint32_t kOrigW = 640u, kOrigH = 448u, kWideW = 854u, kAnchorX = 107u;
             std::vector<uint8_t> src(kOrigW * kOrigH * 4u, 0u);
             for (size_t i = 0u; i < src.size(); i += 4u)
             {
@@ -2351,15 +2350,24 @@ void register_ps2_hd_texture_tests()
             }
             const uint64_t texKey = ps2gs::computeCanonicalTextureKey(kOrigW, kOrigH, src.data());
 
-            // Wings [0..107) and [747..854) = red; center [107..747) = green.
+            // Wings [0..107) and [747..854) = red; center [107..747) = green; bottom 16 rows = yellow.
             std::vector<uint8_t> wsRgba(kWideW * kOrigH * 4u, 0u);
             for (uint32_t y = 0u; y < kOrigH; ++y)
             {
+                const bool inBottom = (y >= kOrigH - 16u);
                 for (uint32_t x = 0u; x < kWideW; ++x)
                 {
                     const size_t o = (size_t(y) * kWideW + x) * 4u;
                     const bool inCenter = (x >= kAnchorX && x < kAnchorX + kOrigW);
-                    wsRgba[o + (inCenter ? 1u : 0u)] = 255u;
+                    if (inBottom)
+                    {
+                        wsRgba[o + 0u] = 255u;
+                        wsRgba[o + 1u] = 255u;
+                    }
+                    else
+                    {
+                        wsRgba[o + (inCenter ? 1u : 0u)] = 255u;
+                    }
                     wsRgba[o + 3u] = 255u;
                 }
             }
@@ -2385,24 +2393,28 @@ void register_ps2_hd_texture_tests()
             mem.gs().smode2 = 0x0ull;
             mem.gs().dispfb1 = 0ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
             mem.gs().display1 = (3ull << 23) | ((640ull * 4ull - 1ull) << 32) | (447ull << 44);
-            // Draw context: 1024x512 CT32 texture (tw=10, th=9)
+            // Draw context: 1024x512 CT32 texture (tw=10, th=9) with REGION_CLAMP [0..639] x [0..447]
             const uint64_t tex0 = 0x2400ull | (10ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
                                   (10ull << 26) | (9ull << 30) | (1ull << 34) | (1ull << 35);
-            auto drawScreen = [&]() {
+            const uint64_t regionClamp = 2ull | (2ull << 2) | (639ull << 14) | (447ull << 34);
+            auto drawScreen = [&](GSDrawTag tag = GSDrawTag::Background, uint32_t drawW = kOrigW, uint32_t drawH = kOrigH) {
+                g_gsDrawTag.tag = static_cast<uint8_t>(tag);
+                g_gsDrawTag.explicitTag = true;
                 gs.writeRegister(GS_REG_FRAME_1, 0ull | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
                 gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (447ull << 48));
                 gs.clearFramebufferContext(0u, 0x80000000u);
                 gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
                 gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
                 gs.writeRegister(GS_REG_TEST_1, 0ull);
-                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_CLAMP_1, regionClamp);
                 gs.writeRegister(GS_REG_TEX0_1, tex0);
                 gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
                 gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
                 gs.writeRegister(GS_REG_UV, 0ull);
                 gs.writeRegister(GS_REG_XYZ2, 0ull);
                 gs.writeRegister(GS_REG_UV, (uint64_t(kOrigW) << 4) | ((uint64_t(kOrigH) << 4) << 16));
-                gs.writeRegister(GS_REG_XYZ2, (uint64_t(kOrigW) << 4) | ((uint64_t(kOrigH) << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (uint64_t(drawW) << 4) | ((uint64_t(drawH) << 4) << 16));
+                g_gsDrawTag = {};
             };
 
             ps2post::resetDefaults();
@@ -2414,12 +2426,18 @@ void register_ps2_hd_texture_tests()
                 gs.latchHostPresentationFrame(0u, false, static_cast<uint64_t>(i + 1));
                 std::vector<uint8_t> px;
                 uint32_t fw = 0u, fh = 0u;
-                if (gs.copyLatchedHostPresentationFrame(px, fw, fh) && fw == 1280u && fh >= 448u)
+                if (gs.copyLatchedHostPresentationFrame(px, fw, fh) && fw == 1280u && fh >= 896u)
                 {
                     const size_t y = size_t(fh / 2u);
-                    const uint8_t *wing = px.data() + (y * fw + 20u) * 4u;
+                    const size_t yBot = size_t(fh - 12u);
+                    const uint8_t *lWing = px.data() + (y * fw + 20u) * 4u;
+                    const uint8_t *rWing = px.data() + (y * fw + 1258u) * 4u;
                     const uint8_t *ctr = px.data() + (y * fw + 640u) * 4u;
-                    if (wing[0] > 200u && wing[1] < 40u && ctr[1] > 200u && ctr[0] < 40u)
+                    const uint8_t *bot = px.data() + (yBot * fw + 640u) * 4u;
+                    if (lWing[0] > 200u && lWing[1] < 40u &&
+                        rWing[0] > 200u && rWing[1] < 40u &&
+                        ctr[1] > 200u && ctr[0] < 40u &&
+                        bot[0] > 200u && bot[1] > 200u && bot[2] < 40u)
                     {
                         sawWide = true;
                         break;
@@ -2427,28 +2445,43 @@ void register_ps2_hd_texture_tests()
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             }
-            t.IsTrue(sawWide, "16:9 mode must expand widescreen.tsv single-texture sprite with red wings and green center");
+            t.IsTrue(sawWide, "16:9 mode must expand widescreen.tsv with both red wings, green center, and intact bottom rows under REGION_CLAMP");
 
-            // Check 16:9 FramePacket contentAspect too
+            // Check 16:9 and 16:10 Auto FramePacket contentAspect (never squashed to 1.6) and cleared set: key.
+            ps2post::aspectMode.store(static_cast<int>(ps2post::AspectMode::Auto), std::memory_order_relaxed);
+            ps2post::hostWindowAspect.store(1.6f, std::memory_order_relaxed);
             drawScreen();
             FramePacket widePkt{};
-            t.IsTrue(gs.latchHostFramePacketGpu(0u, widePkt, false, 100ull), "latch 16:9 packet");
+            t.IsTrue(gs.latchHostFramePacketGpu(0u, widePkt, false, 100ull), "latch 16:10/16:9 packet");
             t.IsTrue(widePkt.color.widescreen2dBackdrop && std::fabs(widePkt.contentAspect - (16.0f / 9.0f)) < 0.02f,
-                     "16:9 widescreen2dBackdrop must promote contentAspect to 16:9");
+                     "full wideW widescreen2dBackdrop must report exact 16:9 contentAspect on 16:10 windows");
+            t.Equals(gs.lastBackgroundSetKey(), uint64_t{0u},
+                     "full-screen widescreen2dBackdrop must leave lastBackgroundSetKey cleared");
 
-            // Switch to 4:3 mode -> must crop center [107..747) (all green across 0..640) and not set widescreen2dBackdrop
+            // Non-fullscreen 1-texture Background draw must still populate single-key "set:<hex>" in lastBackgroundSetKey.
+            drawScreen(GSDrawTag::Background, 320u, 224u);
+            gs.latchHostPresentationFrame(0u, false, 1001ull);
+            const uint64_t expectedSingleSet = ps2gs::computeCanonicalWidescreenSceneKey("set:" + hex64(texKey));
+            t.Equals(gs.lastBackgroundSetKey(), expectedSingleSet,
+                     "1-texture non-fullscreen Background draw must emit canonical set:<hex> key");
+
+            // Switch to 4:3 mode -> must crop center [107..747) (all green across 0..640) and preserve bottom rows
             ps2post::aspectMode.store(static_cast<int>(ps2post::AspectMode::FourThree), std::memory_order_relaxed);
             drawScreen();
             gs.latchHostPresentationFrame(0u, false, 101ull);
             std::vector<uint8_t> px43;
             uint32_t fw43 = 0u, fh43 = 0u;
-            t.IsTrue(gs.copyLatchedHostPresentationFrame(px43, fw43, fh43) && fw43 == 1280u && fh43 >= 448u,
+            t.IsTrue(gs.copyLatchedHostPresentationFrame(px43, fw43, fh43) && fw43 == 1280u && fh43 >= 896u,
                      "4:3 cropped present must succeed");
             const size_t y43 = size_t(fh43 / 2u);
+            const size_t yBot43 = size_t(fh43 - 12u);
             const uint8_t *left43 = px43.data() + (y43 * fw43 + 20u) * 4u;
             const uint8_t *right43 = px43.data() + (y43 * fw43 + 1258u) * 4u;
+            const uint8_t *bot43 = px43.data() + (yBot43 * fw43 + 640u) * 4u;
             t.IsTrue(left43[1] > 200u && left43[0] < 40u && right43[1] > 200u && right43[0] < 40u,
-                     "4:3 mode must crop widescreen.tsv center so wings do not appear");
+                     "4:3 mode must crop widescreen.tsv center across full width so wings do not appear");
+            t.IsTrue(bot43[0] > 200u && bot43[1] > 200u && bot43[2] < 40u,
+                     "4:3 cropped mode must keep bottom rows uncropped");
 
             drawScreen();
             FramePacket pkt43{};

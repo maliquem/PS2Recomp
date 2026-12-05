@@ -334,6 +334,7 @@ struct VkPresenter::Impl
     std::string hdPackDir;
     std::string hdGameId;
     std::unordered_map<uint64_t, uint32_t> hdUploadedCache;
+    std::unordered_map<uint64_t, uint32_t> hdWsUploadedCache;
     std::vector<gshw::Run> redrawRuns;
     std::vector<gshw::Decode> redrawDecodes;
     std::vector<uint32_t> redrawEntriesCpu;
@@ -1520,6 +1521,7 @@ struct VkPresenter::Impl
         }
         redrawRaster.reset();
         hdUploadedCache.clear();
+        hdWsUploadedCache.clear();
         VkPhysicalDeviceFeatures feats{};
         if (vk.vkGetPhysicalDeviceFeatures)
             vk.vkGetPhysicalDeviceFeatures(physicalDevice, &feats);
@@ -1558,6 +1560,7 @@ struct VkPresenter::Impl
         smoothFit = {};
         smoothFitReady = false;
         hdUploadedCache.clear();
+        hdWsUploadedCache.clear();
     }
 
     bool recordSmoothRedraw(double phaseT)
@@ -1584,6 +1587,7 @@ struct VkPresenter::Impl
         {
             hdPack = ps2gs::HdTexturePack{};
             hdUploadedCache.clear();
+            hdWsUploadedCache.clear();
             hdPackDir = snap.hdPackDir;
             hdGameId = snap.hdGameId;
             ps2gs::HdPackVerifyOptions opts{};
@@ -1603,22 +1607,37 @@ struct VkPresenter::Impl
                 uint64_t key;
                 uint32_t origW;
                 uint32_t origH;
+                bool isWidescreen;
             };
             std::vector<UploadMeta> uploadMeta;
             for (const GSRedrawDraw &d : placedDraws)
             {
-                if (d.hdKey == 0u || hdUploadedCache.count(d.hdKey))
+                const auto &cache = d.isWidescreen ? hdWsUploadedCache : hdUploadedCache;
+                if (d.hdKey == 0u || cache.count(d.hdKey))
                     continue;
                 if (std::any_of(uploadMeta.begin(), uploadMeta.end(),
-                                [&](const UploadMeta &m) { return m.key == d.hdKey; }))
-                    continue;
-                const ps2gs::HdTextureEntry *entry = hdPack.find(d.hdKey);
-                if (!entry)
+                                [&](const UploadMeta &m) { return m.key == d.hdKey && m.isWidescreen == d.isWidescreen; }))
                     continue;
                 ps2gs::HdDecodedImage dec{};
-                if (!hdPack.decodeEntry(*entry, dec) || dec.data.empty())
-                    continue;
-                uploadMeta.push_back({d.hdKey, entry->origW ? entry->origW : 1u, entry->origH ? entry->origH : 1u});
+                uint32_t entryOrigW = 1u;
+                uint32_t entryOrigH = 1u;
+                if (d.isWidescreen)
+                {
+                    const ps2gs::HdWidescreenEntry *wsEntry = hdPack.findWidescreen(d.hdKey);
+                    if (!wsEntry || !hdPack.decodeWidescreenEntry(*wsEntry, dec) || dec.data.empty())
+                        continue;
+                    entryOrigW = wsEntry->wideW ? wsEntry->wideW : 1u;
+                    entryOrigH = wsEntry->origH ? wsEntry->origH : 1u;
+                }
+                else
+                {
+                    const ps2gs::HdTextureEntry *entry = hdPack.find(d.hdKey);
+                    if (!entry || !hdPack.decodeEntry(*entry, dec) || dec.data.empty())
+                        continue;
+                    entryOrigW = entry->origW ? entry->origW : 1u;
+                    entryOrigH = entry->origH ? entry->origH : 1u;
+                }
+                uploadMeta.push_back({d.hdKey, entryOrigW, entryOrigH, d.isWidescreen});
                 std::vector<gshw::HdMip> mips;
                 mips.reserve(dec.mips.size());
                 for (const ps2gs::DdsMipSlice &s : dec.mips)
@@ -1640,6 +1659,7 @@ struct VkPresenter::Impl
                     uploads[i].mipCount = std::max<uint32_t>(dec.mipCount, 1u);
                     uploads[i].isBc7 = (dec.format == ps2gs::HdTexFormat::DdsBc7);
                     uploads[i].alphaFull255 = (dec.alphaMode == ps2gs::HdAlphaMode::Full_255);
+                    uploads[i].isWidescreen = uploadMeta[i].isWidescreen;
                     uploads[i].data = dec.data.data();
                     uploads[i].dataBytes = dec.data.size();
                     uploads[i].mips = decodedMips[i].empty() ? nullptr : decodedMips[i].data();
@@ -1647,7 +1667,7 @@ struct VkPresenter::Impl
                 gshw::HdUploadBatchResult upRes{};
                 redrawRaster->uploadHdTextures(cmd, 0u, uploads.data(), static_cast<uint32_t>(uploads.size()), upRes);
                 for (const gshw::HdUploaded &u : upRes.uploaded)
-                    hdUploadedCache[u.key] = u.hdId | 0x80000000u;
+                    (u.isWidescreen ? hdWsUploadedCache : hdUploadedCache)[u.key] = u.hdId | 0x80000000u;
             }
         }
 
@@ -1704,8 +1724,9 @@ struct VkPresenter::Impl
             const bool isTextured = (d.hwKey & gshw::kKeyTex) != 0;
             if (isTextured)
             {
-                auto hdIt = (d.hdKey != 0u) ? hdUploadedCache.find(d.hdKey) : hdUploadedCache.end();
-                if (hdIt != hdUploadedCache.end())
+                const auto &cache = d.isWidescreen ? hdWsUploadedCache : hdUploadedCache;
+                auto hdIt = (d.hdKey != 0u) ? cache.find(d.hdKey) : cache.end();
+                if (hdIt != cache.end())
                 {
                     texSlot = hdIt->second;
                     usedHd = true;

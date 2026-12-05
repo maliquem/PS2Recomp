@@ -280,6 +280,7 @@ struct GSDrawState
     GSDrawTag drawTag = GSDrawTag::Scene;
     bool drawTagExplicit = false;
     uint32_t overrideHdId = 0u;
+    uint64_t overrideHdKey = 0u;
 };
 
 enum class GSVertexSourceKind : uint8_t
@@ -392,6 +393,7 @@ struct GSRedrawDraw
     uint32_t hdOrigW = 0u;
     uint32_t hdOrigH = 0u;
     uint32_t hdSubRect = 0u;
+    bool isWidescreen = false;
     uint32_t texDim = 0u;
     uint32_t texMeta = 0u;
     uint32_t texaPacked = 0u;
