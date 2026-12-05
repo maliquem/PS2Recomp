@@ -25,6 +25,7 @@
 #include <cstring>
 #include <exception>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace ps2recomp;
@@ -1738,6 +1739,116 @@ void register_ps2_runtime_expansion_tests()
             std::memcpy(&vx0, placed[0].gpuDraw + 16u, sizeof(vx0));
             t.Equals(vx0, static_cast<int32_t>(15.0f * 16.0f), "placed triangle vx[0] should be midpoint 15.0 * 16");
 
+            ps2post::resetDefaults();
+        });
+
+        tc.Run("GSVulkanBackend concurrent Submit and SmoothMotion present does not race on m_redrawDraws", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk)
+                return;
+
+            ps2post::resetDefaults();
+            ps2post::smoothMotion.store(true, std::memory_order_relaxed);
+
+            GSVulkanBackend *rawVk = static_cast<GSVulkanBackend *>(vk.get());
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x1ull;
+            regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            regs.display1 = (3ull << 23u) | ((64ull * 4ull - 1ull) << 32u) | (63ull << 44u);
+            regs.smode2 = 0x3ull;
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.setRasterBackend(std::move(vk));
+            rawVk->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            GSPrimitiveBatch tri{};
+            tri.vertexCount = 3u;
+            tri.state.prim.type = GS_PRIM_TRIANGLE;
+            tri.state.prim.fst = true;
+            tri.state.context.frame.fbp = 0u;
+            tri.state.context.frame.fbw = 10u;
+            tri.state.context.frame.psm = GS_PSM_CT32;
+            tri.state.context.zbuf.zbp = 140u;
+            tri.state.context.zbuf.psm = GS_PSM_Z24;
+            tri.state.context.zbuf.zmask = true;
+            tri.state.context.scissor = {0u, 63u, 0u, 63u};
+            tri.state.drawTag = GSDrawTag::Scene;
+            tri.state.drawTagExplicit = true;
+            tri.vertices[0] = {10.0f, 10.0f, 100.0, 255, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+            tri.vertices[1] = {40.0f, 10.0f, 100.0, 255, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+            tri.vertices[2] = {10.0f, 40.0f, 100.0, 255, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+            tri.vertexSources[0] = {1001u, {1.0f, 1.0f, 10.0f}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+            tri.vertexSources[1] = {1002u, {4.0f, 1.0f, 10.0f}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+            tri.vertexSources[2] = {1003u, {1.0f, 4.0f, 10.0f}, 1.0f, 0, 0, GSVertexSourceKind::Vu1World};
+
+            std::atomic<bool> stop{false};
+            std::thread producer([&]() {
+                while (!stop.load(std::memory_order_relaxed))
+                {
+                    for (int i = 0; i < 64; ++i)
+                        rawVk->Submit(tri);
+                    std::this_thread::yield();
+                }
+            });
+
+            bool allOk = true;
+            for (uint64_t tick = 1ull; tick <= 80ull; ++tick)
+            {
+                FramePacket pkt{};
+                if (!gs.latchHostFramePacketGpu(0u, pkt, false, tick) || !pkt.redraw)
+                {
+                    allOk = false;
+                    break;
+                }
+            }
+            stop.store(true, std::memory_order_relaxed);
+            producer.join();
+
+            t.IsTrue(allOk, "concurrent Submit and SmoothMotion present must keep m_redrawDraws safe");
+
+            // Also cover hold + gpuCandFallback path (dispfb1 points to black fbp=0 while context frame points to 0x46).
+            GSPrimitiveBatch triAlt = tri;
+            triAlt.state.context.frame.fbp = 0x46u;
+            triAlt.state.context.test = 0x30000ull; // ZTE=1, ZTST=ALWAYS
+            gs.writeRegister(0x4Cu, 0x46ull | (10ull << 16u) | (static_cast<uint64_t>(GS_PSM_CT32) << 24u));
+            GSPrimitiveBatch blk = tri;
+            blk.state.prim.type = GS_PRIM_SPRITE;
+            blk.state.context.test = 0x30000ull;
+            blk.state.drawTag = GSDrawTag::Background;
+            blk.vertices[0] = {0.0f, 0.0f, 1.0, 0, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+            blk.vertices[1] = {64.0f, 64.0f, 1.0, 0, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+            blk.vertexCount = 2u;
+
+            std::atomic<bool> stopCand{false};
+            std::thread candProducer([&]() {
+                while (!stopCand.load(std::memory_order_relaxed))
+                {
+                    for (int i = 0; i < 16; ++i)
+                        rawVk->Submit(triAlt);
+                    std::this_thread::yield();
+                }
+            });
+
+            bool candOk = true;
+            for (uint64_t tick = 81ull; tick <= 105ull; ++tick)
+            {
+                rawVk->Submit(blk);
+                rawVk->Submit(triAlt);
+                FramePacket pktCand{};
+                if (!gs.latchHostFramePacketGpu(0u, pktCand, false, tick) || !pktCand.redraw ||
+                    pktCand.redraw->sourceFbp != 0x46u || pktCand.redraw->draws.empty())
+                {
+                    candOk = false;
+                    break;
+                }
+            }
+            stopCand.store(true, std::memory_order_relaxed);
+            candProducer.join();
+
+            t.IsTrue(candOk, "gpuCandFallback concurrent SmoothMotion must update sourceFbp and preserve candidate draws");
             ps2post::resetDefaults();
         });
     });
