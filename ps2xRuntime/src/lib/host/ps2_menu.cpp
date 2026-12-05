@@ -871,16 +871,17 @@ namespace
             if (!tex || shuttingDown)
                 return; // freeTextures() deletes them after the ImGui backend released the GPU side
             m_textures.erase(std::remove(m_textures.begin(), m_textures.end(), tex), m_textures.end());
+            if (m_usedThisFrame.count(tex) != 0u)
+            {
+                // Drawn earlier this frame: defer DestroyPixels/WantDestroy until next frame's collect()
+                // so both Vulkan (WantCreate upload) and SDLRenderer3 (OK draw) keep a valid texture this frame.
+                m_dying.push_back(tex);
+                return;
+            }
             if (tex->Status == ImTextureStatus_WantCreate)
             {
-                if (m_usedThisFrame.count(tex) == 0u)
-                {
-                    ImGui::UnregisterUserTexture(tex);
-                    delete tex;
-                    return;
-                }
-                // Drawn earlier this frame before release: keep Pixels intact until ImGui::Render() uploads it.
-                m_dying.push_back(tex);
+                ImGui::UnregisterUserTexture(tex);
+                delete tex;
                 return;
             }
             tex->DestroyPixels(); // without pixels the backend's Destroyed status sticks
@@ -912,7 +913,7 @@ namespace
                 }
                 if (tex->Status == ImTextureStatus_WantDestroy)
                     ++tex->UnusedFrames; // ImGui advances UnusedFrames only for FontAtlases, not UserTextures.
-                else if (tex->Status == ImTextureStatus_OK)
+                else if (tex->Status == ImTextureStatus_OK || tex->Status == ImTextureStatus_WantUpdates)
                 {
                     tex->DestroyPixels();
                     tex->SetStatus(ImTextureStatus_WantDestroy);

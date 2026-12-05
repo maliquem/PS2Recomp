@@ -637,8 +637,7 @@ namespace ps2host
             ImGui::Text("%.0f FPS  %.0f VPS", g_fps, g_vps);
             ImGui::End();
         }
-        if (menu)
-            ps2menu::host::render();
+        ps2menu::host::render();
         ImGui::Render();
         g_imguiFrameBegun = false;
         g_imguiFrameReady = true;

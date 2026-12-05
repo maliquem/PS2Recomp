@@ -5610,6 +5610,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         }
         if (overlaps)
         {
+            noteVramWriteToFbpStateUnlocked(dstFirst, dstLast);
             syncGpuToCpuUnlocked();
             m_cpuFallback.BeginTransfer(command);
             m_transferState = m_cpuFallback.GetTransferSnapshot();
@@ -5727,6 +5728,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
             hwPagesWrittenUnlocked(dst, 2u);
         trackLocalCopyUploadRectsUnlocked(command);
+        noteVramWriteToFbpStateUnlocked(dstFirst, dstLast);
         hdMirrorLocalCopyUnlocked(command);
 
         m_transferState.copiedPixels = total;
@@ -5988,6 +5990,10 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     m_transferState.copiedPixels = copied;
     if (copied >= totalPixels)
     {
+        uint32_t dstFirst = 0u, dstLast = 0u;
+        computePsmPageRange(dpsm, m_transfer.bitbltbuf.dbp, std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
+                            dsax, dsay, dsax + rrw - 1u, dsay + rrh - 1u, dstFirst, dstLast);
+        noteVramWriteToFbpStateUnlocked(dstFirst, dstLast);
         m_transferState.direction = 3u;
         m_transferState.totalPixels = 0u;
     }
@@ -6515,42 +6521,62 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
         const uint32_t ztst = static_cast<uint32_t>((test >> 17u) & 3u);
         const bool noDiscard = (!ate || atst == 1u) && !date && (!zte || ztst == 1u);
 
-        bool coversScreen = false;
-        if (!batch.state.prim.tme && batch.state.prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2u)
+        int effX0 = 0, effX1 = 0, effY0 = 0, effY1 = 0;
+        const bool isSprite = (batch.state.prim.type == GS_PRIM_SPRITE && batch.vertexCount >= 2u);
+        const bool isQuadStrip = ((batch.state.prim.type == GS_PRIM_TRISTRIP ||
+                                   batch.state.prim.type == GS_PRIM_TRIFAN) &&
+                                  batch.vertexCount >= 4u);
+        if (isSprite || isQuadStrip)
         {
             int sx0 = GSInternal::spriteEdge(batch.vertices[0].x, ctx.xyoffset.ofx);
+            int sx1 = sx0;
             int sy0 = GSInternal::spriteEdge(batch.vertices[0].y, ctx.xyoffset.ofy);
-            int sx1 = GSInternal::spriteEdge(batch.vertices[1].x, ctx.xyoffset.ofx);
-            int sy1 = GSInternal::spriteEdge(batch.vertices[1].y, ctx.xyoffset.ofy);
-            if (sx0 > sx1) std::swap(sx0, sx1);
-            if (sy0 > sy1) std::swap(sy0, sy1);
-            const int effX0 = std::max(sx0, static_cast<int>(ctx.scissor.x0));
-            const int effX1 = std::min(sx1, static_cast<int>(ctx.scissor.x1) + 1);
-            const int effY0 = std::max(sy0, static_cast<int>(ctx.scissor.y0));
-            const int effY1 = std::min(sy1, static_cast<int>(ctx.scissor.y1) + 1);
-            coversScreen = (effX1 - effX0) >= 636 && (effY1 - effY0) >= 220;
+            int sy1 = sy0;
+            const uint8_t lim = isSprite ? 2u : batch.vertexCount;
+            for (uint8_t vi = 1u; vi < lim; ++vi)
+            {
+                sx0 = std::min(sx0, GSInternal::spriteEdge(batch.vertices[vi].x, ctx.xyoffset.ofx));
+                sx1 = std::max(sx1, GSInternal::spriteEdge(batch.vertices[vi].x, ctx.xyoffset.ofx));
+                sy0 = std::min(sy0, GSInternal::spriteEdge(batch.vertices[vi].y, ctx.xyoffset.ofy));
+                sy1 = std::max(sy1, GSInternal::spriteEdge(batch.vertices[vi].y, ctx.xyoffset.ofy));
+            }
+            effX0 = std::max(sx0, static_cast<int>(ctx.scissor.x0));
+            effX1 = std::min(sx1, static_cast<int>(ctx.scissor.x1) + 1);
+            effY0 = std::max(sy0, static_cast<int>(ctx.scissor.y0));
+            effY1 = std::min(sy1, static_cast<int>(ctx.scissor.y1) + 1);
         }
-        const bool isFullSolid = !batch.state.prim.tme &&
-                                 batch.state.prim.type == GS_PRIM_SPRITE &&
-                                 uniformColor && rgbMask == 0u && noDiscard && coversScreen;
+        else
+        {
+            int maxY = std::numeric_limits<int>::min();
+            for (uint8_t vi = 0u; vi < batch.vertexCount; ++vi)
+                maxY = std::max(maxY, GSInternal::spriteEdge(batch.vertices[vi].y, ctx.xyoffset.ofy));
+            effY1 = std::min(maxY, static_cast<int>(ctx.scissor.y1) + 1);
+        }
+
         const uint32_t fbpBlk = GSInternal::framePageBaseToBlock(ctx.frame.fbp);
+        const uint32_t fbw = std::max<uint32_t>(ctx.frame.fbw, 1u);
         FbpSceneState &fbpSt = m_fbpSceneState[fbpBlk];
+        if (effY1 > 256)
+            fbpSt.tallBuffer = true;
+        uint32_t fbFirstPg = 0u, fbLastPg = 0u;
+        computePsmPageRange(ctx.frame.psm, fbpBlk, fbw, 0u, 0u,
+                            std::clamp<uint32_t>(ctx.scissor.x1, 1u, 639u),
+                            fbpSt.tallBuffer ? 447u : std::clamp<uint32_t>(ctx.scissor.y1, 1u, 447u),
+                            fbFirstPg, fbLastPg);
+        fbpSt.endPage = std::max(fbpSt.endPage, fbLastPg);
+
+        const int minW = std::min(636, std::max(316, static_cast<int>(fbw) * 64 - 4));
+        const int minH = fbpSt.tallBuffer ? 444 : 220;
+        const bool coversScreen = (isSprite || isQuadStrip) && (effX1 - effX0) >= minW && (effY1 - effY0) >= minH;
+        const bool isFullSolid = !batch.state.prim.tme &&
+                                 uniformColor && rgbMask == 0u && noDiscard && coversScreen;
+        const bool alreadySolid = fbpSt.hasSceneDraw
+                                      ? !fbpSt.hasNonSolidDraw
+                                      : (fbpSt.committedValid && fbpSt.committedSolidOnly);
         if (isFullSolid && !batch.state.prim.abe)
             fbpSt.hasNonSolidDraw = false;
-        else if (!(isFullSolid && batch.state.prim.abe))
+        else if (!(isFullSolid && batch.state.prim.abe && alreadySolid))
             fbpSt.hasNonSolidDraw = true;
-        fbpSt.hasSceneDraw = true;
-    }
-    else if (resolvedTag == GSDrawTag::Ui &&
-             batch.state.overrideHdId == 0u &&
-             rgbMask != 0x00FFFFFFu &&
-             (batch.state.prim.type == GS_PRIM_POINT ||
-              batch.state.prim.type == GS_PRIM_LINE ||
-              batch.state.prim.type == GS_PRIM_LINESTRIP))
-    {
-        const uint32_t fbpBlk = GSInternal::framePageBaseToBlock(batch.state.context.frame.fbp);
-        FbpSceneState &fbpSt = m_fbpSceneState[fbpBlk];
-        fbpSt.hasNonSolidDraw = true;
         fbpSt.hasSceneDraw = true;
     }
     if (resolvedTag != batch.state.drawTag)
@@ -6849,6 +6875,20 @@ void GSVulkanBackend::commitUiPresentStateUnlocked(bool uiSepActive, bool hasUiD
     m_frameDrawTagMask = 0u;
     m_frameHasWidescreen2d = false;
     m_frameBgPs2tKeys.clear();
+}
+
+void GSVulkanBackend::noteVramWriteToFbpStateUnlocked(uint32_t dstFirstPage, uint32_t dstLastPage) const
+{
+    for (auto &[blk, st] : m_fbpSceneState)
+    {
+        const uint32_t fbFirst = blk >> 5u;
+        const uint32_t fbLast = std::max(fbFirst, st.endPage);
+        if (dstFirstPage <= fbLast && dstLastPage >= fbFirst)
+        {
+            st.hasNonSolidDraw = true;
+            st.hasSceneDraw = true;
+        }
+    }
 }
 
 bool GSVulkanBackend::resolveFbpSolidSceneOnlyBlockUnlocked(uint32_t fbpBlock, bool commit) const
@@ -9131,16 +9171,21 @@ bool GSVulkanBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     captureEventUnlocked('B', &batch, static_cast<uint32_t>(sizeof(batch)));
     const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(context.frame.fbp);
     const uint32_t rgbMask = context.frame.fbmsk & 0x00FFFFFFu;
-    if (rgbMask == 0u && (x1 - x0 + 1u) >= 636u && (y1 - y0 + 1u) >= 220u)
+    if (rgbMask != 0x00FFFFFFu)
     {
+        const uint32_t fbw = std::max<uint32_t>(context.frame.fbw, 1u);
         FbpSceneState &st = m_fbpSceneState[fbpBlock];
-        st.hasNonSolidDraw = false;
-        st.hasSceneDraw = true;
-    }
-    else if (rgbMask != 0x00FFFFFFu)
-    {
-        FbpSceneState &st = m_fbpSceneState[fbpBlock];
-        st.hasNonSolidDraw = true;
+        if (y1 >= 256u)
+            st.tallBuffer = true;
+        uint32_t clrFirst = 0u, clrLast = 0u;
+        computePsmPageRange(context.frame.psm, fbpBlock, fbw, x0, y0, x1, y1, clrFirst, clrLast);
+        st.endPage = std::max(st.endPage, clrLast);
+        const uint32_t minW = std::min(636u, std::max(316u, fbw * 64u - 4u));
+        const uint32_t minH = st.tallBuffer ? 444u : 220u;
+        if (rgbMask == 0u && (x1 - x0 + 1u) >= minW && (y1 - y0 + 1u) >= minH)
+            st.hasNonSolidDraw = false;
+        else
+            st.hasNonSolidDraw = true;
         st.hasSceneDraw = true;
     }
     std::erase_if(m_hdrLights, [&](const PendingHdrLight &l) { return l.fbpBlock == fbpBlock; });
@@ -10105,7 +10150,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     {
         if (submitted)
         {
-            frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
+            if (!mayFallback)
+                frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
             consumeHdrLights();
             consumeRedrawSnap();
             commitUiPresentStateUnlocked(uiSepActive, hasUiDraws, uiSlot, uiIdx, uiCopied);
@@ -10220,6 +10266,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         else if (anyNonBlack)
         {
             lock.lock();
+            if (submitted)
+                frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
             m_presentHold = false;
             lock.unlock();
             m_presentHoldCv.notify_all();
@@ -10350,6 +10398,8 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                     m_redrawDraws.insert(m_redrawDraws.begin(), restore.begin(), restore.end());
                 }
             }
+            if (consumedCandBlock == UINT32_MAX && submitted)
+                frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
             m_presentHold = false;
             lock.unlock();
             m_presentHoldCv.notify_all();
@@ -10367,6 +10417,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                     gpuOut->hdrLights = std::move(frameHdrLights);
                 }
                 return fallback;
+            }
+            if (submitted)
+            {
+                std::lock_guard<std::mutex> stateLk(m_mutex);
+                frameSolidSceneOnly = resolvePresentedSolidSceneOnly(true);
             }
         }
     }

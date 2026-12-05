@@ -92,6 +92,11 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_fbpSceneState.clear();
         m_frameDrawTagMask = 0u;
         m_lastDrawTagMask = 0u;
+        m_frameHasWidescreen2d = false;
+        m_frameBgPs2tKeys.clear();
+        m_prevFrameBgSetKey.store(0u, std::memory_order_relaxed);
+        m_redrawDraws.clear();
+        m_redrawUnsupported = false;
         m_drawTagHashCache.clear();
         m_drawTagGpuWrittenPages.fill(0ull);
         m_gpuVramDirtyForCpu = false;

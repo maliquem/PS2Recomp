@@ -834,9 +834,12 @@ private:
         bool hasNonSolidDraw = false;
         bool committedSolidOnly = false;
         bool committedValid = false;
+        bool tallBuffer = false;
         uint8_t solidStreak = 0u;
+        uint32_t endPage = 0u;
     };
     mutable std::unordered_map<uint32_t, FbpSceneState> m_fbpSceneState;
+    void noteVramWriteToFbpStateUnlocked(uint32_t dstFirstPage, uint32_t dstLastPage) const;
     bool resolveFbpSolidSceneOnlyBlockUnlocked(uint32_t fbpBlock, bool commit) const;
     mutable bool m_frameHasWidescreen2d = false;
     mutable std::vector<uint64_t> m_frameBgPs2tKeys;

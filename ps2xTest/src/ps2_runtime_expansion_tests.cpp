@@ -2108,6 +2108,85 @@ void register_ps2_runtime_expansion_tests()
             GSGpuFrame outPostLoad{};
             t.IsTrue(rawVk->PresentGpu(req, outPostLoad), "post-stateIo load present should succeed");
             t.IsFalse(outPostLoad.solidSceneOnly, "stateIo load must clear m_fbpSceneState");
+
+            // 7. Routed Ui line does NOT block solidSceneOnly when separate UI is active on known display FBP.
+            rawVk->SetSeparateUiMode(GSSeparateUiMode::On);
+            rawVk->NotifyDisplayFbp(0x46u * 32u);
+            rawVk->Submit(solidClear);
+            rawVk->Submit(uiLine);
+            req.vsyncTick = 11ull;
+            GSGpuFrame outRoutedUi{};
+            t.IsTrue(rawVk->PresentGpu(req, outRoutedUi), "routed Ui line present should succeed");
+            t.IsTrue(outRoutedUi.solidSceneOnly, "routed Ui line on separate UI plane must keep solidSceneOnly=true");
+            rawVk->SetSeparateUiMode(GSSeparateUiMode::Off);
+
+            // 8. Half-screen 640x224 sprite on a 448-tall FBP must NOT clear hasNonSolidDraw, whereas fbw=8 512x448 promotes.
+            texDraw.state.context.frame.fbp = 0u;
+            texDraw.vertices[1] = {64.0f, 400.0f, 1.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 64, 64, 0};
+            rawVk->Submit(texDraw);
+            GSPrimitiveBatch halfClear = solidClear;
+            halfClear.state.context.frame.fbp = 0u;
+            halfClear.vertices[1].y = 224.0f;
+            rawVk->Submit(halfClear);
+            req.dispfb1 = regs.dispfb1;
+            req.vsyncTick = 12ull;
+            GSGpuFrame outHalf1{};
+            t.IsTrue(rawVk->PresentGpu(req, outHalf1), "1st half-clear present should succeed");
+            t.IsFalse(outHalf1.solidSceneOnly, "half-screen clear on 448p FBP must stay false");
+            rawVk->Submit(halfClear);
+            req.vsyncTick = 13ull;
+            GSGpuFrame outHalf2{};
+            t.IsTrue(rawVk->PresentGpu(req, outHalf2), "2nd half-clear present should succeed");
+            t.IsFalse(outHalf2.solidSceneOnly, "2nd half-screen clear on 448p FBP must still keep solidSceneOnly=false");
+
+            GSPrimitiveBatch clear512 = solidClear;
+            clear512.state.context.frame.fbp = 0xAAu;
+            clear512.state.context.frame.fbw = 8u;
+            clear512.state.context.scissor = {0u, 511u, 0u, 447u};
+            clear512.vertices[1].x = 512.0f;
+            rawVk->Submit(clear512);
+            req.dispfb1 = 0xAAull | (8ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            req.vsyncTick = 14ull;
+            GSGpuFrame out512{};
+            t.IsTrue(rawVk->PresentGpu(req, out512), "512x448 solid clear present should succeed");
+            t.IsTrue(out512.solidSceneOnly, "512x448 (fbw=8) full solid clear must promote to solidSceneOnly");
+
+            // 9. Alpha-blended full-screen fade after commit on a non-solid FBP must keep solidSceneOnly=false.
+            GSPrimitiveBatch fadeQuad = solidClear;
+            fadeQuad.state.context.frame.fbp = 0u;
+            fadeQuad.state.prim.abe = true;
+            req.dispfb1 = regs.dispfb1;
+            rawVk->Submit(fadeQuad);
+            req.vsyncTick = 15ull;
+            GSGpuFrame outFade1{};
+            t.IsTrue(rawVk->PresentGpu(req, outFade1), "1st alpha fade present should succeed");
+            rawVk->Submit(fadeQuad);
+            req.vsyncTick = 16ull;
+            GSGpuFrame outFade2{};
+            t.IsTrue(rawVk->PresentGpu(req, outFade2), "2nd alpha fade present should succeed");
+            t.IsFalse(outFade2.solidSceneOnly, "alpha fade over 4:3 FBP must not promote to solidSceneOnly");
+
+            // 10. Host UploadImage writing pixels directly into a cleared FBP invalidates solidSceneOnly.
+            rawVk->Submit(clear512);
+            req.dispfb1 = 0xAAull | (8ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            req.vsyncTick = 17ull;
+            GSGpuFrame outPreUp{};
+            t.IsTrue(rawVk->PresentGpu(req, outPreUp), "pre-upload present should succeed");
+            t.IsTrue(outPreUp.solidSceneOnly, "fbp=0xAA must be solid before UploadImage");
+            GSTransferCommand upCmd{};
+            upCmd.direction = 0u;
+            upCmd.bitbltbuf.dbp = 0xAAu * 32u;
+            upCmd.bitbltbuf.dbw = 8u;
+            upCmd.bitbltbuf.dpsm = GS_PSM_CT32;
+            upCmd.trxreg.rrw = 4u;
+            upCmd.trxreg.rrh = 4u;
+            rawVk->BeginTransfer(upCmd);
+            std::vector<uint8_t> upPx(64u, 0x7Fu);
+            rawVk->UploadImage(upPx.data(), static_cast<uint32_t>(upPx.size()));
+            req.vsyncTick = 18ull;
+            GSGpuFrame outPostUp{};
+            t.IsTrue(rawVk->PresentGpu(req, outPostUp), "post-upload present should succeed");
+            t.IsFalse(outPostUp.solidSceneOnly, "UploadImage into cleared FBP must clear solidSceneOnly");
         });
     });
 }
