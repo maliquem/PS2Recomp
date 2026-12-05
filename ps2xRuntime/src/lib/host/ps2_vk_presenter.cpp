@@ -2620,12 +2620,16 @@ bool VkPresenter::imguiInit()
     info.Device = p.device;
     info.QueueFamily = p.queueFamily;
     info.Queue = p.queue;
-    info.DescriptorPoolSize = IMGUI_IMPL_VULKAN_MINIMUM_IMAGE_SAMPLER_POOL_SIZE;
+    info.DescriptorPoolSize = 256;
     info.MinImageCount = 2;
     info.ImageCount = 3; // only paces ImGui's buffer/texture reuse; we keep one frame in flight
     info.PipelineInfoMain.RenderPass = p.renderPass;
     info.PipelineInfoMain.Subpass = 0;
     info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    info.CheckVkResultFn = [](VkResult err) {
+        if (err != VK_SUCCESS)
+            std::fprintf(stderr, "[imgui:vk] VkResult=%d\n", static_cast<int>(err));
+    };
     p.imgui = ImGui_ImplVulkan_Init(&info);
     if (p.imgui)
         p.imguiRenderPass = p.renderPass;

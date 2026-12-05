@@ -868,12 +868,6 @@ namespace
             if (shuttingDown)
                 return; // freeTextures() deletes them after the ImGui backend released the GPU side
             m_textures.erase(std::remove(m_textures.begin(), m_textures.end(), tex), m_textures.end());
-            if (tex->Status == ImTextureStatus_WantCreate) // never reached the backend
-            {
-                ImGui::UnregisterUserTexture(tex);
-                delete tex;
-                return;
-            }
             tex->DestroyPixels(); // without pixels the backend's Destroyed status sticks
             tex->SetStatus(ImTextureStatus_WantDestroy);
             m_dying.push_back(tex);
@@ -900,7 +894,6 @@ namespace
                     it = m_dying.erase(it);
                     continue;
                 }
-                ++tex->UnusedFrames;
                 ++it;
             }
         }

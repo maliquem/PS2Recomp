@@ -828,7 +828,15 @@ private:
     mutable bool m_uiPendingSubmit = false;
     mutable uint32_t m_frameDrawTagMask = 0u;
     mutable uint32_t m_lastDrawTagMask = 0u;
-    mutable bool m_frameHasNonSolidScene = false;
+    struct FbpSceneState
+    {
+        bool hasSceneDraw = false;
+        bool hasNonSolidDraw = false;
+        bool committedSolidOnly = false;
+        bool committedValid = false;
+    };
+    mutable std::unordered_map<uint32_t, FbpSceneState> m_fbpSceneState;
+    bool resolveFbpSolidSceneOnlyUnlocked(uint32_t fbpPage, bool commit) const;
     mutable bool m_frameHasWidescreen2d = false;
     mutable std::vector<uint64_t> m_frameBgPs2tKeys;
     std::atomic<uint64_t> m_prevFrameBgSetKey{0u};

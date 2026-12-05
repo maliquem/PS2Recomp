@@ -1936,5 +1936,89 @@ void register_ps2_runtime_expansion_tests()
                      "m_redrawDraws in-place compaction must retain unconsumed offscreen draws");
             ps2post::resetDefaults();
         });
+
+        tc.Run("GSVulkanBackend tracks solidSceneOnly per FBP across repeated presents and double-buffered clears", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk)
+                return;
+
+            GSVulkanBackend *rawVk = static_cast<GSVulkanBackend *>(vk.get());
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x1ull;
+            regs.dispfb1 = 0ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            regs.display1 = (3ull << 23u) | ((64ull * 4ull - 1ull) << 32u) | (63ull << 44u);
+            regs.smode2 = 0x3ull;
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.setRasterBackend(std::move(vk));
+            rawVk->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            // 1. Textured draw on frontbuffer fbp=0 must NOT promote on repeated no-draw presents.
+            GSPrimitiveBatch texDraw{};
+            texDraw.vertexCount = 2u;
+            texDraw.state.prim.type = GS_PRIM_SPRITE;
+            texDraw.state.prim.tme = true;
+            texDraw.state.prim.fst = true;
+            texDraw.state.context.frame.fbp = 0u;
+            texDraw.state.context.frame.fbw = 10u;
+            texDraw.state.context.frame.psm = GS_PSM_CT32;
+            texDraw.state.context.tex0.tbp0 = 0x2000u;
+            texDraw.state.context.tex0.tbw = 1u;
+            texDraw.state.context.tex0.psm = GS_PSM_CT32;
+            texDraw.state.context.tex0.tw = 3u;
+            texDraw.state.context.tex0.th = 3u;
+            texDraw.state.context.scissor = {0u, 639u, 0u, 447u};
+            texDraw.state.drawTag = GSDrawTag::Scene;
+            texDraw.state.drawTagExplicit = true;
+            texDraw.vertices[0] = {0.0f, 0.0f, 1.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            texDraw.vertices[1] = {64.0f, 64.0f, 1.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 64, 64, 0};
+            rawVk->Submit(texDraw);
+
+            GSPresentationRequest req{};
+            req.pmode = regs.pmode;
+            req.smode2 = regs.smode2;
+            req.dispfb1 = regs.dispfb1;
+            req.display1 = regs.display1;
+            req.vsyncTick = 1ull;
+            GSGpuFrame out1{};
+            t.IsTrue(rawVk->PresentGpu(req, out1), "initial textured present should succeed");
+            t.IsFalse(out1.solidSceneOnly, "textured scene must not set solidSceneOnly");
+
+            // Double-buffered solid clear on backbuffer fbp=0x46 while presenting frontbuffer fbp=0.
+            GSPrimitiveBatch solidClear{};
+            solidClear.vertexCount = 2u;
+            solidClear.state.prim.type = GS_PRIM_SPRITE;
+            solidClear.state.prim.tme = false;
+            solidClear.state.prim.abe = false;
+            solidClear.state.context.frame.fbp = 0x46u;
+            solidClear.state.context.frame.fbw = 10u;
+            solidClear.state.context.frame.psm = GS_PSM_CT32;
+            solidClear.state.context.scissor = {0u, 639u, 0u, 447u};
+            solidClear.state.drawTag = GSDrawTag::Scene;
+            solidClear.state.drawTagExplicit = true;
+            solidClear.vertices[0] = {0.0f, 0.0f, 1.0, 16, 24, 32, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            solidClear.vertices[1] = {640.0f, 448.0f, 1.0, 16, 24, 32, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+            rawVk->Submit(solidClear);
+
+            req.vsyncTick = 2ull;
+            GSGpuFrame out2{};
+            t.IsTrue(rawVk->PresentGpu(req, out2), "repeated no-draw present on fbp=0 should succeed");
+            t.IsFalse(out2.solidSceneOnly, "no-draw repeat on textured fbp=0 must stay non-solid despite backbuffer clear");
+
+            // Presenting fbp=0x46 (solid clear only) should be solidSceneOnly=true and persist across repeats.
+            req.dispfb1 = 0x46ull | (10ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            req.vsyncTick = 3ull;
+            GSGpuFrame out3{};
+            t.IsTrue(rawVk->PresentGpu(req, out3), "present on solid fbp=0x46 should succeed");
+            t.IsTrue(out3.solidSceneOnly, "solid-only fbp=0x46 should set solidSceneOnly");
+
+            req.vsyncTick = 4ull;
+            GSGpuFrame out4{};
+            t.IsTrue(rawVk->PresentGpu(req, out4), "repeated no-draw present on solid fbp=0x46 should succeed");
+            t.IsTrue(out4.solidSceneOnly, "repeated no-draw present on solid fbp=0x46 must stay solidSceneOnly");
+        });
     });
 }
