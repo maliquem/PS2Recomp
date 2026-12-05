@@ -225,7 +225,7 @@ void main()
         s.texDim = vDraw1.x;
         s.clampLo = vDraw1.y;
         s.clampHi = vDraw1.z;
-        gsTexOrigin = ivec2(vDraw1.w & 0xFFFFu, vDraw1.w >> 16u);
+        gsTexOrigin = ivec2(vDraw1.w & 0x0FFFu, (vDraw1.w >> 16u) & 0x0FFFu);
         bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
         if ((vDraw1.w & 0x80000000u) != 0u)
         {
@@ -306,6 +306,15 @@ void main()
                 SpriteDraw d = sprites[idx];
                 ivec2 l = clamp(px - ivec2(d.drawX0, d.drawY0), ivec2(0), ivec2(d.drawW - 1, d.drawH - 1));
                 gsShadeSpriteTex(d, l.x, d.drawY0 + l.y, linear, ((flags >> 23u) & 1u) != 0u, s);
+                if ((d.stagingTexOff & 0x80000000u) != 0u)
+                {
+                    uint rrw = (d.stagingTexRect >> 22u) & 0x3FFu;
+                    uint subW = rrw != 0u ? rrw : 1024u;
+                    uint subH = ((d.depthInfo >> 21u) & 0x7FFu) + 1u;
+                    s.u0 -= int(d.stagingTexRect & 0x7FFu);
+                    s.v0 -= int((d.stagingTexRect >> 11u) & 0x7FFu);
+                    s.texDim = subW | (subH << 16u);
+                }
             }
             gsTexture(s);
         }
@@ -322,6 +331,12 @@ void main()
                     float invQ = 1.0 / (abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0);
                     texUV = vec2(vTex.x, vTex.y) * invQ * vec2(texW, texH);
                 }
+                if ((vDraw1.w & 0x00008000u) != 0u)
+                {
+                    uint triSub = tris[idx].hdSubRect;
+                    texUV -= vec2(float(triSub & 0x7FFu), float((triSub >> 11u) & 0x7FFu));
+                    s.texDim = floatBitsToUint(tris[idx].uv2_pad.z);
+                }
             }
             else
             {
@@ -332,11 +347,28 @@ void main()
                 float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
                 float texUf = uStart + (sx - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
                 float texVf = d.v0f + (d.v1f - d.v0f) * ((sy - float(d.unclippedY0)) * d.invH);
+                if ((d.stagingTexOff & 0x80000000u) != 0u)
+                {
+                    texUf -= float(d.stagingTexRect & 0x7FFu);
+                    texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
+                    uint rrw = (d.stagingTexRect >> 22u) & 0x3FFu;
+                    uint subW = rrw != 0u ? rrw : 1024u;
+                    uint subH = ((d.depthInfo >> 21u) & 0x7FFu) + 1u;
+                    s.texDim = subW | (subH << 16u);
+                }
+                else if ((d.stagingTexOff & 0x40000000u) != 0u)
+                {
+                    texUf -= float(d.stagingTexRect & 0x7FFu);
+                    texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
+                    uint subW = (d.stagingTexOff & 0x3FFu) + 1u;
+                    uint subH = ((d.stagingTexOff >> 10u) & 0x3FFu) + 1u;
+                    s.texDim = subW | (subH << 16u);
+                }
                 texUV = vec2(texUf, texVf);
             }
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
-            gsTextureFiltered(s, texUV, gradX, gradY, kTexFilter);
+            gsTextureFiltered(s, texUV, gradX, gradY, kTexFilter, !linear && kUiMode == 0u);
         }
     }
 #ifdef GS_HW_EXACT_Z

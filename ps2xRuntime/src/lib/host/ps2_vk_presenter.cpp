@@ -11,6 +11,7 @@
 #include "ps2_postprocess.h"
 #include "ps2_smooth_motion.h"
 #include "ps2_user_config.h"
+#include "runtime/gs/gs_backend.h"
 #include "runtime/gs/gs_hd_texture_pack.h"
 #include "runtime/gs/gs_vulkan_hw.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
@@ -304,6 +305,8 @@ struct VkPresenter::Impl
     bool smoothFitReady = false;
     std::unique_ptr<gshw::Raster> redrawRaster;
     uint32_t redrawScale = 0u;
+    uint32_t redrawTexFilter = 0u;
+    uint32_t redrawTexAniso = 1u;
     VkImage redrawScene = VK_NULL_HANDLE;
     VkDeviceMemory redrawSceneMemory = VK_NULL_HANDLE;
     VkImageView redrawSceneView = VK_NULL_HANDLE;
@@ -1500,15 +1503,25 @@ struct VkPresenter::Impl
 
     bool ensureRedrawRaster(uint32_t scale)
     {
+        const uint32_t texFilter = static_cast<uint32_t>(
+            gsTexFilterByName(ps2cfg::envString("PS2X_TEX_FILTER", "video.tex_filter", "ps2").c_str()));
+        const uint32_t texAniso =
+            gsClampAnisotropy(ps2cfg::envInt("PS2X_TEX_ANISOTROPY", "video.tex_anisotropy", 1));
         if (redrawRaster && redrawScale == scale)
+        {
+            if (redrawTexFilter != texFilter || redrawTexAniso != texAniso)
+            {
+                redrawRaster->setTextureFilter(texFilter, texAniso);
+                redrawTexFilter = texFilter;
+                redrawTexAniso = texAniso;
+            }
             return true;
+        }
         redrawRaster.reset();
         hdUploadedCache.clear();
         VkPhysicalDeviceFeatures feats{};
         if (vk.vkGetPhysicalDeviceFeatures)
             vk.vkGetPhysicalDeviceFeatures(physicalDevice, &feats);
-        const uint32_t texFilter = static_cast<uint32_t>(std::max(0, ps2cfg::getInt("video.tex_filter", 0)));
-        const uint32_t texAniso = static_cast<uint32_t>(std::max(1, ps2cfg::getInt("video.anisotropy", 1)));
         std::string why;
         redrawRaster = gshw::Raster::Create(
             reinterpret_cast<void *>(vk.vkGetInstanceProcAddr), instance, physicalDevice, device, scale,
@@ -1520,6 +1533,8 @@ struct VkPresenter::Impl
             return false;
         }
         redrawScale = scale;
+        redrawTexFilter = texFilter;
+        redrawTexAniso = texAniso;
         return true;
     }
 

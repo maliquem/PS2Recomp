@@ -32,23 +32,25 @@ void main()
     ivec2 t = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(t, d.size)))
         return;
-    if ((d.stagingTexOff & 0x80000000u) != 0u)
-    {
-        // A deferred upload in staging: only its rect exists (the sprite that reads it stays inside).
-        ivec2 r0 = ivec2(d.stagingTexRect & 0x7FFu, (d.stagingTexRect >> 11u) & 0x7FFu);
-        if (any(lessThan(t, r0)) || t.x >= r0.x + int((d.stagingTexRect >> 22u) & 0x3FFu))
-            return;
-    }
+    ivec2 r0 = ((d.stagingTexOff & 0xC0000000u) != 0u)
+                   ? ivec2(d.stagingTexRect & 0x7FFu, (d.stagingTexRect >> 11u) & 0x7FFu)
+                   : ivec2(0);
+    ivec2 srcT = r0 + t;
     uint tbw = max(d.texMeta & 0x3Fu, 1u);
     uint tpsm = (d.texMeta >> 6u) & 0x3Fu;
     uint csm = (d.texMeta >> 15u) & 1u;
     uint csa = (d.texMeta >> 16u) & 0x1Fu;
     uint cpsm = (d.texMeta >> 21u) & 0x3Fu;
+    uint maxU = min(uint(max(r0.x + d.size.x - 1, 0)), 1023u);
+    uint maxV = min(uint(max(r0.y + d.size.y - 1, 0)), 1023u);
+    uint minU = min(uint(max(r0.x, 0)), maxU);
+    uint minV = min(uint(max(r0.y, 0)), maxV);
     // REGION_CLAMP to the decoded rect: the identity inside it (the draw wraps before reading the atlas).
-    uint clampLo = 2u | (2u << 2u) | (uint(d.size.x - 1) << 14u);
-    uint clampHi = uint(d.size.y - 1) << 2u;
+    uint clampLo = 2u | (2u << 2u) | (minU << 4u) | (maxU << 14u) | ((minV & 0xFFu) << 24u);
+    uint clampHi = ((minV >> 8u) & 3u) | (maxV << 2u);
+    uint decStagingOff = ((d.stagingTexOff & 0x80000000u) != 0u) ? (d.stagingTexOff & 0xBFFFFFFFu) : 0u;
     imageStore(gsTexImg, d.origin + t,
                unpackUnorm4x8(sampleUnifiedTexel(d.tbp0, tbw, tpsm, int(d.texDim & 0xFFFFu), int(d.texDim >> 16u),
-                                                 clampLo, clampHi, d.texaPacked, cpsm, csm, csa, d.stagingTexOff,
-                                                 d.stagingTexRect, t.x, t.y)));
+                                                 clampLo, clampHi, d.texaPacked, cpsm, csm, csa, decStagingOff,
+                                                 d.stagingTexRect, srcT.x, srcT.y)));
 }

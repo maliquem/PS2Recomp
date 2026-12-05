@@ -275,7 +275,7 @@ public:
         PipeCacheHeader hdr{kPipeCacheMagic, kPipeCacheVersion, shaderCacheHash(extDynState1, extDynState3),
                             static_cast<uint32_t>(keys.size()), static_cast<uint32_t>(blobSize)};
         std::filesystem::path tmp = pipeCachePath;
-        tmp += "." + std::to_string(currentPid()) + ".tmp";
+        tmp += "." + std::to_string(currentPid()) + "." + std::to_string(reinterpret_cast<uintptr_t>(this)) + ".tmp";
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out)
             return;
@@ -826,6 +826,93 @@ public:
         return pipes[pk] = p;
     }
 
+    void startPrewarm(uint32_t filter, std::vector<uint64_t> extraKeys, const std::vector<uint8_t> *initBlob = nullptr)
+    {
+        if (!dev || !pass || (skipBits() & 32u))
+            return;
+        if (prewarmThread.joinable())
+        {
+            prewarmStop.store(true, std::memory_order_release);
+            drainPrewarm(true);
+        }
+        std::vector<uint64_t> warmTodo = std::move(extraKeys);
+        for (uint64_t pk : defaultWarmKeys(filter))
+            warmTodo.push_back(pk);
+        for (const auto &kv : pipes)
+        {
+            const int32_t rk = static_cast<int32_t>(uint32_t(kv.first));
+            if (rk >= 0)
+                warmTodo.push_back(canonicalPipeKey(rk, filter));
+        }
+        std::sort(warmTodo.begin(), warmTodo.end());
+        warmTodo.erase(std::unique(warmTodo.begin(), warmTodo.end()), warmTodo.end());
+        warmTodo.erase(std::remove_if(warmTodo.begin(), warmTodo.end(), [&](uint64_t pk) {
+                           const int32_t rk = static_cast<int32_t>(uint32_t(pk));
+                           return rk < 0 || (!logicOp && (rk & kKeyMsk)) || pipes.find(pk) != pipes.end();
+                       }),
+                       warmTodo.end());
+        if (warmTodo.empty())
+            return;
+
+        std::vector<uint8_t> liveBlob;
+        const std::vector<uint8_t> *blobPtr = initBlob;
+        if (!blobPtr && pipeCache)
+        {
+            size_t blobSize = 0;
+            if (vkGetPipelineCacheData(dev, pipeCache, &blobSize, nullptr) == VK_SUCCESS && blobSize > 0 &&
+                blobSize <= 64u * 1024u * 1024u)
+            {
+                liveBlob.resize(blobSize);
+                if (vkGetPipelineCacheData(dev, pipeCache, &blobSize, liveBlob.data()) == VK_SUCCESS && blobSize > 0)
+                {
+                    liveBlob.resize(blobSize);
+                    blobPtr = &liveBlob;
+                }
+                else
+                    liveBlob.clear();
+            }
+        }
+
+        VkPipelineCacheCreateInfo wci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
+        wci.initialDataSize = (blobPtr && !blobPtr->empty()) ? blobPtr->size() : 0u;
+        wci.pInitialData = wci.initialDataSize ? blobPtr->data() : nullptr;
+        bool createdWarm = (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache);
+        if (!createdWarm && wci.initialDataSize > 0u)
+        {
+            wci.initialDataSize = 0u;
+            wci.pInitialData = nullptr;
+            createdWarm = (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache);
+        }
+        if (!createdWarm)
+        {
+            prewarmCache = VK_NULL_HANDLE;
+            return;
+        }
+        prewarmStop.store(false, std::memory_order_relaxed);
+        prewarmHasReady.store(false, std::memory_order_relaxed);
+        prewarmDone.store(false, std::memory_order_relaxed);
+        prewarmThread = std::thread([this, todo = std::move(warmTodo)]() {
+#if defined(_WIN32)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
+            for (uint64_t pk : todo)
+            {
+                if (prewarmStop.load(std::memory_order_acquire))
+                    break;
+                const int32_t rk = static_cast<int32_t>(uint32_t(pk));
+                const uint32_t fk = static_cast<uint32_t>(pk >> 32u);
+                if (VkPipeline p = graphics(rk, fk, prewarmCache))
+                {
+                    std::lock_guard<std::mutex> lk(prewarmMtx);
+                    prewarmPipes.emplace_back(pk, p);
+                    prewarmHasReady.store(true, std::memory_order_release);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            prewarmDone.store(true, std::memory_order_release);
+        });
+    }
+
     bool init()
     {
         W = std::max(W, 1u);
@@ -1043,6 +1130,7 @@ public:
                 const uint64_t canon = canonicalPipeKey(rk, fk);
                 if (pipes.find(canon) == pipes.end())
                     pipes[canon] = graphics(static_cast<int32_t>(uint32_t(canon)), static_cast<uint32_t>(canon >> 32u));
+                warmTodo.push_back(canonicalPipeKey(rk, curTexFilter));
             }
         }
         else
@@ -1055,64 +1143,7 @@ public:
                     warmTodo.push_back(canonicalPipeKey(rk, fk));
             }
         }
-        if (!(skipBits() & 32u))
-        {
-            for (uint64_t pk : defaultWarmKeys(curTexFilter))
-                warmTodo.push_back(pk);
-        }
-        if (!warmTodo.empty())
-        {
-            std::sort(warmTodo.begin(), warmTodo.end());
-            warmTodo.erase(std::unique(warmTodo.begin(), warmTodo.end()), warmTodo.end());
-            warmTodo.erase(std::remove_if(warmTodo.begin(), warmTodo.end(), [&](uint64_t pk) {
-                               const int32_t rk = static_cast<int32_t>(uint32_t(pk));
-                               return rk < 0 || (!logicOp && (rk & kKeyMsk)) || pipes.find(pk) != pipes.end();
-                           }),
-                           warmTodo.end());
-        }
-        if (!warmTodo.empty())
-        {
-            VkPipelineCacheCreateInfo wci{VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO};
-            wci.initialDataSize = cachedBlob.size();
-            wci.pInitialData = cachedBlob.empty() ? nullptr : cachedBlob.data();
-            bool createdWarm = (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache);
-            if (!createdWarm && !cachedBlob.empty())
-            {
-                wci.initialDataSize = 0;
-                wci.pInitialData = nullptr;
-                createdWarm = (vkCreatePipelineCache(dev, &wci, nullptr, &prewarmCache) == VK_SUCCESS && prewarmCache);
-            }
-            if (createdWarm)
-            {
-                prewarmStop.store(false, std::memory_order_relaxed);
-                prewarmHasReady.store(false, std::memory_order_relaxed);
-                prewarmDone.store(false, std::memory_order_relaxed);
-                prewarmThread = std::thread([this, todo = std::move(warmTodo)]() {
-#if defined(_WIN32)
-                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-#endif
-                    for (uint64_t pk : todo)
-                    {
-                        if (prewarmStop.load(std::memory_order_acquire))
-                            break;
-                        const int32_t rk = static_cast<int32_t>(uint32_t(pk));
-                        const uint32_t fk = static_cast<uint32_t>(pk >> 32u);
-                        if (VkPipeline p = graphics(rk, fk, prewarmCache))
-                        {
-                            std::lock_guard<std::mutex> lk(prewarmMtx);
-                            prewarmPipes.emplace_back(pk, p);
-                            prewarmHasReady.store(true, std::memory_order_release);
-                        }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(2));
-                    }
-                    prewarmDone.store(true, std::memory_order_release);
-                });
-            }
-            else
-            {
-                prewarmCache = VK_NULL_HANDLE;
-            }
-        }
+        startPrewarm(curTexFilter, std::move(warmTodo), &cachedBlob);
         if (std::getenv("PS2X_GS_STATS"))
             std::fprintf(stderr, "[gs:hw] dynamic state: eds1=%d eds3=%d\n", extDynState1 ? 1 : 0, extDynState3 ? 1 : 0);
         return true;
@@ -1176,12 +1207,16 @@ public:
 
     void setTextureFilter(uint32_t filter, uint32_t anisotropy) override
     {
-        curTexFilter = filter <= 6u ? filter : 0u;
+        const uint32_t nextFilter = filter <= 6u ? filter : 0u;
+        const bool filterChanged = (nextFilter != curTexFilter);
+        curTexFilter = nextFilter;
         curAnisoIdx = anisotropy >= 16u ? 4u
                       : anisotropy >= 8u ? 3u
                       : anisotropy >= 4u ? 2u
                       : anisotropy >= 2u ? 1u
                                          : 0u;
+        if (filterChanged)
+            startPrewarm(curTexFilter, {});
     }
 
     bool pipeline(int key) override { return (!(key & kKeyMsk) || logicOp) && drawPipe(key) != VK_NULL_HANDLE; }

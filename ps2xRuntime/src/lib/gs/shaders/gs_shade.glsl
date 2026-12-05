@@ -531,7 +531,43 @@ vec4 gsFetchAtlasTexelF(GsShade s, int texW, int texH, int u, int v)
     return vec4(unpackRgba(gsCachedTexel(s, texW, texH, u, v)));
 }
 
-ivec4 gsAlphaWeighted2x2(vec4 c00, vec4 c10, vec4 c01, vec4 c11, vec2 f, bool useAlpha)
+bool gsIsBinaryMask4(float a0, float a1, float a2, float a3)
+{
+    return (a0 <= 1.0 || a0 >= 120.0) && (a1 <= 1.0 || a1 >= 120.0) &&
+           (a2 <= 1.0 || a2 >= 120.0) && (a3 <= 1.0 || a3 >= 120.0) &&
+           min(min(a0, a1), min(a2, a3)) <= 1.0 && max(max(a0, a1), max(a2, a3)) >= 120.0;
+}
+
+bool gsTryHardwareBilinear(int texW, int texH, vec2 sampleUv, vec2 gradX, vec2 gradY, bool useGrad,
+                           bool useAlpha, uint wrapU, uint wrapV, out ivec4 outColor)
+{
+    outColor = ivec4(0);
+    if (wrapU > 1u || wrapV > 1u)
+        return false;
+    vec2 footprint = useGrad ? (abs(gradX) + abs(gradY)) : vec2(1.0);
+    vec2 margin = max(vec2(1.0), footprint * 0.5 + 0.5);
+    if (sampleUv.x < margin.x || sampleUv.x > float(texW) - margin.x ||
+        sampleUv.y < margin.y || sampleUv.y > float(texH) - margin.y)
+        return false;
+    vec2 sz = vec2(textureSize(gsTexSmp, 0));
+    vec2 normUv = (vec2(gsTexOrigin) + sampleUv) / sz;
+    vec4 smp = useGrad ? textureGrad(gsTexSmp, normUv, gradX / sz, gradY / sz)
+                       : textureLod(gsTexSmp, normUv, 0.0);
+    if (useAlpha)
+    {
+        if (footprint.x > 1.5 || footprint.y > 1.5)
+            return false;
+        vec4 a4 = textureGather(gsTexSmp, normUv, 3);
+        float minA = min(min(a4.x, a4.y), min(a4.z, a4.w));
+        float maxA = max(max(a4.x, a4.y), max(a4.z, a4.w));
+        if (maxA - minA >= 0.002)
+            return false;
+    }
+    outColor = clamp(ivec4(smp * 255.0 + 0.5), 0, 255);
+    return true;
+}
+
+ivec4 gsAlphaWeighted2x2(vec4 c00, vec4 c10, vec4 c01, vec4 c11, vec2 f, bool useAlpha, bool snapCutout)
 {
     float ifx = 1.0 - f.x, ify = 1.0 - f.y;
     float w00 = ifx * ify, w10 = f.x * ify, w01 = ifx * f.y, w11 = f.x * f.y;
@@ -543,6 +579,11 @@ ivec4 gsAlphaWeighted2x2(vec4 c00, vec4 c10, vec4 c01, vec4 c11, vec2 f, bool us
         float swa = wa00 + wa10 + wa01 + wa11;
         rgb = swa > 1.0e-4 ? (c00.rgb * wa00 + c10.rgb * wa10 + c01.rgb * wa01 + c11.rgb * wa11) / swa
                            : (c00.rgb * w00 + c10.rgb * w10 + c01.rgb * w01 + c11.rgb * w11);
+        if (snapCutout && gsIsBinaryMask4(c00.a, c10.a, c01.a, c11.a))
+        {
+            float maxA = max(max(c00.a, c10.a), max(c01.a, c11.a));
+            a = (a >= 0.5 * maxA) ? maxA : 0.0;
+        }
     }
     else
     {
@@ -551,20 +592,12 @@ ivec4 gsAlphaWeighted2x2(vec4 c00, vec4 c10, vec4 c01, vec4 c11, vec2 f, bool us
     return clamp(ivec4(vec4(rgb, a) + 0.5), 0, 255);
 }
 
-ivec4 gsFilterBilinear(GsShade s, int texW, int texH, vec2 uv, vec2 gradX, vec2 gradY, bool useAlpha)
+ivec4 gsFilterBilinear(GsShade s, int texW, int texH, vec2 uv, vec2 gradX, vec2 gradY, bool useAlpha, bool snapCutout)
 {
     uint wrapU = s.clampLo & 3u, wrapV = (s.clampLo >> 2u) & 3u;
-    vec2 footprint = abs(gradX) + abs(gradY);
-    vec2 margin = max(vec2(1.0), footprint * 0.5 + 0.5);
-    // Hardware aniso samples straight RGBA; keep tcc alpha-weighted path on 2x2 fetch to avoid transparent-edge dark fringes.
-    if (!useAlpha && wrapU <= 1u && wrapV <= 1u &&
-        uv.x >= margin.x && uv.x <= float(texW) - margin.x &&
-        uv.y >= margin.y && uv.y <= float(texH) - margin.y)
-    {
-        vec2 sz = vec2(textureSize(gsTexSmp, 0));
-        vec2 normUv = (vec2(gsTexOrigin) + uv) / sz;
-        return clamp(ivec4(textureGrad(gsTexSmp, normUv, gradX / sz, gradY / sz) * 255.0 + 0.5), 0, 255);
-    }
+    ivec4 hwColor;
+    if (gsTryHardwareBilinear(texW, texH, uv, gradX, gradY, true, useAlpha, wrapU, wrapV, hwColor))
+        return hwColor;
     vec2 su = uv - 0.5;
     ivec2 i0 = ivec2(floor(su));
     vec2 f = su - vec2(i0);
@@ -572,21 +605,25 @@ ivec4 gsFilterBilinear(GsShade s, int texW, int texH, vec2 uv, vec2 gradX, vec2 
     vec4 c10 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y);
     vec4 c01 = gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1);
     vec4 c11 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1);
-    return gsAlphaWeighted2x2(c00, c10, c01, c11, f, useAlpha);
+    return gsAlphaWeighted2x2(c00, c10, c01, c11, f, useAlpha, snapCutout);
 }
 
-ivec4 gsFilterSharpBilinear(GsShade s, int texW, int texH, vec2 uv, vec2 uvDeriv, bool useAlpha)
+ivec4 gsFilterSharpBilinear(GsShade s, int texW, int texH, vec2 uv, vec2 uvDeriv, bool useAlpha, bool snapCutout)
 {
+    uint wrapU = s.clampLo & 3u, wrapV = (s.clampLo >> 2u) & 3u;
     vec2 scale = max(vec2(1.0) / max(uvDeriv, vec2(1.0e-4)), vec2(1.0));
     vec2 su = uv - 0.5;
     ivec2 i0 = ivec2(floor(su));
     vec2 f = su - vec2(i0);
     vec2 sf = clamp((f - 0.5) * scale + 0.5, 0.0, 1.0);
+    ivec4 hwColor;
+    if (gsTryHardwareBilinear(texW, texH, vec2(i0) + sf + 0.5, vec2(0.0), vec2(0.0), false, useAlpha, wrapU, wrapV, hwColor))
+        return hwColor;
     vec4 c00 = gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y);
     vec4 c10 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y);
     vec4 c01 = gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1);
     vec4 c11 = gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1);
-    return gsAlphaWeighted2x2(c00, c10, c01, c11, sf, useAlpha);
+    return gsAlphaWeighted2x2(c00, c10, c01, c11, sf, useAlpha, snapCutout);
 }
 
 vec4 gsCatmullRomWeights(float t)
@@ -599,7 +636,7 @@ vec4 gsCatmullRomWeights(float t)
         -0.5 * t2 + 0.5 * t3);
 }
 
-ivec4 gsFilterBicubic(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
+ivec4 gsFilterBicubic(GsShade s, int texW, int texH, vec2 uv, bool useAlpha, bool snapCutout)
 {
     vec2 su = uv - 0.5;
     ivec2 i0 = ivec2(floor(su));
@@ -610,6 +647,7 @@ ivec4 gsFilterBicubic(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
     float aAcc = 0.0;
     vec3 minRgb = vec3(255.0), maxRgb = vec3(0.0);
     float minA = 255.0, maxA = 0.0;
+    bool centerBinary = true;
     for (int dy = -1; dy <= 2; ++dy)
     {
         float wyi = (dy == -1) ? wy.x : (dy == 0 ? wy.y : (dy == 1 ? wy.z : wy.w));
@@ -624,12 +662,16 @@ ivec4 gsFilterBicubic(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
                 maxRgb = max(maxRgb, c.rgb);
                 minA = min(minA, c.a);
                 maxA = max(maxA, c.a);
+                if (c.a > 1.0 && c.a < 120.0)
+                    centerBinary = false;
             }
             aAcc += w * c.a;
             rgbAcc += w * (useAlpha ? c.rgb * c.a : c.rgb);
         }
     }
     float a = clamp(aAcc, minA, maxA);
+    if (useAlpha && snapCutout && centerBinary && minA <= 1.0 && maxA >= 120.0)
+        a = (a >= 0.5 * maxA) ? maxA : 0.0;
     vec3 rgb;
     if (useAlpha)
     {
@@ -640,7 +682,7 @@ ivec4 gsFilterBicubic(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
                 gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y),
                 gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y),
                 gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1),
-                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1), f, false).rgb;
+                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1), f, false, false).rgb;
     }
     else
     {
@@ -661,7 +703,7 @@ float gsJincWeight(float r)
     return (sin(p) / p) * (sin(hp) / hp);
 }
 
-ivec4 gsFilterJinc2(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
+ivec4 gsFilterJinc2(GsShade s, int texW, int texH, vec2 uv, bool useAlpha, bool snapCutout)
 {
     vec2 su = uv - 0.5;
     ivec2 i0 = ivec2(floor(su));
@@ -670,6 +712,7 @@ ivec4 gsFilterJinc2(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
     float aAcc = 0.0, sw = 0.0;
     vec3 minRgb = vec3(255.0), maxRgb = vec3(0.0);
     float minA = 255.0, maxA = 0.0;
+    bool centerBinary = true;
     for (int dy = -1; dy <= 2; ++dy)
     {
         for (int dx = -1; dx <= 2; ++dx)
@@ -682,13 +725,17 @@ ivec4 gsFilterJinc2(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
                 maxRgb = max(maxRgb, c.rgb);
                 minA = min(minA, c.a);
                 maxA = max(maxA, c.a);
+                if (c.a > 1.0 && c.a < 120.0)
+                    centerBinary = false;
             }
             sw += w;
             aAcc += w * c.a;
             rgbAcc += w * (useAlpha ? c.rgb * c.a : c.rgb);
         }
     }
-    float a = abs(sw) > 1.0e-5 ? (aAcc / sw) : 0.0;
+    float a = clamp(abs(sw) > 1.0e-5 ? (aAcc / sw) : 0.0, minA, maxA);
+    if (useAlpha && snapCutout && centerBinary && minA <= 1.0 && maxA >= 120.0)
+        a = (a >= 0.5 * maxA) ? maxA : 0.0;
     vec3 rgb;
     if (useAlpha)
     {
@@ -699,13 +746,13 @@ ivec4 gsFilterJinc2(GsShade s, int texW, int texH, vec2 uv, bool useAlpha)
                 gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y),
                 gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y),
                 gsFetchAtlasTexelF(s, texW, texH, i0.x, i0.y + 1),
-                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1), f, false).rgb;
+                gsFetchAtlasTexelF(s, texW, texH, i0.x + 1, i0.y + 1), f, false, false).rgb;
     }
     else
     {
         rgb = abs(sw) > 1.0e-5 ? (rgbAcc / sw) : vec3(0.0);
     }
-    return clamp(ivec4(vec4(clamp(rgb, minRgb, maxRgb), clamp(a, minA, maxA)) + 0.5), 0, 255);
+    return clamp(ivec4(vec4(clamp(rgb, minRgb, maxRgb), a) + 0.5), 0, 255);
 }
 
 float gsXbrDist(vec4 a, vec4 b, bool useAlpha)
@@ -715,7 +762,7 @@ float gsXbrDist(vec4 a, vec4 b, bool useAlpha)
     return useAlpha ? (yuv + 2.0 * abs(a.a - b.a)) : yuv;
 }
 
-ivec4 gsFilterXbr(GsShade s, int texW, int texH, vec2 uv, vec2 uvDeriv, bool useAlpha)
+ivec4 gsFilterXbr(GsShade s, int texW, int texH, vec2 uv, vec2 uvDeriv, bool useAlpha, bool snapCutout)
 {
     ivec2 p = ivec2(floor(uv));
     vec2 f = uv - vec2(p) - 0.5;
@@ -749,12 +796,28 @@ ivec4 gsFilterXbr(GsShade s, int texW, int texH, vec2 uv, vec2 uvDeriv, bool use
         float slope = clamp(1.0 / max(max(uvDeriv.x, uvDeriv.y), 1.0e-3), 1.0, 16.0);
         float fw = clamp(0.5 / slope, 0.02, 0.25);
         float blend = smoothstep(0.0, fw, (qf.x + qf.y) - 0.5);
-        outC = mix(E, target, blend * 0.5);
+        float t = blend * 0.5;
+        if (useAlpha)
+        {
+            float wa = (1.0 - t) * E.a + t * target.a;
+            vec3 rgb = wa > 1.0e-4 ? ((1.0 - t) * E.rgb * E.a + t * target.rgb * target.a) / wa : mix(E.rgb, target.rgb, t);
+            float a = wa;
+            if (snapCutout && gsIsBinaryMask4(E.a, target.a, E.a, target.a))
+            {
+                float maxA = max(E.a, target.a);
+                a = (a >= 0.5 * maxA) ? maxA : 0.0;
+            }
+            outC = vec4(rgb, a);
+        }
+        else
+        {
+            outC = mix(E, target, t);
+        }
     }
     return clamp(ivec4(outC + 0.5), 0, 255);
 }
 
-void gsTextureFiltered(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint filterMode)
+void gsTextureFiltered(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint filterMode, bool snapCutout)
 {
     if (((s.frameInfo >> 26u) & 1u) == 0u)
         return;
@@ -772,15 +835,15 @@ void gsTextureFiltered(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint fi
         texColor = unpackRgba(gsCachedTexel(s, texW, texH, p.x, p.y));
     }
     else if (filterMode == 2u)
-        texColor = gsFilterBilinear(s, texW, texH, uv, gradX, gradY, useAlpha);
+        texColor = gsFilterBilinear(s, texW, texH, uv, gradX, gradY, useAlpha, snapCutout);
     else if (filterMode == 3u)
-        texColor = gsFilterSharpBilinear(s, texW, texH, uv, uvDeriv, useAlpha);
+        texColor = gsFilterSharpBilinear(s, texW, texH, uv, uvDeriv, useAlpha, snapCutout);
     else if (filterMode == 4u)
-        texColor = gsFilterBicubic(s, texW, texH, uv, useAlpha);
+        texColor = gsFilterBicubic(s, texW, texH, uv, useAlpha, snapCutout);
     else if (filterMode == 5u)
-        texColor = gsFilterJinc2(s, texW, texH, uv, useAlpha);
+        texColor = gsFilterJinc2(s, texW, texH, uv, useAlpha, snapCutout);
     else
-        texColor = gsFilterXbr(s, texW, texH, uv, uvDeriv, useAlpha);
+        texColor = gsFilterXbr(s, texW, texH, uv, uvDeriv, useAlpha, snapCutout);
     s.color = combineTex(tfx, tcc, s.color, texColor);
 }
 
@@ -848,7 +911,7 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
     if (filterMode == 1u || (filterMode == 0u && !linear && hdSize.x <= origSize.x && hdSize.y <= origSize.y))
     {
         smp = gsSampleHdNearest(wrapped, scale2, hdSize, hdOrigin, poolDim, layer,
-                                filterMode == 0u, wrapU, wrapV, minU, maxU, minV, maxV, isBc7);
+                                true, wrapU, wrapV, minU, maxU, minV, maxV, isBc7);
     }
     else
     {
@@ -883,7 +946,7 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
         hdCoord = clamp(hdCoord, loClamp, hiClamp);
         vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
         smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
-        if (filterMode == 0u && tcc != 0u && smp.a > 0.0 && smp.a < 0.999 && (lod < 1.0 || !linear))
+        if (filterMode != 1u && tcc != 0u && smp.a > 0.0 && smp.a < 0.999 && (lod < 1.0 || !linear))
         {
             vec2 su = clamp(wrapped * scale2, vec2(0.0), hdSize) - 0.5;
             ivec2 i0 = ivec2(floor(su));

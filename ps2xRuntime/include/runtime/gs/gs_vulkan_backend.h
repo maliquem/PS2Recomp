@@ -402,17 +402,18 @@ private:
                                  uint64_t stagingHash, uint32_t stagingRrh, int key,
                                  bool uiBatch, uint32_t &slot,
                                  const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
-                                 uint64_t *outCanonicalKey = nullptr) const;
+                                 uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr) const;
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
                             uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                             uint32_t &slot,
                             const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
-                            uint64_t *outCanonicalKey = nullptr) const;
+                            uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr) const;
     int hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
                               uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                               bool &outUsesVramTex, uint32_t &outTexFirst, uint32_t &outTexLast,
                               uint32_t &slot,
-                              const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr) const;
+                              const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
+                              uint32_t *outSubDim = nullptr) const;
     void hwEmitUiDrawUnlocked(uint32_t encodedIdx, int key, uint32_t slot, const GSDrawState &st, int x0, int y0,
                               int x1, int y1, const HwShape &shape, bool usesVramTex,
                               uint32_t texFirst, uint32_t texLast) const;
@@ -469,7 +470,12 @@ private:
     uint64_t hwClutReadSigUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csa) const;
     static uint32_t hwClutGroupMask(uint32_t tpsm, uint32_t cpsm, uint32_t csa);
 
+    bool uploadRectTrackingUnlocked() const;
     bool hdActiveUnlocked() const;
+    void trackHostUploadRectsUnlocked(uint8_t dpsm, uint32_t dbp, uint32_t dbw,
+                                      uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                      uint32_t startPixel, uint32_t pixelCount) const;
+    void trackLocalCopyUploadRectsUnlocked(const GSTransferCommand &cmd) const;
     void hdSyncShadowStateOnLoadUnlocked(const uint8_t *clut1024) const;
     void hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uint32_t dbw,
                                     uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
