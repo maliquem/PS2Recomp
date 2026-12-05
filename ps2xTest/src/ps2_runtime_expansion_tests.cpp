@@ -1790,6 +1790,7 @@ void register_ps2_runtime_expansion_tests()
                 {
                     for (int i = 0; i < 64; ++i)
                         rawVk->Submit(tri);
+                    std::this_thread::yield();
                 }
             });
 
@@ -1807,6 +1808,47 @@ void register_ps2_runtime_expansion_tests()
             producer.join();
 
             t.IsTrue(allOk, "concurrent Submit and SmoothMotion present must keep m_redrawDraws safe");
+
+            // Also cover hold + gpuCandFallback path (dispfb1 points to black fbp=0 while context frame points to 0x46).
+            GSPrimitiveBatch triAlt = tri;
+            triAlt.state.context.frame.fbp = 0x46u;
+            triAlt.state.context.test = 0x30000ull; // ZTE=1, ZTST=ALWAYS
+            gs.writeRegister(0x4Cu, 0x46ull | (10ull << 16u) | (static_cast<uint64_t>(GS_PSM_CT32) << 24u));
+            GSPrimitiveBatch blk = tri;
+            blk.state.prim.type = GS_PRIM_SPRITE;
+            blk.state.context.test = 0x30000ull;
+            blk.state.drawTag = GSDrawTag::Background;
+            blk.vertices[0] = {0.0f, 0.0f, 1.0, 0, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+            blk.vertices[1] = {64.0f, 64.0f, 1.0, 0, 0, 0, 128, 1.0f, 0, 0, 0, 0, 0};
+            blk.vertexCount = 2u;
+
+            std::atomic<bool> stopCand{false};
+            std::thread candProducer([&]() {
+                while (!stopCand.load(std::memory_order_relaxed))
+                {
+                    for (int i = 0; i < 16; ++i)
+                        rawVk->Submit(triAlt);
+                    std::this_thread::yield();
+                }
+            });
+
+            bool candOk = true;
+            for (uint64_t tick = 81ull; tick <= 105ull; ++tick)
+            {
+                rawVk->Submit(blk);
+                rawVk->Submit(triAlt);
+                FramePacket pktCand{};
+                if (!gs.latchHostFramePacketGpu(0u, pktCand, false, tick) || !pktCand.redraw ||
+                    pktCand.redraw->sourceFbp != 0x46u || pktCand.redraw->draws.empty())
+                {
+                    candOk = false;
+                    break;
+                }
+            }
+            stopCand.store(true, std::memory_order_relaxed);
+            candProducer.join();
+
+            t.IsTrue(candOk, "gpuCandFallback concurrent SmoothMotion must update sourceFbp and preserve candidate draws");
             ps2post::resetDefaults();
         });
     });
