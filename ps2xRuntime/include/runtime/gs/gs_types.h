@@ -359,6 +359,15 @@ struct PresentationFrame
     }
 };
 
+enum class GSDepthProjKind : uint8_t
+{
+    Unknown = 0,
+    GsScreen = 1,
+    ClipNeg1To1 = 2,
+    Clip0To1 = 3,
+    FusedMatrixNoMetricZ = 4,
+};
+
 struct GSCameraData
 {
     float view[16]{};
@@ -366,6 +375,9 @@ struct GSCameraData
     float viewport[4]{};
     bool valid = false;
     bool clipSpace = true; // true: view + proj from engine; false: fused VU1 screen/clip matrix in proj
+    GSDepthProjKind depthProjKind = GSDepthProjKind::Unknown;
+    float nearZ = 0.0f; // optional positive eye-space near distance (for sub-range screen Z matrices)
+    float farZ = 0.0f;  // optional positive eye-space far distance (> nearZ)
 };
 
 struct GSRedrawDraw
@@ -465,6 +477,18 @@ struct GSGpuFrame
     uint32_t uiHeight = 0;
     uint32_t uiFormat = 0;
     bool uiValid = false;
+    // Resolved normalized GS depth plane (R32_SFLOAT [0,1]; populated only when Etapa J depth effects are active and !movie).
+    uint64_t depthBuffer = 0;
+    uint32_t depthWidth = 0;
+    uint32_t depthHeight = 0;
+    uint32_t depthZpsm = 0;
+    bool depthValid = false;
+    bool depthReverseZ = false;
+    uint64_t bgSceneKey = 0u;
+    float fogR = 0.0f;
+    float fogG = 0.0f;
+    float fogB = 0.0f;
+    bool fogEnabled = false;
     uint32_t drawTagMask = 0u;
     bool widescreen2dBackdrop = false;
     GSCameraData camera{};
@@ -486,6 +510,8 @@ struct FramePacket
         uint32_t width = 0;
         uint32_t height = 0;
         uint32_t format = 0;
+        uint32_t zpsm = 0;
+        bool isReverseZ = false;
         bool valid = false;
     };
 
@@ -510,7 +536,13 @@ struct FramePacket
     OptionalPlane uiMask{};
     OptionalPlane motionVectors{};
     CameraData camera{};
+    uint64_t bgSceneKey = 0u;
+    float fogR = 0.0f;
+    float fogG = 0.0f;
+    float fogB = 0.0f;
+    bool fogEnabled = false;
     uint32_t drawTagMask = 0u;
+    bool widescreen2dBackdrop = false;
     float contentAspect = 0.0f;
     std::shared_ptr<const GSRedrawSnapshot> redraw;
     std::vector<GSHdrLightBox> hdrLights;
@@ -530,10 +562,25 @@ struct FramePacket
         pkt.oddField = gpu.oddField;
         pkt.movie = gpu.movie;
         pkt.camera = gpu.camera;
+        pkt.bgSceneKey = gpu.bgSceneKey;
+        pkt.fogR = gpu.fogR;
+        pkt.fogG = gpu.fogG;
+        pkt.fogB = gpu.fogB;
+        pkt.fogEnabled = gpu.fogEnabled;
         pkt.drawTagMask = gpu.drawTagMask;
+        pkt.widescreen2dBackdrop = gpu.widescreen2dBackdrop;
         pkt.contentAspect = gpu.contentAspect;
         pkt.redraw = gpu.redraw;
         pkt.hdrLights = gpu.hdrLights;
+        if (gpu.depthValid && gpu.depthBuffer != 0u && gpu.depthWidth != 0u && gpu.depthHeight != 0u)
+        {
+            pkt.depth.buffer = gpu.depthBuffer;
+            pkt.depth.width = gpu.depthWidth;
+            pkt.depth.height = gpu.depthHeight;
+            pkt.depth.zpsm = gpu.depthZpsm;
+            pkt.depth.isReverseZ = gpu.depthReverseZ;
+            pkt.depth.valid = true;
+        }
         if (gpu.uiValid && gpu.uiBuffer != 0u && gpu.uiWidth != 0u && gpu.uiHeight != 0u)
         {
             pkt.ui.buffer = gpu.uiBuffer;

@@ -96,6 +96,17 @@ namespace
         const float s = x * x * (3.0f - 2.0f * x);
         return x + (s - x) * strength;
     }
+
+    const char *firstNonEmptyEnv(const char *a, const char *b, const char *c = nullptr)
+    {
+        for (const char *name : {a, b, c})
+        {
+            if (name)
+                if (const char *v = std::getenv(name); v && *v)
+                    return v;
+        }
+        return nullptr;
+    }
 } // namespace
 
 namespace ps2post
@@ -194,6 +205,42 @@ namespace ps2post
         if (parseFloatToken(std::string_view(name), num))
             return static_cast<HdrLights>(nearestPresetIndex<HdrLights>(std::clamp(num, 0.0f, 1.0f), kHdrLightsValues));
         return enumByName(name, kHdrLightsNames, HdrLights::Off);
+    }
+
+    AoMode aoByName(const char *name)
+    {
+        if (!name || !*name)
+            return AoMode::Off;
+        std::string_view sv(name);
+        if (eqAsciiNoCase(sv, "0") || eqAsciiNoCase(sv, "false"))
+            return AoMode::Off;
+        if (eqAsciiNoCase(sv, "1") || eqAsciiNoCase(sv, "true") || eqAsciiNoCase(sv, "on"))
+            return AoMode::Medium;
+        return enumByName(name, kAoNames, AoMode::Off);
+    }
+
+    DebugDepthMode debugDepthByName(const char *name)
+    {
+        if (!name || !*name)
+            return DebugDepthMode::Off;
+        std::string_view sv(name);
+        if (eqAsciiNoCase(sv, "0") || eqAsciiNoCase(sv, "false"))
+            return DebugDepthMode::Off;
+        if (eqAsciiNoCase(sv, "1") || eqAsciiNoCase(sv, "true") || eqAsciiNoCase(sv, "on") || eqAsciiNoCase(sv, "linear"))
+            return DebugDepthMode::LinearZ;
+        if (eqAsciiNoCase(sv, "normal"))
+            return DebugDepthMode::Normals;
+        if (eqAsciiNoCase(sv, "scene_class") || eqAsciiNoCase(sv, "sceneclass"))
+            return DebugDepthMode::SceneClass;
+        return enumByName(name, kDebugDepthNames, DebugDepthMode::Off);
+    }
+
+    bool isDepthEffectActive()
+    {
+        return ao.load(std::memory_order_relaxed) != static_cast<int>(AoMode::Off) ||
+               depthFog.load(std::memory_order_relaxed) ||
+               contactShadows.load(std::memory_order_relaxed) ||
+               debugDepth.load(std::memory_order_relaxed) != static_cast<int>(DebugDepthMode::Off);
     }
 
     int hdrPaperChoiceIndex(int nits)
@@ -335,6 +382,7 @@ namespace ps2post
             return true;
         return isWidescreenRequested() ||
                isHdrGradingActive() ||
+               isDepthEffectActive() ||
                smoothMotion.load(std::memory_order_relaxed) ||
                tonemap.load(std::memory_order_relaxed) != static_cast<int>(TonemapMode::Off) ||
                fxaa.load(std::memory_order_relaxed) ||
@@ -402,6 +450,10 @@ namespace ps2post
         hdrHdr10Supported.store(false, std::memory_order_relaxed);
         hdrSdrWhiteNits.store(80.0f, std::memory_order_relaxed);
         hdrDisplayPeakNits.store(80.0f, std::memory_order_relaxed);
+        ao.store(static_cast<int>(AoMode::Off), std::memory_order_relaxed);
+        depthFog.store(false, std::memory_order_relaxed);
+        contactShadows.store(false, std::memory_order_relaxed);
+        debugDepth.store(static_cast<int>(DebugDepthMode::Off), std::memory_order_relaxed);
         setLutPath("");
         bumpLutGeneration();
     }
@@ -536,6 +588,39 @@ namespace ps2post
         hdrDebugTint.store(dbgEnv && *dbgEnv && std::strcmp(dbgEnv, "0") != 0, std::memory_order_relaxed);
         const char *forceEnv = std::getenv("PS2X_HDR_FORCE");
         hdrForce.store(forceEnv && *forceEnv && std::strcmp(forceEnv, "0") != 0, std::memory_order_relaxed);
+
+        // Etapa J: depth lighting effects (strict Regra 1: all Off by default).
+        if (const char *aoEnv = firstNonEmptyEnv("PS2X_J_AO", nullptr))
+            ao.store(static_cast<int>(aoByName(aoEnv)), std::memory_order_relaxed);
+        else
+            ao.store(static_cast<int>(aoByName(ps2cfg::getString("video.ao", "off").c_str())), std::memory_order_relaxed);
+
+        if (const char *fogEnv = firstNonEmptyEnv("PS2X_J_DEPTH_FOG", "PS2X_J_FOG"))
+        {
+            const bool fogOn = !eqAsciiNoCase(fogEnv, "0") && !eqAsciiNoCase(fogEnv, "false") && !eqAsciiNoCase(fogEnv, "off");
+            depthFog.store(fogOn, std::memory_order_relaxed);
+        }
+        else
+        {
+            depthFog.store(ps2cfg::getBool("video.depth_fog", false), std::memory_order_relaxed);
+        }
+
+        if (const char *csEnv = firstNonEmptyEnv("PS2X_J_CONTACT_SHADOWS", "PS2X_J_CONTACT_SHADOW"))
+        {
+            const bool csOn = !eqAsciiNoCase(csEnv, "0") && !eqAsciiNoCase(csEnv, "false") && !eqAsciiNoCase(csEnv, "off");
+            contactShadows.store(csOn, std::memory_order_relaxed);
+        }
+        else
+        {
+            contactShadows.store(ps2cfg::getBool("video.contact_shadows", false), std::memory_order_relaxed);
+        }
+
+        if (const char *dbgZEnv = firstNonEmptyEnv("PS2X_J_DEBUG_Z", "PS2X_J_DEBUG_DEPTH", "PS2X_J_DEBUG"))
+            debugDepth.store(static_cast<int>(debugDepthByName(dbgZEnv)), std::memory_order_relaxed);
+        else
+            debugDepth.store(static_cast<int>(debugDepthByName(ps2cfg::getString("video.debug_z", "off").c_str())),
+                             std::memory_order_relaxed);
+
         requestHdrSwapchainRefresh();
         bumpLutGeneration();
     }

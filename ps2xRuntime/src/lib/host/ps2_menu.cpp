@@ -633,6 +633,48 @@ namespace
                 };
                 display.items.push_back(std::move(it));
             }
+            {
+                Item it{Kind::Choice, {"AO", "AO"}};
+                it.choices = {{"Off", "Desligado"}, {"Low", "Baixa"}, {"Medium", "Média"}, {"High", "Alta"}};
+                it.getIndex = [maxIdx = static_cast<int>(it.choices.size()) - 1] {
+                    return std::clamp(ps2post::ao.load(std::memory_order_relaxed), 0, maxIdx);
+                };
+                it.setIndex = [maxIdx = static_cast<int>(it.choices.size()) - 1](int i) {
+                    const int clamped = std::clamp(i, 0, maxIdx);
+                    ps2post::ao.store(clamped, std::memory_order_relaxed);
+                    ps2cfg::setString("video.ao", ps2post::kAoNames[clamped]);
+                    ps2cfg::save();
+                };
+                display.items.push_back(std::move(it));
+            }
+            display.items.push_back(toggle({"Depth fog", "Névoa de profundidade"},
+                                           [] { return ps2post::depthFog.load(std::memory_order_relaxed); },
+                                           [](bool on) {
+                                               ps2post::depthFog.store(on, std::memory_order_relaxed);
+                                               ps2cfg::setBool("video.depth_fog", on);
+                                               ps2cfg::save();
+                                           }));
+            display.items.push_back(toggle({"Contact shadows", "Sombras de contato"},
+                                           [] { return ps2post::contactShadows.load(std::memory_order_relaxed); },
+                                           [](bool on) {
+                                               ps2post::contactShadows.store(on, std::memory_order_relaxed);
+                                               ps2cfg::setBool("video.contact_shadows", on);
+                                               ps2cfg::save();
+                                           }));
+            {
+                Item it{Kind::Choice, {"Debug Z", "Debug Z"}};
+                it.choices = {{"Off", "Desligado"}, {"Linear Z", "Z linear"}, {"Normals", "Normais"}, {"Scene class", "Classe de cena"}};
+                it.getIndex = [maxIdx = static_cast<int>(it.choices.size()) - 1] {
+                    return std::clamp(ps2post::debugDepth.load(std::memory_order_relaxed), 0, maxIdx);
+                };
+                it.setIndex = [maxIdx = static_cast<int>(it.choices.size()) - 1](int i) {
+                    const int clamped = std::clamp(i, 0, maxIdx);
+                    ps2post::debugDepth.store(clamped, std::memory_order_relaxed);
+                    ps2cfg::setString("video.debug_z", ps2post::kDebugDepthNames[clamped]);
+                    ps2cfg::save();
+                };
+                display.items.push_back(std::move(it));
+            }
         }
         else
         {

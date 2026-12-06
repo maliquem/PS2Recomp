@@ -260,6 +260,12 @@ struct VkPresenter::Impl
     uint32_t uiCapW = 0, uiCapH = 0;
     bool uiValid = false;
     bool uiInitialized = false;
+    VkImage sceneDepthImg = VK_NULL_HANDLE;
+    VkDeviceMemory sceneDepthMemory = VK_NULL_HANDLE;
+    VkImageView sceneDepthView = VK_NULL_HANDLE;
+    uint32_t sceneDepthCapW = 0, sceneDepthCapH = 0;
+    bool sceneDepthValid = false;
+    bool sceneDepthInitialized = false;
     FramePacket lastPacket{};
     ps2vk::FrameGraph frameGraph;
     VkImage dumpSceneImage = VK_NULL_HANDLE;
@@ -313,6 +319,20 @@ struct VkPresenter::Impl
     uint32_t redrawSceneCapW = 0u, redrawSceneCapH = 0u;
     uint32_t redrawSceneW = 0u, redrawSceneH = 0u;
     bool redrawSceneInitialized = false;
+    VkImage redrawDepthImg = VK_NULL_HANDLE;
+    VkDeviceMemory redrawDepthMemory = VK_NULL_HANDLE;
+    VkImageView redrawDepthView = VK_NULL_HANDLE;
+    uint32_t redrawDepthCapW = 0u, redrawDepthCapH = 0u;
+    bool redrawDepthValid = false;
+    bool redrawDepthInitialized = false;
+    uint32_t redrawDepthZpsm = 0u;
+    VkDescriptorSetLayout redrawDepthSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool redrawDepthPool = VK_NULL_HANDLE;
+    VkDescriptorSet redrawDepthSet = VK_NULL_HANDLE;
+    VkImageView redrawDepthBoundView = VK_NULL_HANDLE;
+    VkPipelineLayout redrawDepthPipeLayout = VK_NULL_HANDLE;
+    VkPipeline redrawDepthPipeline = VK_NULL_HANDLE;
+    bool redrawDepthFailed = false;
     VkImageView lastFrameGraphView = VK_NULL_HANDLE;
 
     struct HostBuf
@@ -893,11 +913,11 @@ struct VkPresenter::Impl
 
     // RGBA8 device-local image and its view (storage: the FMV pass reads the scene and writes fmvOut).
     bool createImage(uint32_t w, uint32_t h, VkImageUsageFlags usage, VkImage &image, VkDeviceMemory &memory,
-                     VkImageView &view)
+                     VkImageView &view, VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM)
     {
         VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.format = fmt;
         ii.extent = {w, h, 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
@@ -927,7 +947,7 @@ struct VkPresenter::Impl
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = image;
         vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        vi.format = fmt;
         vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         return vk.vkCreateImageView(device, &vi, nullptr, &view) == VK_SUCCESS;
     }
@@ -981,6 +1001,25 @@ struct VkPresenter::Impl
         destroyImage(uiImg, uiMemory, uiView);
         uiCapW = 0;
         uiCapH = 0;
+        return false;
+    }
+
+    bool ensureSceneDepth(uint32_t w, uint32_t h)
+    {
+        if (sceneDepthImg && w <= sceneDepthCapW && h <= sceneDepthCapH)
+            return true;
+        destroyImage(sceneDepthImg, sceneDepthMemory, sceneDepthView);
+        frameGraph.notifyInputRecreated();
+        sceneDepthCapW = std::max(w, sceneDepthCapW);
+        sceneDepthCapH = std::max(h, sceneDepthCapH);
+        sceneDepthInitialized = false;
+        if (createImage(sceneDepthCapW, sceneDepthCapH,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        sceneDepthImg, sceneDepthMemory, sceneDepthView, VK_FORMAT_R32_SFLOAT))
+            return true;
+        destroyImage(sceneDepthImg, sceneDepthMemory, sceneDepthView);
+        sceneDepthCapW = 0;
+        sceneDepthCapH = 0;
         return false;
     }
 
@@ -1183,6 +1222,29 @@ struct VkPresenter::Impl
                          VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
             uiInitialized = true;
             uiValid = true;
+        }
+
+        sceneDepthValid = false;
+        if (packet.depth.valid && !packet.movie && ps2post::isDepthEffectActive() &&
+            packet.depth.buffer != 0u && packet.depth.width > 0u && packet.depth.height > 0u &&
+            ensureSceneDepth(packet.depth.width, packet.depth.height))
+        {
+            const VkImageLayout dFrom = sceneDepthInitialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            imageBarrier(vk, cmd, sceneDepthImg, dFrom, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         sceneDepthInitialized ? VK_ACCESS_SHADER_READ_BIT : 0u, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         sceneDepthInitialized ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy depthRegion{};
+            depthRegion.bufferRowLength = packet.depth.width;
+            depthRegion.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            depthRegion.imageExtent = {packet.depth.width, packet.depth.height, 1};
+            vk.vkCmdCopyBufferToImage(cmd, reinterpret_cast<VkBuffer>(packet.depth.buffer), sceneDepthImg,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &depthRegion);
+            imageBarrier(vk, cmd, sceneDepthImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            sceneDepthInitialized = true;
+            sceneDepthValid = true;
         }
     }
 
@@ -1434,7 +1496,8 @@ struct VkPresenter::Impl
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h)));
         return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
-                                  uiValid ? uiView : VK_NULL_HANDLE);
+                                  uiValid ? uiView : VK_NULL_HANDLE,
+                                  (!sceneMovie && sceneDepthValid) ? sceneDepthView : VK_NULL_HANDLE);
     }
 
     void destroyHostBuf(HostBuf &hb)
@@ -1520,6 +1583,7 @@ struct VkPresenter::Impl
             return true;
         }
         redrawRaster.reset();
+        destroyRedrawDepthPipeline();
         hdUploadedCache.clear();
         hdWsUploadedCache.clear();
         VkPhysicalDeviceFeatures feats{};
@@ -1541,8 +1605,160 @@ struct VkPresenter::Impl
         return true;
     }
 
+    void destroyRedrawDepthPipeline()
+    {
+        if (redrawDepthPipeline)
+            vk.vkDestroyPipeline(device, redrawDepthPipeline, nullptr);
+        if (redrawDepthPipeLayout)
+            vk.vkDestroyPipelineLayout(device, redrawDepthPipeLayout, nullptr);
+        redrawDepthPipeline = VK_NULL_HANDLE;
+        redrawDepthPipeLayout = VK_NULL_HANDLE;
+        redrawDepthFailed = false;
+    }
+
+    bool ensureRedrawDepth(uint32_t w, uint32_t h)
+    {
+        if (redrawDepthImg && w <= redrawDepthCapW && h <= redrawDepthCapH)
+            return true;
+        destroyImage(redrawDepthImg, redrawDepthMemory, redrawDepthView);
+        redrawDepthBoundView = VK_NULL_HANDLE;
+        frameGraph.notifyInputRecreated();
+        redrawDepthCapW = std::max(w, redrawDepthCapW);
+        redrawDepthCapH = std::max(h, redrawDepthCapH);
+        redrawDepthInitialized = false;
+        if (createImage(redrawDepthCapW, redrawDepthCapH,
+                        VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        redrawDepthImg, redrawDepthMemory, redrawDepthView, VK_FORMAT_R32_SFLOAT))
+            return true;
+        destroyImage(redrawDepthImg, redrawDepthMemory, redrawDepthView);
+        redrawDepthCapW = 0u;
+        redrawDepthCapH = 0u;
+        return false;
+    }
+
+    bool ensureRedrawDepthPipeline()
+    {
+        if (!redrawRaster)
+            return false;
+        if (redrawDepthPipeline && redrawDepthSet)
+        {
+            if (redrawDepthBoundView != redrawDepthView && redrawDepthView)
+            {
+                const VkDescriptorImageInfo ii{VK_NULL_HANDLE, redrawDepthView, VK_IMAGE_LAYOUT_GENERAL};
+                VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                wr.dstSet = redrawDepthSet;
+                wr.dstBinding = 0u;
+                wr.descriptorCount = 1u;
+                wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                wr.pImageInfo = &ii;
+                vk.vkUpdateDescriptorSets(device, 1u, &wr, 0u, nullptr);
+                redrawDepthBoundView = redrawDepthView;
+            }
+            return true;
+        }
+        if (redrawDepthFailed)
+            return false;
+        if (!redrawDepthSetLayout)
+        {
+            VkDescriptorSetLayoutBinding b{0u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+            li.bindingCount = 1u;
+            li.pBindings = &b;
+            if (vk.vkCreateDescriptorSetLayout(device, &li, nullptr, &redrawDepthSetLayout) != VK_SUCCESS)
+            {
+                redrawDepthFailed = true;
+                return false;
+            }
+        }
+        if (!redrawDepthPool)
+        {
+            const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u};
+            VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+            pi.maxSets = 1u;
+            pi.poolSizeCount = 1u;
+            pi.pPoolSizes = &ps;
+            if (vk.vkCreateDescriptorPool(device, &pi, nullptr, &redrawDepthPool) != VK_SUCCESS)
+            {
+                redrawDepthFailed = true;
+                return false;
+            }
+            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            ai.descriptorPool = redrawDepthPool;
+            ai.descriptorSetCount = 1u;
+            ai.pSetLayouts = &redrawDepthSetLayout;
+            if (vk.vkAllocateDescriptorSets(device, &ai, &redrawDepthSet) != VK_SUCCESS)
+            {
+                redrawDepthFailed = true;
+                return false;
+            }
+        }
+        const VkDescriptorSetLayout layouts[2] = {
+            redrawDepthSetLayout,
+            reinterpret_cast<VkDescriptorSetLayout>(redrawRaster->colorSetLayout()),
+        };
+        VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0u, 12u * sizeof(uint32_t)};
+        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        pli.setLayoutCount = 2u;
+        pli.pSetLayouts = layouts;
+        pli.pushConstantRangeCount = 1u;
+        pli.pPushConstantRanges = &pc;
+        if (vk.vkCreatePipelineLayout(device, &pli, nullptr, &redrawDepthPipeLayout) != VK_SUCCESS)
+        {
+            redrawDepthFailed = true;
+            return false;
+        }
+        VkShaderModule mod = VK_NULL_HANDLE;
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = sizeof(ps2vk_shaders::kGsDepthResolveRedrawSpv);
+        smi.pCode = ps2vk_shaders::kGsDepthResolveRedrawSpv;
+        if (vk.vkCreateShaderModule(device, &smi, nullptr, &mod) != VK_SUCCESS)
+        {
+            redrawDepthFailed = true;
+            return false;
+        }
+        VkComputePipelineCreateInfo cpi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        cpi.stage.module = mod;
+        cpi.stage.pName = "main";
+        cpi.layout = redrawDepthPipeLayout;
+        const VkResult res = vk.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1u, &cpi, nullptr, &redrawDepthPipeline);
+        vk.vkDestroyShaderModule(device, mod, nullptr);
+        if (res != VK_SUCCESS)
+        {
+            redrawDepthFailed = true;
+            return false;
+        }
+        if (redrawDepthBoundView != redrawDepthView && redrawDepthView)
+        {
+            const VkDescriptorImageInfo ii{VK_NULL_HANDLE, redrawDepthView, VK_IMAGE_LAYOUT_GENERAL};
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wr.dstSet = redrawDepthSet;
+            wr.dstBinding = 0u;
+            wr.descriptorCount = 1u;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wr.pImageInfo = &ii;
+            vk.vkUpdateDescriptorSets(device, 1u, &wr, 0u, nullptr);
+            redrawDepthBoundView = redrawDepthView;
+        }
+        return true;
+    }
+
     void destroySmoothMotion()
     {
+        destroyRedrawDepthPipeline();
+        if (redrawDepthPool)
+            vk.vkDestroyDescriptorPool(device, redrawDepthPool, nullptr);
+        if (redrawDepthSetLayout)
+            vk.vkDestroyDescriptorSetLayout(device, redrawDepthSetLayout, nullptr);
+        redrawDepthPool = VK_NULL_HANDLE;
+        redrawDepthSetLayout = VK_NULL_HANDLE;
+        redrawDepthSet = VK_NULL_HANDLE;
+        redrawDepthBoundView = VK_NULL_HANDLE;
+        destroyImage(redrawDepthImg, redrawDepthMemory, redrawDepthView);
+        redrawDepthCapW = redrawDepthCapH = 0u;
+        redrawDepthValid = false;
+        redrawDepthInitialized = false;
         redrawRaster.reset();
         redrawScale = 0u;
         destroyImage(redrawScene, redrawSceneMemory, redrawSceneView);
@@ -1841,12 +2057,24 @@ struct VkPresenter::Impl
         bufs.scaleTable = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
         bufs.scalePool = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
 
+        const GSRedrawDraw *sceneZDraw = nullptr;
+        for (const GSRedrawDraw &pd : placedDraws)
+        {
+            if (pd.drawTag == GSDrawTag::Scene)
+            {
+                sceneZDraw = &pd;
+                break;
+            }
+        }
+        const GSRedrawDraw &refZDraw = sceneZDraw ? *sceneZDraw : placedDraws.front();
+        const uint32_t resolvedZpsm =
+            (newerPacket.depth.valid && newerPacket.depth.zpsm != 0u) ? newerPacket.depth.zpsm : refZDraw.zpsm;
         gshw::Batch batch{};
         batch.fbp = snap.displayFbp;
         batch.fbw = std::max<uint32_t>(snap.fbw, 1u);
         batch.fpsm = snap.psm;
-        batch.zbp = placedDraws.front().zbp;
-        batch.zpsm = placedDraws.front().zpsm;
+        batch.zbp = refZDraw.zbp;
+        batch.zpsm = resolvedZpsm;
         batch.z = true;
         batch.clearUi = true;
         batch.x0 = static_cast<int32_t>(snap.originX);
@@ -1865,6 +2093,33 @@ struct VkPresenter::Impl
         if (!redrawRaster->record(cmd, bufs, batch, redrawRuns.data(), redrawDecodes.data(), nullptr))
             return false;
         redrawRaster->settle(cmd);
+        redrawDepthValid = false;
+        if (ps2post::isDepthEffectActive() && !newerPacket.movie && newerPacket.depth.valid &&
+            redrawRaster->depthReady(0) && ensureRedrawDepth(outW, outH) && ensureRedrawDepthPipeline())
+        {
+            redrawRaster->prepareDepthRead(cmd, 0);
+            const VkImageLayout dFrom = redrawDepthInitialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+            imageBarrier(vk, cmd, redrawDepthImg, dFrom, VK_IMAGE_LAYOUT_GENERAL,
+                         redrawDepthInitialized ? VK_ACCESS_SHADER_READ_BIT : 0u, VK_ACCESS_SHADER_WRITE_BIT,
+                         redrawDepthInitialized ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, redrawDepthPipeline);
+            const VkDescriptorSet dSet = reinterpret_cast<VkDescriptorSet>(redrawRaster->depthSet(0));
+            const VkDescriptorSet sets[2] = {redrawDepthSet, dSet};
+            vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, redrawDepthPipeLayout, 0u, 2u, sets, 0u, nullptr);
+            struct RedrawDepthPush
+            {
+                uint32_t width, height, zbp, fbw, zpsm, originX, originY, field, parity, scale, hasImage, pad;
+            } dp{outW, outH, 0u, 10u, batch.zpsm, 0u, 0u, 0u, 0u, 1u, 1u, 0u};
+            vk.vkCmdPushConstants(cmd, redrawDepthPipeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(dp), &dp);
+            vk.vkCmdDispatch(cmd, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
+            imageBarrier(vk, cmd, redrawDepthImg, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            redrawDepthInitialized = true;
+            redrawDepthValid = true;
+            redrawDepthZpsm = batch.zpsm;
+        }
         redrawRaster->copyColorToBuffer(cmd, 0, reinterpret_cast<uint64_t>(redrawColorCopyBuf.buf), 0u, 0u, outW, outH);
 
         VkBufferMemoryBarrier bmb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -2325,6 +2580,7 @@ void VkPresenter::shutdown()
     p.frameGraph.shutdown();
     p.destroyImage(p.scene, p.sceneMemory, p.sceneView);
     p.destroyImage(p.uiImg, p.uiMemory, p.uiView);
+    p.destroyImage(p.sceneDepthImg, p.sceneDepthMemory, p.sceneDepthView);
     if (p.renderPass)
         p.vk.vkDestroyRenderPass(p.device, p.renderPass, nullptr);
     ps2post::hdrActive.store(false, std::memory_order_relaxed);
@@ -2539,9 +2795,19 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
         }
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(rect.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(rect.h)));
+        FramePacket interpPacket = p.newerPacket;
+        const bool useRedrawDepth = p.redrawDepthValid && interpPacket.depth.valid;
+        if (useRedrawDepth)
+        {
+            interpPacket.depth.width = p.redrawSceneW;
+            interpPacket.depth.height = p.redrawSceneH;
+            if (p.redrawDepthZpsm != 0u)
+                interpPacket.depth.zpsm = p.redrawDepthZpsm;
+        }
         postOut = p.frameGraph.execute(
             p.cmd, p.redrawScene, p.redrawSceneView, p.redrawSceneW, p.redrawSceneH, targetW, targetH,
-            p.newerPacket, true, p.uiValid ? p.uiView : VK_NULL_HANDLE);
+            interpPacket, true, p.uiValid ? p.uiView : VK_NULL_HANDLE,
+            useRedrawDepth ? p.redrawDepthView : VK_NULL_HANDLE);
     }
     else
     {

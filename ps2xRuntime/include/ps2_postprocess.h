@@ -97,6 +97,26 @@ namespace ps2post
     inline constexpr int kHdrPaperChoices[] = {0, 160, 200, 240, 280, 320, 360, 400};
     inline constexpr int kHdrPeakChoices[] = {0, 400, 600, 800, 1000, 1200, 1500, 2000};
 
+    enum class AoMode : int
+    {
+        Off = 0,
+        Low = 1,
+        Medium = 2,
+        High = 3,
+        Count
+    };
+    inline constexpr const char *kAoNames[] = {"off", "low", "medium", "high"};
+
+    enum class DebugDepthMode : int
+    {
+        Off = 0,
+        LinearZ = 1,
+        Normals = 2,
+        SceneClass = 3,
+        Count
+    };
+    inline constexpr const char *kDebugDepthNames[] = {"off", "z", "normals", "class"};
+
     struct Lut3D
     {
         uint32_t size = 0u;
@@ -149,6 +169,12 @@ namespace ps2post
     inline std::atomic<float> hdrSdrWhiteNits{80.0f};
     inline std::atomic<float> hdrDisplayPeakNits{80.0f};
 
+    // Etapa J: Depth-based lighting enhancements (all off by default per Regra 1).
+    inline std::atomic<int> ao{static_cast<int>(AoMode::Off)};
+    inline std::atomic<bool> depthFog{false};
+    inline std::atomic<bool> contactShadows{false};
+    inline std::atomic<int> debugDepth{static_cast<int>(DebugDepthMode::Off)};
+
     DeinterlaceMode deinterlaceByName(const char *name);
     TonemapMode tonemapByName(const char *name);
     LutPreset lutByName(const char *name);
@@ -157,6 +183,9 @@ namespace ps2post
     HdrMode hdrModeByName(const char *name);
     HdrContrast hdrContrastByName(const char *name);
     HdrLights hdrLightsByName(const char *name);
+    AoMode aoByName(const char *name);
+    DebugDepthMode debugDepthByName(const char *name);
+    bool isDepthEffectActive();
     int hdrPaperChoiceIndex(int nits);
     int hdrPeakChoiceIndex(int nits);
     int clampHdrPaperNits(int nits);

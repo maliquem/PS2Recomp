@@ -42,6 +42,7 @@ namespace ps2vk
         const FramePacket &packet;
         bool fresh = false;
         VkImageView uiView = VK_NULL_HANDLE;
+        VkImageView depthOverride = VK_NULL_HANDLE;
     };
 
     struct FramePass
@@ -88,7 +89,8 @@ namespace ps2vk
                                  uint32_t targetHeight,
                                  const FramePacket &packet,
                                  bool fresh,
-                                 VkImageView uiView = VK_NULL_HANDLE);
+                                 VkImageView uiView = VK_NULL_HANDLE,
+                                 VkImageView depthOverride = VK_NULL_HANDLE);
 
     private:
         struct Impl;

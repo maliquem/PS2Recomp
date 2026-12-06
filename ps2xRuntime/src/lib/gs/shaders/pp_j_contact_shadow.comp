@@ -1,0 +1,74 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 8) in;
+
+layout(set = 0, binding = 0) uniform sampler2D colorTex;
+layout(set = 0, binding = 1) uniform sampler2D eyeDepthTex;
+layout(set = 0, binding = 2) uniform sampler2D normalClassTex;
+layout(set = 0, binding = 3, rgba8) uniform writeonly image2D colorOut;
+
+layout(push_constant, std430) uniform JContactShadowPush
+{
+    int w;
+    int h;
+    uint sceneClass;
+    uint pad;
+    float tanHalfFovX;
+    float tanHalfFovY;
+    float strength;
+    float maxPxRadius;
+} cs;
+
+float ign(vec2 p)
+{
+    return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+void main()
+{
+    ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+    if (px.x >= cs.w || px.y >= cs.h)
+        return;
+
+    vec4 col = texelFetch(colorTex, px, 0);
+    float zC = texelFetch(eyeDepthTex, px, 0).r;
+    vec4 nc = texelFetch(normalClassTex, px, 0);
+    if (zC <= 0.0 || nc.w <= 0.02)
+    {
+        imageStore(colorOut, px, col);
+        return;
+    }
+
+    float scale = max(float(cs.h) / 448.0, 1.0);
+    float radiusPx = max(cs.maxPxRadius, 8.0) * scale;
+    vec2 rayDirPx = normalize(vec2(-0.35, -0.85)) * radiusPx;
+    float noise = ign(vec2(px));
+
+    float bias = max(0.006 * zC, 1e-3);
+    float maxThick = max(0.085 * zC, 0.02);
+    float shadow = 0.0;
+
+    for (int i = 1; i <= 8; ++i)
+    {
+        float t = (float(i) - 0.4 + 0.4 * noise) / 8.0;
+        ivec2 sp = px + ivec2(round(rayDirPx * t));
+        if (sp.x < 0 || sp.x >= cs.w || sp.y < 0 || sp.y >= cs.h)
+            break;
+
+        float sZ = texelFetch(eyeDepthTex, sp, 0).r;
+        if (sZ <= 0.0)
+            continue;
+        if (cs.sceneClass == 2u && texelFetch(normalClassTex, sp, 0).w <= 0.05)
+            continue;
+
+        float dz = zC - sZ;
+        if (dz > bias && dz < maxThick)
+        {
+            float fade = 1.0 - t * 0.75;
+            shadow = max(shadow, fade * smoothstep(bias, bias * 2.5, dz));
+        }
+    }
+
+    float darken = 1.0 - clamp(shadow * cs.strength * nc.w, 0.0, 0.35);
+    imageStore(colorOut, px, vec4(clamp(col.rgb * darken, 0.0, 1.0), col.a));
+}

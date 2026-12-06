@@ -1,0 +1,146 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+#ifdef GS_DEPTH_IMAGE
+#define GS_DEPTH_SCALED
+#endif
+layout(local_size_x = 16, local_size_y = 8) in;
+
+#ifndef GS_DEPTH_REDRAW
+layout(binding = 0, std430) buffer LocalMemory { uint vram[]; };
+layout(binding = 1, std430) readonly buffer ClutMemory { uint clut[]; };
+layout(binding = 2, std430) writeonly buffer DepthOut { float zNormOut[]; };
+#ifdef GS_DEPTH_SCALED
+layout(binding = 3, std430) readonly buffer ScalePages { uint scalePages[]; };
+layout(binding = 4, std430) readonly buffer ScalePool { uint scalePool[]; };
+layout(binding = 5, std430) readonly buffer DepthImagePages { uint depthImagePages[16]; };
+#endif
+#ifdef GS_DEPTH_IMAGE
+layout(set = 1, binding = 0) uniform sampler2D depthImage;
+#endif
+
+#include "gs_common.glsl"
+#else
+layout(set = 0, binding = 0, r32f) uniform writeonly image2D depthOutImg;
+layout(set = 1, binding = 0) uniform sampler2D depthImage;
+const uint PSM_Z32  = 48u;
+const uint PSM_Z24  = 49u;
+const uint PSM_Z16  = 50u;
+const uint PSM_Z16S = 58u;
+#endif
+
+layout(push_constant, std430) uniform DepthResolvePush
+{
+    uint width;
+    uint height;
+    uint zbp;
+    uint fbw;
+    uint zpsm;
+    uint originX;
+    uint originY;
+    uint field;
+    uint parity;
+    uint scale;
+    uint hasImage;
+    uint pad;
+} dr;
+
+uint normalizeZPsm(uint psm)
+{
+    return (psm & 0x0Fu) | 0x30u;
+}
+
+float depthSampleToNorm(float d, uint zpsm)
+{
+    // depths[] stores float(clampDepth(zpsm, zVal)) * exp2(-32.0); * 2^32 shifts exponent cleanly without float64.
+    if (zpsm == PSM_Z24)
+        return clamp(round(d * 4294967296.0) * (1.0 / 16777215.0), 0.0, 1.0);
+    if (zpsm == PSM_Z16 || zpsm == PSM_Z16S)
+        return clamp(round(d * 4294967296.0) * (1.0 / 65535.0), 0.0, 1.0);
+    return clamp(d * (4294967296.0 / 4294967295.0), 0.0, 1.0);
+}
+
+#ifndef GS_DEPTH_REDRAW
+uint fetchWord(uint wordIdx, uint k, uint scale)
+{
+#ifdef GS_DEPTH_SCALED
+    uint slot = scalePages[wordIdx >> 11u];
+    if (slot != 0xFFFFFFFFu)
+        return scalePool[(slot * scale * scale + k) * 2048u + (wordIdx & 2047u)];
+#endif
+    return vram[wordIdx];
+}
+
+float zUintToNorm(uint zVal, uint zpsm)
+{
+    if (zpsm == PSM_Z24)
+        return float(zVal & 0x00FFFFFFu) * (1.0 / 16777215.0);
+    if (zpsm == PSM_Z16 || zpsm == PSM_Z16S)
+        return float(zVal & 0xFFFFu) * (1.0 / 65535.0);
+    float hi = float(zVal >> 16u) * 65536.0;
+    float lo = float(zVal & 0xFFFFu);
+    return clamp((hi + lo) * (1.0 / 4294967295.0), 0.0, 1.0);
+}
+#endif
+
+void main()
+{
+    uvec2 outPos = gl_GlobalInvocationID.xy;
+    uint scale = max(dr.scale, 1u);
+    uint zpsm = normalizeZPsm(dr.zpsm);
+
+#ifdef GS_DEPTH_REDRAW
+    if (outPos.x >= dr.width || outPos.y >= dr.height)
+        return;
+    ivec2 samplePos = ivec2(outPos) + ivec2(dr.originX, dr.originY);
+    float d = texelFetch(depthImage, samplePos, 0).r;
+    imageStore(depthOutImg, ivec2(outPos), vec4(depthSampleToNorm(d, zpsm), 0.0, 0.0, 1.0));
+#else
+    uint outW = dr.width * scale;
+    uint outH = dr.height * scale;
+    if (outPos.x >= outW || outPos.y >= outH)
+        return;
+
+    uvec2 position = outPos / scale;
+    uint k = (outPos.y % scale) * scale + (outPos.x % scale);
+    if (dr.field != 0u && dr.height >= 2u)
+        position.y = min(dr.height - 1u, (position.y & ~1u) + dr.parity);
+
+    uint x = position.x + dr.originX;
+    uint y = position.y + dr.originY;
+    uint fbw = dr.fbw != 0u ? dr.fbw : 10u;
+
+    uint h = 0u;
+    uint wordIdx = 0u;
+    if (zpsm == PSM_Z16 || zpsm == PSM_Z16S)
+    {
+        h = addrHalf16(dr.zbp, fbw, x, y, zpsm);
+        wordIdx = h >> 1u;
+    }
+    else
+    {
+        wordIdx = addrWord32(dr.zbp, fbw, x, y, 24u);
+    }
+
+    float zNorm = 0.0;
+#ifdef GS_DEPTH_IMAGE
+    uint page = (wordIdx >> 11u) & 511u;
+    if (dr.hasImage != 0u && ((depthImagePages[page >> 5u] >> (page & 31u)) & 1u) != 0u)
+    {
+        ivec2 X = ivec2(x * scale + (outPos.x % scale), y * scale + (outPos.y % scale));
+        zNorm = depthSampleToNorm(texelFetch(depthImage, X, 0).r, zpsm);
+    }
+    else
+    {
+        uint rawWord = fetchWord(wordIdx, k, scale);
+        uint zVal = (zpsm == PSM_Z16 || zpsm == PSM_Z16S) ? ((rawWord >> ((h & 1u) * 16u)) & 0xFFFFu) : rawWord;
+        zNorm = zUintToNorm(zVal, zpsm);
+    }
+#else
+    uint rawWord = fetchWord(wordIdx, k, scale);
+    uint zVal = (zpsm == PSM_Z16 || zpsm == PSM_Z16S) ? ((rawWord >> ((h & 1u) * 16u)) & 0xFFFFu) : rawWord;
+    zNorm = zUintToNorm(zVal, zpsm);
+#endif
+    zNormOut[outPos.y * outW + outPos.x] = zNorm;
+#endif
+}
