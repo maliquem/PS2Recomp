@@ -1,7 +1,8 @@
 #include "ps2_game_ui.h"
 #include "ps2_postprocess.h"
 #include "ps2_user_config.h"
-#include "ps2_menu_font.h" // kPs2xMenuFont (Roboto-Medium.ttf with full PT-BR UTF-8 glyphs)
+#include "ps2_menu_font.h"     // kPs2xMenuFont (Roboto-Medium.ttf with full PT-BR UTF-8 glyphs)
+#include "ps2_gameui_fonts.h"  // LatoLatin Regular/Bold/Italic/BoldItalic embedded fonts
 
 #include <RmlUi/Core.h>
 #include <SDL3/SDL.h>
@@ -913,15 +914,841 @@ namespace
         return s;
     }
 
+    // ---- Cached static UI triangles + Custom multi-stop Decorator & Mesh Canvas ----
+
+    constexpr const char *kTriRightPath = "mem://sh_tri_right.svg";
+    constexpr const char *kTriDownPath = "mem://sh_tri_down.svg";
+    constexpr const char *kPagerPrevPath = "mem://sh_pager_prev.svg";
+    constexpr const char *kPagerNextPath = "mem://sh_pager_next.svg";
+    constexpr const char *kTriRightSvg =
+        "<svg width=\"16\" height=\"14\" viewBox=\"0 0 16 14\">"
+        "<polygon points=\"2,1 15,7 2,13\" fill=\"#FFE838\" stroke=\"#241600\" stroke-width=\"1.3\"/></svg>";
+    constexpr const char *kTriDownSvg =
+        "<svg width=\"16\" height=\"14\" viewBox=\"0 0 16 14\">"
+        "<polygon points=\"2,2 14,2 8,12\" fill=\"#FFE838\" stroke=\"#241600\" stroke-width=\"1.3\"/></svg>";
+    constexpr const char *kPagerPrevSvg =
+        "<svg width=\"12\" height=\"12\" viewBox=\"0 0 12 12\">"
+        "<polygon points=\"10,1 2,6 10,11\" fill=\"#48D8F0\" stroke=\"#0A1E28\" stroke-width=\"1.2\"/></svg>";
+    constexpr const char *kPagerNextSvg =
+        "<svg width=\"12\" height=\"12\" viewBox=\"0 0 12 12\">"
+        "<polygon points=\"2,1 10,6 2,11\" fill=\"#48D8F0\" stroke=\"#0A1E28\" stroke-width=\"1.2\"/></svg>";
+
+    void ensureStaticUiSvgs()
+    {
+        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
+        if (g_virtualFiles.find(kTriRightPath) == g_virtualFiles.end())
+            g_virtualFiles.emplace(kTriRightPath, kTriRightSvg);
+        if (g_virtualFiles.find(kTriDownPath) == g_virtualFiles.end())
+            g_virtualFiles.emplace(kTriDownPath, kTriDownSvg);
+        if (g_virtualFiles.find(kPagerPrevPath) == g_virtualFiles.end())
+            g_virtualFiles.emplace(kPagerPrevPath, kPagerPrevSvg);
+        if (g_virtualFiles.find(kPagerNextPath) == g_virtualFiles.end())
+            g_virtualFiles.emplace(kPagerNextPath, kPagerNextSvg);
+    }
+
+    inline Rml::ColourbPremultiplied premulCol(uint8_t r, uint8_t g, uint8_t b, uint8_t a, float opacity = 1.0f)
+    {
+        return Rml::Colourb(r, g, b, a).ToPremultiplied(opacity);
+    }
+
+    inline Rml::Colourb lerpColourb(Rml::Colourb a, Rml::Colourb b, float t)
+    {
+        const auto mix = [t](uint8_t c0, uint8_t c1) -> uint8_t {
+            return static_cast<uint8_t>(std::clamp(std::lround(c0 + (c1 - c0) * t), 0l, 255l));
+        };
+        return Rml::Colourb(mix(a.red, b.red), mix(a.green, b.green), mix(a.blue, b.blue), mix(a.alpha, b.alpha));
+    }
+
+    void appendColoredQuad(Rml::Mesh &mesh,
+                           float x0,
+                           float y0,
+                           float x1,
+                           float y1,
+                           Rml::ColourbPremultiplied tl,
+                           Rml::ColourbPremultiplied tr,
+                           Rml::ColourbPremultiplied br,
+                           Rml::ColourbPremultiplied bl)
+    {
+        const int base = static_cast<int>(mesh.vertices.size());
+        mesh.vertices.push_back({{x0, y0}, tl, {0.0f, 0.0f}});
+        mesh.vertices.push_back({{x1, y0}, tr, {1.0f, 0.0f}});
+        mesh.vertices.push_back({{x1, y1}, br, {1.0f, 1.0f}});
+        mesh.vertices.push_back({{x0, y1}, bl, {0.0f, 1.0f}});
+        mesh.indices.push_back(base + 0);
+        mesh.indices.push_back(base + 1);
+        mesh.indices.push_back(base + 2);
+        mesh.indices.push_back(base + 0);
+        mesh.indices.push_back(base + 2);
+        mesh.indices.push_back(base + 3);
+    }
+
+    void appendMultiStopMesh(Rml::Mesh &mesh,
+                             float w,
+                             float h,
+                             bool vertical,
+                             const std::vector<std::pair<float, Rml::Colourb>> &stops,
+                             float opacity)
+    {
+        if (stops.size() < 2u || w <= 0.0f || h <= 0.0f)
+            return;
+        for (size_t i = 0; i + 1u < stops.size(); ++i)
+        {
+            const float t0 = stops[i].first;
+            const float t1 = stops[i + 1u].first;
+            if (t1 <= t0)
+                continue;
+            const auto c0 = stops[i].second.ToPremultiplied(opacity);
+            const auto c1 = stops[i + 1u].second.ToPremultiplied(opacity);
+            if (vertical)
+                appendColoredQuad(mesh, 0.0f, t0 * h, w, t1 * h, c0, c0, c1, c1);
+            else
+                appendColoredQuad(mesh, t0 * w, 0.0f, t1 * w, h, c0, c1, c1, c0);
+        }
+    }
+
+    class ShFxDecorator final : public Rml::Decorator
+    {
+    public:
+        enum class Preset : uint8_t
+        {
+            DialogBand,
+            DialogBandSubBg,
+            DialogBandHc,
+            MenuVignette,
+            MenuVignetteHc,
+            BtlBanner,
+            BtlBannerHc,
+            BtlCmd,
+            BtlCmdHc,
+            BtlHint,
+            BtlHintHc,
+        };
+
+        explicit ShFxDecorator(Preset p) : m_preset(p) {}
+
+        Rml::DecoratorDataHandle GenerateElementData(Rml::Element *element, Rml::BoxArea paintArea) const override
+        {
+            if (!element || !element->GetRenderManager())
+                return INVALID_DECORATORDATAHANDLE;
+            const Rml::RenderBox box = element->GetRenderBox(paintArea);
+            const Rml::Vector2f sz = box.GetFillSize();
+            if (sz.x <= 1.0f || sz.y <= 1.0f)
+                return INVALID_DECORATORDATAHANDLE;
+            const float opacity = element->GetComputedValues().opacity();
+
+            Rml::Mesh mesh;
+            switch (m_preset)
+            {
+            case Preset::DialogBand:
+                appendMultiStopMesh(mesh, sz.x, sz.y, true,
+                                    {{0.00f, {0, 0, 0, 0}},
+                                     {0.11f, {4, 4, 6, 179}},
+                                     {0.88f, {4, 4, 6, 194}},
+                                     {1.00f, {4, 4, 6, 31}}},
+                                    opacity);
+                break;
+            case Preset::DialogBandSubBg:
+                appendMultiStopMesh(mesh, sz.x, sz.y, true,
+                                    {{0.00f, {0, 0, 0, 0}},
+                                     {0.10f, {2, 2, 4, 212}},
+                                     {0.89f, {2, 2, 4, 224}},
+                                     {1.00f, {2, 2, 4, 44}}},
+                                    opacity);
+                break;
+            case Preset::DialogBandHc:
+                appendMultiStopMesh(mesh, sz.x, sz.y, true,
+                                    {{0.00f, {0, 0, 0, 0}},
+                                     {0.08f, {0, 0, 0, 244}},
+                                     {0.92f, {0, 0, 0, 244}},
+                                     {1.00f, {0, 0, 0, 72}}},
+                                    opacity);
+                appendColoredQuad(mesh, 0.0f, 0.0f, sz.x, 1.5f,
+                                  premulCol(255, 255, 255, 220, opacity), premulCol(255, 255, 255, 220, opacity),
+                                  premulCol(255, 255, 255, 220, opacity), premulCol(255, 255, 255, 220, opacity));
+                break;
+            case Preset::MenuVignette:
+            case Preset::MenuVignetteHc:
+            {
+                const bool hc = (m_preset == Preset::MenuVignetteHc);
+                const Rml::Colourb inner = hc ? Rml::Colourb(4, 6, 10, 196) : Rml::Colourb(8, 12, 22, 122);
+                const Rml::Colourb outer = hc ? Rml::Colourb(2, 3, 6, 240) : Rml::Colourb(4, 6, 12, 189);
+                const float cx = 0.38f * sz.x;
+                const float cy = 0.45f * sz.y;
+                const float rx = std::max(1.0f, 0.68f * std::max(sz.x, sz.y));
+                const float ry = std::max(1.0f, 0.68f * std::max(sz.x, sz.y));
+                constexpr int kGrid = 8;
+                mesh.vertices.reserve((kGrid + 1) * (kGrid + 1));
+                for (int gy = 0; gy <= kGrid; ++gy)
+                {
+                    const float y = (static_cast<float>(gy) / kGrid) * sz.y;
+                    for (int gx = 0; gx <= kGrid; ++gx)
+                    {
+                        const float x = (static_cast<float>(gx) / kGrid) * sz.x;
+                        const float dx = (x - cx) / rx;
+                        const float dy = (y - cy) / ry;
+                        const float t = std::clamp(std::sqrt(dx * dx + dy * dy), 0.0f, 1.0f);
+                        mesh.vertices.push_back({{x, y}, lerpColourb(inner, outer, t).ToPremultiplied(opacity), {0.0f, 0.0f}});
+                    }
+                }
+                for (int gy = 0; gy < kGrid; ++gy)
+                {
+                    for (int gx = 0; gx < kGrid; ++gx)
+                    {
+                        const int v00 = gy * (kGrid + 1) + gx;
+                        const int v10 = v00 + 1;
+                        const int v01 = v00 + (kGrid + 1);
+                        const int v11 = v01 + 1;
+                        mesh.indices.push_back(v00);
+                        mesh.indices.push_back(v10);
+                        mesh.indices.push_back(v11);
+                        mesh.indices.push_back(v00);
+                        mesh.indices.push_back(v11);
+                        mesh.indices.push_back(v01);
+                    }
+                }
+                break;
+            }
+            case Preset::BtlBanner:
+                appendMultiStopMesh(mesh, sz.x, sz.y, false,
+                                    {{0.00f, {42, 36, 30, 0}},
+                                     {0.14f, {62, 53, 43, 224}},
+                                     {0.86f, {94, 81, 66, 230}},
+                                     {1.00f, {94, 81, 66, 0}}},
+                                    opacity);
+                break;
+            case Preset::BtlBannerHc:
+                appendMultiStopMesh(mesh, sz.x, sz.y, false,
+                                    {{0.00f, {8, 8, 8, 0}},
+                                     {0.14f, {8, 8, 8, 245}},
+                                     {0.86f, {16, 16, 16, 245}},
+                                     {1.00f, {16, 16, 16, 0}}},
+                                    opacity);
+                break;
+            case Preset::BtlCmd:
+                appendMultiStopMesh(mesh, sz.x, sz.y, true,
+                                    {{0.00f, {110, 96, 78, 224}},
+                                     {0.55f, {64, 54, 42, 214}},
+                                     {0.88f, {20, 16, 12, 189}},
+                                     {1.00f, {14, 12, 10, 0}}},
+                                    opacity);
+                break;
+            case Preset::BtlCmdHc:
+                appendMultiStopMesh(mesh, sz.x, sz.y, true,
+                                    {{0.00f, {16, 16, 16, 245}},
+                                     {0.75f, {8, 8, 8, 240}},
+                                     {1.00f, {8, 8, 8, 20}}},
+                                    opacity);
+                break;
+            case Preset::BtlHint:
+                appendMultiStopMesh(mesh, sz.x, sz.y, false,
+                                    {{0.00f, {58, 48, 38, 224}},
+                                     {0.72f, {38, 32, 26, 209}},
+                                     {1.00f, {24, 20, 16, 0}}},
+                                    opacity);
+                break;
+            case Preset::BtlHintHc:
+                appendMultiStopMesh(mesh, sz.x, sz.y, false,
+                                    {{0.00f, {8, 8, 8, 245}},
+                                     {0.75f, {8, 8, 8, 240}},
+                                     {1.00f, {8, 8, 8, 40}}},
+                                    opacity);
+                break;
+            }
+            if (!mesh)
+                return INVALID_DECORATORDATAHANDLE;
+            return reinterpret_cast<Rml::DecoratorDataHandle>(
+                new Rml::Geometry(element->GetRenderManager()->MakeGeometry(std::move(mesh))));
+        }
+
+        void ReleaseElementData(Rml::DecoratorDataHandle data) const override
+        {
+            delete reinterpret_cast<Rml::Geometry *>(data);
+        }
+
+        void RenderElement(Rml::Element *element, Rml::DecoratorDataHandle data) const override
+        {
+            if (auto *geo = reinterpret_cast<Rml::Geometry *>(data))
+                geo->Render(element->GetAbsoluteOffset(Rml::BoxArea::Padding));
+        }
+
+    private:
+        Preset m_preset;
+    };
+
+    class ShFxDecoratorInstancer final : public Rml::DecoratorInstancer
+    {
+    public:
+        ShFxDecoratorInstancer()
+        {
+            m_presetId = RegisterProperty("preset", "dialog-band").AddParser("string").GetId();
+            RegisterShorthand("decorator", "preset", Rml::ShorthandType::FallThrough);
+        }
+
+        Rml::SharedPtr<Rml::Decorator> InstanceDecorator(const Rml::String &,
+                                                           const Rml::PropertyDictionary &props,
+                                                           const Rml::DecoratorInstancerInterface &) override
+        {
+            const Rml::Property *p = props.GetProperty(m_presetId);
+            const std::string key = p ? p->Get<Rml::String>() : std::string("dialog-band");
+            using P = ShFxDecorator::Preset;
+            static constexpr std::pair<const char *, P> kTable[] = {
+                {"dialog-band", P::DialogBand},
+                {"dialog-band-subbg", P::DialogBandSubBg},
+                {"dialog-band-hc", P::DialogBandHc},
+                {"menu-vignette", P::MenuVignette},
+                {"menu-vignette-hc", P::MenuVignetteHc},
+                {"btl-banner", P::BtlBanner},
+                {"btl-banner-hc", P::BtlBannerHc},
+                {"btl-cmd", P::BtlCmd},
+                {"btl-cmd-hc", P::BtlCmdHc},
+                {"btl-hint", P::BtlHint},
+                {"btl-hint-hc", P::BtlHintHc},
+            };
+            for (const auto &kv : kTable)
+            {
+                if (key == kv.first)
+                    return Rml::MakeShared<ShFxDecorator>(kv.second);
+            }
+            return Rml::MakeShared<ShFxDecorator>(P::DialogBand);
+        }
+
+    private:
+        Rml::PropertyId m_presetId = Rml::PropertyId::Invalid;
+    };
+
+    const ps2gameui::HudSnapshot *g_renderSnapPtr = nullptr;
+    float g_renderParchmentProgress = 1.0f;
+    bool g_renderHighContrast = false;
+    bool g_renderColorblind = false;
+
+    bool shouldShowJudgmentRing(const ps2gameui::HudSnapshot &snap)
+    {
+        return snap.judgmentRing.active && (snap.judgmentRing.rotating || !snap.battleMenuOpen);
+    }
+
+    class ShCanvasElement final : public Rml::Element
+    {
+    public:
+        explicit ShCanvasElement(const Rml::String &tag) : Rml::Element(tag) {}
+
+    protected:
+        void OnAttributeChange(const Rml::ElementAttributes &changed) override
+        {
+            Rml::Element::OnAttributeChange(changed);
+            if (changed.count("kind") || changed.count("src") || changed.count("pct") ||
+                changed.count("row") || changed.count("cb") || changed.count("hc"))
+            {
+                if (changed.count("src"))
+                {
+                    const Rml::String newSrc = GetAttribute<Rml::String>("src", "");
+                    if (newSrc != m_src)
+                    {
+                        m_src = newSrc;
+                        m_texSource = m_src.empty() ? nullptr : std::make_unique<Rml::TextureSource>(m_src, "");
+                    }
+                }
+                m_dirty = true;
+            }
+        }
+
+        void OnResize() override
+        {
+            Rml::Element::OnResize();
+            m_dirty = true;
+        }
+
+        void OnRender() override
+        {
+            Rml::Element::OnRender();
+            Rml::RenderManager *rm = GetRenderManager();
+            if (!rm)
+                return;
+            const Rml::Vector2f sz = GetBox().GetSize(Rml::BoxArea::Content);
+            if (sz.x <= 1.0f || sz.y <= 1.0f)
+                return;
+            const Rml::Vector2f pos = GetAbsoluteOffset(Rml::BoxArea::Content);
+            const Rml::String kind = GetAttribute<Rml::String>("kind", "");
+            if (kind == "portrait")
+                renderPortrait(*rm, pos, sz);
+            else if (kind == "parchment")
+                renderParchment(*rm, pos, sz);
+            else if (kind == "slash-bars")
+                renderSlashBar(*rm, pos, sz);
+            else if (kind == "ring")
+                renderJudgmentRing(*rm, pos, sz);
+        }
+
+    private:
+        void renderPortrait(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
+        {
+            if (m_dirty || m_lastSize != sz)
+            {
+                m_lastSize = sz;
+                m_dirty = false;
+                static constexpr std::array<std::pair<float, float>, 20> kPoly = {{
+                    {10.f, 14.f}, {22.f, 7.f},  {36.f, 11.f}, {52.f, 5.f},  {68.f, 10.f},
+                    {84.f, 6.f},  {94.f, 16.f}, {91.f, 34.f}, {96.f, 52.f}, {90.f, 72.f},
+                    {95.f, 92.f}, {88.f, 110.f},{72.f, 117.f},{54.f, 113.f},{34.f, 119.f},
+                    {14.f, 114.f},{8.f, 96.f},  {12.f, 74.f}, {5.f, 54.f},  {11.f, 34.f},
+                }};
+                const int N = static_cast<int>(kPoly.size());
+
+                // Pass 1: soft feathered drop shadow (+2.5dp, +4dp)
+                Rml::Mesh shadowMesh;
+                const float shOx = sz.x * 0.025f;
+                const float shOy = sz.y * 0.032f;
+                const float cx = 0.5f * sz.x;
+                const float cy = 0.5f * sz.y;
+                shadowMesh.vertices.push_back({{cx + shOx, cy + shOy}, premulCol(0, 0, 0, 174), {0.f, 0.f}});
+                for (int i = 0; i < N; ++i)
+                {
+                    const float px = (kPoly[i].first / 102.0f) * sz.x;
+                    const float py = (kPoly[i].second / 122.0f) * sz.y;
+                    const float vx = px - cx;
+                    const float vy = py - cy;
+                    const float len = std::max(1.0f, std::sqrt(vx * vx + vy * vy));
+                    const float expand = 5.0f;
+                    shadowMesh.vertices.push_back({{px + shOx, py + shOy}, premulCol(0, 0, 0, 174), {0.f, 0.f}});
+                    shadowMesh.vertices.push_back({{px + shOx + (vx / len) * expand, py + shOy + (vy / len) * expand},
+                                                   premulCol(0, 0, 0, 0),
+                                                   {0.f, 0.f}});
+                }
+                for (int i = 0; i < N; ++i)
+                {
+                    const int i0 = 1 + i * 2;
+                    const int i1 = 1 + ((i + 1) % N) * 2;
+                    shadowMesh.indices.push_back(0);
+                    shadowMesh.indices.push_back(i0);
+                    shadowMesh.indices.push_back(i1);
+                    shadowMesh.indices.push_back(i0);
+                    shadowMesh.indices.push_back(i0 + 1);
+                    shadowMesh.indices.push_back(i1 + 1);
+                    shadowMesh.indices.push_back(i0);
+                    shadowMesh.indices.push_back(i1 + 1);
+                    shadowMesh.indices.push_back(i1);
+                }
+                m_geoShadow = rm.MakeGeometry(std::move(shadowMesh));
+
+                // Pass 2 & 3: 20-vertex torn polygon portrait + sepia tint glaze
+                Rml::Mesh faceMesh;
+                Rml::Mesh glazeMesh;
+                const Rml::ColourbPremultiplied baseTint = premulCol(255, 245, 228, 255);
+                const Rml::ColourbPremultiplied sepiaGlaze = premulCol(216, 174, 114, 56);
+                faceMesh.vertices.push_back({{cx, cy}, baseTint, {0.5f, 0.5f}});
+                glazeMesh.vertices.push_back({{cx, cy}, sepiaGlaze, {0.5f, 0.5f}});
+                for (int i = 0; i < N; ++i)
+                {
+                    const float u = kPoly[i].first / 102.0f;
+                    const float v = kPoly[i].second / 122.0f;
+                    faceMesh.vertices.push_back({{u * sz.x, v * sz.y}, baseTint, {u, v}});
+                    glazeMesh.vertices.push_back({{u * sz.x, v * sz.y}, sepiaGlaze, {u, v}});
+                }
+                for (int i = 0; i < N; ++i)
+                {
+                    const int a = 1 + i;
+                    const int b = 1 + ((i + 1) % N);
+                    faceMesh.indices.push_back(0);
+                    faceMesh.indices.push_back(a);
+                    faceMesh.indices.push_back(b);
+                    glazeMesh.indices.push_back(0);
+                    glazeMesh.indices.push_back(a);
+                    glazeMesh.indices.push_back(b);
+                }
+                m_geoMain = rm.MakeGeometry(std::move(faceMesh));
+                m_geoOverlay = rm.MakeGeometry(std::move(glazeMesh));
+            }
+            Rml::Texture tex = m_texSource ? m_texSource->GetTexture(rm) : Rml::Texture{};
+            m_geoShadow.Render(pos);
+            if (tex)
+                m_geoMain.Render(pos, tex);
+            else
+                m_geoMain.Render(pos);
+            m_geoOverlay.Render(pos);
+        }
+
+        void renderParchment(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
+        {
+            const float p = std::clamp(g_renderParchmentProgress, 0.0f, 1.0f);
+            const bool settled = (p >= 0.999f);
+            Rml::Texture tex = m_texSource ? m_texSource->GetTexture(rm) : Rml::Texture{};
+            const bool hasTex = static_cast<bool>(tex);
+
+            auto buildMeshes = [&](Rml::Mesh &outShadow, Rml::Mesh &outBody, Rml::Mesh &outGlow) {
+                const float ease = 1.0f - std::pow(1.0f - p, 2.2f);
+                const float front = ease * 1.06f;
+                constexpr int kStrips = 28;
+                const float stripH = sz.y / kStrips;
+
+                if (settled)
+                {
+                    // Single contiguous quad when settled eliminates inter-strip overlap seams across scaled displays.
+                    const auto sh0 = premulCol(0, 0, 0, 174);
+                    const auto shZero = premulCol(0, 0, 0, 0);
+                    appendColoredQuad(outShadow, -9.0f, 2.0f, 2.0f, sz.y + 2.0f, shZero, sh0, sh0, shZero);
+                    appendColoredQuad(outShadow, 2.0f, 2.0f, sz.x * 0.14f, sz.y + 2.0f, sh0, sh0, sh0, sh0);
+                    if (hasTex)
+                    {
+                        const int base = static_cast<int>(outBody.vertices.size());
+                        const auto col = premulCol(255, 255, 255, 255);
+                        outBody.vertices.push_back({{0.0f, 0.0f}, col, {0.0f, 0.0f}});
+                        outBody.vertices.push_back({{sz.x, 0.0f}, col, {1.0f, 0.0f}});
+                        outBody.vertices.push_back({{sz.x, sz.y}, col, {1.0f, 1.0f}});
+                        outBody.vertices.push_back({{0.0f, sz.y}, col, {0.0f, 1.0f}});
+                        outBody.indices.push_back(base + 0);
+                        outBody.indices.push_back(base + 1);
+                        outBody.indices.push_back(base + 2);
+                        outBody.indices.push_back(base + 0);
+                        outBody.indices.push_back(base + 2);
+                        outBody.indices.push_back(base + 3);
+                    }
+                    else
+                    {
+                        const auto cL = premulCol(220, 200, 166, 242);
+                        const auto cR = premulCol(190, 168, 132, 242);
+                        appendColoredQuad(outBody, sz.x * 0.08f, 0.0f, sz.x, sz.y, cL, cR, cR, cL);
+                    }
+                    return;
+                }
+
+                float prevY1 = 0.0f;
+                for (int k = 0; k < kStrips; ++k)
+                {
+                    const float frac = (k + 0.5f) / static_cast<float>(kStrips);
+                    if (frac > front + 0.08f)
+                        continue;
+                    const float alpha = std::clamp((front + 0.08f - frac) / 0.14f, 0.0f, 1.0f);
+                    const float prox = std::clamp(1.0f - std::abs(frac - front) / 0.18f, 0.0f, 1.0f);
+                    const float dx = -prox * (sz.x * 0.048f) * std::sin(prox * 3.14159265f * 0.9f);
+                    const float dy = prox * (sz.y * 0.008f);
+                    const float y0 = (k == 0) ? (k * stripH + dy) : prevY1;
+                    const float y1 = std::floor((k + 1) * stripH + dy + 0.5f);
+                    prevY1 = y1;
+                    const float v0 = static_cast<float>(k) / kStrips;
+                    const float v1 = static_cast<float>(k + 1) / kStrips;
+
+                    // Soft left-edge drop shadow behind each revealed strip
+                    const float shLeft = dx - 9.0f;
+                    const float shMid = dx + sz.x * 0.14f;
+                    const auto sh0 = premulCol(0, 0, 0, static_cast<uint8_t>(std::lround(174.0f * alpha)));
+                    const auto shZero = premulCol(0, 0, 0, 0);
+                    appendColoredQuad(outShadow, shLeft, y0 + 2.0f, dx + 2.0f, y1 + 2.0f, shZero, sh0, sh0, shZero);
+                    appendColoredQuad(outShadow, dx + 2.0f, y0 + 2.0f, shMid, y1 + 2.0f, sh0, sh0, sh0, sh0);
+
+                    const uint8_t a8 = static_cast<uint8_t>(std::clamp(std::lround(255.0f * alpha), 0l, 255l));
+                    if (hasTex)
+                    {
+                        const int base = static_cast<int>(outBody.vertices.size());
+                        const auto col = premulCol(255, 255, 255, a8);
+                        outBody.vertices.push_back({{dx, y0}, col, {0.0f, v0}});
+                        outBody.vertices.push_back({{sz.x + dx, y0}, col, {1.0f, v0}});
+                        outBody.vertices.push_back({{sz.x + dx, y1}, col, {1.0f, v1}});
+                        outBody.vertices.push_back({{dx, y1}, col, {0.0f, v1}});
+                        outBody.indices.push_back(base + 0);
+                        outBody.indices.push_back(base + 1);
+                        outBody.indices.push_back(base + 2);
+                        outBody.indices.push_back(base + 0);
+                        outBody.indices.push_back(base + 2);
+                        outBody.indices.push_back(base + 3);
+                    }
+                    else
+                    {
+                        const auto cL = premulCol(220, 200, 166, static_cast<uint8_t>(a8 * 242 / 255));
+                        const auto cR = premulCol(190, 168, 132, static_cast<uint8_t>(a8 * 242 / 255));
+                        appendColoredQuad(outBody, dx + sz.x * 0.08f, y0, sz.x + dx, y1, cL, cR, cR, cL);
+                    }
+                }
+
+                if (!settled && p > 0.01f)
+                {
+                    const float fy = front * sz.y;
+                    const float gh = sz.y * 0.036f;
+                    const uint8_t ga = static_cast<uint8_t>(std::clamp(std::lround(108.0f * (1.0f - ease)), 0l, 255l));
+                    const auto gPeak = premulCol(255, 222, 150, ga);
+                    const auto gZero = premulCol(255, 240, 200, 0);
+                    appendColoredQuad(outGlow, sz.x * 0.08f, fy - gh, sz.x, fy, gZero, gZero, gPeak, gPeak);
+                    appendColoredQuad(outGlow, sz.x * 0.08f, fy, sz.x, fy + gh * 0.65f, gPeak, gPeak, gZero, gZero);
+                }
+            };
+
+            if (settled)
+            {
+                if (m_dirty || m_lastSize != sz || m_lastParchmentTex != hasTex)
+                {
+                    m_lastSize = sz;
+                    m_lastParchmentTex = hasTex;
+                    m_dirty = false;
+                    Rml::Mesh sh, body, glow;
+                    buildMeshes(sh, body, glow);
+                    m_geoShadow = sh ? rm.MakeGeometry(std::move(sh)) : Rml::Geometry{};
+                    m_geoMain = body ? rm.MakeGeometry(std::move(body)) : Rml::Geometry{};
+                    m_geoOverlay = Rml::Geometry{};
+                }
+                if (m_geoShadow)
+                    m_geoShadow.Render(pos);
+                if (m_geoMain)
+                    m_geoMain.Render(pos, hasTex ? tex : Rml::Texture{});
+            }
+            else
+            {
+                Rml::Mesh sh, body, glow;
+                buildMeshes(sh, body, glow);
+                if (sh)
+                {
+                    auto g = rm.MakeGeometry(std::move(sh));
+                    g.Render(pos);
+                }
+                if (body)
+                {
+                    auto g = rm.MakeGeometry(std::move(body));
+                    g.Render(pos, hasTex ? tex : Rml::Texture{});
+                }
+                if (glow)
+                {
+                    auto g = rm.MakeGeometry(std::move(glow));
+                    g.Render(pos);
+                }
+                m_dirty = true;
+            }
+        }
+
+        void renderSlashBar(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
+        {
+            const int row = std::clamp(GetAttribute<int>("row", 0), 0, 2);
+            const float pct = std::clamp(GetAttribute<float>("pct", 0.0f), 0.0f, 100.0f);
+            const bool cb = g_renderColorblind;
+            if (m_dirty || m_lastSize != sz || m_lastRow != row || std::fabs(m_lastPct - pct) > 0.25f || m_lastCb != cb)
+            {
+                m_lastSize = sz;
+                m_lastRow = row;
+                m_lastPct = pct;
+                m_lastCb = cb;
+                m_dirty = false;
+
+                Rml::Mesh mesh;
+                const float skew = std::min(sz.y * 0.72f, sz.x * 0.08f);
+                const float shadowDx = 1.5f;
+                const float shadowDy = 1.5f;
+                auto addSkewPoly = [&](float xTopL, float xTopR, float xBotR, float xBotL,
+                                       float y0, float y1, Rml::ColourbPremultiplied cL, Rml::ColourbPremultiplied cR) {
+                    const int base = static_cast<int>(mesh.vertices.size());
+                    mesh.vertices.push_back({{xTopL, y0}, cL, {0.f, 0.f}});
+                    mesh.vertices.push_back({{xTopR, y0}, cR, {1.f, 0.f}});
+                    mesh.vertices.push_back({{xBotR, y1}, cR, {1.f, 1.f}});
+                    mesh.vertices.push_back({{xBotL, y1}, cL, {0.f, 1.f}});
+                    mesh.indices.push_back(base + 0);
+                    mesh.indices.push_back(base + 1);
+                    mesh.indices.push_back(base + 2);
+                    mesh.indices.push_back(base + 0);
+                    mesh.indices.push_back(base + 2);
+                    mesh.indices.push_back(base + 3);
+                };
+
+                // Hard shadow + black outline + dark track (#1B1815)
+                const auto cBlack = premulCol(0, 0, 0, 235);
+                const auto cTrack = premulCol(27, 24, 21, 245);
+                addSkewPoly(skew * 0.35f + shadowDx, sz.x + shadowDx, sz.x - skew + shadowDx, shadowDx,
+                            shadowDy, sz.y + shadowDy, premulCol(0, 0, 0, 180), premulCol(0, 0, 0, 180));
+                addSkewPoly(skew * 0.35f, sz.x, sz.x - skew, 0.0f, 0.0f, sz.y, cBlack, cBlack);
+                addSkewPoly(skew * 0.35f + 1.0f, sz.x - 1.0f, sz.x - skew - 1.0f, 1.0f, 1.0f, sz.y - 1.0f, cTrack, cTrack);
+
+                if (pct > 0.2f)
+                {
+                    Rml::Colourb colA, colB;
+                    if (cb)
+                    {
+                        if (row == 0) { colA = {74, 212, 255, 255}; colB = {24, 108, 200, 255}; }
+                        else if (row == 1) { colA = {196, 132, 255, 255}; colB = {112, 48, 208, 255}; }
+                        else { colA = {255, 214, 48, 255}; colB = {208, 128, 16, 255}; }
+                    }
+                    else
+                    {
+                        if (row == 0) { colA = {90, 139, 184, 255}; colB = {50, 80, 115, 255}; }
+                        else if (row == 1) { colA = {160, 48, 184, 255}; colB = {216, 56, 208, 255}; }
+                        else { colA = {158, 74, 54, 255}; colB = {168, 48, 40, 255}; }
+                    }
+                    const float fillEndTop = std::max(skew * 0.35f + 2.5f, (sz.x - 1.5f) * (pct * 0.01f));
+                    const float fillEndBot = std::max(2.5f, fillEndTop - skew * 0.85f);
+                    addSkewPoly(skew * 0.35f + 1.5f, fillEndTop, fillEndBot, 1.5f, 1.5f, sz.y - 1.5f,
+                                colA.ToPremultiplied(), colB.ToPremultiplied());
+                }
+                m_geoMain = rm.MakeGeometry(std::move(mesh));
+            }
+            if (m_geoMain)
+                m_geoMain.Render(pos);
+        }
+
+        void renderJudgmentRing(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
+        {
+            if (!g_renderSnapPtr || !shouldShowJudgmentRing(*g_renderSnapPtr))
+                return;
+            const auto &ring = g_renderSnapPtr->judgmentRing;
+
+            const float cx = 0.5f * sz.x;
+            const float cy = 0.5f * sz.y;
+            const float R = std::min(sz.x, sz.y) * 0.44f;
+            const float tiltY = 0.67f;
+            const float rotRad = -8.0f * (3.14159265f / 180.0f);
+            const float cosR = std::cos(rotRad);
+            const float sinR = std::sin(rotRad);
+
+            auto ringPt = [&](float r, float degClockwiseFromTop, float offY = 0.0f) -> Rml::Vector2f {
+                const float rad = (degClockwiseFromTop - 90.0f) * (3.14159265f / 180.0f);
+                const float lx = r * std::cos(rad);
+                const float ly = r * tiltY * std::sin(rad);
+                return {cx + lx * cosR - ly * sinR, cy + lx * sinR + ly * cosR + offY};
+            };
+
+            Rml::Mesh mesh;
+            constexpr int kSegs = 64;
+            const float step = 360.0f / kSegs;
+
+            auto addAnnulus = [&](float rIn, float rOut, Rml::Colourb colIn, Rml::Colourb colOut, float offY = 0.0f) {
+                for (int i = 0; i < kSegs; ++i)
+                {
+                    const float d0 = i * step;
+                    const float d1 = (i + 1) * step;
+                    const int base = static_cast<int>(mesh.vertices.size());
+                    mesh.vertices.push_back({ringPt(rIn, d0, offY), colIn.ToPremultiplied(), {0.f, 0.f}});
+                    mesh.vertices.push_back({ringPt(rOut, d0, offY), colOut.ToPremultiplied(), {0.f, 0.f}});
+                    mesh.vertices.push_back({ringPt(rOut, d1, offY), colOut.ToPremultiplied(), {0.f, 0.f}});
+                    mesh.vertices.push_back({ringPt(rIn, d1, offY), colIn.ToPremultiplied(), {0.f, 0.f}});
+                    mesh.indices.push_back(base + 0);
+                    mesh.indices.push_back(base + 1);
+                    mesh.indices.push_back(base + 2);
+                    mesh.indices.push_back(base + 0);
+                    mesh.indices.push_back(base + 2);
+                    mesh.indices.push_back(base + 3);
+                }
+            };
+
+            // Shadow + dark ring plate
+            addAnnulus(0.0f, R * 1.04f, {0, 0, 0, 175}, {0, 0, 0, 0}, sz.y * 0.045f);
+            addAnnulus(0.0f, R * 0.90f, {16, 14, 12, 120}, {12, 10, 8, 165});
+
+            // Metallic rim bevel (#EAE2D0 top-left -> #9A8862 -> #4A3F2B bottom-right)
+            for (int i = 0; i < kSegs; ++i)
+            {
+                const float d0 = i * step;
+                const float d1 = (i + 1) * step;
+                const float light0 = 0.5f + 0.5f * std::sin((d0 - 125.0f) * 3.14159265f / 180.0f);
+                const float light1 = 0.5f + 0.5f * std::sin((d1 - 125.0f) * 3.14159265f / 180.0f);
+                const auto rimC0 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light0);
+                const auto rimC1 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light1);
+                const int base = static_cast<int>(mesh.vertices.size());
+                mesh.vertices.push_back({ringPt(R * 0.85f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
+                mesh.vertices.push_back({ringPt(R * 0.98f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
+                mesh.vertices.push_back({ringPt(R * 0.98f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
+                mesh.vertices.push_back({ringPt(R * 0.85f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
+                mesh.indices.push_back(base + 0);
+                mesh.indices.push_back(base + 1);
+                mesh.indices.push_back(base + 2);
+                mesh.indices.push_back(base + 0);
+                mesh.indices.push_back(base + 2);
+                mesh.indices.push_back(base + 3);
+            }
+            addAnnulus(R * 0.72f, R * 0.75f, {35, 29, 21, 240}, {35, 29, 21, 240});
+
+            // Hit & Strike sectors
+            for (const auto &z : ring.zones)
+            {
+                if (z.sweepDeg <= 0.1f)
+                    continue;
+                const int segs = std::max(3, static_cast<int>(std::ceil(z.sweepDeg / 6.0f)));
+                const float dStep = z.sweepDeg / segs;
+                const Rml::Colourb c = z.isStrike
+                                           ? (g_renderColorblind ? Rml::Colourb(255, 68, 128, 244) : Rml::Colourb(255, 32, 24, 242))
+                                           : (g_renderColorblind ? Rml::Colourb(64, 198, 255, 224) : Rml::Colourb(224, 152, 64, 226));
+                const Rml::Colourb cDark = {31, 20, 6, 220};
+                const float rIn = R * 0.58f;
+                const float rOut = R * 0.88f;
+                for (int s = 0; s < segs; ++s)
+                {
+                    const float a0 = z.startDeg + s * dStep;
+                    const float a1 = z.startDeg + (s + 1) * dStep;
+                    const int base = static_cast<int>(mesh.vertices.size());
+                    mesh.vertices.push_back({ringPt(rIn, a0), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
+                    mesh.vertices.push_back({ringPt(rOut, a0), c.ToPremultiplied(), {0.f, 0.f}});
+                    mesh.vertices.push_back({ringPt(rOut, a1), c.ToPremultiplied(), {0.f, 0.f}});
+                    mesh.vertices.push_back({ringPt(rIn, a1), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
+                    mesh.indices.push_back(base + 0);
+                    mesh.indices.push_back(base + 1);
+                    mesh.indices.push_back(base + 2);
+                    mesh.indices.push_back(base + 0);
+                    mesh.indices.push_back(base + 2);
+                    mesh.indices.push_back(base + 3);
+                }
+            }
+
+            // Neon-green trailing sweep fan behind pointer ray
+            const float trail = std::clamp(ring.sweepTrailDeg, 4.0f, 90.0f);
+            constexpr int kTrailSegs = 12;
+            for (int t = 0; t < kTrailSegs; ++t)
+            {
+                const float f0 = static_cast<float>(t) / kTrailSegs;
+                const float f1 = static_cast<float>(t + 1) / kTrailSegs;
+                const float d0 = ring.pointerDeg - trail * (1.0f - f0);
+                const float d1 = ring.pointerDeg - trail * (1.0f - f1);
+                const auto ca = premulCol(64, 255, 148, static_cast<uint8_t>(std::lround(f0 * 195.0f)));
+                const auto cb = premulCol(64, 255, 148, static_cast<uint8_t>(std::lround(f1 * 225.0f)));
+                const int base = static_cast<int>(mesh.vertices.size());
+                mesh.vertices.push_back({{cx, cy}, premulCol(64, 255, 148, 220), {0.f, 0.f}});
+                mesh.vertices.push_back({ringPt(R * 0.90f, d0), ca, {0.f, 0.f}});
+                mesh.vertices.push_back({ringPt(R * 0.90f, d1), cb, {0.f, 0.f}});
+                mesh.indices.push_back(base + 0);
+                mesh.indices.push_back(base + 1);
+                mesh.indices.push_back(base + 2);
+            }
+
+            // Sharp leading needle + hit/miss glow + center gold hub
+            {
+                const int base = static_cast<int>(mesh.vertices.size());
+                const auto cTip = ring.hitFlash ? premulCol(255, 255, 210, 255)
+                                  : ring.missFlash ? premulCol(255, 80, 70, 255)
+                                                   : premulCol(190, 255, 224, 255);
+                mesh.vertices.push_back({ringPt(0.0f, ring.pointerDeg - 1.5f), cTip, {0.f, 0.f}});
+                mesh.vertices.push_back({ringPt(R * 0.96f, ring.pointerDeg - 1.2f), cTip, {0.f, 0.f}});
+                mesh.vertices.push_back({ringPt(R * 0.96f, ring.pointerDeg + 1.2f), cTip, {0.f, 0.f}});
+                mesh.indices.push_back(base + 0);
+                mesh.indices.push_back(base + 1);
+                mesh.indices.push_back(base + 2);
+            }
+            addAnnulus(0.0f, R * 0.11f, {235, 200, 110, 255}, {217, 180, 90, 255});
+            addAnnulus(R * 0.10f, R * 0.125f, {30, 21, 8, 255}, {30, 21, 8, 255});
+
+            if (mesh)
+            {
+                auto g = rm.MakeGeometry(std::move(mesh));
+                g.Render(pos);
+            }
+        }
+
+        Rml::String m_src;
+        std::unique_ptr<Rml::TextureSource> m_texSource;
+        Rml::Vector2f m_lastSize{0.0f, 0.0f};
+        bool m_dirty = true;
+        bool m_lastParchmentTex = false;
+        int m_lastRow = -1;
+        float m_lastPct = -1.0f;
+        bool m_lastCb = false;
+        Rml::Geometry m_geoShadow;
+        Rml::Geometry m_geoMain;
+        Rml::Geometry m_geoOverlay;
+    };
+
+    std::unique_ptr<ShFxDecoratorInstancer> g_shFxDecoratorInstancer;
+    std::unique_ptr<Rml::ElementInstancerGeneric<ShCanvasElement>> g_shCanvasInstancer;
+
     // ---- HUD Runtime Context & Snapshot Document ----
 
     constexpr const char *kHudDocumentRml = R"(<rml><head><style>
 body {
   width: 100%;
   height: 100%;
-  font-family: Roboto;
+  margin: 0;
+  padding: 0;
+  font-family: LatoLatin;
   font-size: 16dp;
-  color: #f3ead3;
+  color: #eaeaea;
   overflow: hidden;
 }
 div { display: block; }
@@ -933,280 +1760,156 @@ span { display: inline; }
   top: 0;
   right: 0;
   bottom: 0;
+  overflow: hidden;
 }
 
-#hud-root.scale-80  { font-size: 12.8dp; }
-#hud-root.scale-90  { font-size: 14.4dp; }
-#hud-root.scale-100 { font-size: 16.0dp; }
-#hud-root.scale-110 { font-size: 17.6dp; }
-#hud-root.scale-125 { font-size: 20.0dp; }
-#hud-root.scale-140 { font-size: 22.4dp; }
-#hud-root.scale-150 { font-size: 24.0dp; }
-
-/* Left dock groups badge, prompts, and party cards cleanly in the clear upper-left corridor (<= 36% width) */
-#left-dock {
+#hud-viewport {
   position: absolute;
-  left: 8dp;
-  top: 6dp;
-  width: 352dp;
-  max-width: 35.5%;
-  display: block;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  overflow: hidden;
 }
 
-/* Compact Nova UI phase badge inside #left-dock so it never collides with game top-right plates */
-#top-strip {
-  display: block;
-  width: auto;
-  margin-bottom: 5dp;
-  white-space: nowrap;
-  background-color: #14100de8;
-  border-top: 1dp #c8aa6e55;
-  border-bottom: 1dp #8a6c3c44;
-  padding: 3dp 9dp;
-  border-radius: 1dp;
-  font-size: 12.5dp;
-}
+.hidden { display: none; }
 
-#hud-root.hc #top-strip {
-  background-color: #090806f5;
-  border-top: 2dp #ffffff;
-  border-bottom: 2dp #ffffff;
-}
+.sh-shadow { font-effect: shadow(2px 2px #000000); }
 
-.mode-badge {
-  display: inline-block;
-  color: #ffd200;
-  font-size: 12.5dp;
-  font-weight: bold;
-  letter-spacing: 0.3dp;
-  margin-right: 5dp;
-  white-space: nowrap;
-}
-
-.focus-pill {
-  display: inline-block;
-  color: #4fffc7;
-  font-size: 12dp;
-  margin-left: 4dp;
-  white-space: nowrap;
-}
-
-/* Phase 2 Dialogue Stage: bottom safe area, centered strip in 16:9 and 4:3, no hard box border */
+/* ================= 1. DIALOGO ================= */
 #dialog-stage {
   position: absolute;
-  left: 4%;
-  right: 4%;
-  bottom: 16dp;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-end;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 4;
 }
+#dialog-stage.hidden { display: none; }
 
-#dialog-stage.hidden {
-  display: none;
+#dialog-portrait-box {
+  position: absolute;
+  bottom: 4.5%;
+  z-index: 5;
 }
-
-#dialog-anchor {
+#dialog-portrait-box.hidden { display: none; }
+#dialog-portrait-canvas {
+  display: block;
   width: 100%;
-  max-width: 920dp;
-  display: block;
+  height: 100%;
 }
+.ar-16-9 #dialog-portrait-box.pos-left  { left: 5%; }
+.ar-16-9 #dialog-portrait-box.pos-right { right: 5%; }
+.ar-4-3  #dialog-portrait-box.pos-left  { left: 4.8%; }
+.ar-4-3  #dialog-portrait-box.pos-right { right: 4.8%; }
 
-#dialog-portrait-row {
-  width: auto;
-  display: flex;
-  flex-direction: row;
-  justify-content: flex-start;
-  align-items: flex-end;
-  padding: 0dp 10dp;
-  margin-bottom: 4dp;
+#dialog-band {
+  position: absolute;
+  bottom: 4.5%;
+  min-height: 14%;
+  z-index: 4;
+  decorator: sh-fx(dialog-band);
 }
+#dialog-band.with-choices { min-height: 20%; }
+#hud-viewport.subbg #dialog-band { decorator: sh-fx(dialog-band-subbg); }
+#hud-viewport.hc #dialog-band    { decorator: sh-fx(dialog-band-hc); }
 
-#dialog-portrait-row.right {
-  justify-content: flex-end;
-}
+.ar-16-9 #dialog-band.band-p-left  { left: 17%; right: 7%; padding: 1.2% 2.4% 1.6% 3.0%; }
+.ar-16-9 #dialog-band.band-p-right { left: 7%; right: 17%; padding: 1.2% 3.0% 1.6% 2.4%; }
+.ar-16-9 #dialog-band.band-p-none  { left: 10%; right: 10%; padding: 1.2% 2.8% 1.6% 2.8%; }
+.ar-4-3  #dialog-band.band-p-left  { left: 19%; right: 4.5%; padding: 1.4% 2.6% 1.8% 3.4%; }
+.ar-4-3  #dialog-band.band-p-right { left: 4.5%; right: 19%; padding: 1.4% 3.4% 1.8% 2.6%; }
+.ar-4-3  #dialog-band.band-p-none  { left: 7%; right: 7%; padding: 1.4% 3.0% 1.8% 3.0%; }
+#dialog-band.info-box              { left: 11%; right: 11%; bottom: 6%; padding: 1.4% 3.0%; }
 
-#dialog-portrait-row.hidden {
-  display: none;
-}
+#dialog-head { margin-bottom: 0.22em; }
+#dialog-head.hidden { display: none; }
 
-#dialog-portrait-frame {
-  display: block;
-  flex: 0 0 auto;
-  padding: 0dp;
-}
-
-#dialog-portrait-img {
-  display: block;
-}
-
-#dialog-wrap {
-  width: auto;
-  padding: 12dp 20dp 14dp 20dp;
-  background-color: #0908088c;
-  border-radius: 2dp;
-}
-
-#hud-root.subbg #dialog-wrap {
-  background-color: #0a0908d6;
-}
-
-#hud-root.hc #dialog-wrap {
-  background-color: #000000f5;
-  border-top: 2dp #ffffff;
-  border-bottom: 2dp #ffffff;
-}
-
-#dialog-wrap.info-box {
-  margin-left: auto;
-  margin-right: auto;
-  width: 82%;
-  background-color: #100e0ce4;
-}
-
-#dialog-head {
-  height: auto;
-  margin-bottom: 5dp;
-}
-
-#dialog-head.hidden {
-  display: none;
-}
-
-#speaker-pill {
-  display: inline-block;
-  padding: 2dp 11dp;
-  margin-right: 10dp;
-  background-color: #9e0000e6;
-  border-left: 3dp #e10000;
-  color: #f6efe2;
+#speaker-name {
+  display: inline;
+  color: #36f0d8;
   font-weight: bold;
-  font-size: 0.90em;
-  letter-spacing: 0.3dp;
+  font-size: 0.94em;
+  letter-spacing: 0.2dp;
+  font-effect: shadow(2px 2px #000000);
 }
-
-#hud-root.hc #speaker-pill {
-  background-color: #000000;
-  border: 1dp #e10000;
-  border-left: 4dp #e10000;
-  color: #ffd200;
-}
+#speaker-name.danger { color: #e10000; }
+#hud-viewport.hc #speaker-name { color: #4fffc7; }
+#hud-viewport.hc #speaker-name.danger { color: #ff4444; }
 
 #dialog-text {
-  color: #e6e6e6;
-  font-size: 1.05em;
-  line-height: 1.34;
+  color: #eaeaea;
+  font-size: 1.0em;
+  line-height: 1.32;
+  letter-spacing: -0.2dp;
+  font-effect: shadow(2px 2px #000000);
 }
-
-#hud-root.hc #dialog-text {
-  color: #ffffff;
-}
-
-.inline-prompt-svg {
-  display: inline-block;
-  vertical-align: middle;
-  margin: 0dp 3dp;
-}
-
-.sh-btn-lbl {
-  color: #ffd200;
-  font-weight: bold;
-  font-size: 0.85em;
-  margin-right: 3dp;
-}
+#hud-viewport.hc #dialog-text { color: #ffffff; }
 
 #dialog-choices {
-  display: flex;
-  flex-direction: column;
-  gap: 4dp;
-  margin-top: 8dp;
+  display: block;
+  margin-top: 0.45em;
+  margin-left: 4%;
 }
-
-#dialog-choices.hidden {
-  display: none;
-}
+#dialog-choices.hidden { display: none; }
 
 .choice-item {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 8dp;
-  padding: 5dp 12dp;
-  background-color: #181410aa;
-  border-left: 3dp #ffffff22;
-  color: #e6e6e6;
-  font-size: 0.98em;
+  position: relative;
+  display: block;
+  margin-bottom: 0.16em;
+  color: #eaeaea;
+  font-size: 0.96em;
+  line-height: 1.30;
+  font-effect: shadow(2px 2px #000000);
 }
-
 .choice-item.active {
-  background-color: #10332b9e;
-  border-left: 4dp #4fffc7;
   color: #4fffc7;
   font-weight: bold;
 }
-
-.choice-item.disabled {
-  color: #88847c;
-}
-
-#hud-root.hc .choice-item {
-  background-color: #080808;
-  border-left: 3dp #666666;
-  color: #ffffff;
-}
-
-#hud-root.hc .choice-item.active {
-  background-color: #00382e;
-  border: 1dp #4fffc7;
-  border-left: 4dp #4fffc7;
-  color: #4fffc7;
-}
+.choice-item.disabled { color: #8c877f; }
 
 .choice-cursor {
   display: inline-block;
-  width: 14dp;
-  color: #4fffc7;
-  font-weight: bold;
+  width: 1.15em;
+  margin-right: 0.25em;
+  text-align: center;
+}
+.tri-right-img {
+  display: inline-block;
+  width: 0.72em;
+  height: 0.63em;
+  vertical-align: middle;
 }
 
 #dialog-footer {
-  display: flex;
-  flex-direction: row;
-  justify-content: flex-end;
-  align-items: center;
-  margin-top: 5dp;
-  min-height: 22dp;
+  position: absolute;
+  right: 2.2%;
+  bottom: 12%;
+  min-width: 18dp;
+  min-height: 16dp;
 }
-
-#dialog-footer.hidden {
-  display: none;
-}
-
+#dialog-footer.hidden { display: none; }
 #dialog-keywait {
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 6dp;
-  padding: 2dp 9dp;
-  background-color: #14110ed4;
-  border-radius: 2dp;
+  justify-content: center;
+  min-width: 18dp;
+  min-height: 16dp;
+}
+.tri-down-img {
+  display: block;
+  width: 0.68em;
+  height: 0.58em;
 }
 
-#hud-root.hc #dialog-keywait {
-  background-color: #000000;
-  border: 1dp #ffffff;
-}
-
-.kw-label {
-  color: #ffd200;
-  font-size: 0.78em;
-  font-weight: bold;
-}
+.inline-prompt-svg { display: inline-block; vertical-align: middle; margin: 0dp 3dp; }
+.prompt-svg-img { display: inline-block; vertical-align: middle; }
+.sh-btn-lbl { color: #ffd200; font-weight: bold; font-size: 0.85em; margin-right: 3dp; }
 
 /* Dialogue Palette tags %p0..%p9 */
-.sh-pal-0 { color: #e6e6e6; }
-.sh-pal-1 { color: #ff6b6b; }
+.sh-pal-0 { color: #eaeaea; }
+.sh-pal-1 { color: #e10000; }
 .sh-pal-2 { color: #4fffc7; }
 .sh-pal-3 { color: #ffd200; }
 .sh-pal-4 { color: #6ef291; }
@@ -1217,168 +1920,387 @@ span { display: inline; }
 .sh-pal-9 { color: #a79a86; }
 .sh-btn-tag { color: #ffd200; font-weight: bold; }
 
-/* Battle party status stack inside #left-dock: clears command wheel (Y>=51%), right plates, and bottom ticker */
-#party-panel {
-  width: 100%;
+/* ================= 2. MENU PRINCIPAL ================= */
+#menu-stage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 3;
+}
+#menu-stage.hidden { display: none; }
+
+#menu-vignette {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1;
+  decorator: sh-fx(menu-vignette);
+}
+#hud-viewport.hc #menu-vignette { decorator: sh-fx(menu-vignette-hc); }
+
+#menu-title {
+  position: absolute;
+  left: 6%;
+  top: 4.5%;
+  z-index: 4;
+  color: #38f2e6;
+  font-style: italic;
+  font-weight: bold;
+  font-size: 1.46em;
+  letter-spacing: 0.6dp;
+  font-effect: shadow(2px 2px #000000);
 }
 
-#party-panel.hidden {
-  display: none;
+#menu-party {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 4;
+}
+.menu-party-card {
+  position: absolute;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+}
+.ar-16-9 .menu-party-card { width: 26%; }
+.ar-4-3  .menu-party-card { width: 30%; }
+.menu-slot-0 { left: 5.5%; top: 20%; }
+.ar-16-9 .menu-slot-1 { left: 35%; top: 20%; }
+.ar-4-3  .menu-slot-1 { left: 36%; top: 20%; }
+.menu-slot-2 { left: 5.5%; top: 47%; }
+.ar-16-9 .menu-slot-3 { left: 35%; top: 47%; }
+.ar-4-3  .menu-slot-3 { left: 36%; top: 47%; }
+
+.menu-portrait-holder { flex: 0 0 auto; }
+.menu-portrait-canvas { display: block; width: 100%; height: 100%; }
+
+.menu-party-stats {
+  color: #eaeaea;
+  font-size: 0.74em;
+  line-height: 1.30;
+  padding-top: 2%;
+  margin-left: 3.5%;
+  white-space: nowrap;
+  font-effect: shadow(2px 2px #000000);
+}
+.menu-char-name { color: #ffffff; font-weight: bold; }
+
+#menu-parchment-wrap {
+  position: absolute;
+  right: 0;
+  top: 0;
+  bottom: 0;
+  z-index: 4;
+}
+.ar-16-9 #menu-parchment-wrap { width: 24.5%; }
+.ar-4-3  #menu-parchment-wrap { width: 29%; }
+
+#menu-parchment-mesh {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
 }
 
-.char-card {
+#menu-parchment-content {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+}
+
+#menu-items {
+  position: absolute;
+  left: 17%;
+  right: 7%;
+  top: 3%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.13em;
+}
+#menu-items.sparse { gap: 0.45em; }
+
+.menu-cmd-row {
+  position: relative;
   display: block;
-  padding: 6dp 9dp;
-  margin-top: 4dp;
-  background-color: #16110ee8;
-  border-left: 3dp #8a734a;
-  border-bottom: 1dp #c8aa6e44;
-  border-radius: 1dp;
+  font-size: 0.82em;
+  color: #eaeaea;
+  white-space: nowrap;
+  font-effect: shadow(2px 2px #000000);
+}
+.menu-cmd-row.active {
+  color: #4af6e8;
+  font-weight: bold;
+}
+.menu-cmd-row.disabled { color: #8c877f; }
+.menu-tri-edge {
+  position: absolute;
+  left: -13%;
+  top: 0.18em;
+  width: 0.68em;
+  height: 0.60em;
 }
 
-.char-card.active {
-  border-left: 4dp #ffd200;
-  background-color: #211912ee;
+#menu-pager {
+  position: absolute;
+  right: 8%;
+  top: 55.5%;
+  color: #eaeaea;
+  font-size: 0.68em;
+  white-space: nowrap;
+  font-effect: shadow(2px 2px #000000);
+}
+#menu-pager.hidden { display: none; }
+.pager-arrow-img {
+  display: inline-block;
+  width: 0.72em;
+  height: 0.72em;
+  vertical-align: middle;
+  margin: 0dp 3dp;
 }
 
-#hud-root.hc .char-card {
-  background-color: #060504f5;
-  border-left: 4dp #4fffc7;
-  border-bottom: 1dp #ffffff;
+#menu-economy {
+  position: absolute;
+  left: 15%;
+  right: 7%;
+  bottom: 5.5%;
+  font-size: 0.68em;
+  color: #eaeaea;
+  line-height: 1.45;
+  font-effect: shadow(2px 2px #000000);
 }
-
-.char-head {
+.econ-row {
   display: flex;
   flex-direction: row;
   justify-content: space-between;
-  align-items: center;
-  gap: 6dp;
-  margin-bottom: 4dp;
 }
+.econ-row span { display: block; }
 
-.char-name {
-  color: #f6ebd5;
-  font-weight: bold;
-  font-size: 0.85em;
-  white-space: nowrap;
-}
-
-.char-turn {
-  color: #ffd200;
+#menu-footer-note {
+  position: absolute;
+  left: 6%;
+  bottom: 5.8%;
+  width: 56%;
+  z-index: 4;
   font-size: 0.68em;
-  font-weight: bold;
-  white-space: nowrap;
+  color: #eaeaea;
+  line-height: 1.35;
+  font-effect: shadow(2px 2px #000000);
 }
+.note-hdr { margin-bottom: 0.15em; }
 
-.bars-row {
-  display: flex;
-  flex-direction: row;
-  align-items: flex-end;
-  gap: 7dp;
+/* ================= 3. BATALHA ================= */
+#battle-stage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
 }
+#battle-stage.hidden { display: none; }
 
-.stat-col {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2dp;
+#btl-banner {
+  position: absolute;
+  right: 3%;
+  top: 3.5%;
+  padding: 0.7% 2%;
+  text-align: center;
+  color: #eaeaea;
+  font-size: 0.89em;
+  z-index: 4;
+  font-effect: shadow(2px 2px #000000);
+  decorator: sh-fx(btl-banner);
 }
+.ar-16-9 #btl-banner { width: 26%; }
+.ar-4-3  #btl-banner { width: 32%; }
+#hud-viewport.hc #btl-banner { decorator: sh-fx(btl-banner-hc); color: #ffffff; }
+#btl-banner.hidden { display: none; }
 
-.stat-lbl {
-  font-size: 0.65em;
-  color: #e4d8bd;
-  white-space: nowrap;
-}
-
-.bar-track {
-  width: 100%;
-  height: 7dp;
-  background-color: #14121b;
-  border: 1dp #4c3d28aa;
-}
-
-.bar-fill {
+#btl-cmd-box {
+  position: absolute;
+  top: 41%;
+  padding: 1.0% 1.5%;
+  z-index: 4;
   display: block;
+  decorator: sh-fx(btl-cmd);
+}
+.ar-16-9 #btl-cmd-box { left: 14%; width: 18%; }
+.ar-4-3  #btl-cmd-box { left: 16%; width: 23%; }
+#hud-viewport.hc #btl-cmd-box { decorator: sh-fx(btl-cmd-hc); }
+#btl-cmd-box.hidden { display: none; }
+
+.btl-cmd-row {
+  position: relative;
+  display: block;
+  margin-bottom: 0.14em;
+  font-size: 0.84em;
+  color: #eaeaea;
+  line-height: 1.28;
+  font-effect: shadow(2px 2px #000000);
+}
+.btl-cmd-row.active { color: #4af6e8; font-weight: bold; }
+.btl-cmd-row.disabled { color: #8c877f; }
+.btl-cmd-tri-slot { width: 0.68em; margin-right: 0.32em; display: inline-block; vertical-align: middle; }
+
+#btl-ring-wrap {
+  position: absolute;
+  z-index: 5;
+}
+#btl-ring-wrap.hidden { display: none; }
+#btl-ring-canvas {
+  display: block;
+  width: 100%;
   height: 100%;
 }
 
-.bar-hp { background-color: #4fffc7; }
-.bar-hp.low { background-color: #df0029; }
-.bar-mp { background-color: #f4a0bd; }
-.bar-sp { background-color: #ffd200; }
-.bar-sp.low { background-color: #df0029; }
-
-/* Colorblind high-legibility tints & markers */
-#hud-root.cb .bar-hp { background-color: #36c9ff; }
-#hud-root.cb .bar-hp.low { background-color: #ff9436; }
-#hud-root.cb .bar-mp { background-color: #a978ff; }
-#hud-root.cb .bar-sp { background-color: #ffd200; }
-
-/* Prompts row uses block flow + inline-block items so RmlUi measures exact multi-line height before #party-panel */
-#prompt-bar {
-  display: block;
-  clear: both;
-  width: auto;
-  margin-bottom: 5dp;
-  padding: 3dp 9dp;
-  background-color: #14100de8;
-  border-bottom: 1dp #c8aa6e55;
-  border-radius: 1dp;
+#btl-active-bars {
+  position: absolute;
+  bottom: 25%;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  gap: 0.24em;
 }
+.ar-16-9 #btl-active-bars { right: 5%; width: 23%; }
+.ar-4-3  #btl-active-bars { right: 4%; width: 29%; }
+#btl-active-bars.hidden { display: none; }
 
-#prompt-bar.hidden {
-  display: none;
-}
-
-#hud-root.hc #prompt-bar {
-  background-color: #090806f5;
-  border-bottom: 2dp #ffffff;
-}
-
-.prompt-item {
-  display: inline-block;
-  margin-right: 9dp;
-  margin-top: 2dp;
-  margin-bottom: 2dp;
-  vertical-align: middle;
-  white-space: nowrap;
-}
-
-.prompt-svg-img {
-  display: inline-block;
-  vertical-align: middle;
-}
-
-.prompt-svg {
-  display: inline-block;
-  vertical-align: middle;
-  margin-right: 4dp;
-}
-
-.prompt-txt {
-  display: inline-block;
-  vertical-align: middle;
-  color: #f3ead3;
+.btl-slash-row { display: flex; flex-direction: column; gap: 1dp; }
+.btl-slash-lbl {
+  color: #4af6f0;
+  font-style: italic;
+  font-weight: bold;
   font-size: 0.76em;
-  white-space: nowrap;
+  font-effect: shadow(2px 2px #000000);
 }
-</style></head><body><div id="hud-root" class="scale-100">
-  <div id="left-dock">
-    <div id="top-strip"></div>
-    <div id="prompt-bar" class="hidden"></div>
-    <div id="party-panel" class="hidden"></div>
-  </div>
-  <div id="dialog-stage" class="hidden">
-    <div id="dialog-anchor">
-      <div id="dialog-portrait-row" class="hidden"></div>
-      <div id="dialog-wrap">
+.btl-slash-canvas { display: block; height: 9dp; }
+.btl-slash-w0 { width: 75%; }
+.btl-slash-w1 { width: 87.5%; }
+.btl-slash-w2 { width: 100%; }
+
+#btl-footer-party {
+  position: absolute;
+  bottom: 6.5%;
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-end;
+  gap: 4%;
+  z-index: 4;
+}
+.ar-16-9 #btl-footer-party { right: 5%; width: 44%; }
+.ar-4-3  #btl-footer-party { right: 4%; width: 54%; }
+#btl-footer-party.hidden { display: none; }
+
+.btl-foot-col {
+  flex: 0 0 30%;
+  width: 30%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: 0.66em;
+  color: #eaeaea;
+  line-height: 1.15;
+  font-effect: shadow(2px 2px #000000);
+}
+.btl-foot-name { font-weight: bold; margin-bottom: 1dp; }
+.btl-foot-name.actor { color: #4af6f0; }
+.btl-foot-stat {
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+}
+.btl-foot-stat span { display: block; }
+.btl-foot-track {
+  width: 100%;
+  height: 3dp;
+  background-color: #3a3530;
+  margin-bottom: 2dp;
+}
+.btl-foot-fill { display: block; height: 100%; }
+.bf-hp { decorator: horizontal-gradient(#bce8ff #2878d8); }
+.bf-mp { decorator: horizontal-gradient(#f2b8ff #a828c0); }
+.bf-sp { decorator: horizontal-gradient(#e8b878 #e01818); }
+#hud-viewport.cb .bf-hp { decorator: horizontal-gradient(#7de4ff #1870c8); }
+#hud-viewport.cb .bf-mp { decorator: horizontal-gradient(#d8a6ff #7030c8); }
+#hud-viewport.cb .bf-sp { decorator: horizontal-gradient(#ffe680 #d88410); }
+
+#btl-hint-bar {
+  position: absolute;
+  left: 3%;
+  right: 3%;
+  bottom: 1.2%;
+  padding: 0.35% 1.4%;
+  color: #eaeaea;
+  font-size: 0.66em;
+  z-index: 4;
+  font-effect: shadow(2px 2px #000000);
+  decorator: sh-fx(btl-hint);
+}
+#hud-viewport.hc #btl-hint-bar { decorator: sh-fx(btl-hint-hc); color: #ffffff; }
+#btl-hint-bar.hidden { display: none; }
+
+/* Standalone prompt bar only when no major HUD screen is mounted */
+#standalone-prompts {
+  position: absolute;
+  left: 16dp;
+  top: 14dp;
+  padding: 4dp 10dp;
+  background-color: #14100de0;
+  z-index: 2;
+}
+#standalone-prompts.hidden { display: none; }
+.prompt-item { display: inline-block; margin-right: 9dp; white-space: nowrap; vertical-align: middle; }
+.prompt-svg { display: inline-block; vertical-align: middle; margin-right: 4dp; }
+.prompt-txt { display: inline-block; vertical-align: middle; color: #eaeaea; font-size: 0.72em; }
+</style></head><body><div id="hud-root">
+  <div id="hud-viewport" class="ar-16-9 scale-100">
+    <div id="dialog-stage" class="hidden">
+      <div id="dialog-portrait-box" class="hidden"></div>
+      <div id="dialog-band" class="band-p-none">
         <div id="dialog-head" class="hidden"></div>
         <div id="dialog-text"></div>
         <div id="dialog-choices" class="hidden"></div>
         <div id="dialog-footer" class="hidden"><div id="dialog-keywait"></div></div>
       </div>
     </div>
+
+    <div id="menu-stage" class="hidden">
+      <div id="menu-vignette"></div>
+      <div id="menu-title">Menu de Comando</div>
+      <div id="menu-party"></div>
+      <div id="menu-parchment-wrap">
+        <shcanvas id="menu-parchment-mesh" kind="parchment" src="mem://sh_menu_parchment.png"></shcanvas>
+        <div id="menu-parchment-content">
+          <div id="menu-items"></div>
+          <div id="menu-pager" class="hidden"></div>
+          <div id="menu-economy"></div>
+        </div>
+      </div>
+      <div id="menu-footer-note"></div>
+    </div>
+
+    <div id="battle-stage" class="hidden">
+      <div id="btl-banner" class="hidden"></div>
+      <div id="btl-cmd-box" class="hidden"></div>
+      <div id="btl-ring-wrap" class="hidden">
+        <shcanvas id="btl-ring-canvas" kind="ring"></shcanvas>
+      </div>
+      <div id="btl-active-bars" class="hidden"></div>
+      <div id="btl-footer-party" class="hidden"></div>
+      <div id="btl-hint-bar" class="hidden"></div>
+    </div>
+
+    <div id="standalone-prompts" class="hidden"></div>
   </div>
 </div></body></rml>)";
 
@@ -1396,9 +2318,8 @@ span { display: inline; }
     ps2gameui::HudSnapshot g_snapshot;
     uint64_t g_snapshotVersion = 1u;
     uint64_t g_lastRootSig = 0u;
-    uint64_t g_lastTopSig = 0u;
-    uint64_t g_lastPromptSig = 0u;
-    uint64_t g_lastPartySig = 0u;
+    uint64_t g_lastViewportSig = 0u;
+    uint64_t g_lastStandaloneSig = 0u;
     uint64_t g_lastDialogStageSig = 0u;
     uint64_t g_lastDialogPortraitSig = 0u;
     uint64_t g_lastDialogHeadSig = 0u;
@@ -1406,6 +2327,25 @@ span { display: inline; }
     uint64_t g_lastDialogChoicesSig = 0u;
     uint64_t g_lastDialogKeyWaitSig = 0u;
     bool g_dialogFooterVisible = false;
+    uint64_t g_lastMenuStageSig = 0u;
+    uint64_t g_lastMenuTitleSig = 0u;
+    uint64_t g_lastMenuPartySig = 0u;
+    uint64_t g_lastMenuItemsSig = 0u;
+    uint64_t g_lastMenuPagerSig = 0u;
+    uint64_t g_lastMenuEconomySig = 0u;
+    uint64_t g_lastMenuNoteSig = 0u;
+    float g_lastMenuContentOpacity = -1.0f;
+    uint64_t g_lastBattleStageSig = 0u;
+    uint64_t g_lastBtlBannerSig = 0u;
+    uint64_t g_lastBtlCmdSig = 0u;
+    uint64_t g_lastBtlRingSig = 0u;
+    uint64_t g_lastBtlActiveSig = 0u;
+    uint64_t g_lastBtlFooterSig = 0u;
+    uint64_t g_lastBtlHintSig = 0u;
+
+    uint64_t g_lastParchmentOpenSeq = 0u;
+    uint64_t g_parchmentStartNs = 0u;
+    bool g_parchmentWasOpen = false;
 
     std::atomic<int> g_cachedPtLang{-1};
 
@@ -1426,9 +2366,8 @@ span { display: inline; }
     void resetCachedSignatures()
     {
         g_lastRootSig = 0u;
-        g_lastTopSig = 0u;
-        g_lastPromptSig = 0u;
-        g_lastPartySig = 0u;
+        g_lastViewportSig = 0u;
+        g_lastStandaloneSig = 0u;
         g_lastDialogStageSig = 0u;
         g_lastDialogPortraitSig = 0u;
         g_lastDialogHeadSig = 0u;
@@ -1436,6 +2375,24 @@ span { display: inline; }
         g_lastDialogChoicesSig = 0u;
         g_lastDialogKeyWaitSig = 0u;
         g_dialogFooterVisible = false;
+        g_lastMenuStageSig = 0u;
+        g_lastMenuTitleSig = 0u;
+        g_lastMenuPartySig = 0u;
+        g_lastMenuItemsSig = 0u;
+        g_lastMenuPagerSig = 0u;
+        g_lastMenuEconomySig = 0u;
+        g_lastMenuNoteSig = 0u;
+        g_lastMenuContentOpacity = -1.0f;
+        g_lastBattleStageSig = 0u;
+        g_lastBtlBannerSig = 0u;
+        g_lastBtlCmdSig = 0u;
+        g_lastBtlRingSig = 0u;
+        g_lastBtlActiveSig = 0u;
+        g_lastBtlFooterSig = 0u;
+        g_lastBtlHintSig = 0u;
+        g_lastParchmentOpenSeq = 0u;
+        g_parchmentStartNs = 0u;
+        g_parchmentWasOpen = false;
     }
 
     uint64_t hashCombine(uint64_t seed, uint64_t val)
@@ -1453,20 +2410,49 @@ span { display: inline; }
 
     bool snapshotsEqual(const ps2gameui::HudSnapshot &a, const ps2gameui::HudSnapshot &b)
     {
+        auto portraitEq = [](const ps2gameui::DialogPortraitHud &pa, const ps2gameui::DialogPortraitHud &pb) {
+            return pa.visible == pb.visible && pa.portraitId == pb.portraitId && pa.virtualPath == pb.virtualPath &&
+                   pa.width == pb.width && pa.height == pb.height && pa.rightSide == pb.rightSide;
+        };
+        auto itemsEq = [](const std::vector<ps2gameui::CommandMenuItemHud> &ia,
+                          const std::vector<ps2gameui::CommandMenuItemHud> &ib) {
+            if (ia.size() != ib.size())
+                return false;
+            for (size_t i = 0; i < ia.size(); ++i)
+            {
+                if (ia[i].label != ib[i].label || ia[i].note != ib[i].note ||
+                    ia[i].selected != ib[i].selected || ia[i].enabled != ib[i].enabled)
+                    return false;
+            }
+            return true;
+        };
         if (a.visible != b.visible || a.inBattle != b.inBattle || a.dialogActive != b.dialogActive ||
             a.keyWaitActive != b.keyWaitActive || a.keyWaitActionType != b.keyWaitActionType ||
             a.dialogIsInfo != b.dialogIsInfo || a.selectedChoiceIndex != b.selectedChoiceIndex ||
-            a.dialogPortrait.visible != b.dialogPortrait.visible ||
-            a.dialogPortrait.portraitId != b.dialogPortrait.portraitId ||
-            a.dialogPortrait.virtualPath != b.dialogPortrait.virtualPath ||
-            a.dialogPortrait.width != b.dialogPortrait.width ||
-            a.dialogPortrait.height != b.dialogPortrait.height ||
-            a.dialogPortrait.rightSide != b.dialogPortrait.rightSide ||
+            !portraitEq(a.dialogPortrait, b.dialogPortrait) ||
             a.hasButtonMap != b.hasButtonMap || a.buttonMap != b.buttonMap ||
-            a.modeBadge != b.modeBadge || a.speaker != b.speaker || a.dialogText != b.dialogText ||
-            a.focusHint != b.focusHint || std::fabs(a.holdProgress - b.holdProgress) > 0.005f ||
+            a.modeBadge != b.modeBadge || a.speaker != b.speaker || a.speakerDanger != b.speakerDanger ||
+            a.dialogText != b.dialogText || a.focusHint != b.focusHint ||
+            std::fabs(a.holdProgress - b.holdProgress) > 0.005f ||
             a.party.size() != b.party.size() || a.prompts.size() != b.prompts.size() ||
-            a.dialogChoices.size() != b.dialogChoices.size())
+            a.dialogChoices.size() != b.dialogChoices.size() ||
+            a.commandMenuActive != b.commandMenuActive || a.commandMenuOpenSeq != b.commandMenuOpenSeq ||
+            std::fabs(a.commandMenuTearProgress - b.commandMenuTearProgress) > 0.002f ||
+            a.commandMenuTitle != b.commandMenuTitle || a.commandMenuPage != b.commandMenuPage ||
+            a.commandMenuTotalPages != b.commandMenuTotalPages || a.commandMenuCursor != b.commandMenuCursor ||
+            a.commandMenuNote != b.commandMenuNote || a.money != b.money || a.playTimeText != b.playTimeText ||
+            !itemsEq(a.commandMenuItems, b.commandMenuItems) ||
+            a.battleMenuOpen != b.battleMenuOpen || !itemsEq(a.battleCommands, b.battleCommands) ||
+            a.battleBanner != b.battleBanner || a.battleHint != b.battleHint ||
+            a.judgmentRing.active != b.judgmentRing.active ||
+            a.judgmentRing.rotating != b.judgmentRing.rotating ||
+            shouldShowJudgmentRing(a) != shouldShowJudgmentRing(b) ||
+            std::fabs(a.judgmentRing.pointerDeg - b.judgmentRing.pointerDeg) > 0.05f ||
+            std::fabs(a.judgmentRing.sweepTrailDeg - b.judgmentRing.sweepTrailDeg) > 0.1f ||
+            a.judgmentRing.lap != b.judgmentRing.lap ||
+            a.judgmentRing.hitFlash != b.judgmentRing.hitFlash ||
+            a.judgmentRing.missFlash != b.judgmentRing.missFlash ||
+            a.judgmentRing.zones.size() != b.judgmentRing.zones.size())
         {
             return false;
         }
@@ -1482,8 +2468,9 @@ span { display: inline; }
             const auto &pa = a.party[i];
             const auto &pb = b.party[i];
             if (pa.active != pb.active || pa.isActiveActor != pb.isActiveActor || pa.name != pb.name ||
-                pa.hp != pb.hp || pa.maxHp != pb.maxHp || pa.mp != pb.mp || pa.maxMp != pb.maxMp ||
-                pa.sp != pb.sp || pa.maxSp != pb.maxSp)
+                pa.level != pb.level || pa.hp != pb.hp || pa.maxHp != pb.maxHp ||
+                pa.mp != pb.mp || pa.maxMp != pb.maxMp || pa.sp != pb.sp || pa.maxSp != pb.maxSp ||
+                !portraitEq(pa.portrait, pb.portrait))
             {
                 return false;
             }
@@ -1492,6 +2479,16 @@ span { display: inline; }
         {
             if (a.prompts[i].actionType != b.prompts[i].actionType ||
                 a.prompts[i].actionLabel != b.prompts[i].actionLabel)
+            {
+                return false;
+            }
+        }
+        for (size_t i = 0; i < a.judgmentRing.zones.size(); ++i)
+        {
+            const auto &za = a.judgmentRing.zones[i];
+            const auto &zb = b.judgmentRing.zones[i];
+            if (za.isStrike != zb.isStrike || std::fabs(za.startDeg - zb.startDeg) > 0.05f ||
+                std::fabs(za.sweepDeg - zb.sweepDeg) > 0.05f)
             {
                 return false;
             }
@@ -1573,6 +2570,23 @@ span { display: inline; }
         return best;
     }
 
+    std::string formatMoney(int64_t amount, bool pt)
+    {
+        if (amount < 0)
+            return "---";
+        const std::string raw = std::to_string(amount);
+        std::string out;
+        out.reserve(raw.size() + 4u);
+        const char sep = pt ? '.' : ',';
+        for (size_t i = 0; i < raw.size(); ++i)
+        {
+            if (i > 0u && ((raw.size() - i) % 3u) == 0u)
+                out.push_back(sep);
+            out.push_back(raw[i]);
+        }
+        return out;
+    }
+
     void updateHudDomIfNeeded(const ps2gameui::HudSnapshot &snap,
                               ps2input::PromptDevice promptDev,
                               int scalePct,
@@ -1580,216 +2594,105 @@ span { display: inline; }
                               bool subtitleBg,
                               bool colorblind,
                               bool pt,
-                              bool progressiveReveal)
+                              bool progressiveReveal,
+                              float vpX_dp,
+                              float vpY_dp,
+                              float vpW_dp,
+                              float vpH_dp,
+                              float parchmentProgress)
     {
         if (!g_hudDoc)
             return;
 
-        Rml::Element *root = g_hudDoc->GetElementById("hud-root");
-        Rml::Element *topStrip = g_hudDoc->GetElementById("top-strip");
-        Rml::Element *promptBar = g_hudDoc->GetElementById("prompt-bar");
-        Rml::Element *partyPanel = g_hudDoc->GetElementById("party-panel");
+        ensureStaticUiSvgs();
+
+        Rml::Element *vp = g_hudDoc->GetElementById("hud-viewport");
         Rml::Element *dialogStage = g_hudDoc->GetElementById("dialog-stage");
-        Rml::Element *dialogPortraitRow = g_hudDoc->GetElementById("dialog-portrait-row");
-        Rml::Element *dialogWrap = g_hudDoc->GetElementById("dialog-wrap");
+        Rml::Element *dialogPortraitBox = g_hudDoc->GetElementById("dialog-portrait-box");
+        Rml::Element *dialogBand = g_hudDoc->GetElementById("dialog-band");
         Rml::Element *dialogHead = g_hudDoc->GetElementById("dialog-head");
         Rml::Element *dialogText = g_hudDoc->GetElementById("dialog-text");
         Rml::Element *dialogChoices = g_hudDoc->GetElementById("dialog-choices");
         Rml::Element *dialogFooter = g_hudDoc->GetElementById("dialog-footer");
         Rml::Element *dialogKeyWait = g_hudDoc->GetElementById("dialog-keywait");
-        if (!root || !topStrip || !promptBar || !partyPanel || !dialogStage || !dialogPortraitRow ||
-            !dialogWrap || !dialogHead || !dialogText || !dialogChoices || !dialogFooter || !dialogKeyWait)
-            return;
+        Rml::Element *menuStage = g_hudDoc->GetElementById("menu-stage");
+        Rml::Element *menuTitle = g_hudDoc->GetElementById("menu-title");
+        Rml::Element *menuParty = g_hudDoc->GetElementById("menu-party");
+        Rml::Element *menuParchmentContent = g_hudDoc->GetElementById("menu-parchment-content");
+        Rml::Element *menuItems = g_hudDoc->GetElementById("menu-items");
+        Rml::Element *menuPager = g_hudDoc->GetElementById("menu-pager");
+        Rml::Element *menuEconomy = g_hudDoc->GetElementById("menu-economy");
+        Rml::Element *menuFooterNote = g_hudDoc->GetElementById("menu-footer-note");
+        Rml::Element *battleStage = g_hudDoc->GetElementById("battle-stage");
+        Rml::Element *btlBanner = g_hudDoc->GetElementById("btl-banner");
+        Rml::Element *btlCmdBox = g_hudDoc->GetElementById("btl-cmd-box");
+        Rml::Element *btlRingWrap = g_hudDoc->GetElementById("btl-ring-wrap");
+        Rml::Element *btlActiveBars = g_hudDoc->GetElementById("btl-active-bars");
+        Rml::Element *btlFooterParty = g_hudDoc->GetElementById("btl-footer-party");
+        Rml::Element *btlHintBar = g_hudDoc->GetElementById("btl-hint-bar");
+        Rml::Element *standalonePrompts = g_hudDoc->GetElementById("standalone-prompts");
 
-        // 1. Root classes
+        if (!vp || !dialogStage || !dialogPortraitBox || !dialogBand || !dialogHead || !dialogText ||
+            !dialogChoices || !dialogFooter || !dialogKeyWait || !menuStage || !menuTitle || !menuParty ||
+            !menuParchmentContent || !menuItems || !menuPager || !menuEconomy || !menuFooterNote ||
+            !battleStage || !btlBanner || !btlCmdBox || !btlRingWrap || !btlActiveBars || !btlFooterParty ||
+            !btlHintBar || !standalonePrompts)
+        {
+            return;
+        }
+
+        const bool is16_9 = (vpW_dp / std::max(1.0f, vpH_dp)) >= 1.55f;
         const int snappedScale = snapTextScaleClass(scalePct);
+
+        // 1. Viewport geometry & class state (.ar-16-9 vs .ar-4-3, scale-*, hc, subbg, cb)
         uint64_t rootSig = hashCombine(1u, static_cast<uint64_t>(snappedScale));
+        rootSig = hashCombine(rootSig, is16_9 ? 16u : 4u);
         rootSig = hashCombine(rootSig, highContrast ? 1u : 0u);
         rootSig = hashCombine(rootSig, subtitleBg ? 2u : 0u);
         rootSig = hashCombine(rootSig, colorblind ? 4u : 0u);
         if (rootSig != g_lastRootSig)
         {
             g_lastRootSig = rootSig;
-            std::string cls = "scale-" + std::to_string(snappedScale);
+            std::string cls = is16_9 ? "ar-16-9" : "ar-4-3";
+            cls += " scale-" + std::to_string(snappedScale);
             if (highContrast)
                 cls += " hc";
             if (subtitleBg)
                 cls += " subbg";
             if (colorblind)
                 cls += " cb";
-            root->SetAttribute("class", cls);
+            vp->SetAttribute("class", cls);
         }
 
-        // 2. Top badge + filigree SVG ornament (only rebuilds if badge/focus/hold actually change)
-        const std::string badge = snap.modeBadge.empty() ? (pt ? "UI NOVA · HD" : "NOVA UI · HD") : snap.modeBadge;
-        const int holdPct = (snap.holdProgress > 0.01f)
-                                ? std::clamp(static_cast<int>(std::lround(snap.holdProgress * 100.0f)), 0, 100)
-                                : 0;
-        uint64_t topSig = hashString(1u, badge);
-        topSig = hashString(topSig, snap.focusHint);
-        topSig = hashCombine(topSig, static_cast<uint64_t>(holdPct));
-        if (topSig != g_lastTopSig)
+        const int vpXInt = static_cast<int>(std::lround(vpX_dp));
+        const int vpYInt = static_cast<int>(std::lround(vpY_dp));
+        const int vpWInt = static_cast<int>(std::lround(vpW_dp));
+        const int vpHInt = static_cast<int>(std::lround(vpH_dp));
+        const float baseFontDp =
+            std::clamp((vpW_dp * (is16_9 ? 0.0185f : 0.0245f)) * (static_cast<float>(scalePct) * 0.01f), 9.0f, 52.0f);
+        const int baseFontDeci = static_cast<int>(std::lround(baseFontDp * 10.0f));
+        uint64_t vpSig = hashCombine(1u, static_cast<uint64_t>(vpXInt));
+        vpSig = hashCombine(vpSig, static_cast<uint64_t>(vpYInt));
+        vpSig = hashCombine(vpSig, static_cast<uint64_t>(vpWInt));
+        vpSig = hashCombine(vpSig, static_cast<uint64_t>(vpHInt));
+        vpSig = hashCombine(vpSig, static_cast<uint64_t>(baseFontDeci));
+        if (vpSig != g_lastViewportSig)
         {
-            g_lastTopSig = topSig;
-            std::string topRml =
-                "<svg class=\"prompt-svg\" width=\"18dp\" height=\"18dp\" viewBox=\"0 0 24 24\">"
-                "<polygon points=\"12,2 22,12 12,22 2,12\" fill=\"none\" stroke=\"#ffd200\" stroke-width=\"1.8\"/>"
-                "<circle cx=\"12\" cy=\"12\" r=\"3\" fill=\"#4fffc7\"/>"
-                "</svg><span class=\"mode-badge\">";
-            appendXmlEscaped(topRml, badge);
-            topRml += "</span>";
-            if (!snap.focusHint.empty())
-            {
-                topRml += "<span class=\"focus-pill\">";
-                appendXmlEscaped(topRml, snap.focusHint);
-                if (holdPct > 0)
-                    topRml += " (" + std::to_string(holdPct) + "%)";
-                topRml += "</span>";
-            }
-            topStrip->SetInnerRML(topRml);
+            g_lastViewportSig = vpSig;
+            char vpStyle[160];
+            std::snprintf(vpStyle, sizeof(vpStyle),
+                          "left: %.1fdp; top: %.1fdp; width: %.1fdp; height: %.1fdp; font-size: %.1fdp;",
+                          vpX_dp, vpY_dp, vpW_dp, vpH_dp, baseFontDp);
+            vp->SetAttribute("style", vpStyle);
         }
 
-        // 3. Prompt bar (keeps SVG glyph textures warm unless prompt device, map, or labels change)
         const uint8_t *btnMap = snap.hasButtonMap ? snap.buttonMap.data() : nullptr;
-        uint64_t promptSig = hashCombine(1u, static_cast<uint64_t>(promptDev));
-        promptSig = hashCombine(promptSig, snap.hasButtonMap ? 1u : 0u);
-        for (uint8_t b : snap.buttonMap)
-            promptSig = hashCombine(promptSig, b);
-        promptSig = hashCombine(promptSig, highContrast ? 1u : 0u);
-        promptSig = hashCombine(promptSig, colorblind ? 2u : 0u);
-        promptSig = hashCombine(promptSig, snap.prompts.size());
-        for (const auto &entry : snap.prompts)
-        {
-            promptSig = hashCombine(promptSig, static_cast<uint64_t>(entry.actionType));
-            promptSig = hashString(promptSig, entry.actionLabel);
-        }
-        if (promptSig != g_lastPromptSig)
-        {
-            g_lastPromptSig = promptSig;
-            if (snap.prompts.empty())
-            {
-                promptBar->SetAttribute("class", "hidden");
-                promptBar->SetInnerRML("");
-            }
-            else
-            {
-                std::string prRml;
-                for (const auto &entry : snap.prompts)
-                {
-                    const ps2gameui::PromptGlyph glyph =
-                        ps2gameui::resolvePromptGlyph(entry.actionType, promptDev, btnMap, highContrast, colorblind);
-                    prRml += "<span class=\"prompt-item\"><span class=\"prompt-svg\">";
-                    appendPromptImgRml(prRml, glyph, highContrast, colorblind);
-                    prRml += "</span><span class=\"prompt-txt\">";
-                    if (promptDev == ps2input::PromptDevice::Keyboard || entry.actionType == 0 || entry.actionType >= 5)
-                    {
-                        prRml += "[";
-                        appendXmlEscaped(prRml, glyph.shortLabel);
-                        prRml += "] ";
-                    }
-                    appendXmlEscaped(prRml, entry.actionLabel.empty() ? glyph.label : entry.actionLabel);
-                    prRml += "</span></span>";
-                }
-                promptBar->SetAttribute("class", "");
-                promptBar->SetInnerRML(prRml);
-            }
-        }
-
-        // 4. Party battle status cards
-        uint64_t partySig = hashCombine(1u, pt ? 1u : 0u);
-        partySig = hashCombine(partySig, colorblind ? 2u : 0u);
-        partySig = hashCombine(partySig, snap.party.size());
-        for (const auto &m : snap.party)
-        {
-            partySig = hashCombine(partySig, m.active ? 1u : 0u);
-            partySig = hashCombine(partySig, m.isActiveActor ? 1u : 0u);
-            partySig = hashString(partySig, m.name);
-            partySig = hashCombine(partySig, static_cast<uint64_t>(m.hp));
-            partySig = hashCombine(partySig, static_cast<uint64_t>(m.maxHp));
-            partySig = hashCombine(partySig, static_cast<uint64_t>(m.mp));
-            partySig = hashCombine(partySig, static_cast<uint64_t>(m.maxMp));
-            partySig = hashCombine(partySig, static_cast<uint64_t>(m.sp));
-            partySig = hashCombine(partySig, static_cast<uint64_t>(m.maxSp));
-        }
-        if (partySig != g_lastPartySig)
-        {
-            g_lastPartySig = partySig;
-            std::string partyRml;
-            for (const auto &m : snap.party)
-            {
-                if (!m.active)
-                    continue;
-                const auto pctOf = [](int cur, int maxV) -> int {
-                    if (maxV <= 0)
-                        return 0;
-                    return std::clamp(cur * 100 / maxV, 0, 100);
-                };
-                const int hpPct = pctOf(m.hp, m.maxHp);
-                const int mpPct = pctOf(m.mp, m.maxMp);
-                const int spPct = pctOf(m.sp, m.maxSp);
-                const bool lowHp = hpPct <= 25;
-                const bool lowSp = m.sp <= 2;
-
-                partyRml += "<div class=\"char-card";
-                if (m.isActiveActor)
-                    partyRml += " active";
-                partyRml += "\"><div class=\"char-head\"><span class=\"char-name\">";
-                if (colorblind && m.isActiveActor)
-                    partyRml += "* ";
-                appendXmlEscaped(partyRml, m.name.empty() ? "---" : m.name);
-                partyRml += "</span>";
-                if (m.isActiveActor)
-                {
-                    partyRml += "<span class=\"char-turn\">";
-                    partyRml += pt ? "TURNO" : "TURN";
-                    partyRml += "</span>";
-                }
-                partyRml += "</div><div class=\"bars-row\">";
-
-                partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
-                if (colorblind)
-                    partyRml += (lowHp ? "[!] " : "[+] ");
-                partyRml += "HP " + std::to_string(m.hp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-hp";
-                if (lowHp)
-                    partyRml += " low";
-                partyRml += "\" style=\"width: " + std::to_string(hpPct) + "%;\"></div></div></div>";
-
-                partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
-                if (colorblind)
-                    partyRml += "[~] ";
-                partyRml += "MP " + std::to_string(m.mp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-mp\" style=\"width: " +
-                            std::to_string(mpPct) + "%;\"></div></div></div>";
-
-                partyRml += "<div class=\"stat-col\"><span class=\"stat-lbl\">";
-                if (colorblind)
-                    partyRml += (lowSp ? "[!!] " : "[^] ");
-                partyRml += "SP " + std::to_string(m.sp) + "</span><div class=\"bar-track\"><div class=\"bar-fill bar-sp";
-                if (lowSp)
-                    partyRml += " low";
-                partyRml += "\" style=\"width: " + std::to_string(spPct) + "%;\"></div></div></div>";
-
-                partyRml += "</div></div>";
-            }
-            if (partyRml.empty())
-            {
-                partyPanel->SetAttribute("class", "hidden");
-                partyPanel->SetInnerRML("");
-            }
-            else
-            {
-                partyPanel->SetAttribute("class", "");
-                partyPanel->SetInnerRML(partyRml);
-            }
-        }
-
-        // 5. Phase 2 Dialog stage (split sub-signatures so typewriter ticks don't rebuild portrait/choices/KeyWait DOM)
         const bool showDialog = snap.dialogActive || !snap.dialogText.empty() || !snap.dialogChoices.empty() ||
                                 snap.dialogPortrait.visible;
-        const size_t revealLimit = showDialog ? computeTypewriterLimit(snap.dialogText, promptDev, btnMap, progressiveReveal)
-                                              : std::string::npos;
-        const bool showKeyWait = snap.keyWaitActive && snap.dialogChoices.empty() &&
-                                 (revealLimit == std::string::npos);
+        const bool showMenu = snap.commandMenuActive;
+        const bool showBattle = snap.inBattle && !showMenu;
 
+        // 2. DIALOGO STAGE
         if (!showDialog)
         {
             if (g_lastDialogStageSig != 1u)
@@ -1801,9 +2704,8 @@ span { display: inline; }
                 g_lastDialogChoicesSig = 0u;
                 g_lastDialogKeyWaitSig = 0u;
                 dialogStage->SetAttribute("class", "hidden");
-                dialogPortraitRow->SetAttribute("class", "hidden");
-                dialogPortraitRow->SetInnerRML("");
-                dialogWrap->SetAttribute("class", "");
+                dialogPortraitBox->SetAttribute("class", "hidden");
+                dialogPortraitBox->SetInnerRML("");
                 dialogHead->SetAttribute("class", "hidden");
                 dialogHead->SetInnerRML("");
                 dialogText->SetInnerRML("");
@@ -1818,57 +2720,65 @@ span { display: inline; }
         }
         else
         {
-            const uint64_t stageSig = hashCombine(2u, snap.dialogIsInfo ? 1u : 0u);
+            const bool hasPortrait = snap.dialogPortrait.visible && !snap.dialogPortrait.virtualPath.empty() &&
+                                     snap.dialogPortrait.width > 0 && snap.dialogPortrait.height > 0;
+            const bool hasChoices = !snap.dialogChoices.empty();
+            uint64_t stageSig = hashCombine(2u, snap.dialogIsInfo ? 1u : 0u);
+            stageSig = hashCombine(stageSig, hasPortrait ? 2u : 0u);
+            stageSig = hashCombine(stageSig, snap.dialogPortrait.rightSide ? 4u : 0u);
+            stageSig = hashCombine(stageSig, hasChoices ? 8u : 0u);
             if (stageSig != g_lastDialogStageSig)
             {
                 g_lastDialogStageSig = stageSig;
                 dialogStage->SetAttribute("class", "");
-                dialogWrap->SetAttribute("class", snap.dialogIsInfo ? "info-box" : "");
+                std::string bandCls = snap.dialogIsInfo ? "info-box"
+                                    : !hasPortrait      ? "band-p-none"
+                                    : snap.dialogPortrait.rightSide ? "band-p-right"
+                                                                    : "band-p-left";
+                if (hasChoices)
+                    bandCls += " with-choices";
+                dialogBand->SetAttribute("class", bandCls);
             }
 
-            // Portrait row strictly above #dialog-wrap (never touches or overlaps dialogue text)
-            uint64_t portraitSig = hashCombine(1u, snap.dialogPortrait.visible ? 1u : 0u);
-            if (snap.dialogPortrait.visible && !snap.dialogPortrait.virtualPath.empty() &&
-                snap.dialogPortrait.width > 0 && snap.dialogPortrait.height > 0)
+            // 20-vertex torn sepia portrait overlapping bottom-left/right edge of band
+            uint64_t portraitSig = hashCombine(1u, hasPortrait ? 1u : 0u);
+            if (hasPortrait)
             {
                 portraitSig = hashCombine(portraitSig, snap.dialogPortrait.portraitId);
                 portraitSig = hashString(portraitSig, snap.dialogPortrait.virtualPath);
-                portraitSig = hashCombine(portraitSig, static_cast<uint64_t>(snap.dialogPortrait.width));
-                portraitSig = hashCombine(portraitSig, static_cast<uint64_t>(snap.dialogPortrait.height));
                 portraitSig = hashCombine(portraitSig, snap.dialogPortrait.rightSide ? 1u : 0u);
-                portraitSig = hashCombine(portraitSig, static_cast<uint64_t>(snappedScale));
+                portraitSig = hashCombine(portraitSig, static_cast<uint64_t>(vpWInt));
+                portraitSig = hashCombine(portraitSig, is16_9 ? 16u : 4u);
             }
             if (portraitSig != g_lastDialogPortraitSig)
             {
                 g_lastDialogPortraitSig = portraitSig;
-                if (snap.dialogPortrait.visible && !snap.dialogPortrait.virtualPath.empty() &&
-                    snap.dialogPortrait.width > 0 && snap.dialogPortrait.height > 0)
+                if (hasPortrait)
                 {
-                    const float targetH = (snappedScale >= 140) ? 94.0f
-                                        : (snappedScale >= 120) ? 106.0f
-                                                                : 118.0f;
-                    const float aspect = static_cast<float>(snap.dialogPortrait.width) /
-                                         static_cast<float>(std::max(1, snap.dialogPortrait.height));
-                    const int dispH = static_cast<int>(std::lround(targetH));
-                    const int dispW = std::max(16, static_cast<int>(std::lround(targetH * aspect)));
-
-                    dialogPortraitRow->SetAttribute("class", snap.dialogPortrait.rightSide ? "right" : "");
-                    std::string pRml = "<div id=\"dialog-portrait-frame\" style=\"width: " +
-                                       std::to_string(dispW) + "dp; height: " + std::to_string(dispH) +
-                                       "dp;\"><img id=\"dialog-portrait-img\" src=\"";
+                    const float pw = vpW_dp * (is16_9 ? 0.098f : 0.125f);
+                    const float ph = pw * (122.0f / 102.0f);
+                    char boxStyle[96];
+                    std::snprintf(boxStyle, sizeof(boxStyle), "width: %.1fdp; height: %.1fdp;", pw, ph);
+                    dialogPortraitBox->SetAttribute("class", snap.dialogPortrait.rightSide ? "pos-right" : "pos-left");
+                    dialogPortraitBox->SetAttribute("style", boxStyle);
+                    std::string pRml = "<shcanvas id=\"dialog-portrait-canvas\" kind=\"portrait\" src=\"";
                     appendXmlEscaped(pRml, snap.dialogPortrait.virtualPath);
-                    pRml += "\" style=\"width: " + std::to_string(dispW) + "dp; height: " + std::to_string(dispH) + "dp;\"/></div>";
-                    dialogPortraitRow->SetInnerRML(pRml);
+                    pRml += "\"></shcanvas>";
+                    dialogPortraitBox->SetInnerRML(pRml);
                 }
                 else
                 {
-                    dialogPortraitRow->SetAttribute("class", "hidden");
-                    dialogPortraitRow->SetInnerRML("");
+                    dialogPortraitBox->SetAttribute("class", "hidden");
+                    dialogPortraitBox->SetInnerRML("");
                 }
             }
 
-            // Speaker name
+            // Speaker name (bare #36F0D8 cyan or #E10000 crimson, zero pill container)
+            const bool isDangerSpeaker = snap.speakerDanger ||
+                                         snap.speaker.find("%p1") != std::string::npos ||
+                                         snap.speaker == "???" || snap.speaker == "? ? ?";
             uint64_t headSig = hashString(1u, snap.speaker);
+            headSig = hashCombine(headSig, isDangerSpeaker ? 1u : 0u);
             headSig = hashCombine(headSig, static_cast<uint64_t>(promptDev));
             for (uint8_t b : snap.buttonMap)
                 headSig = hashCombine(headSig, b);
@@ -1883,16 +2793,20 @@ span { display: inline; }
                 else
                 {
                     dialogHead->SetAttribute("class", "");
-                    std::string spk = "<span id=\"speaker-pill\">";
                     const ps2gameui::ShFormattedText spkFmt =
                         ps2gameui::formatShTextToRml(snap.speaker, promptDev, btnMap);
+                    std::string spk = "<span id=\"speaker-name\"";
+                    if (isDangerSpeaker)
+                        spk += " class=\"danger\"";
+                    spk += ">";
                     appendXmlEscaped(spk, spkFmt.plain.empty() ? snap.speaker : spkFmt.plain);
                     spk += "</span>";
                     dialogHead->SetInnerRML(spk);
                 }
             }
 
-            // Multi-line dialogue body (with inline %b SVG prompts)
+            // Dialogue text (with typewriter progressive reveal)
+            const size_t revealLimit = computeTypewriterLimit(snap.dialogText, promptDev, btnMap, progressiveReveal);
             uint64_t textSig = hashString(1u, snap.dialogText);
             textSig = hashCombine(textSig, static_cast<uint64_t>(promptDev));
             for (uint8_t b : snap.buttonMap)
@@ -1906,7 +2820,7 @@ span { display: inline; }
                 dialogText->SetInnerRML(fmt.rml);
             }
 
-            // Choice items list
+            // Choices list (bare #4FFFC7 active + gold triangle SVG, zero border boxes)
             uint64_t choicesSig = hashCombine(1u, snap.dialogChoices.size());
             choicesSig = hashCombine(choicesSig, static_cast<uint64_t>(snap.selectedChoiceIndex + 100));
             choicesSig = hashCombine(choicesSig, static_cast<uint64_t>(promptDev));
@@ -1942,8 +2856,11 @@ span { display: inline; }
                         if (!ch.enabled)
                             chRml += " disabled";
                         chRml += "\"><span class=\"choice-cursor\">";
-                        chRml += isSel ? "&#x25B6;" : " ";
-                        chRml += "</span><span class=\"choice-lbl\">";
+                        if (isSel)
+                            chRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        else
+                            chRml += " ";
+                        chRml += "</span><span>";
                         const auto lblFmt = ps2gameui::formatShTextToRml(ch.label, promptDev, btnMap);
                         chRml += lblFmt.rml;
                         chRml += "</span></div>";
@@ -1952,36 +2869,562 @@ span { display: inline; }
                 }
             }
 
-            // KeyWait confirm glyph (keeps glyph mounted in DOM so typewriter doesn't re-create GPU textures)
-            uint64_t kwSig = hashCombine(1u, static_cast<uint64_t>(snap.keyWaitActionType));
-            kwSig = hashCombine(kwSig, static_cast<uint64_t>(promptDev));
-            kwSig = hashCombine(kwSig, highContrast ? 1u : 0u);
-            kwSig = hashCombine(kwSig, colorblind ? 2u : 0u);
-            kwSig = hashCombine(kwSig, pt ? 4u : 0u);
-            for (uint8_t b : snap.buttonMap)
-                kwSig = hashCombine(kwSig, b);
-            if (kwSig != g_lastDialogKeyWaitSig)
+            // KeyWait gold down triangle (preserves #dialog-keywait hit rect for advance click/test)
+            const bool showKeyWait = snap.keyWaitActive && snap.dialogChoices.empty() &&
+                                     (revealLimit == std::string::npos);
+            if (showKeyWait && g_lastDialogKeyWaitSig != 2u)
             {
-                g_lastDialogKeyWaitSig = kwSig;
-                const ps2gameui::PromptGlyph kwGlyph =
-                    ps2gameui::resolvePromptGlyph(snap.keyWaitActionType, promptDev, btnMap, highContrast, colorblind);
-                std::string kwRml = "<span class=\"kw-label\">";
-                if (promptDev == ps2input::PromptDevice::Keyboard || snap.keyWaitActionType == 0 || snap.keyWaitActionType >= 5)
-                {
-                    kwRml += "[";
-                    appendXmlEscaped(kwRml, kwGlyph.shortLabel);
-                    kwRml += "] ";
-                }
-                appendXmlEscaped(kwRml, pt ? "Avançar" : "Next");
-                kwRml += "</span><span class=\"prompt-svg\">";
-                appendPromptImgRml(kwRml, kwGlyph, highContrast, colorblind);
-                kwRml += "</span>";
-                dialogKeyWait->SetInnerRML(kwRml);
+                g_lastDialogKeyWaitSig = 2u;
+                dialogKeyWait->SetInnerRML("<img class=\"tri-down-img\" src=\"mem://sh_tri_down.svg\"/>");
             }
             if (showKeyWait != g_dialogFooterVisible)
             {
                 g_dialogFooterVisible = showKeyWait;
                 dialogFooter->SetAttribute("class", showKeyWait ? "" : "hidden");
+            }
+        }
+
+        // 3. MENU PRINCIPAL STAGE (Torn parchment + vignette + cyan italic title + loose party cards)
+        if (!showMenu)
+        {
+            if (g_lastMenuStageSig != 1u)
+            {
+                g_lastMenuStageSig = 1u;
+                g_lastMenuTitleSig = 0u;
+                g_lastMenuPartySig = 0u;
+                g_lastMenuItemsSig = 0u;
+                g_lastMenuPagerSig = 0u;
+                g_lastMenuEconomySig = 0u;
+                g_lastMenuNoteSig = 0u;
+                g_lastMenuContentOpacity = -1.0f;
+                menuStage->SetAttribute("class", "hidden");
+                menuParty->SetInnerRML("");
+                menuItems->SetInnerRML("");
+            }
+        }
+        else
+        {
+            if (g_lastMenuStageSig != 2u)
+            {
+                g_lastMenuStageSig = 2u;
+                menuStage->SetAttribute("class", "");
+            }
+
+            const float contentAlpha =
+                (parchmentProgress <= 0.35f) ? 0.0f : std::clamp((parchmentProgress - 0.35f) / 0.65f, 0.0f, 1.0f);
+            if (std::fabs(contentAlpha - g_lastMenuContentOpacity) > 0.02f)
+            {
+                g_lastMenuContentOpacity = contentAlpha;
+                char opBuf[32];
+                std::snprintf(opBuf, sizeof(opBuf), "%.2f", contentAlpha);
+                menuParchmentContent->SetProperty("opacity", opBuf);
+            }
+
+            const std::string titleTxt =
+                snap.commandMenuTitle.empty() ? (pt ? "Menu de Comando" : "Command Menu") : snap.commandMenuTitle;
+            uint64_t titleSig = hashString(1u, titleTxt);
+            if (titleSig != g_lastMenuTitleSig)
+            {
+                g_lastMenuTitleSig = titleSig;
+                std::string tRml;
+                appendXmlEscaped(tRml, titleTxt);
+                menuTitle->SetInnerRML(tRml);
+            }
+
+            uint64_t mPartySig = hashCombine(1u, snap.party.size());
+            mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(vpWInt));
+            mPartySig = hashCombine(mPartySig, is16_9 ? 16u : 4u);
+            for (const auto &m : snap.party)
+            {
+                mPartySig = hashCombine(mPartySig, m.active ? 1u : 0u);
+                mPartySig = hashString(mPartySig, m.name);
+                mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(m.level));
+                mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(m.hp));
+                mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(m.maxHp));
+                mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(m.mp));
+                mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(m.maxMp));
+                mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(m.sp));
+                mPartySig = hashCombine(mPartySig, static_cast<uint64_t>(m.maxSp));
+                mPartySig = hashString(mPartySig, m.portrait.virtualPath);
+                mPartySig = hashCombine(mPartySig, m.portrait.visible ? 1u : 0u);
+            }
+            if (mPartySig != g_lastMenuPartySig)
+            {
+                g_lastMenuPartySig = mPartySig;
+                const float cardW = vpW_dp * (is16_9 ? 0.26f : 0.30f);
+                const float pw = cardW * 0.42f;
+                const float ph = pw * (122.0f / 102.0f);
+                char pStyle[96];
+                std::snprintf(pStyle, sizeof(pStyle), "width: %.1fdp; height: %.1fdp;", pw, ph);
+
+                std::string pRml;
+                int slot = 0;
+                for (const auto &m : snap.party)
+                {
+                    if (!m.active || slot >= 4)
+                        continue;
+                    pRml += "<div class=\"menu-party-card menu-slot-" + std::to_string(slot) + "\">";
+                    pRml += "<div class=\"menu-portrait-holder\" style=\"" + std::string(pStyle) + "\">";
+                    if (m.portrait.visible && !m.portrait.virtualPath.empty())
+                    {
+                        pRml += "<shcanvas class=\"menu-portrait-canvas\" kind=\"portrait\" src=\"";
+                        appendXmlEscaped(pRml, m.portrait.virtualPath);
+                        pRml += "\"></shcanvas>";
+                    }
+                    pRml += "</div><div class=\"menu-party-stats\">";
+                    pRml += "<div class=\"menu-char-name\">";
+                    appendXmlEscaped(pRml, m.name.empty() ? "---" : m.name);
+                    pRml += "</div>";
+                    pRml += "<div>Lv. " + std::to_string(std::max(0, m.level)) + "</div>";
+                    pRml += "<div>HP. " + std::to_string(m.hp) + " / " + std::to_string(m.maxHp) + "</div>";
+                    pRml += "<div>MP. " + std::to_string(m.mp) + " / " + std::to_string(m.maxMp) + "</div>";
+                    pRml += "<div>SP. " + std::to_string(m.sp) + " / " + std::to_string(m.maxSp) + "</div>";
+                    pRml += "</div></div>";
+                    ++slot;
+                }
+                menuParty->SetInnerRML(pRml);
+            }
+
+            // Menu items inside parchment
+            uint64_t itemsSig = hashCombine(1u, snap.commandMenuItems.size());
+            itemsSig = hashCombine(itemsSig, static_cast<uint64_t>(snap.commandMenuCursor + 10));
+            for (const auto &it : snap.commandMenuItems)
+            {
+                itemsSig = hashString(itemsSig, it.label);
+                itemsSig = hashCombine(itemsSig, it.selected ? 1u : 0u);
+                itemsSig = hashCombine(itemsSig, it.enabled ? 2u : 0u);
+            }
+            if (itemsSig != g_lastMenuItemsSig)
+            {
+                g_lastMenuItemsSig = itemsSig;
+                const bool sparse = (snap.commandMenuItems.size() <= 5u);
+                menuItems->SetAttribute("class", sparse ? "sparse" : "");
+                std::string iRml;
+                for (size_t i = 0; i < snap.commandMenuItems.size(); ++i)
+                {
+                    const auto &it = snap.commandMenuItems[i];
+                    const bool isSel = (snap.commandMenuCursor >= 0 && snap.commandMenuItems.size() > 0u)
+                                           ? (static_cast<int>(i) == snap.commandMenuCursor || it.selected)
+                                           : it.selected;
+                    iRml += "<div class=\"menu-cmd-row";
+                    if (isSel)
+                        iRml += " active";
+                    if (!it.enabled)
+                        iRml += " disabled";
+                    iRml += "\">";
+                    if (isSel)
+                        iRml += "<img class=\"menu-tri-edge\" src=\"mem://sh_tri_right.svg\"/>";
+                    const auto lblFmt = ps2gameui::formatShTextToRml(it.label, promptDev, btnMap);
+                    iRml += lblFmt.rml;
+                    iRml += "</div>";
+                }
+                menuItems->SetInnerRML(iRml);
+            }
+
+            // Pager (1/2 > or < 2/2)
+            uint64_t pagerSig = hashCombine(1u, static_cast<uint64_t>(snap.commandMenuPage));
+            pagerSig = hashCombine(pagerSig, static_cast<uint64_t>(snap.commandMenuTotalPages));
+            if (pagerSig != g_lastMenuPagerSig)
+            {
+                g_lastMenuPagerSig = pagerSig;
+                if (snap.commandMenuTotalPages <= 1)
+                {
+                    menuPager->SetAttribute("class", "hidden");
+                    menuPager->SetInnerRML("");
+                }
+                else
+                {
+                    menuPager->SetAttribute("class", "");
+                    const int pg = std::clamp(snap.commandMenuPage + 1, 1, snap.commandMenuTotalPages);
+                    std::string pgRml;
+                    if (pg > 1)
+                        pgRml += "<img class=\"pager-arrow-img\" src=\"mem://sh_pager_prev.svg\"/>";
+                    pgRml += "<span>" + std::to_string(pg) + "/" + std::to_string(snap.commandMenuTotalPages) + "</span>";
+                    if (pg < snap.commandMenuTotalPages)
+                        pgRml += "<img class=\"pager-arrow-img\" src=\"mem://sh_pager_next.svg\"/>";
+                    menuPager->SetInnerRML(pgRml);
+                }
+            }
+
+            // Economy (Cash & PlayTime)
+            uint64_t econSig = hashCombine(1u, static_cast<uint64_t>(snap.money));
+            econSig = hashString(econSig, snap.playTimeText);
+            econSig = hashCombine(econSig, pt ? 1u : 0u);
+            if (econSig != g_lastMenuEconomySig)
+            {
+                g_lastMenuEconomySig = econSig;
+                std::string eRml = "<div class=\"econ-row\"><span>";
+                eRml += pt ? "Dinheiro /" : "Cash /";
+                eRml += "</span><span>";
+                appendXmlEscaped(eRml, formatMoney(snap.money, pt));
+                eRml += "</span></div><div class=\"econ-row\"><span>";
+                eRml += pt ? "Tempo /" : "Time /";
+                eRml += "</span><span>";
+                appendXmlEscaped(eRml, snap.playTimeText.empty() ? "00:00:00" : snap.playTimeText);
+                eRml += "</span></div>";
+                menuEconomy->SetInnerRML(eRml);
+            }
+
+            // Footer Note
+            std::string activeNote = snap.commandMenuNote;
+            if (activeNote.empty())
+            {
+                for (const auto &it : snap.commandMenuItems)
+                {
+                    if (it.selected && !it.note.empty())
+                    {
+                        activeNote = it.note;
+                        break;
+                    }
+                }
+            }
+            uint64_t noteSig = hashString(1u, activeNote);
+            noteSig = hashCombine(noteSig, pt ? 1u : 0u);
+            if (noteSig != g_lastMenuNoteSig)
+            {
+                g_lastMenuNoteSig = noteSig;
+                std::string nRml = "<div class=\"note-hdr\">";
+                nRml += pt ? "Nota" : "Note";
+                nRml += "</div><div>";
+                const auto nFmt = ps2gameui::formatShTextToRml(activeNote, promptDev, btnMap);
+                nRml += nFmt.rml;
+                nRml += "</div>";
+                menuFooterNote->SetInnerRML(nRml);
+            }
+        }
+
+        // 4. BATALHA STAGE
+        if (!showBattle)
+        {
+            if (g_lastBattleStageSig != 1u)
+            {
+                g_lastBattleStageSig = 1u;
+                g_lastBtlBannerSig = 0u;
+                g_lastBtlCmdSig = 0u;
+                g_lastBtlRingSig = 0u;
+                g_lastBtlActiveSig = 0u;
+                g_lastBtlFooterSig = 0u;
+                g_lastBtlHintSig = 0u;
+                battleStage->SetAttribute("class", "hidden");
+                btlBanner->SetAttribute("class", "hidden");
+                btlCmdBox->SetAttribute("class", "hidden");
+                btlRingWrap->SetAttribute("class", "hidden");
+                btlActiveBars->SetAttribute("class", "hidden");
+                btlFooterParty->SetAttribute("class", "hidden");
+                btlHintBar->SetAttribute("class", "hidden");
+            }
+        }
+        else
+        {
+            if (g_lastBattleStageSig != 2u)
+            {
+                g_lastBattleStageSig = 2u;
+                battleStage->SetAttribute("class", "");
+            }
+
+            // 4a. Top-right Banner
+            uint64_t bannerSig = hashString(1u, snap.battleBanner);
+            bannerSig = hashCombine(bannerSig, static_cast<uint64_t>(promptDev));
+            if (bannerSig != g_lastBtlBannerSig)
+            {
+                g_lastBtlBannerSig = bannerSig;
+                if (snap.battleBanner.empty())
+                {
+                    btlBanner->SetAttribute("class", "hidden");
+                    btlBanner->SetInnerRML("");
+                }
+                else
+                {
+                    btlBanner->SetAttribute("class", "");
+                    const auto bFmt = ps2gameui::formatShTextToRml(snap.battleBanner, promptDev, btnMap);
+                    btlBanner->SetInnerRML(bFmt.rml);
+                }
+            }
+
+            // 4b. Left-mid Battle Command Box (hidden when Judgment Ring is rotating or !battleMenuOpen)
+            const bool showRing = shouldShowJudgmentRing(snap);
+            const bool showCmd = snap.battleMenuOpen && !snap.battleCommands.empty() && !showRing;
+            uint64_t cmdSig = hashCombine(1u, showCmd ? 1u : 0u);
+            if (showCmd)
+            {
+                for (const auto &c : snap.battleCommands)
+                {
+                    cmdSig = hashString(cmdSig, c.label);
+                    cmdSig = hashCombine(cmdSig, c.selected ? 1u : 0u);
+                    cmdSig = hashCombine(cmdSig, c.enabled ? 2u : 0u);
+                }
+            }
+            if (cmdSig != g_lastBtlCmdSig)
+            {
+                g_lastBtlCmdSig = cmdSig;
+                if (!showCmd)
+                {
+                    btlCmdBox->SetAttribute("class", "hidden");
+                    btlCmdBox->SetInnerRML("");
+                }
+                else
+                {
+                    btlCmdBox->SetAttribute("class", "");
+                    std::string cRml;
+                    for (const auto &c : snap.battleCommands)
+                    {
+                        cRml += "<div class=\"btl-cmd-row";
+                        if (c.selected)
+                            cRml += " active";
+                        if (!c.enabled)
+                            cRml += " disabled";
+                        cRml += "\"><span class=\"btl-cmd-tri-slot\">";
+                        if (c.selected)
+                            cRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        cRml += "</span><span>";
+                        const auto lblFmt = ps2gameui::formatShTextToRml(c.label, promptDev, btnMap);
+                        cRml += lblFmt.rml;
+                        cRml += "</span></div>";
+                    }
+                    btlCmdBox->SetInnerRML(cRml);
+                }
+            }
+
+            // 4c. Judgment Ring HD centered container
+            uint64_t ringSig = hashCombine(1u, showRing ? 1u : 0u);
+            if (showRing)
+            {
+                ringSig = hashCombine(ringSig, static_cast<uint64_t>(vpWInt));
+                ringSig = hashCombine(ringSig, static_cast<uint64_t>(vpHInt));
+                ringSig = hashCombine(ringSig, is16_9 ? 16u : 4u);
+            }
+            if (ringSig != g_lastBtlRingSig)
+            {
+                g_lastBtlRingSig = ringSig;
+                if (!showRing)
+                {
+                    btlRingWrap->SetAttribute("class", "hidden");
+                }
+                else
+                {
+                    const float ringSz = vpW_dp * (is16_9 ? 0.26f : 0.33f);
+                    const float ringL = 0.5f * vpW_dp - 0.5f * ringSz;
+                    const float ringT = 0.46f * vpH_dp - 0.5f * ringSz;
+                    char rStyle[128];
+                    std::snprintf(rStyle, sizeof(rStyle),
+                                  "left: %.1fdp; top: %.1fdp; width: %.1fdp; height: %.1fdp;",
+                                  ringL, ringT, ringSz, ringSz);
+                    btlRingWrap->SetAttribute("class", "");
+                    btlRingWrap->SetAttribute("style", rStyle);
+                }
+            }
+
+            // 4d. Active Actor Floating Skewed Slash Bars (right-mid)
+            const ps2gameui::PartyMemberHud *activeActor = nullptr;
+            for (const auto &m : snap.party)
+            {
+                if (m.active && m.isActiveActor)
+                {
+                    activeActor = &m;
+                    break;
+                }
+            }
+            if (!activeActor)
+            {
+                for (const auto &m : snap.party)
+                {
+                    if (m.active)
+                    {
+                        activeActor = &m;
+                        break;
+                    }
+                }
+            }
+            uint64_t actSig = hashCombine(1u, activeActor ? 1u : 0u);
+            if (activeActor)
+            {
+                actSig = hashCombine(actSig, static_cast<uint64_t>(activeActor->hp));
+                actSig = hashCombine(actSig, static_cast<uint64_t>(activeActor->maxHp));
+                actSig = hashCombine(actSig, static_cast<uint64_t>(activeActor->mp));
+                actSig = hashCombine(actSig, static_cast<uint64_t>(activeActor->maxMp));
+                actSig = hashCombine(actSig, static_cast<uint64_t>(activeActor->sp));
+                actSig = hashCombine(actSig, static_cast<uint64_t>(activeActor->maxSp));
+                actSig = hashCombine(actSig, colorblind ? 2u : 0u);
+            }
+            if (actSig != g_lastBtlActiveSig)
+            {
+                g_lastBtlActiveSig = actSig;
+                if (!activeActor)
+                {
+                    btlActiveBars->SetAttribute("class", "hidden");
+                    btlActiveBars->SetInnerRML("");
+                }
+                else
+                {
+                    auto pctOf = [](int cur, int maxV) -> int {
+                        return (maxV > 0) ? std::clamp(cur * 100 / maxV, 0, 100) : 0;
+                    };
+                    const int hpPct = pctOf(activeActor->hp, activeActor->maxHp);
+                    const int mpPct = pctOf(activeActor->mp, activeActor->maxMp);
+                    const int spPct = pctOf(activeActor->sp, activeActor->maxSp);
+                    btlActiveBars->SetAttribute("class", "");
+                    std::string aRml;
+                    aRml += "<div class=\"btl-slash-row\"><div class=\"btl-slash-lbl\">HP " +
+                            std::to_string(activeActor->hp) +
+                            "</div><shcanvas class=\"btl-slash-canvas btl-slash-w0\" kind=\"slash-bars\" row=\"0\" pct=\"" +
+                            std::to_string(hpPct) + "\"></shcanvas></div>";
+                    aRml += "<div class=\"btl-slash-row\"><div class=\"btl-slash-lbl\">MP " +
+                            std::to_string(activeActor->mp) +
+                            "</div><shcanvas class=\"btl-slash-canvas btl-slash-w1\" kind=\"slash-bars\" row=\"1\" pct=\"" +
+                            std::to_string(mpPct) + "\"></shcanvas></div>";
+                    aRml += "<div class=\"btl-slash-row\"><div class=\"btl-slash-lbl\">SP " +
+                            std::to_string(activeActor->sp) +
+                            "</div><shcanvas class=\"btl-slash-canvas btl-slash-w2\" kind=\"slash-bars\" row=\"2\" pct=\"" +
+                            std::to_string(spPct) + "\"></shcanvas></div>";
+                    btlActiveBars->SetInnerRML(aRml);
+                }
+            }
+
+            // 4e. Bottom-right Party Footer (hidden cleanly when battle dialogue opens at bottom)
+            const bool showFooter = !showDialog && !snap.party.empty();
+            uint64_t ftrSig = hashCombine(1u, showFooter ? 1u : 0u);
+            ftrSig = hashCombine(ftrSig, colorblind ? 2u : 0u);
+            if (showFooter)
+            {
+                for (const auto &m : snap.party)
+                {
+                    ftrSig = hashCombine(ftrSig, m.active ? 1u : 0u);
+                    ftrSig = hashCombine(ftrSig, m.isActiveActor ? 1u : 0u);
+                    ftrSig = hashString(ftrSig, m.name);
+                    ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.hp));
+                    ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.maxHp));
+                    ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.mp));
+                    ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.maxMp));
+                    ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.sp));
+                    ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.maxSp));
+                }
+            }
+            if (ftrSig != g_lastBtlFooterSig)
+            {
+                g_lastBtlFooterSig = ftrSig;
+                if (!showFooter)
+                {
+                    btlFooterParty->SetAttribute("class", "hidden");
+                    btlFooterParty->SetInnerRML("");
+                }
+                else
+                {
+                    auto pctOf = [](int cur, int maxV) -> int {
+                        return (maxV > 0) ? std::clamp(cur * 100 / maxV, 0, 100) : 0;
+                    };
+                    std::string fRml;
+                    int shown = 0;
+                    for (const auto &m : snap.party)
+                    {
+                        if (!m.active || shown >= 3)
+                            continue;
+                        const int hpPct = pctOf(m.hp, m.maxHp);
+                        const int mpPct = pctOf(m.mp, m.maxMp);
+                        const int spPct = pctOf(m.sp, m.maxSp);
+                        fRml += "<div class=\"btl-foot-col\"><div class=\"btl-foot-name";
+                        if (m.isActiveActor)
+                            fRml += " actor";
+                        fRml += "\">";
+                        if (colorblind && m.isActiveActor)
+                            fRml += "* ";
+                        appendXmlEscaped(fRml, m.name.empty() ? "---" : m.name);
+                        fRml += "</div>";
+                        fRml += "<div class=\"btl-foot-stat\"><span>";
+                        if (colorblind)
+                            fRml += (hpPct <= 25 ? "[!] " : "[+] ");
+                        fRml += "HP</span><span>" + std::to_string(m.hp) + "</span></div>";
+                        fRml += "<div class=\"btl-foot-track\"><div class=\"btl-foot-fill bf-hp\" style=\"width: " +
+                                std::to_string(hpPct) + "%;\"></div></div>";
+                        fRml += "<div class=\"btl-foot-stat\"><span>";
+                        if (colorblind)
+                            fRml += "[~] ";
+                        fRml += "MP</span><span>" + std::to_string(m.mp) + "</span></div>";
+                        fRml += "<div class=\"btl-foot-track\"><div class=\"btl-foot-fill bf-mp\" style=\"width: " +
+                                std::to_string(mpPct) + "%;\"></div></div>";
+                        fRml += "<div class=\"btl-foot-stat\"><span>";
+                        if (colorblind)
+                            fRml += (m.sp <= 2 ? "[!!] " : "[^] ");
+                        fRml += "SP</span><span>" + std::to_string(m.sp) + "</span></div>";
+                        fRml += "<div class=\"btl-foot-track\"><div class=\"btl-foot-fill bf-sp\" style=\"width: " +
+                                std::to_string(spPct) + "%;\"></div></div>";
+                        fRml += "</div>";
+                        ++shown;
+                    }
+                    btlFooterParty->SetAttribute("class", shown > 0 ? "" : "hidden");
+                    btlFooterParty->SetInnerRML(fRml);
+                }
+            }
+
+            // 4f. Bottom Hint Bar
+            const bool showHint = !showDialog && !snap.battleHint.empty();
+            uint64_t hintSig = hashCombine(1u, showHint ? 1u : 0u);
+            if (showHint)
+            {
+                hintSig = hashString(hintSig, snap.battleHint);
+                hintSig = hashCombine(hintSig, static_cast<uint64_t>(promptDev));
+                for (uint8_t b : snap.buttonMap)
+                    hintSig = hashCombine(hintSig, b);
+            }
+            if (hintSig != g_lastBtlHintSig)
+            {
+                g_lastBtlHintSig = hintSig;
+                if (!showHint)
+                {
+                    btlHintBar->SetAttribute("class", "hidden");
+                    btlHintBar->SetInnerRML("");
+                }
+                else
+                {
+                    btlHintBar->SetAttribute("class", "");
+                    const auto hFmt = ps2gameui::formatShTextToRml(snap.battleHint, promptDev, btnMap);
+                    btlHintBar->SetInnerRML(hFmt.rml);
+                }
+            }
+        }
+
+        // 5. Fallback prompt strip (only when no main screen is active)
+        const bool showStandalonePrompts = !showDialog && !showMenu && !showBattle && !snap.prompts.empty();
+        uint64_t stSig = hashCombine(1u, showStandalonePrompts ? 1u : 0u);
+        if (showStandalonePrompts)
+        {
+            stSig = hashCombine(stSig, static_cast<uint64_t>(promptDev));
+            stSig = hashCombine(stSig, highContrast ? 1u : 0u);
+            stSig = hashCombine(stSig, colorblind ? 2u : 0u);
+            for (const auto &entry : snap.prompts)
+            {
+                stSig = hashCombine(stSig, static_cast<uint64_t>(entry.actionType));
+                stSig = hashString(stSig, entry.actionLabel);
+            }
+        }
+        if (stSig != g_lastStandaloneSig)
+        {
+            g_lastStandaloneSig = stSig;
+            if (!showStandalonePrompts)
+            {
+                standalonePrompts->SetAttribute("class", "hidden");
+                standalonePrompts->SetInnerRML("");
+            }
+            else
+            {
+                std::string prRml;
+                for (const auto &entry : snap.prompts)
+                {
+                    const ps2gameui::PromptGlyph glyph =
+                        ps2gameui::resolvePromptGlyph(entry.actionType, promptDev, btnMap, highContrast, colorblind);
+                    prRml += "<span class=\"prompt-item\"><span class=\"prompt-svg\">";
+                    appendPromptImgRml(prRml, glyph, highContrast, colorblind);
+                    prRml += "</span><span class=\"prompt-txt\">";
+                    if (promptDev == ps2input::PromptDevice::Keyboard || entry.actionType == 0 || entry.actionType >= 5)
+                    {
+                        prRml += "[";
+                        appendXmlEscaped(prRml, glyph.shortLabel);
+                        prRml += "] ";
+                    }
+                    appendXmlEscaped(prRml, entry.actionLabel.empty() ? glyph.label : entry.actionLabel);
+                    prRml += "</span></span>";
+                }
+                standalonePrompts->SetAttribute("class", "");
+                standalonePrompts->SetInnerRML(prRml);
             }
         }
     }
@@ -1995,7 +3438,11 @@ span { display: inline; }
                                     bool subtitleBg,
                                     bool colorblind,
                                     bool pt,
-                                    bool progressiveReveal)
+                                    bool progressiveReveal,
+                                    float vpX,
+                                    float vpY,
+                                    float vpW,
+                                    float vpH)
     {
         if (!g_hudCtx || !g_hudDoc || width <= 1.0f || height <= 1.0f)
             return false;
@@ -2008,7 +3455,47 @@ span { display: inline; }
         if (std::fabs(g_hudCtx->GetDensityIndependentPixelRatio() - baseDip) > 0.001f)
             g_hudCtx->SetDensityIndependentPixelRatio(baseDip);
 
-        updateHudDomIfNeeded(snap, promptDev, scalePct, highContrast, subtitleBg, colorblind, pt, progressiveReveal);
+        const float effVpW = (vpW > 1.0f) ? vpW : width;
+        const float effVpH = (vpH > 1.0f) ? vpH : height;
+        const float invDip = 1.0f / baseDip;
+
+        float tearProgress = 1.0f;
+        if (snap.commandMenuActive)
+        {
+            if (snap.commandMenuTearProgress >= 0.0f)
+            {
+                tearProgress = std::clamp(snap.commandMenuTearProgress, 0.0f, 1.0f);
+                g_parchmentWasOpen = true;
+                g_lastParchmentOpenSeq = snap.commandMenuOpenSeq;
+            }
+            else if (!g_parchmentWasOpen || snap.commandMenuOpenSeq != g_lastParchmentOpenSeq)
+            {
+                g_parchmentWasOpen = true;
+                g_lastParchmentOpenSeq = snap.commandMenuOpenSeq;
+                g_parchmentStartNs = SDL_GetTicksNS();
+                tearProgress = 0.02f;
+            }
+            else
+            {
+                const uint64_t nowNs = SDL_GetTicksNS();
+                const double elapsedMs = (nowNs >= g_parchmentStartNs)
+                                             ? (static_cast<double>(nowNs - g_parchmentStartNs) / 1e6)
+                                             : 0.0;
+                tearProgress = std::clamp(static_cast<float>(elapsedMs / 520.0), 0.0f, 1.0f);
+            }
+        }
+        else
+        {
+            g_parchmentWasOpen = false;
+        }
+
+        g_renderSnapPtr = &snap;
+        g_renderParchmentProgress = tearProgress;
+        g_renderHighContrast = highContrast;
+        g_renderColorblind = colorblind;
+
+        updateHudDomIfNeeded(snap, promptDev, scalePct, highContrast, subtitleBg, colorblind, pt, progressiveReveal,
+                             vpX * invDip, vpY * invDip, effVpW * invDip, effVpH * invDip, tearProgress);
 
         ImDrawListSharedData *shared = ImGui::GetCurrentContext() ? ImGui::GetDrawListSharedData() : &g_fallbackSharedData;
         if (shared->CurveTessellationTol <= 0.0f)
@@ -2028,7 +3515,6 @@ span { display: inline; }
         g_hudCtx->Update();
         {
             std::vector<ps2gameui::HudHitRect> rects;
-            const float invDip = 1.0f / baseDip;
             auto recordRect = [&](const std::string &id, Rml::Element *el) {
                 if (!el)
                     return;
@@ -2052,6 +3538,7 @@ span { display: inline; }
             g_dialogHitRects = std::move(rects);
         }
         g_hudCtx->Render();
+        g_renderSnapPtr = nullptr;
         g_renderInterface->syncPlatformTextures();
 
         g_hudDrawData.Clear();
@@ -2093,14 +3580,28 @@ namespace ps2gameui
         g_rmlInitialised = true;
         g_rmlHostRefs = 1;
 
-        if (!Rml::LoadFontFace(Rml::Span<const Rml::byte>(kPs2xMenuFont, sizeof(kPs2xMenuFont)),
-                               "Roboto",
-                               Rml::Style::FontStyle::Normal,
-                               Rml::Style::FontWeight::Auto,
-                               true))
-        {
-            std::fprintf(stderr, "[gameui] embedded Roboto font failed to load\n");
-        }
+        auto loadFont = [](const unsigned char *bytes, std::size_t size, const char *family,
+                           Rml::Style::FontStyle style, Rml::Style::FontWeight weight, bool fallback) {
+            if (!bytes || size == 0u)
+                return;
+            if (!Rml::LoadFontFace(Rml::Span<const Rml::byte>(bytes, size), family, style, weight, fallback))
+                std::fprintf(stderr, "[gameui] embedded font %s failed to load\n", family);
+        };
+        loadFont(kPs2xLatoRegular, kPs2xLatoRegularSize, "LatoLatin",
+                 Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal, false);
+        loadFont(kPs2xLatoBold, kPs2xLatoBoldSize, "LatoLatin",
+                 Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Bold, false);
+        loadFont(kPs2xLatoItalic, kPs2xLatoItalicSize, "LatoLatin",
+                 Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Normal, false);
+        loadFont(kPs2xLatoBoldItalic, kPs2xLatoBoldItalicSize, "LatoLatin",
+                 Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Bold, false);
+        loadFont(kPs2xMenuFont, sizeof(kPs2xMenuFont), "Roboto",
+                 Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Auto, true);
+        g_shFxDecoratorInstancer = std::make_unique<ShFxDecoratorInstancer>();
+        g_shCanvasInstancer = std::make_unique<Rml::ElementInstancerGeneric<ShCanvasElement>>();
+        Rml::Factory::RegisterDecoratorInstancer("sh-fx", g_shFxDecoratorInstancer.get());
+        Rml::Factory::RegisterElementInstancer("shcanvas", g_shCanvasInstancer.get());
+        ensureStaticUiSvgs();
         return true;
     }
 
@@ -2114,6 +3615,8 @@ namespace ps2gameui
             if (g_renderInterface)
                 g_renderInterface->prepareShutdown();
             Rml::Shutdown();
+            g_shCanvasInstancer.reset();
+            g_shFxDecoratorInstancer.reset();
             g_rmlInitialised = false;
         }
     }
@@ -2157,6 +3660,12 @@ namespace ps2gameui
         if (it != g_virtualFiles.end() && it->second != bytes)
             queueVirtualSourceReleaseLocked(virtualPath);
         g_virtualFiles[virtualPath] = std::move(bytes);
+    }
+
+    bool hasVirtualFile(const std::string &virtualPath)
+    {
+        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
+        return g_virtualFiles.find(virtualPath) != g_virtualFiles.end();
     }
 
     bool readVirtualFile(const std::string &virtualPath, std::string &outBytes)
@@ -2916,7 +4425,9 @@ namespace ps2gameui
             g_dialogHitRects.clear();
         }
         std::lock_guard<std::mutex> lock(g_snapshotMutex);
-        if (!g_snapshot.visible && g_snapshot.dialogText.empty() && g_snapshot.party.empty() && g_snapshot.prompts.empty())
+        if (!g_snapshot.visible && g_snapshot.dialogText.empty() && g_snapshot.party.empty() && g_snapshot.prompts.empty() &&
+            !g_snapshot.commandMenuActive && !g_snapshot.battleMenuOpen && !g_snapshot.judgmentRing.active &&
+            g_snapshot.battleBanner.empty() && g_snapshot.battleHint.empty())
             return;
         g_snapshot = HudSnapshot{};
         ++g_snapshotVersion;
@@ -3077,7 +4588,7 @@ namespace ps2gameui
         return g_snapshot.visible;
     }
 
-    void renderFrame(float width, float height)
+    void renderFrame(float width, float height, float vpX, float vpY, float vpW, float vpH)
     {
         g_hudDrawDataValid = false;
         g_hudDrawDataPendingTex = false;
@@ -3130,7 +4641,8 @@ namespace ps2gameui
         const bool cb = ps2post::uiColorblindSymbols.load(std::memory_order_relaxed);
         const bool pt = isPtLanguage();
 
-        renderHudContextToDrawList(width, height, snap, promptDev, scalePct, hc, subBg, cb, pt, true);
+        renderHudContextToDrawList(width, height, snap, promptDev, scalePct, hc, subBg, cb, pt, true,
+                                   vpX, vpY, vpW, vpH);
     }
 
     ImDrawData *drawData()
@@ -3144,7 +4656,11 @@ namespace ps2gameui
                                float width,
                                float height,
                                size_t *outVtxCount,
-                               size_t *outCmdCount)
+                               size_t *outCmdCount,
+                               float vpX,
+                               float vpY,
+                               float vpW,
+                               float vpH)
     {
         drainPendingTextureInvalidations();
         bool tempOwned = false;
@@ -3171,7 +4687,8 @@ namespace ps2gameui
         const bool subBg = ps2post::uiSubtitleBg.load(std::memory_order_relaxed);
         const bool cb = ps2post::uiColorblindSymbols.load(std::memory_order_relaxed);
 
-        const bool ok = renderHudContextToDrawList(width, height, snapshot, dev, scalePct, hc, subBg, cb, true, false);
+        const bool ok = renderHudContextToDrawList(width, height, snapshot, dev, scalePct, hc, subBg, cb, true, false,
+                                                   vpX, vpY, vpW, vpH);
         if (outVtxCount)
             *outVtxCount = static_cast<size_t>(g_hudDrawData.TotalVtxCount);
         if (outCmdCount)

@@ -34,6 +34,7 @@ namespace ps2gameui
 
     // Virtual read-only memory files ("mem://name.svg", "mem://icon.png", etc.) for RmlUi SVG / images.
     void registerVirtualFile(const std::string &virtualPath, std::string bytes);
+    bool hasVirtualFile(const std::string &virtualPath);
     bool readVirtualFile(const std::string &virtualPath, std::string &outBytes);
     void unregisterVirtualFile(const std::string &virtualPath);
     void clearVirtualFiles();
@@ -148,6 +149,16 @@ namespace ps2gameui
 
     // ---- Game HUD snapshot & RmlUi overlay lifecycle (independent from pause menu g_open) ----
 
+    struct DialogPortraitHud
+    {
+        bool visible = false;
+        uint32_t portraitId = 0;
+        std::string virtualPath; // e.g. "mem://sh_face_0_abc123.tga"
+        int width = 0;
+        int height = 0;
+        bool rightSide = false;
+    };
+
     struct PartyMemberHud
     {
         bool active = false;
@@ -159,6 +170,35 @@ namespace ps2gameui
         int maxMp = 0;
         int sp = 0;
         int maxSp = 0;
+        int level = 0;
+        DialogPortraitHud portrait;
+    };
+
+    struct CommandMenuItemHud
+    {
+        std::string label;
+        std::string note;
+        bool selected = false;
+        bool enabled = true;
+    };
+
+    struct RingZoneHud
+    {
+        float startDeg = 0.0f;
+        float sweepDeg = 0.0f;
+        bool isStrike = false;
+    };
+
+    struct JudgmentRingHud
+    {
+        bool active = false;
+        bool rotating = false;
+        float pointerDeg = 0.0f;
+        float sweepTrailDeg = 28.0f;
+        int lap = 0;
+        bool hitFlash = false;
+        bool missFlash = false;
+        std::vector<RingZoneHud> zones;
     };
 
     struct PromptEntryHud
@@ -174,16 +214,6 @@ namespace ps2gameui
         bool enabled = true;
     };
 
-    struct DialogPortraitHud
-    {
-        bool visible = false;
-        uint32_t portraitId = 0;
-        std::string virtualPath; // e.g. "mem://sh_face_0_abc123.tga"
-        int width = 0;
-        int height = 0;
-        bool rightSide = false;
-    };
-
     struct HudSnapshot
     {
         bool visible = false;
@@ -195,6 +225,7 @@ namespace ps2gameui
         uint64_t sourceRevision = 0;
         std::string modeBadge;
         std::string speaker;
+        bool speakerDanger = false;
         std::string dialogText;
         DialogPortraitHud dialogPortrait;
         std::vector<DialogChoiceHud> dialogChoices;
@@ -205,6 +236,26 @@ namespace ps2gameui
         std::vector<PromptEntryHud> prompts;
         std::string focusHint;
         float holdProgress = 0.0f;
+
+        // Main Command Menu (Menu Principal)
+        bool commandMenuActive = false;
+        uint64_t commandMenuOpenSeq = 0;
+        float commandMenuTearProgress = -1.0f;
+        std::string commandMenuTitle;
+        int commandMenuPage = 0;
+        int commandMenuTotalPages = 1;
+        int commandMenuCursor = 0;
+        std::vector<CommandMenuItemHud> commandMenuItems;
+        std::string commandMenuNote;
+        int64_t money = -1;
+        std::string playTimeText;
+
+        // Battle Command / Banner / Hint / Judgment Ring (Batalha)
+        bool battleMenuOpen = false;
+        std::vector<CommandMenuItemHud> battleCommands;
+        std::string battleBanner;
+        std::string battleHint;
+        JudgmentRingHud judgmentRing;
     };
 
     struct HudHitRect
@@ -254,9 +305,22 @@ namespace ps2gameui
     // Builds HUD RmlUi ImDrawData when ps2post::isNovaUiActive() is true and HUD wants drawing.
     // Returns false (zero GPU work) when UI Original is selected.
     bool shouldRender();
-    void renderFrame(float width, float height);
+    void renderFrame(float width,
+                     float height,
+                     float vpX = 0.0f,
+                     float vpY = 0.0f,
+                     float vpW = 0.0f,
+                     float vpH = 0.0f);
     ImDrawData *drawData();
 
     // Testability helper: render an arbitrary snapshot directly into a standalone ImDrawData without an SDL window.
-    bool renderSnapshotForTest(const HudSnapshot &snapshot, float width, float height, size_t *outVtxCount = nullptr, size_t *outCmdCount = nullptr);
+    bool renderSnapshotForTest(const HudSnapshot &snapshot,
+                               float width,
+                               float height,
+                               size_t *outVtxCount = nullptr,
+                               size_t *outCmdCount = nullptr,
+                               float vpX = 0.0f,
+                               float vpY = 0.0f,
+                               float vpW = 0.0f,
+                               float vpH = 0.0f);
 } // namespace ps2gameui

@@ -187,13 +187,45 @@ else()
         FetchContent_MakeAvailable(rmlui)
         set(BUILD_SHARED_LIBS ${PS2X_SAVED_BUILD_SHARED_LIBS} CACHE BOOL "" FORCE)
 
-        # Menu font: imgui's Roboto, embedded so the exe needs no loose file.
+        # Menu & Nova HUD fonts (Roboto-Medium + LatoLatin Regular/Bold/Italic/BoldItalic), embedded so the exe needs no loose files.
         set(PS2X_MENU_FONT_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/ps2_menu_font.h")
         if(NOT EXISTS "${PS2X_MENU_FONT_HEADER}")
             file(READ "${PS2X_IMGUI_SOURCE_DIR}/misc/fonts/Roboto-Medium.ttf" PS2X_FONT_HEX HEX)
             string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," PS2X_FONT_HEX "${PS2X_FONT_HEX}")
             file(WRITE "${PS2X_MENU_FONT_HEADER}"
                 "#pragma once\nstatic const unsigned char kPs2xMenuFont[] = {${PS2X_FONT_HEX}};\n")
+        endif()
+
+        set(PS2X_GAMEUI_FONTS_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/ps2_gameui_fonts.h")
+        set(PS2X_GAMEUI_FONTS_SRC "${CMAKE_CURRENT_BINARY_DIR}/generated/ps2_gameui_fonts.cpp")
+        if(NOT EXISTS "${PS2X_GAMEUI_FONTS_HEADER}" OR NOT EXISTS "${PS2X_GAMEUI_FONTS_SRC}")
+            file(WRITE "${PS2X_GAMEUI_FONTS_HEADER}"
+                "#pragma once\n#include <cstddef>\n"
+                "extern const unsigned char kPs2xLatoRegular[];\nextern const std::size_t kPs2xLatoRegularSize;\n"
+                "extern const unsigned char kPs2xLatoBold[];\nextern const std::size_t kPs2xLatoBoldSize;\n"
+                "extern const unsigned char kPs2xLatoItalic[];\nextern const std::size_t kPs2xLatoItalicSize;\n"
+                "extern const unsigned char kPs2xLatoBoldItalic[];\nextern const std::size_t kPs2xLatoBoldItalicSize;\n")
+            file(WRITE "${PS2X_GAMEUI_FONTS_SRC}" "#include \"ps2_gameui_fonts.h\"\n")
+            foreach(_lato_spec IN ITEMS
+                "kPs2xLatoRegular|${rmlui_SOURCE_DIR}/Samples/assets/LatoLatin-Regular.ttf"
+                "kPs2xLatoBold|${rmlui_SOURCE_DIR}/Samples/assets/LatoLatin-Bold.ttf"
+                "kPs2xLatoItalic|${rmlui_SOURCE_DIR}/Samples/assets/LatoLatin-Italic.ttf"
+                "kPs2xLatoBoldItalic|${rmlui_SOURCE_DIR}/Samples/assets/LatoLatin-BoldItalic.ttf")
+                string(REPLACE "|" ";" _lato_pair "${_lato_spec}")
+                list(GET _lato_pair 0 _lato_sym)
+                list(GET _lato_pair 1 _lato_path)
+                if(EXISTS "${_lato_path}")
+                    file(READ "${_lato_path}" _lato_hex HEX)
+                    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _lato_hex "${_lato_hex}")
+                    file(APPEND "${PS2X_GAMEUI_FONTS_SRC}"
+                        "const unsigned char ${_lato_sym}[] = {${_lato_hex}};\n"
+                        "const std::size_t ${_lato_sym}Size = sizeof(${_lato_sym});\n")
+                else()
+                    file(APPEND "${PS2X_GAMEUI_FONTS_SRC}"
+                        "const unsigned char ${_lato_sym}[] = {0};\n"
+                        "const std::size_t ${_lato_sym}Size = 0;\n")
+                endif()
+            endforeach()
         endif()
     endif()
 endif()
@@ -598,6 +630,7 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/host/ps2_smooth_motion.cpp
         src/lib/host/ps2_input.cpp
         src/lib/host/ps2_game_ui.cpp
+        "${PS2X_GAMEUI_FONTS_SRC}"
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp
         src/lib/ps2_postprocess.cpp

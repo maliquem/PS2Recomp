@@ -337,6 +337,97 @@ void register_ps2_game_ui_tests()
             if (!kwRects.empty())
                 c.Equals(kwRects[0].id, std::string("advance"), "KeyWait hit rect id is advance");
 
+            // Nova UI Menu Principal: embedded/virtual parchment canvas + 9 command items + party cards (16:9, 4:3, letterboxed 4:3).
+            ps2gameui::registerVirtualFile("mem://sh_menu_parchment.png", makeSolid1x1Tga(226, 211, 184, 255));
+            ps2gameui::registerVirtualFile("mem://menu_yuri.tga", makeSolid1x1Tga(176, 132, 92, 255));
+            const ps2gameui::DialogPortraitHud testMenuPortrait{true, 0u, "mem://menu_yuri.tga", 64, 64, false};
+            ps2gameui::HudSnapshot menuSnap;
+            menuSnap.visible = true;
+            menuSnap.commandMenuActive = true;
+            menuSnap.commandMenuOpenSeq = 1u;
+            menuSnap.commandMenuTearProgress = 0.5f;
+            menuSnap.commandMenuPage = 0;
+            menuSnap.commandMenuTotalPages = 2;
+            menuSnap.commandMenuCursor = 0;
+            menuSnap.money = 12450;
+            menuSnap.playTimeText = "12:34:56";
+            menuSnap.commandMenuNote = "Visualizar e equipar armaduras e itens de suporte.";
+            menuSnap.modeBadge = "UI NOVA · MENU";
+            menuSnap.commandMenuItems = {
+                {"Status", "", true, true},
+                {"Item", "", false, true},
+                {"Equips", "", false, true},
+                {"Skill", "", false, true},
+                {"Crest", "", false, false},
+                {"Soul", "", false, true},
+                {"Pedigree", "", false, true},
+                {"Config", "", false, true},
+                {"Save", "", false, true},
+            };
+            menuSnap.party = {
+                {true, true, "Yuri", 320, 380, 74, 96, 8, 12, 18, testMenuPortrait},
+                {true, false, "Alice", 210, 240, 128, 140, 5, 10, 17, testMenuPortrait},
+                {true, false, "Margarete", 260, 290, 82, 88, 6, 10, 17, testMenuPortrait},
+            };
+            for (const auto &vp : std::array<std::array<float, 6>, 3>{{
+                     {1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f},
+                     {960.0f, 720.0f, 0.0f, 0.0f, 960.0f, 720.0f},
+                     {1280.0f, 720.0f, 160.0f, 0.0f, 960.0f, 720.0f},
+                 }})
+            {
+                size_t mv = 0, mc = 0;
+                c.IsTrue(ps2gameui::renderSnapshotForTest(
+                             menuSnap, vp[0], vp[1], &mv, &mc, vp[2], vp[3], vp[4], vp[5]),
+                         "Nova Menu Principal renders cleanly across 16:9, 4:3, and letterboxed 4:3");
+                c.IsTrue(mv > 60u && mc >= 1u, "Menu Principal emits parchment mesh and HUD vertices");
+            }
+
+            // Nova UI Batalha: Command Box + Banner + Hint + Skewed Slash Bars + Party + HD Judgment Ring.
+            ps2gameui::HudSnapshot btlSnap;
+            btlSnap.visible = true;
+            btlSnap.inBattle = true;
+            btlSnap.battleMenuOpen = true;
+            btlSnap.battleBanner = "Ataque Físico";
+            btlSnap.battleHint = "Ataca um inimigo com o Anel do Julgamento.";
+            btlSnap.modeBadge = "UI NOVA · BATALHA";
+            btlSnap.battleCommands = {
+                {"Attack", "", true, true},
+                {"Fusion", "", false, true},
+                {"Item", "", false, true},
+                {"Guard", "", false, true},
+                {"Escape", "", false, false},
+            };
+            btlSnap.party = menuSnap.party;
+            btlSnap.judgmentRing.active = true;
+            btlSnap.judgmentRing.rotating = false; // preview ring stays off when Command Box is open
+            btlSnap.judgmentRing.lap = 2;
+            btlSnap.judgmentRing.pointerDeg = 148.0f;
+            btlSnap.judgmentRing.zones = {
+                {110.0f, 45.0f, false},
+                {145.0f, 10.0f, true},
+                {240.0f, 45.0f, false},
+                {277.0f, 8.0f, true},
+            };
+            size_t cmdPv = 0, cmdPc = 0;
+            c.IsTrue(ps2gameui::renderSnapshotForTest(
+                         btlSnap, 1280.0f, 720.0f, &cmdPv, &cmdPc, 0.0f, 0.0f, 1280.0f, 720.0f),
+                     "Nova Battle Command Box renders cleanly even when static preview ring is active");
+            c.IsTrue(cmdPv > 120u, "Battle Command Box emits vertices without overlapping static preview ring");
+
+            btlSnap.judgmentRing.rotating = true;
+            for (const auto &vp : std::array<std::array<float, 6>, 3>{{
+                     {1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f},
+                     {960.0f, 720.0f, 0.0f, 0.0f, 960.0f, 720.0f},
+                     {1280.0f, 720.0f, 160.0f, 0.0f, 960.0f, 720.0f},
+                 }})
+            {
+                size_t bv = 0, bc = 0;
+                c.IsTrue(ps2gameui::renderSnapshotForTest(
+                             btlSnap, vp[0], vp[1], &bv, &bc, vp[2], vp[3], vp[4], vp[5]),
+                         "Nova Battle HUD + HD Judgment Ring renders cleanly across 16:9, 4:3, and letterboxed 4:3");
+                c.IsTrue(bv > 120u && bc >= 1u, "Battle HUD + Ring emits slash bars and ring arcs");
+            }
+
             ps2gameui::clearVirtualFiles();
             ps2gameui::releaseRmlHost();
             ps2gameui::freeTextures();

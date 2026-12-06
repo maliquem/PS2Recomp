@@ -75,6 +75,7 @@ namespace
     std::string g_baseTitle;
     ps2host::SmoothMotionPacer g_smoothPacer;
     bool g_smoothWasActive = false;
+    float g_lastContentAspect = 0.0f;
 
     double queryDisplayRefreshHz()
     {
@@ -228,6 +229,18 @@ namespace ps2host
         const bool tryVulkan = ctx && ctx->swapchainEnabled;
 
         const SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | (hidden ? SDL_WINDOW_HIDDEN : 0);
+        if (const char *hw = std::getenv("PS2X_HOST_WIDTH"); hw && *hw)
+        {
+            const int parsed = std::atoi(hw);
+            if (parsed > 0)
+                width = std::clamp(parsed, 320, 7680);
+        }
+        if (const char *hh = std::getenv("PS2X_HOST_HEIGHT"); hh && *hh)
+        {
+            const int parsed = std::atoi(hh);
+            if (parsed > 0)
+                height = std::clamp(parsed, 240, 4320);
+        }
         g_window = SDL_CreateWindow(title, width, height, flags | (tryVulkan ? SDL_WINDOW_VULKAN : 0));
         if (!g_window)
         {
@@ -283,6 +296,7 @@ namespace ps2host
     void shutdown()
     {
         g_windowReady.store(false, std::memory_order_relaxed);
+        g_lastContentAspect = 0.0f;
         ps2menu::host::shutdown();
         ps2gameui::shutdown();
         ps2gameui::prepareShutdownTextures();
@@ -402,6 +416,8 @@ namespace ps2host
 
     void presentFramePacket(const FramePacket &packet, bool fresh)
     {
+        if (fresh)
+            g_lastContentAspect = (packet.contentAspect > 0.1f) ? packet.contentAspect : (4.0f / 3.0f);
         ImDrawData *ui = g_imguiFrameReady ? ImGui::GetDrawData() : nullptr;
         ImDrawData *hud = ps2gameui::drawData();
         g_imguiFrameReady = false;
@@ -638,8 +654,19 @@ namespace ps2host
         int hudW = 1280, hudH = 720;
         if (g_window)
             SDL_GetWindowSizeInPixels(g_window, &hudW, &hudH);
+        const float activeAspect = (g_lastContentAspect > 0.1f)
+                                       ? g_lastContentAspect
+                                       : (g_presenter ? ps2post::resolveTargetAspect() : (4.0f / 3.0f));
+        const OutputRect hudVp = letterboxAspect(static_cast<float>(std::max(1, hudW)),
+                                                 static_cast<float>(std::max(1, hudH)),
+                                                 activeAspect);
         ps2gameui::collectTextures();
-        ps2gameui::renderFrame(static_cast<float>(std::max(1, hudW)), static_cast<float>(std::max(1, hudH)));
+        ps2gameui::renderFrame(static_cast<float>(std::max(1, hudW)),
+                               static_cast<float>(std::max(1, hudH)),
+                               hudVp.x,
+                               hudVp.y,
+                               hudVp.w,
+                               hudVp.h);
 
         const bool menu = ps2menu::isOpen();
         if (g_imguiFrameBegun || g_showRate || menu)
