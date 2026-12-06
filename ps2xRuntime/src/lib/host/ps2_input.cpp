@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
 #include <fstream>
 #include <mutex>
 #include <set>
@@ -92,6 +93,16 @@ namespace
 
     std::mutex g_mouseMutex;
     ps2input::MouseState g_mouseState;
+
+    struct UiPulse
+    {
+        uint16_t mask = 0;
+        uint64_t holdNs = 0;
+        uint64_t gapNs = 0;
+        uint64_t startNs = 0;
+    };
+    std::mutex g_uiPulseMutex;
+    std::deque<UiPulse> g_uiPulses;
     std::atomic<uint8_t> g_lastDevice{static_cast<uint8_t>(ps2input::InputDeviceKind::KeyboardMouse)};
     std::atomic<uint8_t> g_padFamily{static_cast<uint8_t>(ps2input::GamepadTypeFamily::Unknown)};
     std::atomic<bool> g_padConnected{false};
@@ -233,6 +244,32 @@ namespace
 
         rawHeld = in.held;
         in.held &= static_cast<uint16_t>(~g_suppress[port]);
+        if (port == 0)
+        {
+            std::lock_guard<std::mutex> lock(g_uiPulseMutex);
+            if (rawHeld != 0)
+            {
+                g_uiPulses.clear();
+            }
+            else
+            {
+                while (!g_uiPulses.empty())
+                {
+                    UiPulse &p = g_uiPulses.front();
+                    if (p.startNs == 0)
+                        p.startNs = now;
+                    const uint64_t elapsed = (now >= p.startNs) ? (now - p.startNs) : 0ull;
+                    if (elapsed < p.holdNs)
+                    {
+                        in.held |= p.mask;
+                        break;
+                    }
+                    if (elapsed < p.holdNs + p.gapNs)
+                        break;
+                    g_uiPulses.pop_front();
+                }
+            }
+        }
         for (int b = 0; b < ps2input::kButtons; ++b)
         {
             const int p = kDefs[b].pressure;
@@ -558,6 +595,8 @@ namespace ps2input
     {
         const uint64_t now = SDL_GetTicksNS();
         ps2host::PadInput ports[kPorts];
+        if (menuOpen)
+            ps2input::clearUiPulses();
         for (int p = 0; p < kPorts; ++p)
         {
             uint16_t raw = 0;
@@ -573,6 +612,26 @@ namespace ps2input
                 g_published[p] = ports[p];
         }
         applyRumble(menuOpen, now);
+    }
+
+    void queueUiPulse(uint16_t mask, int holdMs, int gapMs)
+    {
+        if (mask == 0)
+            return;
+        std::lock_guard<std::mutex> lock(g_uiPulseMutex);
+        if (g_uiPulses.size() >= 16u)
+            g_uiPulses.pop_front();
+        UiPulse p;
+        p.mask = mask;
+        p.holdNs = static_cast<uint64_t>(std::clamp(holdMs, 16, 400)) * 1000000ull;
+        p.gapNs = static_cast<uint64_t>(std::clamp(gapMs, 0, 300)) * 1000000ull;
+        g_uiPulses.push_back(p);
+    }
+
+    void clearUiPulses()
+    {
+        std::lock_guard<std::mutex> lock(g_uiPulseMutex);
+        g_uiPulses.clear();
     }
 
     SDL_Scancode keyBinding(int action, int slot) { return g_keys[action][slot]; }

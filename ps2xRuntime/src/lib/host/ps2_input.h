@@ -84,6 +84,11 @@ namespace ps2input
                                  bool padConnected,
                                  const MouseState *mouse = nullptr);
 
+    // Queues short virtual DualShock2 button pulses on Port 0 (used by Nova UI mouse click/wheel/hover).
+    // Automatically cleared whenever physical keyboard/gamepad input is pressed or the pause menu opens.
+    void queueUiPulse(uint16_t mask, int holdMs = 55, int gapMs = 40);
+    void clearUiPulses();
+
     // Bindings. Setters save the player file.
     SDL_Scancode keyBinding(int action, int slot);
     void setKeyBinding(int action, int slot, SDL_Scancode sc); // SDL_SCANCODE_UNKNOWN clears

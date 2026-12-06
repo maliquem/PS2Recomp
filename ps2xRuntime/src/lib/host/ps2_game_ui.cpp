@@ -2356,8 +2356,246 @@ span { display: inline; }
 .prompt-item { display: inline-block; margin-right: 9dp; white-space: nowrap; vertical-align: middle; }
 .prompt-svg { display: inline-block; vertical-align: middle; margin-right: 4dp; }
 .prompt-txt { display: inline-block; vertical-align: middle; color: #eaeaea; font-size: 0.72em; }
+
+/* ---- FIELD HUD (Malice, MAlarm, CMark, ScriptTimer) ---- */
+)";
+
+    const char *kHudDocumentRmlPart2 = R"(
+#field-stage { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 3; }
+#field-stage.hidden { display: none; }
+#field-malice {
+  position: absolute;
+  left: 2.8%;
+  top: 3.2%;
+  padding: 0.25em 0.65em;
+  background-color: #100c0ae0;
+  border: 2dp #8c7040;
+  color: #f0e4cc;
+  font-size: 0.76em;
+  font-weight: bold;
+}
+#field-malice.hidden { display: none; }
+.malice-orb { display: inline-block; width: 0.75em; height: 0.75em; margin-right: 0.45em; vertical-align: middle; border: 1dp #fff8d0; }
+#hud-viewport.hc #field-malice { background-color: #000000f4; border-color: #ffffff; color: #ffffff; }
+#field-alarm {
+  position: absolute;
+  left: 2.8%;
+  top: 10.5%;
+  padding: 0.22em 0.65em;
+  background-color: #240404e6;
+  border: 2dp #ff3838;
+  color: #ffd0d0;
+  font-size: 0.74em;
+  font-weight: bold;
+}
+#field-alarm.hidden { display: none; }
+#hud-viewport.hc #field-alarm { background-color: #000000f8; border-color: #ff4444; color: #ffffff; }
+#field-timer {
+  position: absolute;
+  right: 3.2%;
+  top: 3.2%;
+  padding: 0.24em 0.72em;
+  background-color: #0c0a0ae0;
+  border: 1.5dp #c8a458;
+  color: #ffd200;
+  font-size: 0.92em;
+  font-weight: bold;
+}
+#field-timer.urgent { color: #ff4040; border-color: #ff4040; }
+#field-timer.hidden { display: none; }
+#hud-viewport.hc #field-timer { background-color: #000000f8; border-color: #ffffff; color: #ffff00; }
+#field-mark {
+  position: absolute;
+  width: 1.1em;
+  height: 1.1em;
+  margin-left: -0.55em;
+  margin-top: -0.55em;
+  border: 2dp #ffd200;
+  background-color: #4fffc755;
+}
+#field-mark.alt { border-color: #ff5050; background-color: #ff303066; }
+#field-mark.hidden { display: none; }
+
+/* ---- TITLE SCREEN ---- */
+#title-stage { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 5; }
+#title-stage.hidden { display: none; }
+#title-press-start {
+  position: absolute;
+  left: 30%;
+  width: 40%;
+  bottom: 11%;
+  padding: 0.36em 0.8em;
+  text-align: center;
+  background-color: #0a0808c8;
+  border-top: 1dp #c8a45890;
+  border-bottom: 1dp #c8a45890;
+  color: #ffd978;
+  font-size: 0.95em;
+  font-weight: bold;
+}
+#title-press-start.hidden { display: none; }
+#hud-viewport.hc #title-press-start { background-color: #000000f6; border: 2dp #ffffff; color: #ffff00; }
+#title-menu {
+  position: absolute;
+  bottom: 7%;
+  left: 37%;
+  width: 26%;
+  padding: 0.55em 0.95em;
+  background-color: #0c0a0ae2;
+  border: 1.5dp #b89854a0;
+}
+.ar-4-3 #title-menu { left: 33%; width: 34%; }
+#title-menu.hidden { display: none; }
+#hud-viewport.hc #title-menu { background-color: #000000f8; border: 2dp #ffffff; }
+.title-opt {
+  padding: 0.24em 0.35em;
+  color: #e6e6e6;
+  font-size: 0.94em;
+  font-weight: bold;
+  white-space: nowrap;
+}
+.title-opt.active { color: #4fffc7; }
+.title-opt.disabled { color: #7a7670; }
+#hud-viewport.hc .title-opt { color: #ffffff; }
+#hud-viewport.hc .title-opt.active { color: #ffff00; }
+
+/* ---- BATTLE EXTRAS (Submenu, Search, Status Badges, Post-Battle) ---- */
+#btl-sub-box {
+  position: absolute;
+  top: 18%;
+  left: 23%;
+  width: 44%;
+  max-height: 52%;
+  padding: 0.5em 0.85em;
+  background-color: #100e0ce6;
+  border: 1.5dp #a88d56a8;
+  overflow: hidden;
+  z-index: 6;
+}
+.ar-4-3 #btl-sub-box { left: 25%; width: 52%; }
+#btl-sub-box.hidden { display: none; }
+#hud-viewport.hc #btl-sub-box { background-color: #000000f8; border: 2dp #ffffff; }
+.btl-sub-row {
+  padding: 0.16em 0.25em;
+  color: #eae4d8;
+  font-size: 0.84em;
+  white-space: nowrap;
+}
+.btl-sub-row.active { color: #4fffc7; font-weight: bold; }
+.btl-sub-row.disabled { color: #7c766c; }
+#hud-viewport.hc .btl-sub-row { color: #ffffff; }
+#hud-viewport.hc .btl-sub-row.active { color: #ffff00; }
+
+#btl-search-box {
+  position: absolute;
+  top: 11%;
+  left: 25%;
+  width: 50%;
+  padding: 0.55em 0.9em;
+  background-color: #0c0e14ea;
+  border: 1.5dp #68c8d8b0;
+  color: #eef6ff;
+  font-size: 0.82em;
+  line-height: 1.35;
+  z-index: 7;
+}
+#btl-search-box.hidden { display: none; }
+#hud-viewport.hc #btl-search-box { background-color: #000000f8; border: 2dp #ffffff; color: #ffffff; }
+
+.btl-status-badges { margin-top: 0.14em; }
+.btl-st-badge {
+  display: inline-block;
+  margin-right: 0.22em;
+  padding: 0.04em 0.28em;
+  background-color: #4a1414e8;
+  border: 1dp #ff7070;
+  color: #ffe8e8;
+  font-size: 0.56em;
+  font-weight: bold;
+}
+#hud-viewport.hc .btl-st-badge { background-color: #000000; border-color: #ffff00; color: #ffff00; }
+
+#btl-end-stage {
+  position: absolute;
+  left: 9%;
+  top: 9%;
+  width: 82%;
+  padding: 0.8em 1.1em;
+  background-color: #0d0a0ae8;
+  border: 2dp #c9a65eb8;
+  color: #f0ece4;
+  z-index: 8;
+}
+#btl-end-stage.hidden { display: none; }
+#hud-viewport.hc #btl-end-stage { background-color: #000000f8; border: 2dp #ffffff; color: #ffffff; }
+.btlend-hdr { color: #4fffc7; font-size: 1.15em; font-weight: bold; margin-bottom: 0.45em; border-bottom: 1dp #c9a65e66; padding-bottom: 0.2em; }
+.btlend-rewards { margin-bottom: 0.55em; font-size: 0.88em; }
+.btlend-rew-item { display: inline-block; margin-right: 1.3em; color: #ffd978; font-weight: bold; }
+.btlend-party { margin-top: 0.35em; }
+.btlend-member { display: inline-block; width: 31%; margin-right: 2%; vertical-align: top; padding: 0.35em 0.5em; background-color: #181412cc; border: 1dp #6e5c3e88; }
+.btlend-m-name { font-weight: bold; font-size: 0.86em; color: #ffffff; }
+.btlend-lvup { color: #ffd200; font-weight: bold; font-size: 0.78em; margin-left: 0.4em; }
+.btlend-exp-txt { font-size: 0.72em; color: #d0ccc4; margin-top: 0.14em; }
+.btlend-exp-track { width: 100%; height: 5dp; background-color: #2c2622; margin-top: 0.2em; }
+.btlend-exp-fill { height: 100%; background-color: #4fffc7; }
+.btlend-drops { margin-top: 0.55em; padding-top: 0.35em; border-top: 1dp #c9a65e55; font-size: 0.82em; color: #ffe598; }
+.btlend-drop-row { padding: 0.08em 0; }
+
+/* ---- GENERIC MIGRATED SUBMENUS (Item, Skills, Equipment, Status, Shop, Smith, WorldMap...) ---- */
+#generic-windows-stage { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 6; }
+#generic-windows-stage.hidden { display: none; }
+.gwin {
+  position: absolute;
+  overflow: hidden;
+  box-sizing: border-box;
+  padding: 0.22em 0.36em;
+}
+.gwin-clear,
+.gwin-dark,
+.gwin-frame {
+  background-color: transparent;
+}
+#hud-viewport.hc .gwin-item {
+  background-color: #000000e8;
+  padding: 0.04em 0.22em;
+}
+.gwin-item {
+  position: absolute;
+  white-space: nowrap;
+  font-size: 0.76em;
+  color: #e6e6e6;
+  font-effect: shadow(1dp 1dp #000000);
+}
+.gwin-item.sel {
+  color: #4fffc7;
+  font-weight: bold;
+}
+.gwin-item.dis {
+  color: #7c7872;
+}
+#hud-viewport.hc .gwin-item { color: #ffffff; }
+#hud-viewport.hc .gwin-item.sel { color: #ffff00; }
+.gwin-tri {
+  display: inline-block;
+  width: 0.65em;
+  height: 0.65em;
+  margin-right: 0.25em;
+  vertical-align: middle;
+}
 </style></head><body><div id="hud-root">
   <div id="hud-viewport" class="ar-16-9">
+    <div id="field-stage" class="hidden">
+      <div id="field-malice" class="hidden"></div>
+      <div id="field-alarm" class="hidden"></div>
+      <div id="field-timer" class="hidden"></div>
+      <div id="field-mark" class="hidden"></div>
+    </div>
+
+    <div id="title-stage" class="hidden">
+      <div id="title-press-start" class="hidden"></div>
+      <div id="title-menu" class="hidden"></div>
+    </div>
+
     <div id="dialog-stage" class="hidden">
       <div id="dialog-portrait-box" class="hidden"></div>
       <div id="dialog-band" class="band-p-none">
@@ -2383,15 +2621,20 @@ span { display: inline; }
       <div id="menu-footer-note"></div>
     </div>
 
+    <div id="generic-windows-stage" class="hidden"></div>
+
     <div id="battle-stage" class="hidden">
       <div id="btl-banner" class="hidden"></div>
       <div id="btl-cmd-box" class="hidden"></div>
+      <div id="btl-sub-box" class="hidden"></div>
+      <div id="btl-search-box" class="hidden"></div>
       <div id="btl-ring-wrap" class="hidden">
         <shcanvas id="btl-ring-canvas" kind="ring"></shcanvas>
       </div>
       <div id="btl-active-bars" class="hidden"></div>
       <div id="btl-footer-party" class="hidden"></div>
       <div id="btl-hint-bar" class="hidden"></div>
+      <div id="btl-end-stage" class="hidden"></div>
     </div>
 
     <div id="standalone-prompts" class="hidden"></div>
@@ -2438,6 +2681,12 @@ span { display: inline; }
     uint64_t g_lastBtlActiveSig = 0u;
     uint64_t g_lastBtlFooterSig = 0u;
     uint64_t g_lastBtlHintSig = 0u;
+    uint64_t g_lastBtlSubSig = 0u;
+    uint64_t g_lastBtlSearchSig = 0u;
+    uint64_t g_lastBtlEndSig = 0u;
+    uint64_t g_lastFieldSig = 0u;
+    uint64_t g_lastTitleSig = 0u;
+    uint64_t g_lastGenericWinSig = 0u;
 
     uint64_t g_lastParchmentOpenSeq = 0u;
     uint64_t g_parchmentStartNs = 0u;
@@ -2521,6 +2770,12 @@ span { display: inline; }
         g_lastBtlActiveSig = 0u;
         g_lastBtlFooterSig = 0u;
         g_lastBtlHintSig = 0u;
+        g_lastBtlSubSig = 0u;
+        g_lastBtlSearchSig = 0u;
+        g_lastBtlEndSig = 0u;
+        g_lastFieldSig = 0u;
+        g_lastTitleSig = 0u;
+        g_lastGenericWinSig = 0u;
         g_lastParchmentOpenSeq = 0u;
         g_parchmentStartNs = 0u;
         g_parchmentWasOpen = false;
@@ -2562,7 +2817,27 @@ span { display: inline; }
             !itemsEq(a.commandMenuItems, b.commandMenuItems) ||
             a.battleMenuOpen != b.battleMenuOpen || a.battleMenuDimmed != b.battleMenuDimmed ||
             a.battleSubmenuOpen != b.battleSubmenuOpen || !itemsEq(a.battleCommands, b.battleCommands) ||
+            a.battleSubmenuCursor != b.battleSubmenuCursor || !itemsEq(a.battleSubmenuItems, b.battleSubmenuItems) ||
+            a.battleSearchText != b.battleSearchText ||
             a.battleBanner != b.battleBanner || a.battleHint != b.battleHint ||
+            a.battleEnd.active != b.battleEnd.active || a.battleEnd.expGained != b.battleEnd.expGained ||
+            a.battleEnd.cashGained != b.battleEnd.cashGained || a.battleEnd.totalCash != b.battleEnd.totalCash ||
+            a.battleEnd.soulElement != b.battleEnd.soulElement || a.battleEnd.soulPts != b.battleEnd.soulPts ||
+            a.battleEnd.drops != b.battleEnd.drops || a.battleEnd.members.size() != b.battleEnd.members.size() ||
+            a.field.maliceVisible != b.field.maliceVisible || a.field.maliceR != b.field.maliceR ||
+            a.field.maliceG != b.field.maliceG || a.field.maliceB != b.field.maliceB ||
+            a.field.maliceA != b.field.maliceA ||
+            a.field.alarmVisible != b.field.alarmVisible || a.field.alarmPhase != b.field.alarmPhase ||
+            std::fabs(a.field.alarmAlpha - b.field.alarmAlpha) > 0.02f ||
+            a.field.markVisible != b.field.markVisible ||
+            std::fabs(a.field.markX - b.field.markX) > 0.5f || std::fabs(a.field.markY - b.field.markY) > 0.5f ||
+            a.field.markState != b.field.markState ||
+            a.field.timerVisible != b.field.timerVisible || a.field.timerSec != b.field.timerSec ||
+            a.field.timerText != b.field.timerText ||
+            a.title.active != b.title.active || a.title.pressStart != b.title.pressStart ||
+            a.title.menuOpen != b.title.menuOpen || a.title.cursor != b.title.cursor ||
+            a.title.hasSave != b.title.hasSave ||
+            a.submenuHeader != b.submenuHeader || a.genericWindows.size() != b.genericWindows.size() ||
             a.judgmentRing.active != b.judgmentRing.active ||
             a.judgmentRing.rotating != b.judgmentRing.rotating ||
             shouldShowJudgmentRing(a) != shouldShowJudgmentRing(b) ||
@@ -2589,7 +2864,7 @@ span { display: inline; }
             if (pa.active != pb.active || pa.isActiveActor != pb.isActiveActor || pa.name != pb.name ||
                 pa.level != pb.level || pa.hp != pb.hp || pa.maxHp != pb.maxHp ||
                 pa.mp != pb.mp || pa.maxMp != pb.maxMp || pa.sp != pb.sp || pa.maxSp != pb.maxSp ||
-                !portraitEq(pa.portrait, pb.portrait))
+                pa.statusMask != pb.statusMask || !portraitEq(pa.portrait, pb.portrait))
             {
                 return false;
             }
@@ -2610,6 +2885,36 @@ span { display: inline; }
                 std::fabs(za.sweepDeg - zb.sweepDeg) > 0.05f)
             {
                 return false;
+            }
+        }
+        for (size_t i = 0; i < a.battleEnd.members.size(); ++i)
+        {
+            const auto &ma = a.battleEnd.members[i];
+            const auto &mb = b.battleEnd.members[i];
+            if (ma.active != mb.active || ma.name != mb.name || ma.level != mb.level ||
+                ma.levelUp != mb.levelUp || ma.expCur != mb.expCur || ma.expMax != mb.expMax ||
+                ma.expTotal != mb.expTotal || ma.expNext != mb.expNext)
+                return false;
+        }
+        for (size_t i = 0; i < a.genericWindows.size(); ++i)
+        {
+            const auto &wa = a.genericWindows[i];
+            const auto &wb = b.genericWindows[i];
+            if (wa.winAddr != wb.winAddr || wa.type != wb.type || wa.active != wb.active ||
+                wa.hasCursor != wb.hasCursor || wa.cursorIdx != wb.cursorIdx ||
+                std::fabs(wa.x - wb.x) > 0.5f || std::fabs(wa.y - wb.y) > 0.5f ||
+                std::fabs(wa.w - wb.w) > 0.5f || std::fabs(wa.h - wb.h) > 0.5f ||
+                std::fabs(wa.scrollX - wb.scrollX) > 0.5f || std::fabs(wa.scrollY - wb.scrollY) > 0.5f ||
+                wa.items.size() != wb.items.size())
+                return false;
+            for (size_t j = 0; j < wa.items.size(); ++j)
+            {
+                const auto &ia = wa.items[j];
+                const auto &ib = wb.items[j];
+                if (ia.text != ib.text || ia.selected != ib.selected || ia.disabled != ib.disabled ||
+                    ia.selectable != ib.selectable || ia.rgba != ib.rgba ||
+                    std::fabs(ia.x - ib.x) > 0.5f || std::fabs(ia.y - ib.y) > 0.5f)
+                    return false;
             }
         }
         return true;
@@ -2733,13 +3038,27 @@ span { display: inline; }
         Rml::Element *btlActiveBars = g_hudDoc->GetElementById("btl-active-bars");
         Rml::Element *btlFooterParty = g_hudDoc->GetElementById("btl-footer-party");
         Rml::Element *btlHintBar = g_hudDoc->GetElementById("btl-hint-bar");
+        Rml::Element *btlSubBox = g_hudDoc->GetElementById("btl-sub-box");
+        Rml::Element *btlSearchBox = g_hudDoc->GetElementById("btl-search-box");
+        Rml::Element *btlEndStage = g_hudDoc->GetElementById("btl-end-stage");
+        Rml::Element *fieldStage = g_hudDoc->GetElementById("field-stage");
+        Rml::Element *fieldMalice = g_hudDoc->GetElementById("field-malice");
+        Rml::Element *fieldAlarm = g_hudDoc->GetElementById("field-alarm");
+        Rml::Element *fieldTimer = g_hudDoc->GetElementById("field-timer");
+        Rml::Element *fieldMark = g_hudDoc->GetElementById("field-mark");
+        Rml::Element *titleStage = g_hudDoc->GetElementById("title-stage");
+        Rml::Element *titlePressStart = g_hudDoc->GetElementById("title-press-start");
+        Rml::Element *titleMenu = g_hudDoc->GetElementById("title-menu");
+        Rml::Element *genericWinStage = g_hudDoc->GetElementById("generic-windows-stage");
         Rml::Element *standalonePrompts = g_hudDoc->GetElementById("standalone-prompts");
 
         if (!vp || !dialogStage || !dialogPortraitBox || !dialogBand || !dialogHead || !dialogText ||
             !dialogChoices || !dialogFooter || !dialogKeyWait || !menuStage || !menuTitle || !menuParty ||
             !menuParchmentContent || !menuItems || !menuPager || !menuEconomy || !menuFooterNote ||
             !battleStage || !btlBanner || !btlCmdBox || !btlRingWrap || !btlActiveBars || !btlFooterParty ||
-            !btlHintBar || !standalonePrompts)
+            !btlHintBar || !btlSubBox || !btlSearchBox || !btlEndStage ||
+            !fieldStage || !fieldMalice || !fieldAlarm || !fieldTimer || !fieldMark ||
+            !titleStage || !titlePressStart || !titleMenu || !genericWinStage || !standalonePrompts)
         {
             return;
         }
@@ -3106,7 +3425,7 @@ span { display: inline; }
                     const bool isSel = (snap.commandMenuCursor >= 0 && snap.commandMenuItems.size() > 0u)
                                            ? (static_cast<int>(i) == snap.commandMenuCursor || it.selected)
                                            : it.selected;
-                    iRml += "<div class=\"menu-cmd-row";
+                    iRml += "<div id=\"cmd-item-" + std::to_string(i) + "\" class=\"menu-cmd-row";
                     if (isSel)
                         iRml += " active";
                     if (!it.enabled)
@@ -3138,10 +3457,10 @@ span { display: inline; }
                     const int pg = std::clamp(snap.commandMenuPage + 1, 1, snap.commandMenuTotalPages);
                     std::string pgRml;
                     if (pg > 1)
-                        pgRml += "<img class=\"pager-arrow-img\" src=\"mem://sh_pager_prev.svg\"/>";
+                        pgRml += "<img id=\"menu-page-prev\" class=\"pager-arrow-img\" src=\"mem://sh_pager_prev.svg\"/>";
                     pgRml += "<span>" + std::to_string(pg) + "/" + std::to_string(snap.commandMenuTotalPages) + "</span>";
                     if (pg < snap.commandMenuTotalPages)
-                        pgRml += "<img class=\"pager-arrow-img\" src=\"mem://sh_pager_next.svg\"/>";
+                        pgRml += "<img id=\"menu-page-next\" class=\"pager-arrow-img\" src=\"mem://sh_pager_next.svg\"/>";
                     menuPager->SetInnerRML(pgRml);
                 }
             }
@@ -3205,13 +3524,19 @@ span { display: inline; }
                 g_lastBtlActiveSig = 0u;
                 g_lastBtlFooterSig = 0u;
                 g_lastBtlHintSig = 0u;
+                g_lastBtlSubSig = 0u;
+                g_lastBtlSearchSig = 0u;
+                g_lastBtlEndSig = 0u;
                 battleStage->SetAttribute("class", "hidden");
                 btlBanner->SetAttribute("class", "hidden");
                 btlCmdBox->SetAttribute("class", "hidden");
+                btlSubBox->SetAttribute("class", "hidden");
+                btlSearchBox->SetAttribute("class", "hidden");
                 btlRingWrap->SetAttribute("class", "hidden");
                 btlActiveBars->SetAttribute("class", "hidden");
                 btlFooterParty->SetAttribute("class", "hidden");
                 btlHintBar->SetAttribute("class", "hidden");
+                btlEndStage->SetAttribute("class", "hidden");
             }
         }
         else
@@ -3266,9 +3591,10 @@ span { display: inline; }
                 {
                     btlCmdBox->SetAttribute("class", snap.battleMenuDimmed ? "dimmed" : "");
                     std::string cRml;
-                    for (const auto &c : snap.battleCommands)
+                    for (size_t ci = 0; ci < snap.battleCommands.size(); ++ci)
                     {
-                        cRml += "<div class=\"btl-cmd-row";
+                        const auto &c = snap.battleCommands[ci];
+                        cRml += "<div id=\"btl-cmd-" + std::to_string(ci) + "\" class=\"btl-cmd-row";
                         if (c.selected)
                             cRml += " active";
                         if (!c.enabled)
@@ -3397,6 +3723,7 @@ span { display: inline; }
                     ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.maxMp));
                     ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.sp));
                     ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.maxSp));
+                    ftrSig = hashCombine(ftrSig, static_cast<uint64_t>(m.statusMask));
                 }
             }
             if (ftrSig != g_lastBtlFooterSig)
@@ -3447,6 +3774,26 @@ span { display: inline; }
                         fRml += "SP</span><span>" + std::to_string(m.sp) + "</span></div>";
                         fRml += "<div class=\"btl-foot-track\"><div class=\"btl-foot-fill bf-sp\" style=\"width: " +
                                 std::to_string(spPct) + "%;\"></div></div>";
+                        if (m.statusMask != 0u)
+                        {
+                            static constexpr const char *kStNames[8] = {"PSN", "PET", "PAR", "SIL", "CNF", "BRK", "SLW", "STS"};
+                            fRml += "<div class=\"btl-status-badges\">";
+                            for (int b = 0; b < 16; ++b)
+                            {
+                                if (m.statusMask & (1u << b))
+                                {
+                                    fRml += "<span class=\"btl-st-badge\">";
+                                    if (colorblind)
+                                        fRml += "!";
+                                    if (b < 8)
+                                        fRml += kStNames[b];
+                                    else
+                                        fRml += "S" + std::to_string(b);
+                                    fRml += "</span>";
+                                }
+                            }
+                            fRml += "</div>";
+                        }
                         fRml += "</div>";
                         ++shown;
                     }
@@ -3480,10 +3827,422 @@ span { display: inline; }
                     btlHintBar->SetInnerRML(hFmt.rml);
                 }
             }
+
+            // 4g. Battle Submenu (Fusion / Item / Special list)
+            const bool showBtlSub = snap.battleSubmenuOpen && !snap.battleSubmenuItems.empty() && !showRing && !snap.battleEnd.active;
+            uint64_t bsubSig = hashCombine(1u, showBtlSub ? 1u : 0u);
+            if (showBtlSub)
+            {
+                bsubSig = hashCombine(bsubSig, static_cast<uint64_t>(snap.battleSubmenuCursor + 10));
+                for (const auto &it : snap.battleSubmenuItems)
+                {
+                    bsubSig = hashString(bsubSig, it.label);
+                    bsubSig = hashCombine(bsubSig, (it.selected ? 1u : 0u) | (it.enabled ? 2u : 0u));
+                }
+            }
+            if (bsubSig != g_lastBtlSubSig)
+            {
+                g_lastBtlSubSig = bsubSig;
+                if (!showBtlSub)
+                {
+                    btlSubBox->SetAttribute("class", "hidden");
+                    btlSubBox->SetInnerRML("");
+                }
+                else
+                {
+                    std::string sRml;
+                    for (size_t i = 0; i < snap.battleSubmenuItems.size(); ++i)
+                    {
+                        const auto &it = snap.battleSubmenuItems[i];
+                        const bool sel = it.selected || (static_cast<int>(i) == snap.battleSubmenuCursor);
+                        sRml += "<div id=\"btl-sub-" + std::to_string(i) + "\" class=\"btl-sub-row";
+                        if (sel)
+                            sRml += " active";
+                        if (!it.enabled)
+                            sRml += " disabled";
+                        sRml += "\"><span class=\"btl-cmd-tri-slot\">";
+                        if (sel)
+                            sRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        sRml += "</span><span>";
+                        const auto lFmt = ps2gameui::formatShTextToRml(it.label, promptDev, btnMap);
+                        sRml += lFmt.rml;
+                        sRml += "</span></div>";
+                    }
+                    btlSubBox->SetAttribute("class", "");
+                    btlSubBox->SetInnerRML(sRml);
+                }
+            }
+
+            // 4h. CSearchWnd (Enemy scan panel)
+            const bool showSearch = !snap.battleSearchText.empty() && !snap.battleEnd.active;
+            uint64_t srchSig = hashCombine(1u, showSearch ? 1u : 0u);
+            if (showSearch)
+                srchSig = hashString(srchSig, snap.battleSearchText);
+            if (srchSig != g_lastBtlSearchSig)
+            {
+                g_lastBtlSearchSig = srchSig;
+                if (!showSearch)
+                {
+                    btlSearchBox->SetAttribute("class", "hidden");
+                    btlSearchBox->SetInnerRML("");
+                }
+                else
+                {
+                    const auto sFmt = ps2gameui::formatShTextToRml(snap.battleSearchText, promptDev, btnMap);
+                    btlSearchBox->SetAttribute("class", "");
+                    btlSearchBox->SetInnerRML(sFmt.rml);
+                }
+            }
+
+            // 4i. Post-Battle Results (CBtlEnd / CBtlEndStat / Drops)
+            const bool showBtlEnd = snap.battleEnd.active;
+            uint64_t endSig = hashCombine(1u, showBtlEnd ? 1u : 0u);
+            if (showBtlEnd)
+            {
+                endSig = hashCombine(endSig, pt ? 1u : 0u);
+                endSig = hashCombine(endSig, snap.battleEnd.expGained);
+                endSig = hashCombine(endSig, snap.battleEnd.cashGained);
+                endSig = hashCombine(endSig, snap.battleEnd.totalCash);
+                endSig = hashCombine(endSig, static_cast<uint64_t>(snap.battleEnd.soulElement + 2));
+                endSig = hashCombine(endSig, snap.battleEnd.soulPts);
+                for (const auto &d : snap.battleEnd.drops)
+                    endSig = hashString(endSig, d);
+                for (const auto &m : snap.battleEnd.members)
+                {
+                    endSig = hashString(endSig, m.name);
+                    endSig = hashCombine(endSig, static_cast<uint64_t>(m.level) | (m.levelUp ? 0x1000u : 0u));
+                    endSig = hashCombine(endSig, m.expCur);
+                    endSig = hashCombine(endSig, m.expNext);
+                }
+            }
+            if (endSig != g_lastBtlEndSig)
+            {
+                g_lastBtlEndSig = endSig;
+                if (!showBtlEnd)
+                {
+                    btlEndStage->SetAttribute("class", "hidden");
+                    btlEndStage->SetInnerRML("");
+                }
+                else
+                {
+                    static constexpr const char *kSoulEn[6] = {"Dark", "Earth", "Water", "Fire", "Wind", "Light"};
+                    static constexpr const char *kSoulPt[6] = {"Trevas", "Terra", "Água", "Fogo", "Vento", "Luz"};
+                    std::string eRml = "<div class=\"btlend-hdr\">";
+                    eRml += pt ? "Resultado da Batalha" : "Battle Results";
+                    eRml += "</div><div class=\"btlend-rewards\">";
+                    eRml += "<span class=\"btlend-rew-item\">EXP +" + std::to_string(snap.battleEnd.expGained) + "</span>";
+                    eRml += "<span class=\"btlend-rew-item\">";
+                    eRml += pt ? "Dinheiro +" : "Cash +";
+                    eRml += std::to_string(snap.battleEnd.cashGained) + " (" +
+                            formatMoney(static_cast<int64_t>(snap.battleEnd.totalCash), pt) + ")</span>";
+                    if (snap.battleEnd.soulPts > 0 && snap.battleEnd.soulElement >= 0 && snap.battleEnd.soulElement < 6)
+                    {
+                        eRml += "<span class=\"btlend-rew-item\">Soul ";
+                        eRml += pt ? kSoulPt[snap.battleEnd.soulElement] : kSoulEn[snap.battleEnd.soulElement];
+                        eRml += " +" + std::to_string(snap.battleEnd.soulPts) + "</span>";
+                    }
+                    eRml += "</div><div class=\"btlend-party\">";
+                    for (const auto &m : snap.battleEnd.members)
+                    {
+                        if (!m.active)
+                            continue;
+                        const uint32_t denom = std::max(1u, m.expMax);
+                        const uint32_t pct = std::min(100u, (m.expCur * 100u) / denom);
+                        eRml += "<div class=\"btlend-member\"><div class=\"btlend-m-name\">";
+                        appendXmlEscaped(eRml, m.name.empty() ? "---" : m.name);
+                        eRml += " Lv." + std::to_string(m.level);
+                        if (m.levelUp)
+                            eRml += "<span class=\"btlend-lvup\">LEVEL UP!</span>";
+                        eRml += "</div><div class=\"btlend-exp-txt\">EXP " + std::to_string(m.expTotal) +
+                                " / Next " + std::to_string(m.expNext) + "</div>";
+                        eRml += "<div class=\"btlend-exp-track\"><div class=\"btlend-exp-fill\" style=\"width: " +
+                                std::to_string(pct) + "%;\"></div></div></div>";
+                    }
+                    eRml += "</div>";
+                    if (!snap.battleEnd.drops.empty())
+                    {
+                        eRml += "<div class=\"btlend-drops\"><div>";
+                        eRml += pt ? "Itens obtidos:" : "You get!!";
+                        eRml += "</div>";
+                        for (const auto &d : snap.battleEnd.drops)
+                        {
+                            eRml += "<div class=\"btlend-drop-row\">• ";
+                            const auto dFmt = ps2gameui::formatShTextToRml(d, promptDev, btnMap);
+                            eRml += dFmt.rml;
+                            eRml += "</div>";
+                        }
+                        eRml += "</div>";
+                    }
+                    btlEndStage->SetAttribute("class", "");
+                    btlEndStage->SetInnerRML(eRml);
+                }
+            }
+        }
+
+        // 4.5 FIELD HUD (Malice, MAlarm, CMark, ScriptTimer)
+        const bool showField = !showMenu && !showBattle && !snap.title.active &&
+                               (snap.field.maliceVisible || snap.field.alarmVisible ||
+                                snap.field.markVisible || snap.field.timerVisible);
+        uint64_t fldSig = hashCombine(1u, showField ? 1u : 0u);
+        if (showField)
+        {
+            fldSig = hashCombine(fldSig, pt ? 1u : 0u);
+            fldSig = hashCombine(fldSig, (snap.field.maliceVisible ? 1u : 0u) |
+                                             (snap.field.alarmVisible ? 2u : 0u) |
+                                             (snap.field.markVisible ? 4u : 0u) |
+                                             (snap.field.timerVisible ? 8u : 0u));
+            fldSig = hashCombine(fldSig, (static_cast<uint64_t>(snap.field.maliceR) << 24) |
+                                             (static_cast<uint64_t>(snap.field.maliceG) << 16) |
+                                             (static_cast<uint64_t>(snap.field.maliceB) << 8) |
+                                             static_cast<uint64_t>(snap.field.maliceA));
+            fldSig = hashCombine(fldSig, static_cast<uint64_t>(snap.field.alarmPhase));
+            fldSig = hashCombine(fldSig, static_cast<uint64_t>(std::lround(snap.field.alarmAlpha * 20.0f)));
+            fldSig = hashCombine(fldSig, static_cast<uint64_t>(std::lround(snap.field.markX)));
+            fldSig = hashCombine(fldSig, static_cast<uint64_t>(std::lround(snap.field.markY)));
+            fldSig = hashCombine(fldSig, static_cast<uint64_t>(snap.field.markState));
+            fldSig = hashCombine(fldSig, static_cast<uint64_t>(snap.field.timerSec));
+            fldSig = hashString(fldSig, snap.field.timerText);
+        }
+        if (fldSig != g_lastFieldSig)
+        {
+            g_lastFieldSig = fldSig;
+            if (!showField)
+            {
+                fieldStage->SetAttribute("class", "hidden");
+                fieldMalice->SetAttribute("class", "hidden");
+                fieldAlarm->SetAttribute("class", "hidden");
+                fieldTimer->SetAttribute("class", "hidden");
+                fieldMark->SetAttribute("class", "hidden");
+            }
+            else
+            {
+                fieldStage->SetAttribute("class", "");
+                if (snap.field.maliceVisible)
+                {
+                    char orbStyle[96];
+                    std::snprintf(orbStyle, sizeof(orbStyle),
+                                  "background-color: rgb(%u,%u,%u);",
+                                  static_cast<unsigned>(snap.field.maliceR),
+                                  static_cast<unsigned>(snap.field.maliceG),
+                                  static_cast<unsigned>(snap.field.maliceB));
+                    std::string mRml = "<span class=\"malice-orb\" style=\"";
+                    mRml += orbStyle;
+                    mRml += "\"></span><span>";
+                    mRml += pt ? "Malícia" : "Malice";
+                    mRml += "</span>";
+                    fieldMalice->SetAttribute("class", "");
+                    fieldMalice->SetInnerRML(mRml);
+                }
+                else
+                {
+                    fieldMalice->SetAttribute("class", "hidden");
+                }
+                if (snap.field.alarmVisible)
+                {
+                    char alStyle[128];
+                    std::snprintf(alStyle, sizeof(alStyle),
+                                  "opacity: %.2f; border-color: rgb(%u,%u,%u);",
+                                  std::clamp(snap.field.alarmAlpha, 0.25f, 1.0f),
+                                  static_cast<unsigned>(snap.field.alarmR),
+                                  static_cast<unsigned>(snap.field.alarmG),
+                                  static_cast<unsigned>(snap.field.alarmB));
+                    fieldAlarm->SetAttribute("class", "");
+                    fieldAlarm->SetAttribute("style", alStyle);
+                    fieldAlarm->SetInnerRML(pt ? "ALERTA DE MALÍCIA" : "MALICE ALARM");
+                }
+                else
+                {
+                    fieldAlarm->SetAttribute("class", "hidden");
+                }
+                if (snap.field.timerVisible)
+                {
+                    const bool urgent = (snap.field.timerSec >= 0 && snap.field.timerSec <= 15);
+                    fieldTimer->SetAttribute("class", urgent ? "urgent" : "");
+                    std::string tTxt = snap.field.timerText;
+                    if (tTxt.empty())
+                    {
+                        const int mins = std::max(0, snap.field.timerSec) / 60;
+                        const int secs = std::max(0, snap.field.timerSec) % 60;
+                        char buf[32];
+                        std::snprintf(buf, sizeof(buf), "%02d:%02d", mins, secs);
+                        tTxt = buf;
+                    }
+                    std::string esc;
+                    appendXmlEscaped(esc, tTxt);
+                    fieldTimer->SetInnerRML(esc);
+                }
+                else
+                {
+                    fieldTimer->SetAttribute("class", "hidden");
+                }
+                if (snap.field.markVisible)
+                {
+                    const float px = std::clamp(snap.field.markX / 640.0f * 100.0f, 1.0f, 99.0f);
+                    const float py = std::clamp(snap.field.markY / 448.0f * 100.0f, 1.0f, 99.0f);
+                    char mkStyle[96];
+                    std::snprintf(mkStyle, sizeof(mkStyle), "left: %.2f%%; top: %.2f%%;", px, py);
+                    fieldMark->SetAttribute("class", snap.field.markState ? "alt" : "");
+                    fieldMark->SetAttribute("style", mkStyle);
+                }
+                else
+                {
+                    fieldMark->SetAttribute("class", "hidden");
+                }
+            }
+        }
+
+        // 4.6 TITLE SCREEN (Press Start / New Game / Continue / Option)
+        const bool showTitle = snap.title.active && (snap.title.pressStart || snap.title.menuOpen);
+        uint64_t ttlSig = hashCombine(1u, showTitle ? 1u : 0u);
+        if (showTitle)
+        {
+            ttlSig = hashCombine(ttlSig, pt ? 1u : 0u);
+            ttlSig = hashCombine(ttlSig, (snap.title.pressStart ? 1u : 0u) |
+                                             (snap.title.menuOpen ? 2u : 0u) |
+                                             (snap.title.hasSave ? 4u : 0u));
+            ttlSig = hashCombine(ttlSig, static_cast<uint64_t>(snap.title.cursor + 4));
+        }
+        if (ttlSig != g_lastTitleSig)
+        {
+            g_lastTitleSig = ttlSig;
+            if (!showTitle)
+            {
+                titleStage->SetAttribute("class", "hidden");
+                titlePressStart->SetAttribute("class", "hidden");
+                titleMenu->SetAttribute("class", "hidden");
+            }
+            else
+            {
+                titleStage->SetAttribute("class", "");
+                if (snap.title.pressStart && !snap.title.menuOpen)
+                {
+                    titlePressStart->SetAttribute("class", "");
+                    titlePressStart->SetInnerRML(pt ? "PRESSIONE START" : "PRESS START");
+                    titleMenu->SetAttribute("class", "hidden");
+                }
+                else
+                {
+                    titlePressStart->SetAttribute("class", "hidden");
+                    static constexpr const char *kTtlEn[3] = {"New Game", "Continue", "Option"};
+                    static constexpr const char *kTtlPt[3] = {"Novo Jogo", "Continuar", "Opções"};
+                    std::string tmRml;
+                    for (int i = 0; i < 3; ++i)
+                    {
+                        const bool sel = (snap.title.cursor == i);
+                        const bool dis = (i == 1 && !snap.title.hasSave);
+                        tmRml += "<div id=\"title-opt-" + std::to_string(i) + "\" class=\"title-opt";
+                        if (sel)
+                            tmRml += " active";
+                        if (dis)
+                            tmRml += " disabled";
+                        tmRml += "\"><span class=\"btl-cmd-tri-slot\">";
+                        if (sel)
+                            tmRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        tmRml += "</span><span>";
+                        tmRml += pt ? kTtlPt[i] : kTtlEn[i];
+                        tmRml += "</span></div>";
+                    }
+                    titleMenu->SetAttribute("class", "");
+                    titleMenu->SetInnerRML(tmRml);
+                }
+            }
+        }
+
+        // 4.7 GENERIC MIGRATED SUBMENUS (Item, Skills, Equipment, Status, Shop, Smith, WorldMap...)
+        const bool showGenericWins = !showMenu && !showBattle && !showTitle && !snap.genericWindows.empty();
+        uint64_t gwSig = hashCombine(1u, showGenericWins ? 1u : 0u);
+        if (showGenericWins)
+        {
+            gwSig = hashCombine(gwSig, static_cast<uint64_t>(promptDev));
+            for (uint8_t b : snap.buttonMap)
+                gwSig = hashCombine(gwSig, b);
+            gwSig = hashCombine(gwSig, snap.genericWindows.size());
+            for (const auto &w : snap.genericWindows)
+            {
+                gwSig = hashCombine(gwSig, w.winAddr);
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(w.type + 16));
+                gwSig = hashCombine(gwSig, (w.active ? 1u : 0u) | (w.hasCursor ? 2u : 0u));
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(w.cursorIdx + 10));
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(w.x)));
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(w.y)));
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(w.w)));
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(w.h)));
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(w.scrollX)));
+                gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(w.scrollY)));
+                for (const auto &it : w.items)
+                {
+                    gwSig = hashString(gwSig, it.text);
+                    gwSig = hashCombine(gwSig, (it.selected ? 1u : 0u) | (it.disabled ? 2u : 0u) | (it.selectable ? 4u : 0u));
+                    gwSig = hashCombine(gwSig, it.rgba);
+                    gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(it.x)));
+                    gwSig = hashCombine(gwSig, static_cast<uint64_t>(std::lround(it.y)));
+                }
+            }
+        }
+        if (gwSig != g_lastGenericWinSig)
+        {
+            g_lastGenericWinSig = gwSig;
+            if (!showGenericWins)
+            {
+                genericWinStage->SetAttribute("class", "hidden");
+                genericWinStage->SetInnerRML("");
+            }
+            else
+            {
+                std::string gRml;
+                for (size_t wi = 0; wi < snap.genericWindows.size(); ++wi)
+                {
+                    const auto &w = snap.genericWindows[wi];
+                    const float lPct = std::clamp(w.x / 640.0f * 100.0f, 0.5f, 95.0f);
+                    const float tPct = std::clamp(w.y / 448.0f * 100.0f, 0.5f, 95.0f);
+                    const float wPct = std::clamp(w.w / 640.0f * 100.0f, 4.0f, 99.5f - lPct);
+                    const float hPct = std::clamp(w.h / 448.0f * 100.0f, 4.0f, 99.5f - tPct);
+                    char wStyle[128];
+                    std::snprintf(wStyle, sizeof(wStyle),
+                                  "left: %.2f%%; top: %.2f%%; width: %.2f%%; height: %.2f%%;",
+                                  lPct, tPct, wPct, hPct);
+                    const char *winCls = (w.type >= 0) ? "gwin-frame"
+                                         : (w.type <= -3) ? "gwin-dark"
+                                                          : "gwin-clear";
+                    gRml += "<div class=\"gwin ";
+                    gRml += winCls;
+                    gRml += "\" style=\"";
+                    gRml += wStyle;
+                    gRml += "\">";
+                    const float effW = std::max(16.0f, w.w);
+                    const float effH = std::max(16.0f, w.h);
+                    for (size_t ii = 0; ii < w.items.size(); ++ii)
+                    {
+                        const auto &it = w.items[ii];
+                        const float ixPct = (it.x - w.scrollX) / effW * 100.0f;
+                        const float iyPct = (it.y - w.scrollY) / effH * 100.0f;
+                        char iStyle[96];
+                        std::snprintf(iStyle, sizeof(iStyle), "left: %.2f%%; top: %.2f%%;", ixPct, iyPct);
+                        gRml += "<div id=\"gwin-" + std::to_string(wi) + "-item-" + std::to_string(ii) +
+                                "\" class=\"gwin-item";
+                        if (it.selected)
+                            gRml += " sel";
+                        if (it.disabled)
+                            gRml += " dis";
+                        gRml += "\" style=\"";
+                        gRml += iStyle;
+                        gRml += "\">";
+                        if (it.selected && w.hasCursor)
+                            gRml += "<img class=\"gwin-tri\" src=\"mem://sh_tri_right.svg\"/>";
+                        const auto iFmt = ps2gameui::formatShTextToRml(it.text, promptDev, btnMap);
+                        gRml += iFmt.rml;
+                        gRml += "</div>";
+                    }
+                    gRml += "</div>";
+                }
+                genericWinStage->SetAttribute("class", "");
+                genericWinStage->SetInnerRML(gRml);
+            }
         }
 
         // 5. Fallback prompt strip (only when no main screen is active)
-        const bool showStandalonePrompts = !showDialog && !showMenu && !showBattle && !snap.prompts.empty();
+        const bool showStandalonePrompts =
+            !showDialog && !showMenu && !showBattle && !showTitle && !showGenericWins && !snap.prompts.empty();
         uint64_t stSig = hashCombine(1u, showStandalonePrompts ? 1u : 0u);
         if (showStandalonePrompts)
         {
@@ -3628,11 +4387,77 @@ span { display: inline; }
             if (!snap.dialogChoices.empty())
             {
                 for (size_t i = 0; i < snap.dialogChoices.size(); ++i)
-                    recordRect("choice_" + std::to_string(i), g_hudDoc->GetElementById("choice-" + std::to_string(i)));
+                    if (snap.dialogChoices[i].enabled)
+                        recordRect("choice_" + std::to_string(i), g_hudDoc->GetElementById("choice-" + std::to_string(i)));
             }
-            else if (snap.keyWaitActive)
+            else if (snap.keyWaitActive || snap.dialogActive)
             {
-                recordRect("advance", g_hudDoc->GetElementById("dialog-keywait"));
+                recordRect("advance", g_hudDoc->GetElementById("dialog-band"));
+            }
+            if (snap.commandMenuActive)
+            {
+                for (size_t i = 0; i < snap.commandMenuItems.size(); ++i)
+                    if (snap.commandMenuItems[i].enabled)
+                        recordRect("cmd_" + std::to_string(i), g_hudDoc->GetElementById("cmd-item-" + std::to_string(i)));
+                recordRect("cmd_prev", g_hudDoc->GetElementById("menu-page-prev"));
+                recordRect("cmd_next", g_hudDoc->GetElementById("menu-page-next"));
+            }
+            if (snap.inBattle)
+            {
+                if (snap.battleEnd.active)
+                {
+                    recordRect("btl_end", g_hudDoc->GetElementById("btl-end-stage"));
+                }
+                else if (snap.judgmentRing.active && snap.judgmentRing.rotating)
+                {
+                    recordRect("ring_hit", g_hudDoc->GetElementById("btl-ring-wrap"));
+                }
+                else if (snap.battleSubmenuOpen && !snap.battleSubmenuItems.empty())
+                {
+                    for (size_t i = 0; i < snap.battleSubmenuItems.size(); ++i)
+                        if (snap.battleSubmenuItems[i].enabled)
+                            recordRect("btl_sub_" + std::to_string(i), g_hudDoc->GetElementById("btl-sub-" + std::to_string(i)));
+                }
+                else if (snap.battleMenuOpen && !snap.battleMenuDimmed)
+                {
+                    for (size_t i = 0; i < snap.battleCommands.size(); ++i)
+                        if (snap.battleCommands[i].enabled)
+                            recordRect("btl_cmd_" + std::to_string(i), g_hudDoc->GetElementById("btl-cmd-" + std::to_string(i)));
+                }
+            }
+            if (snap.title.active)
+            {
+                if (snap.title.pressStart && !snap.title.menuOpen)
+                    recordRect("title_start", g_hudDoc->GetElementById("title-press-start"));
+                else if (snap.title.menuOpen)
+                {
+                    for (int i = 0; i < 3; ++i)
+                        if (i != 1 || snap.title.hasSave)
+                            recordRect("title_" + std::to_string(i), g_hudDoc->GetElementById("title-opt-" + std::to_string(i)));
+                }
+            }
+            if (!snap.commandMenuActive && !snap.inBattle && !snap.title.active && !snap.genericWindows.empty())
+            {
+                for (size_t wi = 0; wi < snap.genericWindows.size(); ++wi)
+                {
+                    const auto &w = snap.genericWindows[wi];
+                    if (!w.active || !w.hasCursor)
+                        continue;
+                    const float effW = std::max(16.0f, w.w);
+                    const float effH = std::max(16.0f, w.h);
+                    for (size_t ii = 0; ii < w.items.size(); ++ii)
+                    {
+                        const auto &it = w.items[ii];
+                        if (!it.selectable || it.disabled)
+                            continue;
+                        const float ixPct = (it.x - w.scrollX) / effW * 100.0f;
+                        const float iyPct = (it.y - w.scrollY) / effH * 100.0f;
+                        if (ixPct < -2.0f || ixPct > 98.0f || iyPct < -2.0f || iyPct > 98.0f)
+                            continue;
+                        recordRect("gwin_" + std::to_string(wi) + "_" + std::to_string(ii),
+                                   g_hudDoc->GetElementById("gwin-" + std::to_string(wi) + "-item-" + std::to_string(ii)));
+                    }
+                }
             }
             std::lock_guard<std::mutex> lock(g_hitRectsMutex);
             g_dialogHitRects = std::move(rects);
@@ -4480,7 +5305,8 @@ namespace ps2gameui
             if (g_hudCtx)
             {
                 g_hudCtx->SetDensityIndependentPixelRatio(std::max(0.5f, static_cast<float>(h) / 720.0f));
-                g_hudDoc = g_hudCtx->LoadDocumentFromMemory(kHudDocumentRml, "[nova hud]");
+                const std::string docRml = std::string(kHudDocumentRml) + kHudDocumentRmlPart2;
+                g_hudDoc = g_hudCtx->LoadDocumentFromMemory(docRml, "[nova hud]");
                 if (g_hudDoc)
                     g_hudDoc->Show();
             }
@@ -4614,8 +5440,25 @@ namespace ps2gameui
                 g_confirmHeld = true;
                 ev.confirmHeld = true;
                 ev.confirmJustPressed = true;
+                ev.isPointerClick = true;
                 emit = true;
             }
+            else if (e.button.button == SDL_BUTTON_RIGHT)
+            {
+                ev.hasPointer = true;
+                ev.pointerX = ptrDpX;
+                ev.pointerY = ptrDpY;
+                ev.cancelJustPressed = true;
+                ev.isPointerClick = true;
+                emit = true;
+            }
+            break;
+        case SDL_EVENT_MOUSE_WHEEL:
+            ev.hasPointer = true;
+            ev.pointerX = ptrDpX;
+            ev.pointerY = ptrDpY;
+            ev.wheelDelta = e.wheel.y;
+            emit = true;
             break;
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (e.button.button == SDL_BUTTON_LEFT)
@@ -4784,7 +5627,8 @@ namespace ps2gameui
                 releaseRmlHost();
                 return false;
             }
-            g_hudDoc = g_hudCtx->LoadDocumentFromMemory(kHudDocumentRml, "[nova hud test]");
+            const std::string docRml = std::string(kHudDocumentRml) + kHudDocumentRmlPart2;
+            g_hudDoc = g_hudCtx->LoadDocumentFromMemory(docRml, "[nova hud test]");
             if (g_hudDoc)
                 g_hudDoc->Show();
         }

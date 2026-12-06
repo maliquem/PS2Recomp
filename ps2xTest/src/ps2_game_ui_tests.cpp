@@ -523,6 +523,84 @@ void register_ps2_game_ui_tests()
                      "Cached Judgment Ring geometry renders consistently on repeated frames");
             c.IsTrue(bvRepeat > 120u, "Repeated Battle HUD + Ring preserves cached geometry vertex output");
 
+            // Battle Submenu items + CSearchWnd + Status badges + Post-Battle Results + High Contrast 7:1.
+            ps2post::uiHighContrast.store(true);
+            btlSnap.judgmentRing.rotating = false;
+            btlSnap.battleMenuDimmed = true;
+            btlSnap.battleSubmenuOpen = true;
+            btlSnap.battleSubmenuCursor = 0;
+            btlSnap.battleSubmenuItems = {
+                {"Death Emperor   16", "", true, true},
+                {"Raging Tiger    10", "", false, true},
+            };
+            btlSnap.battleSearchText = "Fox Face\nHP 120/120  MP 30/30  Weak: Light";
+            btlSnap.party[0].statusMask = 0x05u; // PSN + PAR
+            size_t btlExtV = 0;
+            c.IsTrue(ps2gameui::renderSnapshotForTest(btlSnap, 1280.0f, 720.0f, &btlExtV),
+                     "Battle Submenu + Search + Status Badges render in High Contrast");
+            c.IsTrue(btlExtV > 120u, "Battle extras emit vertices cleanly");
+            const auto btlSubRects = ps2gameui::queryDialogHitRects();
+            c.IsTrue(btlSubRects.size() >= 2u && btlSubRects[0].id == "btl_sub_0",
+                     "Battle Submenu exposes clickable mouse hit rects");
+
+            btlSnap.battleEnd.active = true;
+            btlSnap.battleEnd.expGained = 240;
+            btlSnap.battleEnd.cashGained = 520;
+            btlSnap.battleEnd.totalCash = 1560;
+            btlSnap.battleEnd.soulElement = 0;
+            btlSnap.battleEnd.soulPts = 4;
+            btlSnap.battleEnd.drops = {"Thera Leaf", "Pure Seed"};
+            btlSnap.battleEnd.members = {{true, "Yuri", 8, true, 120, 200, 1420, 80}};
+            size_t btlEndV = 0;
+            c.IsTrue(ps2gameui::renderSnapshotForTest(btlSnap, 1280.0f, 720.0f, &btlEndV),
+                     "Post-battle CBtlEnd screen renders cleanly");
+            c.IsTrue(btlEndV > 100u, "Post-battle screen emits vertices");
+
+            // Field HUD (Malice, MAlarm, CMark, ScriptTimer) + Generic Submenu Windows + Title.
+            ps2gameui::HudSnapshot fldSnap;
+            fldSnap.visible = true;
+            fldSnap.field.maliceVisible = true;
+            fldSnap.field.maliceR = 220;
+            fldSnap.field.maliceG = 40;
+            fldSnap.field.maliceB = 60;
+            fldSnap.field.maliceA = 200;
+            fldSnap.field.alarmVisible = true;
+            fldSnap.field.alarmAlpha = 0.8f;
+            fldSnap.field.markVisible = true;
+            fldSnap.field.markX = 320.0f;
+            fldSnap.field.markY = 200.0f;
+            fldSnap.field.timerVisible = true;
+            fldSnap.field.timerSec = 12;
+            fldSnap.field.timerText = "00:12";
+            ps2gameui::GenericWindowHud gw;
+            gw.winAddr = 0x00501000u;
+            gw.x = 40.0f; gw.y = 60.0f; gw.w = 240.0f; gw.h = 180.0f;
+            gw.type = 0; gw.active = true; gw.hasCursor = true; gw.cursorIdx = 0;
+            gw.items = {{"Thera Leaf", 12.0f, 16.0f, true, false, true, false, 0xFFE6E6E6u, 0, 0},
+                        {"8", 180.0f, 16.0f, false, false, false, true, 0xFFE6E6E6u, 1, 0}};
+            fldSnap.genericWindows.push_back(gw);
+            size_t fldV = 0;
+            c.IsTrue(ps2gameui::renderSnapshotForTest(fldSnap, 1280.0f, 720.0f, &fldV),
+                     "Field HUD and Generic Submenu Window render cleanly");
+            c.IsTrue(fldV > 60u, "Field HUD + Generic Submenu emit vertices");
+
+            ps2gameui::HudSnapshot ttlSnap;
+            ttlSnap.visible = true;
+            ttlSnap.title.active = true;
+            ttlSnap.title.menuOpen = true;
+            ttlSnap.title.cursor = 1;
+            ttlSnap.title.hasSave = true;
+            size_t ttlV = 0;
+            c.IsTrue(ps2gameui::renderSnapshotForTest(ttlSnap, 1280.0f, 720.0f, &ttlV),
+                     "Title menu renders cleanly");
+            c.IsTrue(ttlV > 40u, "Title menu emits vertices");
+            const auto ttlRects = ps2gameui::queryDialogHitRects();
+            c.Equals(ttlRects.size(), size_t{3}, "Title menu exposes 3 clickable mouse hit rects");
+
+            ps2input::queueUiPulse(0x4000u, 45, 30);
+            ps2input::clearUiPulses();
+            ps2post::uiHighContrast.store(false);
+
             ps2gameui::clearVirtualFiles();
             ps2gameui::releaseRmlHost();
             ps2gameui::freeTextures();

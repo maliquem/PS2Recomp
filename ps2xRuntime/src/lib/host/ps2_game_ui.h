@@ -172,6 +172,7 @@ namespace ps2gameui
         int maxSp = 0;
         int level = 0;
         DialogPortraitHud portrait;
+        uint16_t statusMask = 0;
     };
 
     struct CommandMenuItemHud
@@ -205,6 +206,94 @@ namespace ps2gameui
     {
         int actionType = 1;
         std::string actionLabel;
+    };
+
+    struct FieldHud
+    {
+        bool maliceVisible = false;
+        uint8_t maliceR = 0;
+        uint8_t maliceG = 0;
+        uint8_t maliceB = 0;
+        uint8_t maliceA = 0;
+
+        bool alarmVisible = false;
+        int alarmPhase = 0;
+        float alarmAlpha = 0.0f;
+        uint8_t alarmR = 225;
+        uint8_t alarmG = 0;
+        uint8_t alarmB = 0;
+
+        bool markVisible = false;
+        float markX = 0.0f;
+        float markY = 0.0f;
+        int markState = 0;
+
+        bool timerVisible = false;
+        std::string timerText;
+        int timerSec = 0;
+    };
+
+    struct TitleHud
+    {
+        bool active = false;
+        bool pressStart = false;
+        bool menuOpen = false;
+        int cursor = 0; // 0=New Game, 1=Continue, 2=Option
+        bool hasSave = false;
+    };
+
+    struct BattleEndMemberHud
+    {
+        bool active = false;
+        std::string name;
+        int level = 0;
+        bool levelUp = false;
+        uint32_t expCur = 0;
+        uint32_t expMax = 1;
+        uint32_t expTotal = 0;
+        uint32_t expNext = 0;
+    };
+
+    struct BattleEndHud
+    {
+        bool active = false;
+        uint32_t expGained = 0;
+        uint32_t cashGained = 0;
+        uint32_t totalCash = 0;
+        int soulElement = -1; // 0..5
+        uint16_t soulPts = 0;
+        std::vector<std::string> drops;
+        std::vector<BattleEndMemberHud> members;
+    };
+
+    struct GenericWindowItemHud
+    {
+        std::string text;
+        float x = 0.0f;
+        float y = 0.0f;
+        bool selected = false;
+        bool disabled = false;
+        bool selectable = false;
+        bool isNumber = false;
+        uint32_t rgba = 0xFFE6E6E6u;
+        int alignX = 0;
+        int alignY = 0;
+    };
+
+    struct GenericWindowHud
+    {
+        uint32_t winAddr = 0;
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        int type = -4;
+        bool active = false;
+        bool hasCursor = false;
+        int cursorIdx = -1;
+        float scrollX = 0.0f;
+        float scrollY = 0.0f;
+        std::vector<GenericWindowItemHud> items;
     };
 
     struct DialogChoiceHud
@@ -250,14 +339,27 @@ namespace ps2gameui
         int64_t money = -1;
         std::string playTimeText;
 
-        // Battle Command / Banner / Hint / Judgment Ring (Batalha)
+        // Battle Command / Banner / Hint / Judgment Ring / Submenu / Search / Post-Battle (Batalha)
         bool battleMenuOpen = false;
         bool battleMenuDimmed = false;
         bool battleSubmenuOpen = false;
         std::vector<CommandMenuItemHud> battleCommands;
+        std::vector<CommandMenuItemHud> battleSubmenuItems;
+        int battleSubmenuCursor = -1;
+        std::string battleSearchText;
         std::string battleBanner;
         std::string battleHint;
         JudgmentRingHud judgmentRing;
+        BattleEndHud battleEnd;
+
+        // Field HUD (Malice, MAlarm, CMark, ScriptTimer) & Title screen
+        FieldHud field;
+        TitleHud title;
+
+        // Generic migrated submenus (Item, Skills, Equipment, Graveyard, Valuables, Formation,
+        // Status, Help, Save/Load, Score, Library, Options, Shop, Smith, WorldMap, Vibration)
+        std::vector<GenericWindowHud> genericWindows;
+        std::string submenuHeader;
     };
 
     struct HudHitRect
@@ -280,6 +382,9 @@ namespace ps2gameui
         int moveDir = -1; // -1 none, or 0..3 matching FocusDir
         bool confirmHeld = false;
         bool confirmJustPressed = false;
+        bool cancelJustPressed = false;
+        bool isPointerClick = false;
+        float wheelDelta = 0.0f;
         float dtSec = 1.0f / 60.0f;
     };
     using HudInputCallback = void (*)(const HudInputEvent &ev, void *userData);
