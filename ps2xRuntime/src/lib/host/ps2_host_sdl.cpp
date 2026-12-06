@@ -446,7 +446,7 @@ namespace ps2host
         }
 
         uint64_t vt = 0u, seq = 0u;
-        if (ui || hud || !g_presenter->canInterpolate(vt, seq))
+        if (ps2menu::isOpen() || !g_presenter->canInterpolate(vt, seq))
             g_presenter->present(nullptr, ui, hud);
     }
 
@@ -638,6 +638,7 @@ namespace ps2host
         int hudW = 1280, hudH = 720;
         if (g_window)
             SDL_GetWindowSizeInPixels(g_window, &hudW, &hudH);
+        ps2gameui::collectTextures();
         ps2gameui::renderFrame(static_cast<float>(std::max(1, hudW)), static_cast<float>(std::max(1, hudH)));
 
         const bool menu = ps2menu::isOpen();
@@ -662,7 +663,6 @@ namespace ps2host
                 g_imguiDrewLastFrame = true;
             }
         }
-        ps2gameui::collectTextures();
     }
 
     bool showFps() { return g_showRate; }

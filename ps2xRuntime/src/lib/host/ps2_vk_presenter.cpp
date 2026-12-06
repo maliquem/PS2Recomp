@@ -2255,14 +2255,30 @@ struct VkPresenter::Impl
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
 
+    static void flushImGuiTextures(ImDrawData *dd)
+    {
+        if (!dd || !dd->Textures)
+            return;
+        for (ImTextureData *tex : *dd->Textures)
+        {
+            if (tex && tex->Status != ImTextureStatus_OK)
+                ImGui_ImplVulkan_UpdateTexture(tex);
+        }
+    }
+
     void recordFinalPresent(uint32_t swapIdx,
                             const OutputRect &r,
                             const ps2vk::FrameGraphOutput &postOut,
                             ImDrawData *drawData,
                             ImDrawData *hudDrawData = nullptr)
     {
+        if (imgui)
+        {
+            flushImGuiTextures(hudDrawData);
+            flushImGuiTextures(drawData);
+        }
         const bool hudHasGeom = (hudDrawData && hudDrawData->TotalVtxCount > 0 && imgui);
-        const bool renderHud = (hudDrawData && imgui && (hudDrawData->TotalVtxCount > 0 || hudDrawData->Textures != nullptr));
+        const bool renderHud = hudHasGeom;
         const bool renderMenu = (drawData && imgui);
         if (activeHdrFormat == 0)
         {

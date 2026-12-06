@@ -336,51 +336,23 @@ namespace
 
         Rml::TextureHandle LoadTexture(Rml::Vector2i &textureDimensions, const Rml::String &source) override
         {
-            std::vector<uint8_t> fileBytes;
-            if (!readWholeRmlFile(source, fileBytes))
-                return 0;
-
-            if (looksLikeSvg(source, fileBytes))
+            if (!source.empty())
             {
-                auto doc = lunasvg::Document::loadFromData(reinterpret_cast<const char *>(fileBytes.data()),
-                                                           fileBytes.size());
-                if (!doc)
-                    return 0;
-                const int w = std::max(1, static_cast<int>(std::lround(doc->width() > 0.5 ? doc->width() : 64.0)));
-                const int h = std::max(1, static_cast<int>(std::lround(doc->height() > 0.5 ? doc->height() : 64.0)));
-                lunasvg::Bitmap bmp = doc->renderToBitmap(w, h);
-                if (!bmp.valid() || !bmp.data())
-                    return 0;
-                const size_t byteCount = static_cast<size_t>(bmp.width()) * static_cast<size_t>(bmp.height()) * 4u;
-                uint8_t *px = bmp.data();
-                for (size_t i = 0; i < byteCount; i += 4u)
-                    std::swap(px[i], px[i + 2u]);
-                textureDimensions = {static_cast<int>(bmp.width()), static_cast<int>(bmp.height())};
-                return createTextureFromPremultipliedRgba(px, textureDimensions.x, textureDimensions.y);
-            }
-
-            int w = 0, h = 0, comp = 0;
-            if (stbi_uc *decoded = stbi_load_from_memory(fileBytes.data(), static_cast<int>(fileBytes.size()),
-                                                         &w, &h, &comp, 4))
-            {
-                Rml::TextureHandle tex = 0;
-                if (w > 0 && h > 0)
+                const auto it = m_sourceCache.find(source);
+                if (it != m_sourceCache.end() && it->second.tex &&
+                    it->second.tex->Status != ImTextureStatus_WantDestroy &&
+                    it->second.tex->Status != ImTextureStatus_Destroyed)
                 {
-                    textureDimensions = {w, h};
-                    tex = createTextureFromStraightRgba(decoded, w, h);
+                    it->second.lastEpoch = ++m_cacheEpoch;
+                    textureDimensions = it->second.dims;
+                    return reinterpret_cast<Rml::TextureHandle>(it->second.tex);
                 }
-                stbi_image_free(decoded);
-                return tex;
             }
 
-            std::vector<uint8_t> tgaRgba;
-            if (decodeUncompressedTga(fileBytes, tgaRgba, w, h))
-            {
-                textureDimensions = {w, h};
-                return createTextureFromStraightRgba(tgaRgba.data(), w, h);
-            }
-
-            return 0;
+            const Rml::TextureHandle handle = loadUncachedTexture(textureDimensions, source);
+            if (handle != 0 && !source.empty())
+                cacheLoadedTexture(source, reinterpret_cast<ImTextureData *>(handle), textureDimensions);
+            return handle;
         }
 
         Rml::TextureHandle GenerateTexture(Rml::Span<const Rml::byte> source, Rml::Vector2i size) override
@@ -393,23 +365,33 @@ namespace
         void ReleaseTexture(Rml::TextureHandle texture) override
         {
             auto *tex = reinterpret_cast<ImTextureData *>(texture);
-            if (!tex || shuttingDown)
+            if (!tex || shuttingDown || isTexCached(tex))
                 return;
-            m_textures.erase(std::remove(m_textures.begin(), m_textures.end(), tex), m_textures.end());
-            if (m_usedThisFrame.count(tex) != 0u)
-            {
-                m_dying.push_back(tex);
+            queueDestroyTexture(tex);
+        }
+
+        void invalidateSource(std::string_view source)
+        {
+            if (source.empty())
                 return;
-            }
-            if (tex->Status == ImTextureStatus_WantCreate)
-            {
-                eraseTextureFromImGui(tex);
-                delete tex;
+            const auto it = m_sourceCache.find(std::string(source));
+            if (it == m_sourceCache.end())
                 return;
-            }
-            tex->DestroyPixels();
-            tex->SetStatus(ImTextureStatus_WantDestroy);
-            m_dying.push_back(tex);
+            ImTextureData *tex = it->second.tex;
+            m_sourceCache.erase(it);
+            if (!isTexCached(tex))
+                queueDestroyTexture(tex);
+        }
+
+        void clearSourceCache()
+        {
+            std::vector<ImTextureData *> stale;
+            stale.reserve(m_sourceCache.size());
+            for (const auto &kv : m_sourceCache)
+                stale.push_back(kv.second.tex);
+            m_sourceCache.clear();
+            for (ImTextureData *tex : stale)
+                queueDestroyTexture(tex);
         }
 
         void EnableScissorRegion(bool enable) override { m_scissor = enable; }
@@ -489,6 +471,7 @@ namespace
 
         void freeAll()
         {
+            m_sourceCache.clear();
             auto eraseAndDelete = [](ImTextureData *tex) {
                 if (!tex)
                     return;
@@ -514,6 +497,124 @@ namespace
             if (tex->RefCount > 0)
                 ImGui::UnregisterUserTexture(tex);
             ImGui::GetPlatformIO().Textures.find_erase(tex);
+        }
+
+        Rml::TextureHandle loadUncachedTexture(Rml::Vector2i &textureDimensions, const Rml::String &source)
+        {
+            std::vector<uint8_t> fileBytes;
+            if (!readWholeRmlFile(source, fileBytes))
+                return 0;
+
+            if (looksLikeSvg(source, fileBytes))
+            {
+                auto doc = lunasvg::Document::loadFromData(reinterpret_cast<const char *>(fileBytes.data()),
+                                                           fileBytes.size());
+                if (!doc)
+                    return 0;
+                const int w = std::max(1, static_cast<int>(std::lround(doc->width() > 0.5 ? doc->width() : 64.0)));
+                const int h = std::max(1, static_cast<int>(std::lround(doc->height() > 0.5 ? doc->height() : 64.0)));
+                lunasvg::Bitmap bmp = doc->renderToBitmap(w, h);
+                if (!bmp.valid() || !bmp.data())
+                    return 0;
+                const size_t byteCount = static_cast<size_t>(bmp.width()) * static_cast<size_t>(bmp.height()) * 4u;
+                uint8_t *px = bmp.data();
+                for (size_t i = 0; i < byteCount; i += 4u)
+                    std::swap(px[i], px[i + 2u]);
+                textureDimensions = {static_cast<int>(bmp.width()), static_cast<int>(bmp.height())};
+                return createTextureFromPremultipliedRgba(px, textureDimensions.x, textureDimensions.y);
+            }
+
+            int w = 0, h = 0, comp = 0;
+            if (stbi_uc *decoded = stbi_load_from_memory(fileBytes.data(), static_cast<int>(fileBytes.size()),
+                                                         &w, &h, &comp, 4))
+            {
+                Rml::TextureHandle tex = 0;
+                if (w > 0 && h > 0)
+                {
+                    textureDimensions = {w, h};
+                    tex = createTextureFromStraightRgba(decoded, w, h);
+                }
+                stbi_image_free(decoded);
+                return tex;
+            }
+
+            std::vector<uint8_t> tgaRgba;
+            if (decodeUncompressedTga(fileBytes, tgaRgba, w, h))
+            {
+                textureDimensions = {w, h};
+                return createTextureFromStraightRgba(tgaRgba.data(), w, h);
+            }
+
+            return 0;
+        }
+
+        bool isTexCached(const ImTextureData *tex) const
+        {
+            for (const auto &kv : m_sourceCache)
+                if (kv.second.tex == tex)
+                    return true;
+            return false;
+        }
+
+        void queueDestroyTexture(ImTextureData *tex)
+        {
+            if (!tex || shuttingDown)
+                return;
+            m_textures.erase(std::remove(m_textures.begin(), m_textures.end(), tex), m_textures.end());
+            if (m_usedThisFrame.count(tex) != 0u)
+            {
+                m_dying.push_back(tex);
+                return;
+            }
+            if (tex->Status == ImTextureStatus_WantCreate)
+            {
+                eraseTextureFromImGui(tex);
+                delete tex;
+                return;
+            }
+            tex->DestroyPixels();
+            tex->SetStatus(ImTextureStatus_WantDestroy);
+            m_dying.push_back(tex);
+        }
+
+        void cacheLoadedTexture(const std::string &source, ImTextureData *tex, Rml::Vector2i dims)
+        {
+            if (!tex || source.empty())
+                return;
+            auto oldIt = m_sourceCache.find(source);
+            if (oldIt != m_sourceCache.end())
+            {
+                ImTextureData *prev = oldIt->second.tex;
+                m_sourceCache.erase(oldIt);
+                if (prev != tex && !isTexCached(prev))
+                    queueDestroyTexture(prev);
+            }
+            while (m_sourceCache.size() >= kMaxCachedSources)
+            {
+                auto victim = m_sourceCache.end();
+                for (auto it = m_sourceCache.begin(); it != m_sourceCache.end(); ++it)
+                {
+                    if (m_usedThisFrame.count(it->second.tex) != 0u)
+                        continue;
+                    if (victim == m_sourceCache.end() || it->second.lastEpoch < victim->second.lastEpoch)
+                        victim = it;
+                }
+                if (victim == m_sourceCache.end())
+                {
+                    for (auto it = m_sourceCache.begin(); it != m_sourceCache.end(); ++it)
+                    {
+                        if (victim == m_sourceCache.end() || it->second.lastEpoch < victim->second.lastEpoch)
+                            victim = it;
+                    }
+                }
+                if (victim == m_sourceCache.end())
+                    break;
+                ImTextureData *evictTex = victim->second.tex;
+                m_sourceCache.erase(victim);
+                if (!isTexCached(evictTex))
+                    queueDestroyTexture(evictTex);
+            }
+            m_sourceCache[source] = CachedSourceTex{tex, dims, ++m_cacheEpoch};
         }
         struct Geometry
         {
@@ -579,6 +680,15 @@ namespace
         ImVec2 m_clipMin{0.0f, 0.0f};
         ImVec2 m_clipMax{0.0f, 0.0f};
         ImTextureData *m_whiteTex = nullptr;
+        static constexpr size_t kMaxCachedSources = 64u;
+        struct CachedSourceTex
+        {
+            ImTextureData *tex = nullptr;
+            Rml::Vector2i dims{0, 0};
+            uint64_t lastEpoch = 0u;
+        };
+        std::unordered_map<std::string, CachedSourceTex> m_sourceCache;
+        uint64_t m_cacheEpoch = 1u;
         std::vector<ImTextureData *> m_textures;
         std::vector<ImTextureData *> m_dying;
         std::unordered_set<ImTextureData *> m_usedThisFrame;
@@ -1325,7 +1435,12 @@ span { display: inline; }
     uint64_t g_lastTopSig = 0u;
     uint64_t g_lastPromptSig = 0u;
     uint64_t g_lastPartySig = 0u;
-    uint64_t g_lastDialogSig = 0u;
+    uint64_t g_lastDialogStageSig = 0u;
+    uint64_t g_lastDialogPortraitSig = 0u;
+    uint64_t g_lastDialogHeadSig = 0u;
+    uint64_t g_lastDialogTextSig = 0u;
+    uint64_t g_lastDialogChoicesSig = 0u;
+    uint64_t g_lastDialogKeyWaitSig = 0u;
 
     std::atomic<int> g_cachedPtLang{-1};
 
@@ -1349,7 +1464,12 @@ span { display: inline; }
         g_lastTopSig = 0u;
         g_lastPromptSig = 0u;
         g_lastPartySig = 0u;
-        g_lastDialogSig = 0u;
+        g_lastDialogStageSig = 0u;
+        g_lastDialogPortraitSig = 0u;
+        g_lastDialogHeadSig = 0u;
+        g_lastDialogTextSig = 0u;
+        g_lastDialogChoicesSig = 0u;
+        g_lastDialogKeyWaitSig = 0u;
     }
 
     uint64_t hashCombine(uint64_t seed, uint64_t val)
@@ -1696,7 +1816,7 @@ span { display: inline; }
             }
         }
 
-        // 5. Phase 2 Dialog stage (portrait above strip, speaker pill, text + typewriter, choices, KeyWait SVG)
+        // 5. Phase 2 Dialog stage (split sub-signatures so typewriter ticks don't rebuild portrait/choices/KeyWait DOM)
         const bool showDialog = snap.dialogActive || !snap.dialogText.empty() || !snap.dialogChoices.empty() ||
                                 snap.dialogPortrait.visible;
         const size_t revealLimit = showDialog ? computeTypewriterLimit(snap.dialogText, promptDev, btnMap, progressiveReveal)
@@ -1704,40 +1824,16 @@ span { display: inline; }
         const bool showKeyWait = snap.keyWaitActive && snap.dialogChoices.empty() &&
                                  (revealLimit == std::string::npos);
 
-        uint64_t dialogSig = hashCombine(1u, showDialog ? 1u : 0u);
-        dialogSig = hashCombine(dialogSig, snap.dialogIsInfo ? 1u : 0u);
-        dialogSig = hashCombine(dialogSig, showKeyWait ? 1u : 0u);
-        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.keyWaitActionType));
-        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snappedScale));
-        dialogSig = hashCombine(dialogSig, highContrast ? 1u : 0u);
-        dialogSig = hashCombine(dialogSig, colorblind ? 2u : 0u);
-        dialogSig = hashCombine(dialogSig, pt ? 4u : 0u);
-        dialogSig = hashString(dialogSig, snap.speaker);
-        dialogSig = hashString(dialogSig, snap.dialogText);
-        dialogSig = hashCombine(dialogSig, snap.dialogPortrait.visible ? 1u : 0u);
-        dialogSig = hashCombine(dialogSig, snap.dialogPortrait.portraitId);
-        dialogSig = hashString(dialogSig, snap.dialogPortrait.virtualPath);
-        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.dialogPortrait.width));
-        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.dialogPortrait.height));
-        dialogSig = hashCombine(dialogSig, snap.dialogPortrait.rightSide ? 1u : 0u);
-        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.selectedChoiceIndex + 100));
-        dialogSig = hashCombine(dialogSig, snap.dialogChoices.size());
-        for (const auto &ch : snap.dialogChoices)
+        if (!showDialog)
         {
-            dialogSig = hashString(dialogSig, ch.label);
-            dialogSig = hashCombine(dialogSig, ch.selected ? 1u : 0u);
-            dialogSig = hashCombine(dialogSig, ch.enabled ? 2u : 0u);
-        }
-        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(promptDev));
-        for (uint8_t b : snap.buttonMap)
-            dialogSig = hashCombine(dialogSig, b);
-        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(revealLimit));
-
-        if (dialogSig != g_lastDialogSig)
-        {
-            g_lastDialogSig = dialogSig;
-            if (!showDialog)
+            if (g_lastDialogStageSig != 1u)
             {
+                g_lastDialogStageSig = 1u;
+                g_lastDialogPortraitSig = 0u;
+                g_lastDialogHeadSig = 0u;
+                g_lastDialogTextSig = 0u;
+                g_lastDialogChoicesSig = 0u;
+                g_lastDialogKeyWaitSig = 0u;
                 dialogStage->SetAttribute("class", "hidden");
                 dialogPortraitRow->SetAttribute("class", "hidden");
                 dialogPortraitRow->SetInnerRML("");
@@ -1750,12 +1846,32 @@ span { display: inline; }
                 dialogFooter->SetAttribute("class", "hidden");
                 dialogKeyWait->SetInnerRML("");
             }
-            else
+        }
+        else
+        {
+            const uint64_t stageSig = hashCombine(2u, snap.dialogIsInfo ? 1u : 0u);
+            if (stageSig != g_lastDialogStageSig)
             {
+                g_lastDialogStageSig = stageSig;
                 dialogStage->SetAttribute("class", "");
                 dialogWrap->SetAttribute("class", snap.dialogIsInfo ? "info-box" : "");
+            }
 
-                // Portrait row strictly above #dialog-wrap (never touches or overlaps dialogue text)
+            // Portrait row strictly above #dialog-wrap (never touches or overlaps dialogue text)
+            uint64_t portraitSig = hashCombine(1u, snap.dialogPortrait.visible ? 1u : 0u);
+            if (snap.dialogPortrait.visible && !snap.dialogPortrait.virtualPath.empty() &&
+                snap.dialogPortrait.width > 0 && snap.dialogPortrait.height > 0)
+            {
+                portraitSig = hashCombine(portraitSig, snap.dialogPortrait.portraitId);
+                portraitSig = hashString(portraitSig, snap.dialogPortrait.virtualPath);
+                portraitSig = hashCombine(portraitSig, static_cast<uint64_t>(snap.dialogPortrait.width));
+                portraitSig = hashCombine(portraitSig, static_cast<uint64_t>(snap.dialogPortrait.height));
+                portraitSig = hashCombine(portraitSig, snap.dialogPortrait.rightSide ? 1u : 0u);
+                portraitSig = hashCombine(portraitSig, static_cast<uint64_t>(snappedScale));
+            }
+            if (portraitSig != g_lastDialogPortraitSig)
+            {
+                g_lastDialogPortraitSig = portraitSig;
                 if (snap.dialogPortrait.visible && !snap.dialogPortrait.virtualPath.empty() &&
                     snap.dialogPortrait.width > 0 && snap.dialogPortrait.height > 0)
                 {
@@ -1780,8 +1896,16 @@ span { display: inline; }
                     dialogPortraitRow->SetAttribute("class", "hidden");
                     dialogPortraitRow->SetInnerRML("");
                 }
+            }
 
-                // Speaker name
+            // Speaker name
+            uint64_t headSig = hashString(1u, snap.speaker);
+            headSig = hashCombine(headSig, static_cast<uint64_t>(promptDev));
+            for (uint8_t b : snap.buttonMap)
+                headSig = hashCombine(headSig, b);
+            if (headSig != g_lastDialogHeadSig)
+            {
+                g_lastDialogHeadSig = headSig;
                 if (snap.speaker.empty())
                 {
                     dialogHead->SetAttribute("class", "hidden");
@@ -1797,13 +1921,37 @@ span { display: inline; }
                     spk += "</span>";
                     dialogHead->SetInnerRML(spk);
                 }
+            }
 
-                // Multi-line dialogue body (with inline %b SVG prompts)
+            // Multi-line dialogue body (with inline %b SVG prompts)
+            uint64_t textSig = hashString(1u, snap.dialogText);
+            textSig = hashCombine(textSig, static_cast<uint64_t>(promptDev));
+            for (uint8_t b : snap.buttonMap)
+                textSig = hashCombine(textSig, b);
+            textSig = hashCombine(textSig, static_cast<uint64_t>(revealLimit));
+            if (textSig != g_lastDialogTextSig)
+            {
+                g_lastDialogTextSig = textSig;
                 const ps2gameui::ShFormattedText fmt =
                     ps2gameui::formatShTextToRml(snap.dialogText, promptDev, btnMap, revealLimit);
                 dialogText->SetInnerRML(fmt.rml);
+            }
 
-                // Choice items list
+            // Choice items list
+            uint64_t choicesSig = hashCombine(1u, snap.dialogChoices.size());
+            choicesSig = hashCombine(choicesSig, static_cast<uint64_t>(snap.selectedChoiceIndex + 100));
+            choicesSig = hashCombine(choicesSig, static_cast<uint64_t>(promptDev));
+            for (uint8_t b : snap.buttonMap)
+                choicesSig = hashCombine(choicesSig, b);
+            for (const auto &ch : snap.dialogChoices)
+            {
+                choicesSig = hashString(choicesSig, ch.label);
+                choicesSig = hashCombine(choicesSig, ch.selected ? 1u : 0u);
+                choicesSig = hashCombine(choicesSig, ch.enabled ? 2u : 0u);
+            }
+            if (choicesSig != g_lastDialogChoicesSig)
+            {
+                g_lastDialogChoicesSig = choicesSig;
                 if (snap.dialogChoices.empty())
                 {
                     dialogChoices->SetAttribute("class", "hidden");
@@ -1833,8 +1981,20 @@ span { display: inline; }
                     }
                     dialogChoices->SetInnerRML(chRml);
                 }
+            }
 
-                // KeyWait confirm glyph (dynamic 0x100030 + active device SVG)
+            // KeyWait confirm glyph (dynamic 0x100030 + active device SVG)
+            uint64_t kwSig = hashCombine(1u, showKeyWait ? 1u : 0u);
+            kwSig = hashCombine(kwSig, static_cast<uint64_t>(snap.keyWaitActionType));
+            kwSig = hashCombine(kwSig, static_cast<uint64_t>(promptDev));
+            kwSig = hashCombine(kwSig, highContrast ? 1u : 0u);
+            kwSig = hashCombine(kwSig, colorblind ? 2u : 0u);
+            kwSig = hashCombine(kwSig, pt ? 4u : 0u);
+            for (uint8_t b : snap.buttonMap)
+                kwSig = hashCombine(kwSig, b);
+            if (kwSig != g_lastDialogKeyWaitSig)
+            {
+                g_lastDialogKeyWaitSig = kwSig;
                 if (showKeyWait)
                 {
                     const ps2gameui::PromptGlyph kwGlyph =
@@ -2027,8 +2187,12 @@ namespace ps2gameui
 
     void registerVirtualFile(const std::string &virtualPath, std::string bytes)
     {
-        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
-        g_virtualFiles[virtualPath] = std::move(bytes);
+        {
+            std::lock_guard<std::mutex> lock(g_virtualFileMutex);
+            g_virtualFiles[virtualPath] = std::move(bytes);
+        }
+        if (g_renderInterface)
+            g_renderInterface->invalidateSource(virtualPath);
     }
 
     bool readVirtualFile(const std::string &virtualPath, std::string &outBytes)
@@ -2045,8 +2209,12 @@ namespace ps2gameui
     {
         if (virtualPath.empty())
             return;
-        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
-        g_virtualFiles.erase(virtualPath);
+        {
+            std::lock_guard<std::mutex> lock(g_virtualFileMutex);
+            g_virtualFiles.erase(virtualPath);
+        }
+        if (g_renderInterface)
+            g_renderInterface->invalidateSource(virtualPath);
     }
 
     std::vector<HudHitRect> queryDialogHitRects()
@@ -2057,8 +2225,12 @@ namespace ps2gameui
 
     void clearVirtualFiles()
     {
-        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
-        g_virtualFiles.clear();
+        {
+            std::lock_guard<std::mutex> lock(g_virtualFileMutex);
+            g_virtualFiles.clear();
+        }
+        if (g_renderInterface)
+            g_renderInterface->clearSourceCache();
     }
 
     bool isPtLanguage()

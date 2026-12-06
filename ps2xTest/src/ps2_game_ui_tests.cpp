@@ -213,6 +213,9 @@ void register_ps2_game_ui_tests()
             c.IsTrue(svgTex != 0, "LoadTexture rasterizes virtual SVG via lunasvg");
             c.Equals(svgDims.x, 32, "SVG width 32");
             c.Equals(svgDims.y, 32, "SVG height 32");
+            Rml::Vector2i svgDims2(0, 0);
+            const Rml::TextureHandle svgTexCached = ri->LoadTexture(svgDims2, "mem://test_ring.svg");
+            c.Equals(svgTexCached, svgTex, "LoadTexture returns cached SVG texture without re-rasterizing");
 
             Rml::Vector2i tgaDims(0, 0);
             const Rml::TextureHandle tgaTex = ri->LoadTexture(tgaDims, "mem://dot.tga");
@@ -221,6 +224,13 @@ void register_ps2_game_ui_tests()
 
             ri->ReleaseTexture(svgTex);
             ri->ReleaseTexture(tgaTex);
+            const Rml::TextureHandle tgaTexAfterRelease = ri->LoadTexture(tgaDims, "mem://dot.tga");
+            c.Equals(tgaTexAfterRelease, tgaTex, "ReleaseTexture preserves cached source until unregistered");
+            ps2gameui::unregisterVirtualFile("mem://dot.tga");
+            ps2gameui::registerVirtualFile("mem://dot.tga", makeSolid1x1Tga(0, 255, 0, 255));
+            const Rml::TextureHandle tgaTexAfterUnreg = ri->LoadTexture(tgaDims, "mem://dot.tga");
+            c.IsTrue(tgaTexAfterUnreg != 0 && tgaTexAfterUnreg != tgaTex,
+                     "unregisterVirtualFile invalidates cached texture source");
 
             ps2post::uiMode.store(static_cast<int>(ps2post::UiMode::Nova));
             ps2post::uiTextScalePct.store(125);
