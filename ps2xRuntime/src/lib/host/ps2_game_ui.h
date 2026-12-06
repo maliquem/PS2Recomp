@@ -34,6 +34,7 @@ namespace ps2gameui
 
     // Virtual read-only memory files ("mem://name.svg", "mem://icon.png", etc.) for RmlUi SVG / images.
     void registerVirtualFile(const std::string &virtualPath, std::string bytes);
+    void unregisterVirtualFile(const std::string &virtualPath);
     void clearVirtualFiles();
 
     // Thread-safe cached UI language query (resolves "ui.language" / SDL locale).
@@ -162,15 +163,38 @@ namespace ps2gameui
         std::string actionLabel;
     };
 
+    struct DialogChoiceHud
+    {
+        std::string label;
+        bool selected = false;
+        bool enabled = true;
+    };
+
+    struct DialogPortraitHud
+    {
+        bool visible = false;
+        uint32_t portraitId = 0;
+        std::string virtualPath; // e.g. "mem://sh_face_0_abc123.tga"
+        int width = 0;
+        int height = 0;
+        bool rightSide = false;
+    };
+
     struct HudSnapshot
     {
         bool visible = false;
         bool inBattle = false;
         bool dialogActive = false;
+        bool keyWaitActive = false;
+        int keyWaitActionType = 1;
+        bool dialogIsInfo = false;
         uint64_t sourceRevision = 0;
         std::string modeBadge;
         std::string speaker;
         std::string dialogText;
+        DialogPortraitHud dialogPortrait;
+        std::vector<DialogChoiceHud> dialogChoices;
+        int selectedChoiceIndex = -1;
         std::vector<PartyMemberHud> party;
         bool hasButtonMap = false;
         std::array<uint8_t, 4> buttonMap{0x0Cu, 0x0Du, 0x0Eu, 0x0Fu};
@@ -178,6 +202,18 @@ namespace ps2gameui
         std::string focusHint;
         float holdProgress = 0.0f;
     };
+
+    struct HudHitRect
+    {
+        std::string id;
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+    };
+
+    // Returns rendered dialogue choice & keywait boxes in dp coordinates (same space as pointer events).
+    std::vector<HudHitRect> queryDialogHitRects();
 
     struct HudInputEvent
     {

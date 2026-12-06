@@ -209,6 +209,57 @@ void register_ps2_game_ui_tests()
             c.IsTrue(vtxCount > 24u, "rendered vertices non-trivial");
             c.IsTrue(cmdCount >= 1u, "rendered command buffer non-empty");
 
+            // Phase 2 checks: portrait TGA above bottom strip, choices, KeyWait SVG, 80%/150% scale, 4:3/16:9, HC 7:1.
+            ps2gameui::registerVirtualFile("mem://test_face_sepia.tga", makeSolid1x1Tga(192, 144, 96, 255));
+            ps2gameui::HudSnapshot dlgPhase2;
+            dlgPhase2.visible = true;
+            dlgPhase2.dialogActive = true;
+            dlgPhase2.keyWaitActive = true;
+            dlgPhase2.keyWaitActionType = 1;
+            dlgPhase2.modeBadge = "UI NOVA · DIÁLOGO";
+            dlgPhase2.speaker = "Alice";
+            dlgPhase2.dialogText = "Cuidado, Yuri!$Use %b1 para avançar ou %b4 / %b13 — corações & anéis àáâãçéêíóôõú!";
+            dlgPhase2.dialogPortrait = {true, 7u, "mem://test_face_sepia.tga", 96, 96, false};
+            dlgPhase2.dialogChoices = {
+                {"Seguir em frente", true, true},
+                {"Examinar ao redor", false, true},
+            };
+            dlgPhase2.selectedChoiceIndex = 0;
+
+            for (int scale : {80, 150})
+            {
+                ps2post::uiTextScalePct.store(scale);
+                ps2post::uiHighContrast.store(scale == 150);
+                ps2post::uiSubtitleBg.store(scale == 80);
+                for (float w : {1280.0f, 960.0f})
+                {
+                    size_t dv = 0, dc = 0;
+                    c.IsTrue(ps2gameui::renderSnapshotForTest(dlgPhase2, w, 720.0f, &dv, &dc),
+                             "Phase 2 dialogue with portrait/choices renders in 16:9 and 4:3");
+                    c.IsTrue(dv > 40u && dc >= 1u, "Phase 2 dialogue emits HUD geometry");
+                    const auto rects = ps2gameui::queryDialogHitRects();
+                    c.Equals(rects.size(), size_t{2}, "renders hit rects for both dialogue choices");
+                    if (rects.size() == 2u)
+                    {
+                        c.IsTrue(rects[0].y + rects[0].h <= rects[1].y + 1.0f,
+                                 "choice items stack vertically without overlap");
+                        c.IsTrue(rects[0].x >= 0.0f && rects[0].x + rects[0].w <= w + 1.0f,
+                                 "choice box stays inside viewport horizontal bounds");
+                    }
+                }
+            }
+
+            // KeyWait-only (no choices) emits advance hit rect cleanly with Keyboard override.
+            dlgPhase2.dialogChoices.clear();
+            dlgPhase2.selectedChoiceIndex = -1;
+            ps2post::uiPromptMode.store(4); // Keyboard
+            c.IsTrue(ps2gameui::renderSnapshotForTest(dlgPhase2, 1280.0f, 720.0f, &vtxCount, &cmdCount),
+                     "Phase 2 KeyWait dialogue renders with Keyboard SVG badge");
+            const auto kwRects = ps2gameui::queryDialogHitRects();
+            c.Equals(kwRects.size(), size_t{1}, "KeyWait hit rect recorded when choices empty");
+            if (!kwRects.empty())
+                c.Equals(kwRects[0].id, std::string("advance"), "KeyWait hit rect id is advance");
+
             ps2gameui::clearVirtualFiles();
             ps2gameui::releaseRmlHost();
             ps2gameui::freeTextures();

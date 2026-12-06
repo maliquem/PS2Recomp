@@ -886,11 +886,8 @@ span { display: inline; }
 
 /* Compact Nova UI phase badge inside #left-dock so it never collides with game top-right plates */
 #top-strip {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  gap: 5dp;
-  width: 100%;
+  display: block;
+  width: auto;
   margin-bottom: 5dp;
   white-space: nowrap;
   background-color: #14100de8;
@@ -908,80 +905,245 @@ span { display: inline; }
 }
 
 .mode-badge {
+  display: inline-block;
   color: #ffd200;
   font-size: 12.5dp;
   font-weight: bold;
   letter-spacing: 0.3dp;
+  margin-right: 5dp;
   white-space: nowrap;
 }
 
 .focus-pill {
+  display: inline-block;
   color: #4fffc7;
   font-size: 12dp;
   margin-left: 4dp;
   white-space: nowrap;
 }
 
-/* Dialogue parchment panel placed in upper-right clear zone for Phase 1 so PS2 portrait & box stay uncovered */
-#dialog-wrap {
+/* Phase 2 Dialogue Stage: bottom safe area, centered strip in 16:9 and 4:3, no hard box border */
+#dialog-stage {
   position: absolute;
-  left: 40%;
-  right: 12dp;
-  top: 6dp;
-  padding: 9dp 14dp;
-  background-color: #292016ee;
-  border-top: 2dp #b8985c66;
-  border-bottom: 2dp #7a5e3266;
-  border-radius: 1dp;
+  left: 4%;
+  right: 4%;
+  bottom: 16dp;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
 }
 
-#dialog-wrap.hidden {
+#dialog-stage.hidden {
   display: none;
 }
 
+#dialog-anchor {
+  width: 100%;
+  max-width: 920dp;
+  display: block;
+}
+
+#dialog-portrait-row {
+  width: auto;
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: flex-end;
+  padding: 0dp 10dp;
+  margin-bottom: 4dp;
+}
+
+#dialog-portrait-row.right {
+  justify-content: flex-end;
+}
+
+#dialog-portrait-row.hidden {
+  display: none;
+}
+
+#dialog-portrait-frame {
+  display: block;
+  flex: 0 0 auto;
+  padding: 3dp;
+  background-color: #0b0908b8;
+  border-bottom: 2dp #ffd20088;
+}
+
+#hud-root.hc #dialog-portrait-frame {
+  background-color: #000000eb;
+  border: 2dp #ffffff;
+}
+
+#dialog-portrait-img {
+  display: block;
+}
+
+#dialog-wrap {
+  width: auto;
+  padding: 12dp 20dp 14dp 20dp;
+  background-color: #0908088c;
+  border-radius: 2dp;
+}
+
 #hud-root.subbg #dialog-wrap {
-  background-color: #0b0907f2;
+  background-color: #0a0908d6;
 }
 
 #hud-root.hc #dialog-wrap {
-  background-color: #000000fa;
+  background-color: #000000f5;
   border-top: 2dp #ffffff;
   border-bottom: 2dp #ffffff;
 }
 
+#dialog-wrap.info-box {
+  margin-left: auto;
+  margin-right: auto;
+  width: 82%;
+  background-color: #100e0ce4;
+}
+
 #dialog-head {
   height: auto;
-  margin-bottom: 6dp;
+  margin-bottom: 5dp;
+}
+
+#dialog-head.hidden {
+  display: none;
 }
 
 #speaker-pill {
   display: inline-block;
-  padding: 2dp 12dp;
+  padding: 2dp 11dp;
   margin-right: 10dp;
-  background-color: #463524;
-  border-left: 3dp #ffd200;
-  color: #ffd200;
+  background-color: #9e0000e6;
+  border-left: 3dp #e10000;
+  color: #f6efe2;
   font-weight: bold;
-  font-size: 0.95em;
+  font-size: 0.90em;
+  letter-spacing: 0.3dp;
 }
 
 #hud-root.hc #speaker-pill {
-  background-color: #1e1a12;
-  color: #ffe766;
+  background-color: #000000;
+  border: 1dp #e10000;
+  border-left: 4dp #e10000;
+  color: #ffd200;
 }
 
 #dialog-text {
-  color: #f8eed9;
-  font-size: 1.08em;
-  line-height: 1.38;
+  color: #e6e6e6;
+  font-size: 1.05em;
+  line-height: 1.34;
 }
 
 #hud-root.hc #dialog-text {
   color: #ffffff;
 }
 
+.inline-prompt-svg {
+  display: inline-block;
+  vertical-align: middle;
+  margin: 0dp 3dp;
+}
+
+.sh-btn-lbl {
+  color: #ffd200;
+  font-weight: bold;
+  font-size: 0.85em;
+  margin-right: 3dp;
+}
+
+#dialog-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 4dp;
+  margin-top: 8dp;
+}
+
+#dialog-choices.hidden {
+  display: none;
+}
+
+.choice-item {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8dp;
+  padding: 5dp 12dp;
+  background-color: #181410aa;
+  border-left: 3dp #ffffff22;
+  color: #e6e6e6;
+  font-size: 0.98em;
+}
+
+.choice-item.active {
+  background-color: #10332b9e;
+  border-left: 4dp #4fffc7;
+  color: #4fffc7;
+  font-weight: bold;
+}
+
+.choice-item.disabled {
+  color: #88847c;
+}
+
+#hud-root.hc .choice-item {
+  background-color: #080808;
+  border-left: 3dp #666666;
+  color: #ffffff;
+}
+
+#hud-root.hc .choice-item.active {
+  background-color: #00382e;
+  border: 1dp #4fffc7;
+  border-left: 4dp #4fffc7;
+  color: #4fffc7;
+}
+
+.choice-cursor {
+  display: inline-block;
+  width: 14dp;
+  color: #4fffc7;
+  font-weight: bold;
+}
+
+#dialog-footer {
+  display: flex;
+  flex-direction: row;
+  justify-content: flex-end;
+  align-items: center;
+  margin-top: 5dp;
+  min-height: 22dp;
+}
+
+#dialog-footer.hidden {
+  display: none;
+}
+
+#dialog-keywait {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6dp;
+  padding: 2dp 9dp;
+  background-color: #14110ed4;
+  border-radius: 2dp;
+}
+
+#hud-root.hc #dialog-keywait {
+  background-color: #000000;
+  border: 1dp #ffffff;
+}
+
+.kw-label {
+  color: #ffd200;
+  font-size: 0.78em;
+  font-weight: bold;
+}
+
 /* Dialogue Palette tags %p0..%p9 */
-.sh-pal-0 { color: #f8eed9; }
+.sh-pal-0 { color: #e6e6e6; }
 .sh-pal-1 { color: #ff6b6b; }
 .sh-pal-2 { color: #4fffc7; }
 .sh-pal-3 { color: #ffd200; }
@@ -1095,7 +1257,7 @@ span { display: inline; }
 #prompt-bar {
   display: block;
   clear: both;
-  width: 100%;
+  width: auto;
   margin-bottom: 5dp;
   padding: 3dp 9dp;
   background-color: #14100de8;
@@ -1140,7 +1302,17 @@ span { display: inline; }
     <div id="prompt-bar" class="hidden"></div>
     <div id="party-panel" class="hidden"></div>
   </div>
-  <div id="dialog-wrap" class="hidden"><div id="dialog-head"></div><div id="dialog-text"></div></div>
+  <div id="dialog-stage" class="hidden">
+    <div id="dialog-anchor">
+      <div id="dialog-portrait-row" class="hidden"></div>
+      <div id="dialog-wrap">
+        <div id="dialog-head" class="hidden"></div>
+        <div id="dialog-text"></div>
+        <div id="dialog-choices" class="hidden"></div>
+        <div id="dialog-footer" class="hidden"><div id="dialog-keywait"></div></div>
+      </div>
+    </div>
+  </div>
 </div></body></rml>)";
 
     SDL_Window *g_hudWindow = nullptr;
@@ -1175,6 +1347,9 @@ span { display: inline; }
     size_t g_twTotalChars = 0u;
     uint64_t g_twStartNs = 0u;
 
+    std::mutex g_hitRectsMutex;
+    std::vector<ps2gameui::HudHitRect> g_dialogHitRects;
+
     void resetCachedSignatures()
     {
         g_lastRootSig = 0u;
@@ -1200,12 +1375,28 @@ span { display: inline; }
     bool snapshotsEqual(const ps2gameui::HudSnapshot &a, const ps2gameui::HudSnapshot &b)
     {
         if (a.visible != b.visible || a.inBattle != b.inBattle || a.dialogActive != b.dialogActive ||
+            a.keyWaitActive != b.keyWaitActive || a.keyWaitActionType != b.keyWaitActionType ||
+            a.dialogIsInfo != b.dialogIsInfo || a.selectedChoiceIndex != b.selectedChoiceIndex ||
+            a.dialogPortrait.visible != b.dialogPortrait.visible ||
+            a.dialogPortrait.portraitId != b.dialogPortrait.portraitId ||
+            a.dialogPortrait.virtualPath != b.dialogPortrait.virtualPath ||
+            a.dialogPortrait.width != b.dialogPortrait.width ||
+            a.dialogPortrait.height != b.dialogPortrait.height ||
+            a.dialogPortrait.rightSide != b.dialogPortrait.rightSide ||
             a.hasButtonMap != b.hasButtonMap || a.buttonMap != b.buttonMap ||
             a.modeBadge != b.modeBadge || a.speaker != b.speaker || a.dialogText != b.dialogText ||
             a.focusHint != b.focusHint || std::fabs(a.holdProgress - b.holdProgress) > 0.005f ||
-            a.party.size() != b.party.size() || a.prompts.size() != b.prompts.size())
+            a.party.size() != b.party.size() || a.prompts.size() != b.prompts.size() ||
+            a.dialogChoices.size() != b.dialogChoices.size())
         {
             return false;
+        }
+        for (size_t i = 0; i < a.dialogChoices.size(); ++i)
+        {
+            const auto &ca = a.dialogChoices[i];
+            const auto &cb = b.dialogChoices[i];
+            if (ca.label != cb.label || ca.selected != cb.selected || ca.enabled != cb.enabled)
+                return false;
         }
         for (size_t i = 0; i < a.party.size(); ++i)
         {
@@ -1319,10 +1510,16 @@ span { display: inline; }
         Rml::Element *topStrip = g_hudDoc->GetElementById("top-strip");
         Rml::Element *promptBar = g_hudDoc->GetElementById("prompt-bar");
         Rml::Element *partyPanel = g_hudDoc->GetElementById("party-panel");
+        Rml::Element *dialogStage = g_hudDoc->GetElementById("dialog-stage");
+        Rml::Element *dialogPortraitRow = g_hudDoc->GetElementById("dialog-portrait-row");
         Rml::Element *dialogWrap = g_hudDoc->GetElementById("dialog-wrap");
         Rml::Element *dialogHead = g_hudDoc->GetElementById("dialog-head");
         Rml::Element *dialogText = g_hudDoc->GetElementById("dialog-text");
-        if (!root || !topStrip || !promptBar || !partyPanel || !dialogWrap || !dialogHead || !dialogText)
+        Rml::Element *dialogChoices = g_hudDoc->GetElementById("dialog-choices");
+        Rml::Element *dialogFooter = g_hudDoc->GetElementById("dialog-footer");
+        Rml::Element *dialogKeyWait = g_hudDoc->GetElementById("dialog-keywait");
+        if (!root || !topStrip || !promptBar || !partyPanel || !dialogStage || !dialogPortraitRow ||
+            !dialogWrap || !dialogHead || !dialogText || !dialogChoices || !dialogFooter || !dialogKeyWait)
             return;
 
         // 1. Root classes
@@ -1506,43 +1703,168 @@ span { display: inline; }
             }
         }
 
-        // 5. Dialog box (respects uiTextSpeed progressively)
-        const bool showDialog = snap.dialogActive || !snap.dialogText.empty();
+        // 5. Phase 2 Dialog stage (portrait above strip, speaker pill, text + typewriter, choices, KeyWait SVG)
+        const bool showDialog = snap.dialogActive || !snap.dialogText.empty() || !snap.dialogChoices.empty() ||
+                                snap.dialogPortrait.visible;
         const size_t revealLimit = showDialog ? computeTypewriterLimit(snap.dialogText, promptDev, btnMap, progressiveReveal)
                                               : std::string::npos;
+        const bool showKeyWait = snap.keyWaitActive && snap.dialogChoices.empty() &&
+                                 (revealLimit == std::string::npos);
+
         uint64_t dialogSig = hashCombine(1u, showDialog ? 1u : 0u);
+        dialogSig = hashCombine(dialogSig, snap.dialogIsInfo ? 1u : 0u);
+        dialogSig = hashCombine(dialogSig, showKeyWait ? 1u : 0u);
+        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.keyWaitActionType));
+        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snappedScale));
+        dialogSig = hashCombine(dialogSig, highContrast ? 1u : 0u);
+        dialogSig = hashCombine(dialogSig, colorblind ? 2u : 0u);
+        dialogSig = hashCombine(dialogSig, pt ? 4u : 0u);
         dialogSig = hashString(dialogSig, snap.speaker);
         dialogSig = hashString(dialogSig, snap.dialogText);
+        dialogSig = hashCombine(dialogSig, snap.dialogPortrait.visible ? 1u : 0u);
+        dialogSig = hashCombine(dialogSig, snap.dialogPortrait.portraitId);
+        dialogSig = hashString(dialogSig, snap.dialogPortrait.virtualPath);
+        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.dialogPortrait.width));
+        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.dialogPortrait.height));
+        dialogSig = hashCombine(dialogSig, snap.dialogPortrait.rightSide ? 1u : 0u);
+        dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(snap.selectedChoiceIndex + 100));
+        dialogSig = hashCombine(dialogSig, snap.dialogChoices.size());
+        for (const auto &ch : snap.dialogChoices)
+        {
+            dialogSig = hashString(dialogSig, ch.label);
+            dialogSig = hashCombine(dialogSig, ch.selected ? 1u : 0u);
+            dialogSig = hashCombine(dialogSig, ch.enabled ? 2u : 0u);
+        }
         dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(promptDev));
         for (uint8_t b : snap.buttonMap)
             dialogSig = hashCombine(dialogSig, b);
         dialogSig = hashCombine(dialogSig, static_cast<uint64_t>(revealLimit));
+
         if (dialogSig != g_lastDialogSig)
         {
             g_lastDialogSig = dialogSig;
             if (!showDialog)
             {
-                dialogWrap->SetAttribute("class", "hidden");
+                dialogStage->SetAttribute("class", "hidden");
+                dialogPortraitRow->SetAttribute("class", "hidden");
+                dialogPortraitRow->SetInnerRML("");
+                dialogWrap->SetAttribute("class", "");
+                dialogHead->SetAttribute("class", "hidden");
                 dialogHead->SetInnerRML("");
                 dialogText->SetInnerRML("");
+                dialogChoices->SetAttribute("class", "hidden");
+                dialogChoices->SetInnerRML("");
+                dialogFooter->SetAttribute("class", "hidden");
+                dialogKeyWait->SetInnerRML("");
             }
             else
             {
-                dialogWrap->SetAttribute("class", "");
+                dialogStage->SetAttribute("class", "");
+                dialogWrap->SetAttribute("class", snap.dialogIsInfo ? "info-box" : "");
+
+                // Portrait row strictly above #dialog-wrap (never touches or overlaps dialogue text)
+                if (snap.dialogPortrait.visible && !snap.dialogPortrait.virtualPath.empty() &&
+                    snap.dialogPortrait.width > 0 && snap.dialogPortrait.height > 0)
+                {
+                    const float targetH = (snappedScale >= 140) ? 94.0f
+                                        : (snappedScale >= 120) ? 106.0f
+                                                                : 118.0f;
+                    const float aspect = static_cast<float>(snap.dialogPortrait.width) /
+                                         static_cast<float>(std::max(1, snap.dialogPortrait.height));
+                    const int dispH = static_cast<int>(std::lround(targetH));
+                    const int dispW = std::max(16, static_cast<int>(std::lround(targetH * aspect)));
+
+                    dialogPortraitRow->SetAttribute("class", snap.dialogPortrait.rightSide ? "right" : "");
+                    std::string pRml = "<div id=\"dialog-portrait-frame\" style=\"width: " +
+                                       std::to_string(dispW) + "dp; height: " + std::to_string(dispH) +
+                                       "dp;\"><img id=\"dialog-portrait-img\" src=\"";
+                    appendXmlEscaped(pRml, snap.dialogPortrait.virtualPath);
+                    pRml += "\" style=\"width: " + std::to_string(dispW) + "dp; height: " + std::to_string(dispH) + "dp;\"/></div>";
+                    dialogPortraitRow->SetInnerRML(pRml);
+                }
+                else
+                {
+                    dialogPortraitRow->SetAttribute("class", "hidden");
+                    dialogPortraitRow->SetInnerRML("");
+                }
+
+                // Speaker name
                 if (snap.speaker.empty())
                 {
+                    dialogHead->SetAttribute("class", "hidden");
                     dialogHead->SetInnerRML("");
                 }
                 else
                 {
+                    dialogHead->SetAttribute("class", "");
                     std::string spk = "<span id=\"speaker-pill\">";
-                    appendXmlEscaped(spk, snap.speaker);
+                    const ps2gameui::ShFormattedText spkFmt =
+                        ps2gameui::formatShTextToRml(snap.speaker, promptDev, btnMap);
+                    appendXmlEscaped(spk, spkFmt.plain.empty() ? snap.speaker : spkFmt.plain);
                     spk += "</span>";
                     dialogHead->SetInnerRML(spk);
                 }
+
+                // Multi-line dialogue body (with inline %b SVG prompts)
                 const ps2gameui::ShFormattedText fmt =
                     ps2gameui::formatShTextToRml(snap.dialogText, promptDev, btnMap, revealLimit);
                 dialogText->SetInnerRML(fmt.rml);
+
+                // Choice items list
+                if (snap.dialogChoices.empty())
+                {
+                    dialogChoices->SetAttribute("class", "hidden");
+                    dialogChoices->SetInnerRML("");
+                }
+                else
+                {
+                    dialogChoices->SetAttribute("class", "");
+                    std::string chRml;
+                    for (size_t i = 0; i < snap.dialogChoices.size(); ++i)
+                    {
+                        const auto &ch = snap.dialogChoices[i];
+                        const bool isSel = (snap.selectedChoiceIndex >= 0)
+                                               ? (static_cast<int>(i) == snap.selectedChoiceIndex)
+                                               : ch.selected;
+                        chRml += "<div id=\"choice-" + std::to_string(i) + "\" class=\"choice-item";
+                        if (isSel)
+                            chRml += " active";
+                        if (!ch.enabled)
+                            chRml += " disabled";
+                        chRml += "\"><span class=\"choice-cursor\">";
+                        chRml += isSel ? "&#x25B6;" : " ";
+                        chRml += "</span><span class=\"choice-lbl\">";
+                        const auto lblFmt = ps2gameui::formatShTextToRml(ch.label, promptDev, btnMap);
+                        chRml += lblFmt.rml;
+                        chRml += "</span></div>";
+                    }
+                    dialogChoices->SetInnerRML(chRml);
+                }
+
+                // KeyWait confirm glyph (dynamic 0x100030 + active device SVG)
+                if (showKeyWait)
+                {
+                    const ps2gameui::PromptGlyph kwGlyph =
+                        ps2gameui::resolvePromptGlyph(snap.keyWaitActionType, promptDev, btnMap, highContrast, colorblind);
+                    std::string kwRml = "<span class=\"kw-label\">";
+                    if (promptDev == ps2input::PromptDevice::Keyboard || snap.keyWaitActionType >= 4)
+                    {
+                        kwRml += "[";
+                        appendXmlEscaped(kwRml, kwGlyph.shortLabel);
+                        kwRml += "] ";
+                    }
+                    appendXmlEscaped(kwRml, pt ? "Avançar" : "Next");
+                    kwRml += "</span><span class=\"prompt-svg\">";
+                    kwRml += kwGlyph.svgMarkup;
+                    kwRml += "</span>";
+                    dialogKeyWait->SetInnerRML(kwRml);
+                    dialogFooter->SetAttribute("class", "");
+                }
+                else
+                {
+                    dialogFooter->SetAttribute("class", "hidden");
+                    dialogKeyWait->SetInnerRML("");
+                }
             }
         }
     }
@@ -1587,6 +1909,31 @@ span { display: inline; }
 
         g_renderInterface->setTarget(g_hudDrawList.get(), width, height);
         g_hudCtx->Update();
+        {
+            std::vector<ps2gameui::HudHitRect> rects;
+            const float invDip = 1.0f / baseDip;
+            auto recordRect = [&](const std::string &id, Rml::Element *el) {
+                if (!el)
+                    return;
+                const float w = el->GetOffsetWidth() * invDip;
+                const float h = el->GetOffsetHeight() * invDip;
+                if (w > 1.0f && h > 1.0f)
+                {
+                    rects.push_back({id, el->GetAbsoluteLeft() * invDip, el->GetAbsoluteTop() * invDip, w, h});
+                }
+            };
+            if (!snap.dialogChoices.empty())
+            {
+                for (size_t i = 0; i < snap.dialogChoices.size(); ++i)
+                    recordRect("choice_" + std::to_string(i), g_hudDoc->GetElementById("choice-" + std::to_string(i)));
+            }
+            else if (snap.keyWaitActive)
+            {
+                recordRect("advance", g_hudDoc->GetElementById("dialog-keywait"));
+            }
+            std::lock_guard<std::mutex> lock(g_hitRectsMutex);
+            g_dialogHitRects = std::move(rects);
+        }
         g_hudCtx->Render();
         g_renderInterface->syncPlatformTextures();
 
@@ -1689,6 +2036,20 @@ namespace ps2gameui
     {
         std::lock_guard<std::mutex> lock(g_virtualFileMutex);
         g_virtualFiles[virtualPath] = std::move(bytes);
+    }
+
+    void unregisterVirtualFile(const std::string &virtualPath)
+    {
+        if (virtualPath.empty())
+            return;
+        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
+        g_virtualFiles.erase(virtualPath);
+    }
+
+    std::vector<HudHitRect> queryDialogHitRects()
+    {
+        std::lock_guard<std::mutex> lock(g_hitRectsMutex);
+        return g_dialogHitRects;
     }
 
     void clearVirtualFiles()
@@ -1873,9 +2234,18 @@ namespace ps2gameui
                     out.plain.push_back('[');
                     out.plain.append(g.shortLabel);
                     out.plain.push_back(']');
-                    out.rml.append("<span class=\"sh-btn-tag\">[");
+                    out.rml.append("<span class=\"sh-btn-tag\" data-btn=\"[");
                     appendXmlEscaped(out.rml, g.shortLabel);
-                    out.rml.append("]</span>");
+                    out.rml.append("]\"><span class=\"inline-prompt-svg\">");
+                    out.rml.append(g.svgMarkup);
+                    out.rml.append("</span>");
+                    if (promptDevice == ps2input::PromptDevice::Keyboard || actionType >= 4)
+                    {
+                        out.rml.append("<span class=\"sh-btn-lbl\">[");
+                        appendXmlEscaped(out.rml, g.shortLabel);
+                        out.rml.append("]</span>");
+                    }
+                    out.rml.append("</span>");
                     ++visibleCount;
                     i = j;
                     continue;
@@ -2358,6 +2728,10 @@ namespace ps2gameui
             g_hudHasRmlRef = false;
         }
         g_hudWindow = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_hitRectsMutex);
+            g_dialogHitRects.clear();
+        }
         resetCachedSignatures();
     }
 
@@ -2372,6 +2746,10 @@ namespace ps2gameui
 
     void clearHudSnapshot()
     {
+        {
+            std::lock_guard<std::mutex> lock(g_hitRectsMutex);
+            g_dialogHitRects.clear();
+        }
         std::lock_guard<std::mutex> lock(g_snapshotMutex);
         if (!g_snapshot.visible && g_snapshot.dialogText.empty() && g_snapshot.party.empty() && g_snapshot.prompts.empty())
             return;
@@ -2408,15 +2786,15 @@ namespace ps2gameui
         bool emit = false;
         const ps2input::MouseState ms = ps2input::mouseState();
         const Rml::Vector2i dims = g_hudCtx->GetDimensions();
-        const float toVirtualX = dims.x > 0 ? (1280.0f / static_cast<float>(dims.x)) : 1.0f;
-        const float toVirtualY = dims.y > 0 ? (720.0f / static_cast<float>(dims.y)) : 1.0f;
+        const float baseDip = std::max(0.5f, static_cast<float>(dims.y) / 720.0f);
+        const float invDip = 1.0f / baseDip;
 
         switch (e.type)
         {
         case SDL_EVENT_MOUSE_MOTION:
             ev.hasPointer = true;
-            ev.pointerX = ms.x * toVirtualX;
-            ev.pointerY = ms.y * toVirtualY;
+            ev.pointerX = ms.x * invDip;
+            ev.pointerY = ms.y * invDip;
             ev.confirmHeld = g_confirmHeld;
             emit = true;
             break;
@@ -2424,8 +2802,8 @@ namespace ps2gameui
             if (e.button.button == SDL_BUTTON_LEFT)
             {
                 ev.hasPointer = true;
-                ev.pointerX = ms.x * toVirtualX;
-                ev.pointerY = ms.y * toVirtualY;
+                ev.pointerX = ms.x * invDip;
+                ev.pointerY = ms.y * invDip;
                 g_confirmHeld = true;
                 ev.confirmHeld = true;
                 ev.confirmJustPressed = true;
