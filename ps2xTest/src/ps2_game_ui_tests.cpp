@@ -106,6 +106,8 @@ void register_ps2_game_ui_tests()
                      "all PT-BR accents preserved and dangling span closed");
             c.IsTrue(fmt.rml.find("@0") == std::string::npos, "@0 control marker stripped");
             c.IsTrue(fmt.rml.find("[A]") != std::string::npos, "%b1 expanded to Xbox Confirm A");
+            c.IsTrue(fmt.rml.find("mem://sh_prompt_xbox_a.svg") != std::string::npos,
+                     "%b1 emits cached virtual SVG <img> instead of per-character inline <svg>");
 
             // %t0%p1 speaker tag must strip trailing index digits instead of leaving "0 Rude Hero".
             const auto spkFmt = ps2gameui::formatShTextToRml("%t0%p1 Rude Hero", ps2input::PromptDevice::PlayStation, nullptr);
@@ -213,9 +215,6 @@ void register_ps2_game_ui_tests()
             c.IsTrue(svgTex != 0, "LoadTexture rasterizes virtual SVG via lunasvg");
             c.Equals(svgDims.x, 32, "SVG width 32");
             c.Equals(svgDims.y, 32, "SVG height 32");
-            Rml::Vector2i svgDims2(0, 0);
-            const Rml::TextureHandle svgTexCached = ri->LoadTexture(svgDims2, "mem://test_ring.svg");
-            c.Equals(svgTexCached, svgTex, "LoadTexture returns cached SVG texture without re-rasterizing");
 
             Rml::Vector2i tgaDims(0, 0);
             const Rml::TextureHandle tgaTex = ri->LoadTexture(tgaDims, "mem://dot.tga");
@@ -224,13 +223,40 @@ void register_ps2_game_ui_tests()
 
             ri->ReleaseTexture(svgTex);
             ri->ReleaseTexture(tgaTex);
-            const Rml::TextureHandle tgaTexAfterRelease = ri->LoadTexture(tgaDims, "mem://dot.tga");
-            c.Equals(tgaTexAfterRelease, tgaTex, "ReleaseTexture preserves cached source until unregistered");
-            ps2gameui::unregisterVirtualFile("mem://dot.tga");
-            ps2gameui::registerVirtualFile("mem://dot.tga", makeSolid1x1Tga(0, 255, 0, 255));
-            const Rml::TextureHandle tgaTexAfterUnreg = ri->LoadTexture(tgaDims, "mem://dot.tga");
-            c.IsTrue(tgaTexAfterUnreg != 0 && tgaTexAfterUnreg != tgaTex,
-                     "unregisterVirtualFile invalidates cached texture source");
+
+            // Live Rml::Context lifecycle test: FileTextureDatabase caches mem:// across renders,
+            // and unregisterVirtualFile + collectTextures invalidates safely without dangling handles.
+            {
+                Rml::Context *liveCtx = Rml::CreateContext("test-cache-lifecycle", Rml::Vector2i(640, 480));
+                c.IsNotNull(liveCtx, "live Rml::Context created");
+                if (liveCtx)
+                {
+                    ps2gameui::registerVirtualFile("mem://live_face.tga", makeSolid1x1Tga(200, 120, 60, 255));
+                    Rml::ElementDocument *doc = liveCtx->LoadDocumentFromMemory(
+                        "<rml><head><style>body{width:640dp;height:480dp;margin:0;}img{width:32dp;height:32dp;}</style></head>"
+                        "<body><img src=\"mem://live_face.tga\"/></body></rml>",
+                        "[test-cache]");
+                    c.IsNotNull(doc, "live Rml document loaded");
+                    if (doc)
+                    {
+                        doc->Show();
+                        ps2gameui::setRenderTargetDrawList(nullptr, 640.0f, 480.0f);
+                        liveCtx->Update();
+                        c.IsTrue(liveCtx->Render(), "live Rml::Context renders initial mem:// image");
+                        ps2gameui::collectTextures();
+
+                        // Unregister + overwrite same path, drain on host thread, update & render again safely.
+                        ps2gameui::unregisterVirtualFile("mem://live_face.tga");
+                        ps2gameui::registerVirtualFile("mem://live_face.tga", makeSolid1x1Tga(40, 220, 140, 255));
+                        ps2gameui::collectTextures();
+                        liveCtx->Update();
+                        c.IsTrue(liveCtx->Render(), "live Rml::Context renders reloaded texture cleanly");
+                    }
+                    Rml::RemoveContext("test-cache-lifecycle");
+                    ps2gameui::unregisterVirtualFile("mem://live_face.tga");
+                    ps2gameui::collectTextures();
+                }
+            }
 
             ps2post::uiMode.store(static_cast<int>(ps2post::UiMode::Nova));
             ps2post::uiTextScalePct.store(125);
