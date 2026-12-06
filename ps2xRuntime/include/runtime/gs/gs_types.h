@@ -375,6 +375,8 @@ struct GSCameraData
     bool valid = false;
     bool clipSpace = true; // true: view + proj from engine; false: fused VU1 screen/clip matrix in proj
     GSDepthProjKind depthProjKind = GSDepthProjKind::Unknown;
+    float nearZ = 0.0f; // optional positive eye-space near distance (for sub-range screen Z matrices)
+    float farZ = 0.0f;  // optional positive eye-space far distance (> nearZ)
 };
 
 struct GSRedrawDraw

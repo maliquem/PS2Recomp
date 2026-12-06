@@ -2036,12 +2036,24 @@ struct VkPresenter::Impl
         bufs.scaleTable = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
         bufs.scalePool = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
 
+        const GSRedrawDraw *sceneZDraw = nullptr;
+        for (const GSRedrawDraw &pd : placedDraws)
+        {
+            if (pd.drawTag == GSDrawTag::Scene)
+            {
+                sceneZDraw = &pd;
+                break;
+            }
+        }
+        const GSRedrawDraw &refZDraw = sceneZDraw ? *sceneZDraw : placedDraws.front();
+        const uint32_t resolvedZpsm =
+            (newerPacket.depth.valid && newerPacket.depth.zpsm != 0u) ? newerPacket.depth.zpsm : refZDraw.zpsm;
         gshw::Batch batch{};
         batch.fbp = snap.displayFbp;
         batch.fbw = std::max<uint32_t>(snap.fbw, 1u);
         batch.fpsm = snap.psm;
-        batch.zbp = placedDraws.front().zbp;
-        batch.zpsm = placedDraws.front().zpsm;
+        batch.zbp = refZDraw.zbp;
+        batch.zpsm = resolvedZpsm;
         batch.z = true;
         batch.clearUi = true;
         batch.x0 = static_cast<int32_t>(snap.originX);
@@ -2061,8 +2073,8 @@ struct VkPresenter::Impl
             return false;
         redrawRaster->settle(cmd);
         redrawDepthValid = false;
-        if (ps2post::isDepthEffectActive() && !newerPacket.movie && redrawRaster->depthReady(0) &&
-            ensureRedrawDepth(outW, outH) && ensureRedrawDepthPipeline())
+        if (ps2post::isDepthEffectActive() && !newerPacket.movie && newerPacket.depth.valid &&
+            redrawRaster->depthReady(0) && ensureRedrawDepth(outW, outH) && ensureRedrawDepthPipeline())
         {
             redrawRaster->prepareDepthRead(cmd, 0);
             const VkImageLayout dFrom = redrawDepthInitialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
@@ -2763,19 +2775,18 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(rect.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(rect.h)));
         FramePacket interpPacket = p.newerPacket;
-        if (p.redrawDepthValid)
+        const bool useRedrawDepth = p.redrawDepthValid && interpPacket.depth.valid;
+        if (useRedrawDepth)
         {
-            interpPacket.depth.valid = true;
             interpPacket.depth.width = p.redrawSceneW;
             interpPacket.depth.height = p.redrawSceneH;
-            interpPacket.depth.zpsm = p.redrawDepthZpsm;
-            if (!p.newerPacket.depth.valid)
-                interpPacket.depth.isReverseZ = true;
+            if (p.redrawDepthZpsm != 0u)
+                interpPacket.depth.zpsm = p.redrawDepthZpsm;
         }
         postOut = p.frameGraph.execute(
             p.cmd, p.redrawScene, p.redrawSceneView, p.redrawSceneW, p.redrawSceneH, targetW, targetH,
             interpPacket, true, p.uiValid ? p.uiView : VK_NULL_HANDLE,
-            p.redrawDepthValid ? p.redrawDepthView : VK_NULL_HANDLE);
+            useRedrawDepth ? p.redrawDepthView : VK_NULL_HANDLE);
     }
     else
     {

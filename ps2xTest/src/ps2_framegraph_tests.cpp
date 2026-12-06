@@ -1551,6 +1551,14 @@ void register_ps2_framegraph_tests()
             for (size_t i = 0u; i < std::min(names.size(), expected.size()); ++i)
                 t.Equals(names[i], expected[i], "Pass order before tonemap matches design");
 
+            // Pure 2D widescreen backdrop with no 3D camera bypasses j_depth_prepare when Debug Z is Off.
+            FramePacket backdrop2d = pkt;
+            backdrop2d.widescreen2dBackdrop = true;
+            backdrop2d.drawTagMask = kDrawTagBackgroundMask;
+            backdrop2d.camera.valid = false;
+            t.IsTrue(vk.fg.activePassNames(backdrop2d) == std::vector<std::string>{"tonemap"},
+                     "Pure 2D backdrop with DebugZ Off skips j_depth_prepare and J passes");
+
             // Movie bypasses all J passes.
             FramePacket moviePkt = pkt;
             moviePkt.movie = true;
@@ -1661,6 +1669,125 @@ void register_ps2_framegraph_tests()
             const size_t farIdx = (size_t(h / 2u) * w + w - 4u) * 4u;
             t.IsTrue(outRgba[farIdx + 2u] > outRgba[nearIdx + 2u] && outRgba[farIdx + 2u] > 132u,
                      "j_depth_fog tints far 3D pixels toward FOGCOL blue while keeping near cleaner");
+
+            // 6. Shallow <2.5% (1.6%) 16x8 staircase at 4x scale (256x256, scale=4) stays zero-darkened,
+            //    while gentle 3D slope at 4x scale still receives Tier 2 AO & contact shadows.
+            {
+                constexpr uint32_t w4 = 256u, h4 = 256u;
+                std::vector<uint8_t> scene4(w4 * h4 * 4u, 128u);
+                for (size_t i = 0; i < size_t(w4) * h4; ++i)
+                    scene4[i * 4u + 3u] = 255u;
+                ps2post::resetDefaults();
+                ps2post::ao.store(static_cast<int>(ps2post::AoMode::Medium));
+                ps2post::contactShadows.store(true);
+                FramePacket pkt4 = stairPkt;
+                pkt4.nativeWidth = 64u;
+                pkt4.nativeHeight = 64u;
+                pkt4.scale = 4u;
+                std::vector<float> zShallow4x(w4 * h4, 0.250f);
+                for (uint32_t y = 0; y < h4; ++y)
+                    for (uint32_t x = 0; x < w4; ++x)
+                        zShallow4x[size_t(y) * w4 + x] = (((x / 64u) + (y / 32u)) & 1u) ? 0.254f : 0.250f;
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w4, h4, w4, h4, scene4, pkt4, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zShallow4x) && proc,
+                         "Tier 2 executes on shallow 1.6% 16x8 staircase at 4x scale");
+                bool shallowClean = true;
+                for (size_t i = 0; i < size_t(w4) * h4 && shallowClean; ++i)
+                    if (outRgba[i * 4u] != 128u || outRgba[i * 4u + 1u] != 128u || outRgba[i * 4u + 2u] != 128u)
+                        shallowClean = false;
+                t.IsTrue(shallowClean, "Tier 2 filter rejects shallow <2.5% 16x8 seams at 4x scale");
+
+                // Gentle 0.0025-per-PS2-pixel continuous crease at 4x scale -> still shaded by Tier 2 + GTAO!
+                std::vector<float> zCrease4x(w4 * h4, 0.0f);
+                for (uint32_t y = 0; y < h4; ++y)
+                    for (uint32_t x = 0; x < w4; ++x)
+                    {
+                        const float ps2x = static_cast<float>(x) * 0.25f;
+                        const float ps2y = static_cast<float>(y) * 0.25f;
+                        const float dx = ps2x - 32.0f;
+                        zCrease4x[size_t(y) * w4 + x] = 0.22f + 0.0020f * ps2y + 0.0018f * std::abs(dx);
+                    }
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w4, h4, w4, h4, scene4, pkt4, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zCrease4x) && proc,
+                         "Tier 2 executes on gentle 3D crease at 4x scale");
+                bool creaseShaded = false;
+                for (uint32_t y = 112u; y <= 144u && !creaseShaded; ++y)
+                    for (uint32_t x = 112u; x <= 144u && !creaseShaded; ++x)
+                        if (outRgba[(size_t(y) * w4 + x) * 4u] < 126u)
+                            creaseShaded = true;
+                t.IsTrue(creaseShaded, "Tier 2 preserves continuous gentle 3D shading at 4x scale");
+            }
+
+            // 7. Shadow Hearts 16383.5-scaled GsScreen projection inside Z24:
+            //    distant Z_gs=8 (<1e-6 * Z24) must NOT clip to sky, and nearZ=10..farZ=32000 must not saturate near fog.
+            {
+                ps2post::resetDefaults();
+                ps2post::debugDepth.store(static_cast<int>(ps2post::DebugDepthMode::LinearZ));
+                FramePacket shPkt = ovPkt;
+                shPkt.camera.proj[10] = -4.12113f;
+                shPkt.camera.proj[11] = 1.0f;
+                shPkt.camera.proj[14] = 163876.21f;
+                shPkt.camera.proj[15] = 0.0f;
+                shPkt.camera.nearZ = 10.0f;
+                shPkt.camera.farZ = 32000.0f;
+                std::vector<float> zSh(w * h, 8.0f / 16777215.0f);
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                        zSh[size_t(y) * w + x] = (x < w / 2u) ? (13650.0f / 16777215.0f) : (8.0f / 16777215.0f);
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w, h, w, h, scene, shPkt, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zSh) && proc,
+                         "16383.5-scaled Z24 GsScreen debug runs cleanly");
+                const uint8_t distDbg = outRgba[(size_t(h / 2u) * w + w - 4u) * 4u + 2u];
+                t.IsTrue(distDbg > 0u, "Distant Z_gs=8 in 16383.5-scaled Z24 is not sky-clipped to 0");
+
+                ps2post::resetDefaults();
+                ps2post::depthFog.store(true);
+                shPkt.fogEnabled = true;
+                shPkt.fogR = 0.0f;
+                shPkt.fogG = 0.0f;
+                shPkt.fogB = 1.0f;
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w, h, w, h, scene, shPkt, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zSh) && proc,
+                         "16383.5-scaled Z24 GsScreen fog runs cleanly");
+                const uint8_t nearBlue = outRgba[(size_t(h / 2u) * w + 4u) * 4u + 2u];
+                const uint8_t farBlue = outRgba[(size_t(h / 2u) * w + w - 4u) * 4u + 2u];
+                t.IsTrue(nearBlue <= 130u && farBlue > nearBlue + 20u,
+                         "16383.5-scaled Z24 fog keeps foreground clear while fogging distant geometry");
+            }
+
+            // 8. Unoccluded 45-degree sloped 3D plane stays un-darkened (~128) in fixed GTAO hemisphere integration.
+            {
+                ps2post::resetDefaults();
+                ps2post::ao.store(static_cast<int>(ps2post::AoMode::High));
+                FramePacket clipPkt = ovPkt;
+                clipPkt.camera.depthProjKind = GSDepthProjKind::Clip0To1;
+                clipPkt.camera.nearZ = 1.0f;
+                clipPkt.camera.farZ = 100.0f;
+                clipPkt.camera.proj[0] = 1.37f;
+                clipPkt.camera.proj[5] = 1.82f;
+                clipPkt.camera.proj[10] = 1.0f / 99.0f;
+                clipPkt.camera.proj[11] = 1.0f;
+                clipPkt.camera.proj[14] = 100.0f / 99.0f;
+                clipPkt.camera.proj[15] = 0.0f;
+                std::vector<float> zSlope(w * h, 0.2f);
+                for (uint32_t y = 0; y < h; ++y)
+                    for (uint32_t x = 0; x < w; ++x)
+                    {
+                        const float eye = 4.0f + 0.08f * static_cast<float>(x) + 0.05f * static_cast<float>(y);
+                        zSlope[size_t(y) * w + x] = (100.0f / (99.0f * eye)) + (1.0f / 99.0f);
+                    }
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w, h, w, h, scene, clipPkt, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zSlope) && proc,
+                         "Clip0To1 tilted plane executes GTAO cleanly");
+                const uint8_t slopedPx = outRgba[(size_t(h / 2u) * w + w / 2u) * 4u];
+                t.IsTrue(slopedPx >= 120u,
+                         "Fixed GTAO horizon integration does not darken unoccluded tilted 3D planes");
+            }
         });
     });
 }

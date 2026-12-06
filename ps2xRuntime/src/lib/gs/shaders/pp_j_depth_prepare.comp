@@ -23,7 +23,7 @@ layout(push_constant, std430) uniform JDepthPreparePush
     float vpH;
     float nearZ;
     float farZ;
-    float pad;
+    uint scale;
 } jp;
 
 #ifndef J_DEPTH_NORMALS_MIP
@@ -33,8 +33,7 @@ layout(set = 0, binding = 1, r32f) uniform writeonly image2D eyeDepthOut;
 
 float reconstructEyeDepth(float zNorm)
 {
-    uint zpsm = (jp.zpsm & 0x0Fu) | 0x30u;
-    float skyEps = (zpsm == 50u || zpsm == 58u) ? 1e-5 : 1e-6;
+    float skyEps = 0.5 / max(jp.zMax, 1.0);
     if (jp.isReverseZ != 0u)
     {
         if (zNorm <= skyEps)
@@ -42,7 +41,7 @@ float reconstructEyeDepth(float zNorm)
     }
     else
     {
-        if (zNorm >= 1.0 - skyEps)
+        if (1.0 - zNorm <= skyEps)
             return 0.0;
     }
 
@@ -177,30 +176,47 @@ void main()
         }
         else
         {
-            // Tier 2 (kDrawTagBackgroundMask != 0): restrict AO/contact shadows strictly to continuous
-            // 3D silhouettes/surfaces and reject piecewise-constant 16x8 tile staircases & seams.
-            float contThresh = max(0.025 * zC, 1e-3);
+            // Tier 2 (kDrawTagBackgroundMask != 0): step at PS2-native pixel stride and require monotonic
+            // bilateral gradients on both sides so piecewise-constant 16x8 plateaus/seams stay 0 while 3D curves pass.
+            int stepPx = clamp(int(jp.scale), 1, 8);
             float sumRelContSlope = 0.0;
             float validSlopeSamples = 0.0;
             for (int oy = -1; oy <= 1; ++oy)
             {
                 for (int ox = -1; ox <= 1; ++ox)
                 {
-                    ivec2 q = px + ivec2(ox, oy);
+                    ivec2 q = px + ivec2(ox * stepPx, oy * stepPx);
                     float z0 = fetchEye(q);
                     if (z0 <= 0.0)
                         continue;
                     float ct = max(0.025 * z0, 1e-3);
-                    float qL = fetchEye(q + ivec2(-1, 0));
-                    float qR = fetchEye(q + ivec2(1, 0));
-                    float qU = fetchEye(q + ivec2(0, -1));
-                    float qD = fetchEye(q + ivec2(0, 1));
+                    float minDiff = 1e-5 * z0;
+                    float qL = fetchEye(q + ivec2(-stepPx, 0));
+                    float qR = fetchEye(q + ivec2(stepPx, 0));
+                    float qU = fetchEye(q + ivec2(0, -stepPx));
+                    float qD = fetchEye(q + ivec2(0, stepPx));
                     float sx = 0.0;
-                    if (qL > 0.0 && abs(qL - z0) < ct) sx = max(sx, abs(qL - z0));
-                    if (qR > 0.0 && abs(qR - z0) < ct) sx = max(sx, abs(qR - z0));
+                    if (qL > 0.0 && qR > 0.0)
+                    {
+                        float d1 = z0 - qL;
+                        float d2 = qR - z0;
+                        float ad1 = abs(d1);
+                        float ad2 = abs(d2);
+                        if (d1 * d2 > 0.0 && ad1 > minDiff && ad2 > minDiff && ad1 < ct && ad2 < ct &&
+                            max(ad1, ad2) <= 3.0 * min(ad1, ad2) + minDiff)
+                            sx = 0.5 * (ad1 + ad2);
+                    }
                     float sy = 0.0;
-                    if (qU > 0.0 && abs(qU - z0) < ct) sy = max(sy, abs(qU - z0));
-                    if (qD > 0.0 && abs(qD - z0) < ct) sy = max(sy, abs(qD - z0));
+                    if (qU > 0.0 && qD > 0.0)
+                    {
+                        float d1 = z0 - qU;
+                        float d2 = qD - z0;
+                        float ad1 = abs(d1);
+                        float ad2 = abs(d2);
+                        if (d1 * d2 > 0.0 && ad1 > minDiff && ad2 > minDiff && ad1 < ct && ad2 < ct &&
+                            max(ad1, ad2) <= 3.0 * min(ad1, ad2) + minDiff)
+                            sy = 0.5 * (ad1 + ad2);
+                    }
                     sumRelContSlope += sqrt(sx * sx + sy * sy) / max(z0, 1e-3);
                     validSlopeSamples += 1.0;
                 }
@@ -239,7 +255,12 @@ void main()
         vec3 dbg = srcCol.rgb;
         if (jp.debugMode == 1u)
         {
-            float normD = (zC > 0.0) ? (1.0 / (1.0 + zC * 0.06)) : 0.0;
+            float nearRef = (jp.cameraValid != 0u && jp.nearZ > 0.0) ? jp.nearZ : 0.0;
+            float refSpan = (jp.cameraValid != 0u && jp.farZ > nearRef)
+                                ? min(jp.farZ * 0.25, nearRef * 15.0 + 25.0)
+                                : 16.0;
+            float k = 1.0 / max(refSpan * 0.25, 0.5);
+            float normD = (zC > 0.0) ? (1.0 / (1.0 + max(zC - nearRef, 0.0) * k)) : 0.0;
             dbg = vec3(normD, pow(normD, 0.85), sqrt(normD));
         }
         else if (jp.debugMode == 2u)

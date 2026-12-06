@@ -121,13 +121,14 @@ void main()
         if (projNLen > 1e-4)
         {
             vec3 projNorm = projN / projNLen;
-            vec3 tangent = cross(orthoDir, viewDir);
-            float nAng = atan(dot(projNorm, tangent), clamp(dot(projNorm, viewDir), -1.0, 1.0));
-            float a1 = clamp(acos(clamp(hPos, -1.0, 1.0)), 0.0, 1.5707963);
-            float a2 = clamp(acos(clamp(hNeg, -1.0, 1.0)), 0.0, 1.5707963);
+            vec3 tangent = cross(viewDir, orthoDir);
+            float nAng = clamp(atan(dot(projNorm, tangent), dot(projNorm, viewDir)), -1.5707963, 1.5707963);
+            float a1 = clamp(acos(clamp(hPos, -1.0, 1.0)), 0.0, nAng + 1.5707963);
+            float a2 = clamp(acos(clamp(hNeg, -1.0, 1.0)), 0.0, 1.5707963 - nAng);
             float vis1 = 0.25 * (-cos(2.0 * a1 - nAng) + cos(nAng) + 2.0 * a1 * sin(nAng));
             float vis2 = 0.25 * (-cos(2.0 * (-a2) - nAng) + cos(nAng) + 2.0 * (-a2) * sin(nAng));
-            sliceVis = clamp(projNLen * (vis1 + vis2), 0.0, 1.0);
+            float normVis = max(cos(nAng) + nAng * sin(nAng), 1.0);
+            sliceVis = mix(1.0, clamp((vis1 + vis2) / normVis, 0.0, 1.0), clamp(projNLen, 0.0, 1.0));
         }
         visSum += sliceVis;
     }

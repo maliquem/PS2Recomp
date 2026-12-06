@@ -153,7 +153,8 @@ namespace
         uint32_t projKind, zpsm, isReverseZ, cameraValid;
         uint32_t sceneClass, debugMode;
         float proj0, proj5, proj10, proj11, proj14, proj15;
-        float zMax, vpW, vpH, nearZ, farZ, pad;
+        float zMax, vpW, vpH, nearZ, farZ;
+        uint32_t scale;
     };
 
     struct JGtaoPush
@@ -198,6 +199,12 @@ namespace
     {
         outNear = 0.5f;
         outFar = 50.0f;
+        if (std::isfinite(cam.nearZ) && std::isfinite(cam.farZ) && cam.nearZ > 0.0f && cam.farZ > cam.nearZ)
+        {
+            outNear = cam.nearZ;
+            outFar = cam.farZ;
+            return true;
+        }
         if (!cam.valid || !cam.clipSpace)
             return false;
         const auto kind = cam.depthProjKind;
@@ -211,7 +218,7 @@ namespace
                                 : ((kind == GSDepthProjKind::ClipNeg1To1) ? (isReverseZ ? 1.0f : -1.0f)
                                                                           : (isReverseZ ? 1.0f : 0.0f));
         const float zFar = (kind == GSDepthProjKind::GsScreen)
-                               ? (isReverseZ ? 0.005f * zMax : 0.995f * zMax)
+                               ? (isReverseZ ? 1.0f : 0.995f * zMax)
                                : ((kind == GSDepthProjKind::ClipNeg1To1) ? (isReverseZ ? -0.995f : 0.995f)
                                                                          : (isReverseZ ? 0.005f : 0.995f));
         const double dNear = static_cast<double>(cam.proj[11]) * zNear - static_cast<double>(cam.proj[10]);
@@ -794,9 +801,12 @@ namespace ps2vk
         void registerDepthPasses()
         {
             auto hasActiveDepthUserPass = [](const FramePacket &pkt) {
+                if (ps2post::debugDepth.load(std::memory_order_relaxed) != static_cast<int>(ps2post::DebugDepthMode::Off))
+                    return true;
+                if (classifyJScene(pkt) == 0u)
+                    return false;
                 return ps2post::ao.load(std::memory_order_relaxed) != static_cast<int>(ps2post::AoMode::Off) ||
                        ps2post::contactShadows.load(std::memory_order_relaxed) ||
-                       ps2post::debugDepth.load(std::memory_order_relaxed) != static_cast<int>(ps2post::DebugDepthMode::Off) ||
                        (ps2post::depthFog.load(std::memory_order_relaxed) && pkt.fogEnabled);
             };
             auto insertBeforeTonemap = [&](FramePass p) {
@@ -881,7 +891,7 @@ namespace ps2vk
                         cam.viewport[3] > 1.0f ? cam.viewport[3] : 448.0f,
                         nearZ,
                         farZ,
-                        0.0f,
+                        std::max(1u, ctx.packet.scale),
                     };
 
                     // Dispatch 1: raw depth -> jEyeDepthImg.
@@ -945,6 +955,7 @@ namespace ps2vk
                 true,
                 [](const FramePacket &pkt) {
                     return !pkt.movie && pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u &&
+                           classifyJScene(pkt) != 0u &&
                            ps2post::ao.load(std::memory_order_relaxed) != static_cast<int>(ps2post::AoMode::Off) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
                 },
@@ -1036,7 +1047,7 @@ namespace ps2vk
                 true,
                 [](const FramePacket &pkt) {
                     return !pkt.movie && pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u &&
-                           pkt.fogEnabled &&
+                           pkt.fogEnabled && classifyJScene(pkt) != 0u &&
                            ps2post::depthFog.load(std::memory_order_relaxed) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
                 },
@@ -1096,6 +1107,7 @@ namespace ps2vk
                 true,
                 [](const FramePacket &pkt) {
                     return !pkt.movie && pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u &&
+                           classifyJScene(pkt) != 0u &&
                            ps2post::contactShadows.load(std::memory_order_relaxed) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
                 },

@@ -7845,6 +7845,29 @@ void register_ps2_gs_tests()
                     const float expOn = static_cast<float>(0x9182u) / 65535.0f;
                     t.IsTrue(std::fabs(gotOn - expOn) < 5e-5f,
                              "4x-Hardware offscreen staleBlocks preserve on-screen page 41 HW depth");
+
+                    // 6. On-screen partial staleBlocks drop a page from depthImage and must flush newer Z to scalePool.
+                    vk->Reset();
+                    vk->SetRenderScale(mc.scale, mc.mode);
+                    vk->Submit(sp96);
+                    GSTransferCommand onUp{};
+                    onUp.direction = 0u;
+                    onUp.bitbltbuf = {0u, 0u, 0u, 40u * 32u, 2u, GS_PSM_Z16S};
+                    onUp.trxpos = {0u, 0u, 16u, 8u, 0u};
+                    onUp.trxreg = {16u, 8u};
+                    std::vector<uint8_t> zerosOn(16u * 8u * 2u, 0u);
+                    vk->BeginTransfer(onUp);
+                    vk->UploadImage(zerosOn.data(), static_cast<uint32_t>(zerosOn.size()));
+                    vk->PresentGpu(req96, gpu);
+                    t.IsTrue(gpu.depthValid && gpu.depthWidth == 96u * mc.scale && gpu.depthHeight == 64u * mc.scale,
+                             "4x-Hardware on-screen partial staleBlocks Z16S depth valid");
+                    std::vector<float> zOnStale;
+                    t.IsTrue(readGpuFloatBuffer(vk->HostGpuContext(), gpu.depthBuffer,
+                                                size_t(gpu.depthWidth) * gpu.depthHeight, zOnStale),
+                             "4x-Hardware on-screen partial staleBlocks Z16S readback");
+                    const float gotFlushed = zOnStale[size_t(24u * mc.scale) * gpu.depthWidth + (40u * mc.scale)];
+                    t.IsTrue(std::fabs(gotFlushed - expOn) < 5e-5f,
+                             "4x-Hardware on-screen stale page 40 flushes newer Z to scalePool instead of dropping to zero");
                 }
             }
         });

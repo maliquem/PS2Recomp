@@ -4133,8 +4133,16 @@ void GSVulkanBackend::queueDepthSnapshotUnlocked(const ZBufferOwner &prev)
     const int ziRaw = findCleanHwDepthSlotUnlocked(prev.zbp, prev.fbw, prev.zpsm,
                                                    ox, oy, ox + w - 1u, oy + h - 1u, zPages, fromImage);
 
-    if (!ensureDepthResolveUnlocked(s, ziRaw >= 0))
+    if (!ensureDepthResolveUnlocked(s, s > 1u))
         return;
+
+    const int useZslot = (ziRaw >= 0 && m_depthResolveImagePipeline) ? ziRaw : -1;
+    PageMask zStorePages = zPages;
+    if (useZslot >= 0)
+        for (size_t wi = 0u; wi < zStorePages.size(); ++wi)
+            zStorePages[wi] &= ~fromImage[wi];
+    if (s > 1u && m_hwRaster)
+        hwStoreUnlocked(zStorePages, -1, -1, 4);
 
     const uint64_t presInFlight = m_presentSnapBufBits.load(std::memory_order_acquire);
     int chosen = -1;
@@ -4183,7 +4191,6 @@ void GSVulkanBackend::queueDepthSnapshotUnlocked(const ZBufferOwner &prev)
                                          fromImage, s))
         return;
 
-    const int useZslot = (ziRaw >= 0 && m_depthResolveImagePipeline) ? ziRaw : -1;
     const DepthResolvePush push{
         w, h, prev.zbp, prev.fbw, prev.zpsm,
         ox, oy, m_lastPresentField, m_lastPresentParity,
@@ -4318,44 +4325,53 @@ GSVulkanBackend::DepthResolveRequest GSVulkanBackend::prepareDepthResolveUnlocke
     PageMask zPages{};
     setPageRange(zPages, zp0, zp1);
 
-    if (!ioPendingSubmitted)
-    {
-        if ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, zPages))
-            closeTileBatchUnlocked();
-        bool zDirty = masksOverlap(zPages, m_batchWritePages) ||
-                      masksOverlap(zPages, m_gpuWritePages) ||
-                      masksOverlap(zPages, m_cmdWritePages);
-        if (!zDirty)
-        {
-            for (const DeferredUpload &u : m_deferredUploads)
-            {
-                if (maskOverlapsRange(zPages, u.firstPage, u.lastPage))
-                {
-                    zDirty = true;
-                    break;
-                }
-            }
-        }
-        if (zDirty)
-        {
-            submitPendingUnlocked(false, false);
-            ioPendingSubmitted = true;
-        }
-    }
+    if (m_batchHw == 2 || ((!m_batchDraws.empty() || m_hwSplit) && masksOverlap(m_batchWritePages, zPages)))
+        closeTileBatchUnlocked();
+
+    if (!ensureDepthResolveUnlocked(s, s > 1u))
+        return req;
 
     PageMask fromImage{};
-    const int zslot = findCleanHwDepthSlotUnlocked(ioZTarget.zbp, ioZTarget.fbw, ioZTarget.zpsm,
-                                                   originX, originY, originX + width - 1u, originY + height - 1u,
-                                                   zPages, fromImage);
+    int zslot = findCleanHwDepthSlotUnlocked(ioZTarget.zbp, ioZTarget.fbw, ioZTarget.zpsm,
+                                             originX, originY, originX + width - 1u, originY + height - 1u,
+                                             zPages, fromImage);
+    const int effectiveZslot = (zslot >= 0 && m_depthResolveImagePipeline) ? zslot : -1;
+    PageMask zStorePages = zPages;
+    if (effectiveZslot >= 0)
+        for (size_t wi = 0u; wi < zStorePages.size(); ++wi)
+            zStorePages[wi] &= ~fromImage[wi];
+
+    const bool zHwStored = (s > 1u) && hwFlushImagesUnlocked(zStorePages, false);
+    bool zDirty = zHwStored ||
+                  masksOverlap(zPages, m_batchWritePages) ||
+                  masksOverlap(zPages, m_gpuWritePages) ||
+                  masksOverlap(zPages, m_cmdWritePages);
+    if (!zDirty)
+    {
+        for (const DeferredUpload &u : m_deferredUploads)
+        {
+            if (maskOverlapsRange(zPages, u.firstPage, u.lastPage))
+            {
+                zDirty = true;
+                break;
+            }
+        }
+    }
+    if (zDirty)
+    {
+        submitPendingUnlocked(false, false);
+        ioPendingSubmitted = true;
+        if (effectiveZslot < 0)
+            zslot = findCleanHwDepthSlotUnlocked(ioZTarget.zbp, ioZTarget.fbw, ioZTarget.zpsm,
+                                                 originX, originY, originX + width - 1u, originY + height - 1u,
+                                                 zPages, fromImage);
+    }
 
     if (!ensureHostBuffer(m_presentDepth, depthBytes,
                           ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                               ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                               ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                           false))
-        return req;
-
-    if (!ensureDepthResolveUnlocked(s, zslot >= 0))
         return req;
 
     if (!bindDepthResolveBuffersUnlocked(m_depthResolve1xSet, m_depthResolveScaledSet,
