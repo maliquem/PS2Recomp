@@ -111,16 +111,39 @@ void register_ps2_game_ui_tests()
             const auto spkFmt = ps2gameui::formatShTextToRml("%t0%p1 Rude Hero", ps2input::PromptDevice::PlayStation, nullptr);
             c.Equals(spkFmt.plain, std::string(" Rude Hero"), "%t0 strips trailing digit cleanly");
 
-            // Typewriter maxPlainChars truncation closes opened <span> tags safely.
+            // Typewriter maxPlainChars truncation closes opened <span> tags safely & counts visible units cleanly.
             const auto twFmt = ps2gameui::formatShTextToRml("%p2Sombras%#", ps2input::PromptDevice::Xbox, nullptr, 3u);
             c.Equals(twFmt.plain, std::string("Som"), "typewriter caps visible characters");
             c.Equals(twFmt.rml, std::string("<span class=\"sh-pal-2\">Som</span>"), "typewriter closes span cleanly");
 
-            // Verify non-UTF-8 Shift-JIS punctuation fallback does not emit invalid UTF-8.
+            const auto utfFmt = ps2gameui::formatShTextToRml("Olá %b1!", ps2input::PromptDevice::Xbox, nullptr);
+            c.Equals(utfFmt.visibleUnits, size_t{6}, "UTF-8 + inline %b1 counts codepoints/glyphs as 1 unit each");
+
+            // Verify non-UTF-8 Shift-JIS punctuation fallback does not emit invalid UTF-8 and counts 1 unit per char.
             const std::string sjisSample = "\x81\x75" "Shadow" "\x81\x76" "\x82\x4F\x81\x48";
             const auto sjisFmt = ps2gameui::formatShTextToRml(sjisSample, ps2input::PromptDevice::PlayStation, nullptr);
             c.IsTrue(sjisFmt.plain.find("Shadow") != std::string::npos, "Shift-JIS sample contains ASCII");
             c.IsTrue(sjisFmt.plain.find("0?") != std::string::npos, "Shift-JIS fullwidth digit and question mark decoded");
+            c.Equals(sjisFmt.visibleUnits, size_t{10}, "Shift-JIS fullwidth chars count as 1 unit per character");
+
+            // Live hit-rect updates + HiDPI pointer coordinate scaling.
+            ps2gameui::FocusGraph dynFg;
+            dynFg.setScreen("dyn",
+                            {
+                                {"c0", 10, 10, 50, 20, true, false, 0.0f, {"", "c1", "", ""}},
+                                {"c1", 10, 40, 50, 20, true, false, 0.0f, {"c0", "", "", ""}},
+                            },
+                            "c0");
+            c.IsTrue(dynFg.updateNodeRect("c1", 300, 420, 400, 40, true), "updateNodeRect updates bounds");
+            c.IsTrue(dynFg.handlePointerMove(500.0f, 440.0f), "pointer hits updated dynamic hit rect");
+            c.Equals(dynFg.focusedId(), std::string("c1"), "focus moved to updated c1 rect");
+            c.IsTrue(dynFg.updateNodeRect("c1", 300, 420, 400, 40, false), "disabling focused node succeeds");
+            c.Equals(dynFg.focusedId(), std::string("c0"), "disabling focused node moves focus to enabled c0");
+
+            float dpX = 0.0f, dpY = 0.0f;
+            ps2gameui::pointerWindowToDp(640.0f, 360.0f, 1280, 720, 2560, 1440, dpX, dpY);
+            c.Equals(dpX, 640.0f, "HiDPI 200% pointer X maps cleanly to 1280dp canvas");
+            c.Equals(dpY, 360.0f, "HiDPI 200% pointer Y maps cleanly to 720dp canvas");
         });
 
         t.Run("dynamic prompts 0x100030 and SDL gamepad classification", [](TestCase &c) {
@@ -140,14 +163,32 @@ void register_ps2_game_ui_tests()
                      ps2input::PromptDevice::Xbox, "manual Xbox override wins over Auto");
 
             // Swap Circle (0x0D) and Cross (0x0E) in 0x100030[0..3]:
-            // Default [0]=Triangle(0xC), [1]=Circle(0xD), [2]=Cross(0xE), [3]=Square(0xF)
-            const uint8_t swappedMap[4] = {0x0Cu, 0x0Eu, 0x0Du, 0x0Fu};
-            const auto psConfirm = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::PlayStation, swappedMap);
-            const auto psCancel = ps2gameui::resolvePromptGlyph(0, ps2input::PromptDevice::PlayStation, swappedMap);
-            const auto xbConfirm = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::Xbox, swappedMap);
-            c.Equals(psConfirm.keyId, std::string("ps_circle"), "swapped Confirm maps to East (Circle)");
-            c.Equals(psCancel.keyId, std::string("ps_cross"), "swapped Cancel maps to South (Cross)");
-            c.Equals(xbConfirm.shortLabel, std::string("B"), "swapped Confirm on Xbox renders as B");
+            // Hardware slots per InitChk (0x319870): [0]=Circle, [1]=Cross, [2]=Triangle, [3]=Square.
+            // SH GetKeyIconTexPos: 0=static blank, 1=0x0D(Confirm), 2=0x0E(Cancel), 3=0x0C(Tri), 4=0x0F(Sq), 5..14=static.
+            const auto jpConfirm = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::PlayStation, nullptr);
+            c.Equals(jpConfirm.keyId, std::string("ps_circle"), "default 0x100030 maps Confirm(1/0x0D) to East (Circle)");
+
+            const uint8_t usMap[4] = {0x0Eu, 0x0Du, 0x0Cu, 0x0Fu};
+            const auto staticZero = ps2gameui::resolvePromptGlyph(0, ps2input::PromptDevice::PlayStation, usMap);
+            const auto psConfirm = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::PlayStation, usMap);
+            const auto psCancel = ps2gameui::resolvePromptGlyph(2, ps2input::PromptDevice::PlayStation, usMap);
+            const auto psTri = ps2gameui::resolvePromptGlyph(3, ps2input::PromptDevice::PlayStation, usMap);
+            const auto psSq = ps2gameui::resolvePromptGlyph(4, ps2input::PromptDevice::PlayStation, usMap);
+            const auto xbConfirm = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::Xbox, usMap);
+            const auto ninConfirm = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::Nintendo, usMap);
+            const auto l1 = ps2gameui::resolvePromptGlyph(5, ps2input::PromptDevice::PlayStation, usMap);
+            const auto r1 = ps2gameui::resolvePromptGlyph(8, ps2input::PromptDevice::Xbox, usMap);
+            const auto dpad = ps2gameui::resolvePromptGlyph(13, ps2input::PromptDevice::PlayStation, usMap);
+            c.Equals(staticZero.keyId, std::string("none"), "case 0 does not read 0x100030");
+            c.Equals(psConfirm.keyId, std::string("ps_cross"), "US swap maps Confirm(1/0x0D) to South (Cross)");
+            c.Equals(psCancel.keyId, std::string("ps_circle"), "US swap maps Cancel(2/0x0E) to East (Circle)");
+            c.Equals(psTri.keyId, std::string("ps_triangle"), "Triangle(3) unswapped");
+            c.Equals(psSq.keyId, std::string("ps_square"), "Square(4) unswapped");
+            c.Equals(xbConfirm.shortLabel, std::string("A"), "US swap Confirm on Xbox renders as Green A");
+            c.Equals(ninConfirm.shortLabel, std::string("B"), "US swap Confirm on Nintendo renders as Yellow B");
+            c.Equals(l1.shortLabel, std::string("L1"), "case 5 static L1");
+            c.Equals(r1.shortLabel, std::string("RB"), "case 8 static RB");
+            c.Equals(dpad.shortLabel, std::string("D-Pad"), "case 13 static D-Pad");
             c.IsTrue(psConfirm.svgMarkup.find("<svg") != std::string::npos, "prompt emits vector SVG markup");
         });
 
@@ -199,7 +240,7 @@ void register_ps2_game_ui_tests()
                 {true, true, "Yuri", 420, 500, 65, 90, 8, 14},
                 {true, false, "Alice", 210, 340, 120, 140, 2, 12},
             };
-            snap.prompts = {{1, "Confirmar"}, {0, "Cancelar"}, {4, "Anterior"}};
+            snap.prompts = {{2, "Confirmar"}, {1, "Cancelar"}, {5, "Anterior"}};
             snap.focusHint = "Atacar";
 
             size_t vtxCount = 0;
@@ -215,7 +256,7 @@ void register_ps2_game_ui_tests()
             dlgPhase2.visible = true;
             dlgPhase2.dialogActive = true;
             dlgPhase2.keyWaitActive = true;
-            dlgPhase2.keyWaitActionType = 1;
+            dlgPhase2.keyWaitActionType = 2;
             dlgPhase2.modeBadge = "UI NOVA · DIÁLOGO";
             dlgPhase2.speaker = "Alice";
             dlgPhase2.dialogText = "Cuidado, Yuri!$Use %b1 para avançar ou %b4 / %b13 — corações & anéis àáâãçéêíóôõú!";

@@ -34,6 +34,7 @@ namespace ps2gameui
 
     // Virtual read-only memory files ("mem://name.svg", "mem://icon.png", etc.) for RmlUi SVG / images.
     void registerVirtualFile(const std::string &virtualPath, std::string bytes);
+    bool readVirtualFile(const std::string &virtualPath, std::string &outBytes);
     void unregisterVirtualFile(const std::string &virtualPath);
     void clearVirtualFiles();
 
@@ -47,6 +48,7 @@ namespace ps2gameui
     {
         std::string rml;
         std::string plain;
+        size_t visibleUnits = 0;
         int waitTagCount = 0;
         bool hasLineBreak = false;
     };
@@ -72,8 +74,9 @@ namespace ps2gameui
     };
 
     // actionType mirrors SH GetKeyIconTexPos(type):
-    // 0=Circle/Cancel, 1=Cross/Confirm, 2=Triangle/Menu, 3=Square/Info (remapped via buttonMap0x100030[0..3]),
-    // 4=L1, 5=R1, 6=L2, 7=R2, 8=Up/Down, 9=Left/Right, 10=L-Stick, 11=R-Stick, 12=Select, 13=Start, 14=D-pad.
+    // 0=static blank/neutral (no 0x100030 lookup),
+    // 1=0x0D (Confirm / KeyWait 0x2000), 2=0x0E (Cancel), 3=0x0C (Triangle), 4=0x0F (Square) via 0x100030[0..3],
+    // 5=L1, 6=L2, 7=L-Stick, 8=R1, 9=R2, 10=R-Stick, 11=Select, 12=Start, 13=D-pad, 14=Left/Right.
     PromptGlyph resolvePromptGlyph(int actionType,
                                    ps2input::PromptDevice device,
                                    const uint8_t *buttonMap0x100030 = nullptr,
@@ -121,6 +124,7 @@ namespace ps2gameui
         void resetAll();
 
         bool setFocusedId(const std::string &id);
+        bool updateNodeRect(const std::string &id, float x, float y, float w, float h, bool enabled);
         const std::string &focusedId() const { return m_focusedId; }
         const std::string &activeScreen() const { return m_screenId; }
         const FocusNode *focusedNode() const;
@@ -186,7 +190,7 @@ namespace ps2gameui
         bool inBattle = false;
         bool dialogActive = false;
         bool keyWaitActive = false;
-        int keyWaitActionType = 1;
+        int keyWaitActionType = 2;
         bool dialogIsInfo = false;
         uint64_t sourceRevision = 0;
         std::string modeBadge;
@@ -197,7 +201,7 @@ namespace ps2gameui
         int selectedChoiceIndex = -1;
         std::vector<PartyMemberHud> party;
         bool hasButtonMap = false;
-        std::array<uint8_t, 4> buttonMap{0x0Cu, 0x0Du, 0x0Eu, 0x0Fu};
+        std::array<uint8_t, 4> buttonMap{0x0Du, 0x0Eu, 0x0Cu, 0x0Fu};
         std::vector<PromptEntryHud> prompts;
         std::string focusHint;
         float holdProgress = 0.0f;
@@ -232,6 +236,16 @@ namespace ps2gameui
     void setHudSnapshot(const HudSnapshot &snapshot);
     void clearHudSnapshot();
     void setHudInputCallback(HudInputCallback cb, void *userData = nullptr);
+
+    // Converts SDL logical window coordinates to RmlUi dp coordinates using actual drawable size.
+    void pointerWindowToDp(float winX,
+                           float winY,
+                           int winW,
+                           int winH,
+                           int fbW,
+                           int fbH,
+                           float &outDpX,
+                           float &outDpY);
 
     // Unified HUD input routing: tracks mouse/keyboard/pad focus cleanly, returning false in Phase 1
     // so gameplay inputs still reach the PS2 title unobstructed.

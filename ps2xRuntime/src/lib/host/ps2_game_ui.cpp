@@ -752,21 +752,21 @@ namespace
         }
     }
 
-    // Maps remapped 0x100030[0..3] slots (0=North/Triangle, 1=East/Circle, 2=South/Cross, 3=West/Square)
-    // when locating action 0..3: case 0=Circle(0x0D), case 1=Cross(0x0E), case 2=Triangle(0x0C), case 3=Square(0x0F).
+    // Maps remapped 0x100030[0..3] physical slots (0=East/Circle, 1=South/Cross, 2=North/Triangle, 3=West/Square)
+    // per InitChk (0x319870) and GetKeyIconTexPos (0x407710): 1=0x0D(Confirm), 2=0x0E(Cancel), 3=0x0C(Tri), 4=0x0F(Sq).
     int resolveFaceSlot(int actionType, const uint8_t *buttonMap0x100030)
     {
-        static constexpr uint8_t kDefaultMap[4] = {0x0Cu, 0x0Du, 0x0Eu, 0x0Fu};
+        static constexpr uint8_t kDefaultMap[4] = {0x0Du, 0x0Eu, 0x0Cu, 0x0Fu};
         static constexpr uint8_t kTargetButtonId[4] = {0x0Du, 0x0Eu, 0x0Cu, 0x0Fu};
+        const int idx = std::clamp(actionType - 1, 0, 3);
         const uint8_t *map = buttonMap0x100030 ? buttonMap0x100030 : kDefaultMap;
-        const uint8_t want = kTargetButtonId[actionType & 3];
+        const uint8_t want = kTargetButtonId[idx];
         for (int slot = 0; slot < 4; ++slot)
         {
             if (map[slot] == want)
                 return slot;
         }
-        static constexpr int kFallbackSlot[4] = {1, 2, 0, 3};
-        return kFallbackSlot[actionType & 3];
+        return idx;
     }
 
     std::string buildBadgeSvg(std::string_view bgHex,
@@ -965,14 +965,7 @@ span { display: inline; }
 #dialog-portrait-frame {
   display: block;
   flex: 0 0 auto;
-  padding: 3dp;
-  background-color: #0b0908b8;
-  border-bottom: 2dp #ffd20088;
-}
-
-#hud-root.hc #dialog-portrait-frame {
-  background-color: #000000eb;
-  border: 2dp #ffffff;
+  padding: 0dp;
 }
 
 #dialog-portrait-img {
@@ -1460,7 +1453,7 @@ span { display: inline; }
         if (rawDialog != g_twLastRaw)
         {
             g_twLastRaw = rawDialog;
-            g_twTotalChars = ps2gameui::formatShTextToRml(rawDialog, promptDev, btnMap).plain.size();
+            g_twTotalChars = ps2gameui::formatShTextToRml(rawDialog, promptDev, btnMap).visibleUnits;
             g_twStartNs = SDL_GetTicksNS();
         }
         if (!allowProgressiveReveal)
@@ -1602,7 +1595,7 @@ span { display: inline; }
                     prRml += "<span class=\"prompt-item\"><span class=\"prompt-svg\">";
                     prRml += glyph.svgMarkup;
                     prRml += "</span><span class=\"prompt-txt\">";
-                    if (promptDev == ps2input::PromptDevice::Keyboard || entry.actionType >= 4)
+                    if (promptDev == ps2input::PromptDevice::Keyboard || entry.actionType == 0 || entry.actionType >= 5)
                     {
                         prRml += "[";
                         appendXmlEscaped(prRml, glyph.shortLabel);
@@ -1847,7 +1840,7 @@ span { display: inline; }
                     const ps2gameui::PromptGlyph kwGlyph =
                         ps2gameui::resolvePromptGlyph(snap.keyWaitActionType, promptDev, btnMap, highContrast, colorblind);
                     std::string kwRml = "<span class=\"kw-label\">";
-                    if (promptDev == ps2input::PromptDevice::Keyboard || snap.keyWaitActionType >= 4)
+                    if (promptDev == ps2input::PromptDevice::Keyboard || snap.keyWaitActionType == 0 || snap.keyWaitActionType >= 5)
                     {
                         kwRml += "[";
                         appendXmlEscaped(kwRml, kwGlyph.shortLabel);
@@ -2038,6 +2031,16 @@ namespace ps2gameui
         g_virtualFiles[virtualPath] = std::move(bytes);
     }
 
+    bool readVirtualFile(const std::string &virtualPath, std::string &outBytes)
+    {
+        std::lock_guard<std::mutex> lock(g_virtualFileMutex);
+        const auto it = g_virtualFiles.find(virtualPath);
+        if (it == g_virtualFiles.end())
+            return false;
+        outBytes = it->second;
+        return true;
+    }
+
     void unregisterVirtualFile(const std::string &virtualPath)
     {
         if (virtualPath.empty())
@@ -2208,6 +2211,7 @@ namespace ps2gameui
                 {
                     out.plain.append("...");
                     out.rml.append("...");
+                    visibleCount += 3u;
                     i += 2;
                     continue;
                 }
@@ -2218,6 +2222,7 @@ namespace ps2gameui
                         ++j;
                     out.plain.append("...");
                     out.rml.append("...");
+                    visibleCount += 3u;
                     i = j;
                     continue;
                 }
@@ -2230,7 +2235,9 @@ namespace ps2gameui
                         actionType = actionType * 10 + (raw[j] - '0');
                         ++j;
                     }
-                    const PromptGlyph g = resolvePromptGlyph(actionType, promptDevice, buttonMap0x100030, false, false);
+                    // AddMessage %b0..%b3 are 0-based (0=Circle,1=Cross,2=Triangle,3=Square) whereas GetKeyIconTexPos uses 1..4.
+                    const int glyphAction = (actionType >= 0 && actionType <= 3) ? (actionType + 1) : actionType;
+                    const PromptGlyph g = resolvePromptGlyph(glyphAction, promptDevice, buttonMap0x100030, false, false);
                     out.plain.push_back('[');
                     out.plain.append(g.shortLabel);
                     out.plain.push_back(']');
@@ -2239,7 +2246,7 @@ namespace ps2gameui
                     out.rml.append("]\"><span class=\"inline-prompt-svg\">");
                     out.rml.append(g.svgMarkup);
                     out.rml.append("</span>");
-                    if (promptDevice == ps2input::PromptDevice::Keyboard || actionType >= 4)
+                    if (promptDevice == ps2input::PromptDevice::Keyboard || glyphAction == 0 || glyphAction >= 5)
                     {
                         out.rml.append("<span class=\"sh-btn-lbl\">[");
                         appendXmlEscaped(out.rml, g.shortLabel);
@@ -2291,7 +2298,7 @@ namespace ps2gameui
                 {
                     out.plain.append(decoded);
                     appendXmlEscaped(out.rml, decoded);
-                    visibleCount += decoded.size();
+                    ++visibleCount;
                     i += n;
                     continue;
                 }
@@ -2300,6 +2307,7 @@ namespace ps2gameui
         }
 
         closeSpan();
+        out.visibleUnits = visibleCount;
         return out;
     }
 
@@ -2315,22 +2323,14 @@ namespace ps2gameui
         const char *stroke = highContrast ? "#FFFFFF" : "#D6BA7A";
         const char *bg = highContrast ? "#000000" : "#1C1611";
 
-        if (actionType >= 0 && actionType <= 3)
+        if (actionType >= 1 && actionType <= 4)
         {
             const int slot = resolveFaceSlot(actionType, buttonMap0x100030);
             if (device == ps2input::PromptDevice::PlayStation)
             {
                 switch (slot)
                 {
-                case 0: // North = Triangle
-                    g.keyId = "ps_triangle";
-                    g.shortLabel = "Triangle";
-                    g.label = "Triangle";
-                    g.colorHex = "#4FFFC7";
-                    g.svgMarkup = buildBadgeSvg(bg, "#4FFFC7",
-                        "<polygon points=\"12,6.2 17.5,16.2 6.5,16.2\" fill=\"none\" stroke=\"#4FFFC7\" stroke-width=\"2.1\"/>");
-                    break;
-                case 1: // East = Circle
+                case 0: // East = Circle
                     g.keyId = "ps_circle";
                     g.shortLabel = "Circle";
                     g.label = "Circle";
@@ -2338,7 +2338,7 @@ namespace ps2gameui
                     g.svgMarkup = buildBadgeSvg(bg, "#FF6B6B",
                         "<circle cx=\"12\" cy=\"12\" r=\"5.4\" fill=\"none\" stroke=\"#FF6B6B\" stroke-width=\"2.1\"/>");
                     break;
-                case 2: // South = Cross
+                case 1: // South = Cross
                     g.keyId = "ps_cross";
                     g.shortLabel = "Cross";
                     g.label = "Cross";
@@ -2346,6 +2346,14 @@ namespace ps2gameui
                     g.svgMarkup = buildBadgeSvg(bg, "#6CC5FF",
                         "<line x1=\"7.5\" y1=\"7.5\" x2=\"16.5\" y2=\"16.5\" stroke=\"#6CC5FF\" stroke-width=\"2.3\"/>"
                         "<line x1=\"16.5\" y1=\"7.5\" x2=\"7.5\" y2=\"16.5\" stroke=\"#6CC5FF\" stroke-width=\"2.3\"/>");
+                    break;
+                case 2: // North = Triangle
+                    g.keyId = "ps_triangle";
+                    g.shortLabel = "Triangle";
+                    g.label = "Triangle";
+                    g.colorHex = "#4FFFC7";
+                    g.svgMarkup = buildBadgeSvg(bg, "#4FFFC7",
+                        "<polygon points=\"12,6.2 17.5,16.2 6.5,16.2\" fill=\"none\" stroke=\"#4FFFC7\" stroke-width=\"2.1\"/>");
                     break;
                 case 3: // West = Square
                 default:
@@ -2361,10 +2369,10 @@ namespace ps2gameui
             }
             if (device == ps2input::PromptDevice::Nintendo)
             {
-                static constexpr char kNinChar[4] = {'X', 'A', 'B', 'Y'};
-                static constexpr const char *kNinText[4] = {"X", "A", "B", "Y"};
-                static constexpr const char *kNinIds[4] = {"nin_x", "nin_a", "nin_b", "nin_y"};
-                static constexpr const char *kNinCol[4] = {"#6CC5FF", "#FF6B6B", "#FFD200", "#5EE07E"};
+                static constexpr char kNinChar[4] = {'A', 'B', 'X', 'Y'};
+                static constexpr const char *kNinText[4] = {"A", "B", "X", "Y"};
+                static constexpr const char *kNinIds[4] = {"nin_a", "nin_b", "nin_x", "nin_y"};
+                static constexpr const char *kNinCol[4] = {"#FF6B6B", "#FFD200", "#6CC5FF", "#5EE07E"};
                 g.keyId = kNinIds[slot];
                 g.shortLabel = kNinText[slot];
                 g.label = kNinText[slot];
@@ -2374,8 +2382,8 @@ namespace ps2gameui
             }
             if (device == ps2input::PromptDevice::Keyboard)
             {
-                static constexpr const char *kKbShort[4] = {"V", "Esc", "Enter", "Z"};
-                static constexpr const char *kKbIds[4] = {"kb_v", "kb_esc", "kb_enter", "kb_z"};
+                static constexpr const char *kKbShort[4] = {"Esc", "Enter", "V", "Z"};
+                static constexpr const char *kKbIds[4] = {"kb_esc", "kb_enter", "kb_v", "kb_z"};
                 g.keyId = kKbIds[slot];
                 g.shortLabel = kKbShort[slot];
                 g.label = kKbShort[slot];
@@ -2388,10 +2396,10 @@ namespace ps2gameui
                 return g;
             }
             // Xbox (default gamepad)
-            static constexpr char kXboxChar[4] = {'Y', 'B', 'A', 'X'};
-            static constexpr const char *kXboxText[4] = {"Y", "B", "A", "X"};
-            static constexpr const char *kXboxIds[4] = {"xbox_y", "xbox_b", "xbox_a", "xbox_x"};
-            static constexpr const char *kXboxCol[4] = {"#FFD200", "#FF6B6B", "#5EE07E", "#6CC5FF"};
+            static constexpr char kXboxChar[4] = {'B', 'A', 'Y', 'X'};
+            static constexpr const char *kXboxText[4] = {"B", "A", "Y", "X"};
+            static constexpr const char *kXboxIds[4] = {"xbox_b", "xbox_a", "xbox_y", "xbox_x"};
+            static constexpr const char *kXboxCol[4] = {"#FF6B6B", "#5EE07E", "#FFD200", "#6CC5FF"};
             g.keyId = kXboxIds[slot];
             g.shortLabel = kXboxText[slot];
             g.label = kXboxText[slot];
@@ -2413,15 +2421,14 @@ namespace ps2gameui
 
         switch (actionType)
         {
-        case 4:
+        case 0:
+            makeShoulderOrMeta("none", "--");
+            g.label.clear();
+            break;
+        case 5:
             makeShoulderOrMeta("l1", device == ps2input::PromptDevice::PlayStation ? "L1"
                                     : (device == ps2input::PromptDevice::Nintendo ? "L"
                                     : (device == ps2input::PromptDevice::Keyboard ? "Q" : "LB")));
-            break;
-        case 5:
-            makeShoulderOrMeta("r1", device == ps2input::PromptDevice::PlayStation ? "R1"
-                                    : (device == ps2input::PromptDevice::Nintendo ? "R"
-                                    : (device == ps2input::PromptDevice::Keyboard ? "E" : "RB")));
             break;
         case 6:
             makeShoulderOrMeta("l2", device == ps2input::PromptDevice::PlayStation ? "L2"
@@ -2429,35 +2436,37 @@ namespace ps2gameui
                                     : (device == ps2input::PromptDevice::Keyboard ? "LShf" : "LT")));
             break;
         case 7:
+            makeShoulderOrMeta("lstick", device == ps2input::PromptDevice::Keyboard ? "WASD" : "LS");
+            break;
+        case 8:
+            makeShoulderOrMeta("r1", device == ps2input::PromptDevice::PlayStation ? "R1"
+                                    : (device == ps2input::PromptDevice::Nintendo ? "R"
+                                    : (device == ps2input::PromptDevice::Keyboard ? "E" : "RB")));
+            break;
+        case 9:
             makeShoulderOrMeta("r2", device == ps2input::PromptDevice::PlayStation ? "R2"
                                     : (device == ps2input::PromptDevice::Nintendo ? "ZR"
                                     : (device == ps2input::PromptDevice::Keyboard ? "RShf" : "RT")));
             break;
-        case 8:
-            makeShoulderOrMeta("dpad_ud", device == ps2input::PromptDevice::Keyboard ? "W/S" : "U/D");
-            break;
-        case 9:
-            makeShoulderOrMeta("dpad_lr", device == ps2input::PromptDevice::Keyboard ? "A/D" : "L/R");
-            break;
         case 10:
-            makeShoulderOrMeta("lstick", device == ps2input::PromptDevice::Keyboard ? "WASD" : "LS");
-            break;
-        case 11:
             makeShoulderOrMeta("rstick", device == ps2input::PromptDevice::Keyboard ? "Mouse" : "RS");
             break;
-        case 12:
+        case 11:
             makeShoulderOrMeta("select", device == ps2input::PromptDevice::PlayStation ? "Select"
                                         : (device == ps2input::PromptDevice::Nintendo ? "-"
                                         : (device == ps2input::PromptDevice::Keyboard ? "Tab" : "View")));
             break;
-        case 13:
+        case 12:
             makeShoulderOrMeta("start", device == ps2input::PromptDevice::PlayStation ? "Start"
                                        : (device == ps2input::PromptDevice::Nintendo ? "+"
                                        : (device == ps2input::PromptDevice::Keyboard ? "P" : "Menu")));
             break;
+        case 13:
+            makeShoulderOrMeta("dpad", device == ps2input::PromptDevice::Keyboard ? "Arrows" : "D-Pad");
+            break;
         case 14:
         default:
-            makeShoulderOrMeta("dpad", device == ps2input::PromptDevice::Keyboard ? "Arrows" : "D-Pad");
+            makeShoulderOrMeta("dpad_lr", device == ps2input::PromptDevice::Keyboard ? "A/D" : "L/R");
             break;
         }
         return g;
@@ -2553,6 +2562,31 @@ namespace ps2gameui
             }
         }
         m_rememberedByScreen.emplace_back(m_screenId, id);
+        return true;
+    }
+
+    bool FocusGraph::updateNodeRect(const std::string &id, float x, float y, float w, float h, bool enabled)
+    {
+        const int idx = findNodeIndex(id);
+        if (idx < 0)
+            return false;
+        FocusNode &n = m_nodes[static_cast<size_t>(idx)];
+        n.x = x;
+        n.y = y;
+        n.w = w;
+        n.h = h;
+        n.enabled = enabled;
+        if (!enabled && m_focusedId == id)
+        {
+            m_holdAccumSec = 0.0f;
+            m_holdConsumed = false;
+            m_focusedId.clear();
+            for (const FocusNode &cand : m_nodes)
+            {
+                if (cand.enabled && setFocusedId(cand.id))
+                    break;
+            }
+        }
         return true;
     }
 
@@ -2777,6 +2811,26 @@ namespace ps2gameui
             cb(ev, user);
     }
 
+    void pointerWindowToDp(float winX,
+                           float winY,
+                           int winW,
+                           int winH,
+                           int fbW,
+                           int fbH,
+                           float &outDpX,
+                           float &outDpY)
+    {
+        const float effFbW = (fbW > 0) ? static_cast<float>(fbW) : 1280.0f;
+        const float effFbH = (fbH > 0) ? static_cast<float>(fbH) : 720.0f;
+        const float baseDip = std::max(0.5f, effFbH / 720.0f);
+        const float effWinW = (winW > 0) ? static_cast<float>(winW) : effFbW;
+        const float effWinH = (winH > 0) ? static_cast<float>(winH) : effFbH;
+        const float physX = winX * (effFbW / effWinW);
+        const float physY = winY * (effFbH / effWinH);
+        outDpX = physX / baseDip;
+        outDpY = physY / baseDip;
+    }
+
     bool handleEvent(const SDL_Event &e)
     {
         if (!ps2post::isNovaUiActive() || !g_hudCtx || !shouldRender())
@@ -2786,15 +2840,20 @@ namespace ps2gameui
         bool emit = false;
         const ps2input::MouseState ms = ps2input::mouseState();
         const Rml::Vector2i dims = g_hudCtx->GetDimensions();
-        const float baseDip = std::max(0.5f, static_cast<float>(dims.y) / 720.0f);
-        const float invDip = 1.0f / baseDip;
+        int winW = dims.x;
+        int winH = dims.y;
+        if (g_hudWindow)
+            SDL_GetWindowSize(g_hudWindow, &winW, &winH);
+        float ptrDpX = 0.0f;
+        float ptrDpY = 0.0f;
+        pointerWindowToDp(ms.x, ms.y, winW, winH, dims.x, dims.y, ptrDpX, ptrDpY);
 
         switch (e.type)
         {
         case SDL_EVENT_MOUSE_MOTION:
             ev.hasPointer = true;
-            ev.pointerX = ms.x * invDip;
-            ev.pointerY = ms.y * invDip;
+            ev.pointerX = ptrDpX;
+            ev.pointerY = ptrDpY;
             ev.confirmHeld = g_confirmHeld;
             emit = true;
             break;
@@ -2802,8 +2861,8 @@ namespace ps2gameui
             if (e.button.button == SDL_BUTTON_LEFT)
             {
                 ev.hasPointer = true;
-                ev.pointerX = ms.x * invDip;
-                ev.pointerY = ms.y * invDip;
+                ev.pointerX = ptrDpX;
+                ev.pointerY = ptrDpY;
                 g_confirmHeld = true;
                 ev.confirmHeld = true;
                 ev.confirmJustPressed = true;
