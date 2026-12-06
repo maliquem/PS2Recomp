@@ -2,6 +2,7 @@
 #include "ps2_input.h"
 #include "ps2_menu_host.h"
 #include "ps2_menu.h"
+#include "ps2_game_ui.h"
 #include "ps2_user_config.h"
 #include "ps2_fmv.h"
 #include "ps2_postprocess.h"
@@ -267,9 +268,12 @@ namespace ps2host
             std::fprintf(stderr, "[host] no audio device: %s\n", SDL_GetError());
 
         ps2input::init(g_window);
-        // The pause menu draws through ImGui, so the host owns the ImGui context (with or without the debug panel).
+        // The pause menu and Nova HUD draw through ImGui/RmlUi, so the host owns the ImGui context.
         if (imguiInit())
+        {
             ps2menu::host::init(g_window, gs);
+            ps2gameui::init(g_window);
+        }
 
         g_windowReady.store(true, std::memory_order_relaxed);
         g_nextFrameNs = SDL_GetTicksNS();
@@ -280,6 +284,8 @@ namespace ps2host
     {
         g_windowReady.store(false, std::memory_order_relaxed);
         ps2menu::host::shutdown();
+        ps2gameui::shutdown();
+        ps2gameui::prepareShutdownTextures();
         imguiShutdown();
         ps2menu::host::freeTextures();
         if (g_presenter)
@@ -319,6 +325,7 @@ namespace ps2host
             p.store(0, std::memory_order_relaxed);
         const bool forwardToImgui = g_imguiContext && g_imguiDrewLastFrame;
         g_imguiDrewLastFrame = false;
+        ps2input::beginFrameEvents();
         ps2input::pollSimulation();
         SDL_Event e;
         while (SDL_PollEvent(&e))
@@ -373,6 +380,8 @@ namespace ps2host
             }
             if (ps2menu::host::handleEvent(e))
                 continue; // the menu took it (open, or its shortcut)
+            if (ps2gameui::handleEvent(e))
+                continue;
             if (forwardToImgui)
                 ImGui_ImplSDL3_ProcessEvent(&e);
             if ((e.type == SDL_EVENT_KEY_DOWN || e.type == SDL_EVENT_KEY_UP) && e.key.scancode < SDL_SCANCODE_COUNT)
@@ -394,6 +403,7 @@ namespace ps2host
     void presentFramePacket(const FramePacket &packet, bool fresh)
     {
         ImDrawData *ui = g_imguiFrameReady ? ImGui::GetDrawData() : nullptr;
+        ImDrawData *hud = ps2gameui::drawData();
         g_imguiFrameReady = false;
         if (!g_presenter)
             return;
@@ -407,7 +417,7 @@ namespace ps2host
                 g_presenter->resetSmoothMotion();
                 g_smoothWasActive = false;
             }
-            g_presenter->present(fresh ? &packet : nullptr, ui);
+            g_presenter->present(fresh ? &packet : nullptr, ui, hud);
             return;
         }
         g_smoothWasActive = true;
@@ -415,7 +425,7 @@ namespace ps2host
         const double nowS = static_cast<double>(SDL_GetTicksNS()) * 1e-9;
         if (fresh)
         {
-            g_presenter->present(&packet, ui);
+            g_presenter->present(&packet, ui, hud);
             uint64_t vt = packet.vsyncTick;
             uint64_t seq = packet.redraw ? packet.redraw->drawSequence : 0u;
             const bool canInterp = g_presenter->canInterpolate(vt, seq);
@@ -430,14 +440,14 @@ namespace ps2host
         if (g_smoothPacer.popDuePhase(nowS, phaseT))
         {
             double costS = 0.0;
-            if (g_presenter->presentInterpolated(phaseT, ui, &costS))
+            if (g_presenter->presentInterpolated(phaseT, ui, &costS, hud))
                 g_smoothPacer.recordRedrawCost(costS);
             return;
         }
 
         uint64_t vt = 0u, seq = 0u;
-        if (ui || !g_presenter->canInterpolate(vt, seq))
-            g_presenter->present(nullptr, ui);
+        if (ui || hud || !g_presenter->canInterpolate(vt, seq))
+            g_presenter->present(nullptr, ui, hud);
     }
 
     void presentGpuFrame(const GSGpuFrame &frame, bool fresh)
@@ -448,6 +458,7 @@ namespace ps2host
     void presentPixels(const uint8_t *rgba, uint32_t rowPixels, uint32_t width, uint32_t height, bool fresh)
     {
         ImDrawData *ui = g_imguiFrameReady ? ImGui::GetDrawData() : nullptr;
+        ImDrawData *hud = ps2gameui::drawData();
         g_imguiFrameReady = false;
         if (!g_renderer)
             return;
@@ -497,6 +508,8 @@ namespace ps2host
             const SDL_FRect dst{r.x, r.y, r.w, r.h};
             SDL_RenderTexture(g_renderer, g_texture, nullptr, &dst);
         }
+        if (hud)
+            ImGui_ImplSDLRenderer3_RenderDrawData(hud, g_renderer);
         if (ui)
             ImGui_ImplSDLRenderer3_RenderDrawData(ui, g_renderer);
         SDL_RenderPresent(g_renderer);
@@ -622,26 +635,34 @@ namespace ps2host
                 setWindowTitleSuffix(text);
             }
         }
+        int hudW = 1280, hudH = 720;
+        if (g_window)
+            SDL_GetWindowSizeInPixels(g_window, &hudW, &hudH);
+        ps2gameui::renderFrame(static_cast<float>(std::max(1, hudW)), static_cast<float>(std::max(1, hudH)));
+
         const bool menu = ps2menu::isOpen();
-        if (!g_imguiFrameBegun && !g_showRate && !menu)
-            return; // nothing over the game: no ImGui frame at all
-        if (!imguiBeginFrame())
-            return;
-        if (g_showRate)
+        if (g_imguiFrameBegun || g_showRate || menu)
         {
-            ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f));
-            ImGui::SetNextWindowBgAlpha(0.6f);
-            ImGui::Begin("##rate", nullptr,
-                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-                             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
-            ImGui::Text("%.0f FPS  %.0f VPS", g_fps, g_vps);
-            ImGui::End();
+            if (imguiBeginFrame())
+            {
+                if (g_showRate)
+                {
+                    ImGui::SetNextWindowPos(ImVec2(8.0f, 8.0f));
+                    ImGui::SetNextWindowBgAlpha(0.6f);
+                    ImGui::Begin("##rate", nullptr,
+                                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
+                    ImGui::Text("%.0f FPS  %.0f VPS", g_fps, g_vps);
+                    ImGui::End();
+                }
+                ps2menu::host::render();
+                ImGui::Render();
+                g_imguiFrameBegun = false;
+                g_imguiFrameReady = true;
+                g_imguiDrewLastFrame = true;
+            }
         }
-        ps2menu::host::render();
-        ImGui::Render();
-        g_imguiFrameBegun = false;
-        g_imguiFrameReady = true;
-        g_imguiDrewLastFrame = true;
+        ps2gameui::collectTextures();
     }
 
     bool showFps() { return g_showRate; }

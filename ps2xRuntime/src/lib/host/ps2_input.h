@@ -6,6 +6,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <cstdint>
 #include <string>
 
 namespace ps2input
@@ -15,6 +16,42 @@ namespace ps2input
     constexpr int kActions = 24;    // + 8 stick directions (16..23), keyboard only
     constexpr int kKeysPerAction = 2;
 
+    enum class InputDeviceKind : uint8_t
+    {
+        KeyboardMouse = 0,
+        Gamepad = 1,
+    };
+
+    enum class GamepadTypeFamily : uint8_t
+    {
+        Unknown = 0,
+        Xbox = 1,
+        PlayStation = 2,
+        Nintendo = 3,
+    };
+
+    enum class PromptDevice : uint8_t
+    {
+        Xbox = 0,
+        PlayStation = 1,
+        Nintendo = 2,
+        Keyboard = 3,
+    };
+
+    struct MouseState
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float wheelY = 0.0f;
+        bool moved = false;
+        bool leftDown = false;
+        bool leftPressed = false;
+        bool leftReleased = false;
+        bool rightDown = false;
+        bool rightPressed = false;
+        bool rightReleased = false;
+    };
+
     const char *actionName(int action, bool pt);
 
     // Before SDL_INIT_GAMEPAD (hints for the test simulation).
@@ -22,12 +59,30 @@ namespace ps2input
     // After the window exists: bindings, gamecontrollerdb.txt, simulation file.
     void init(SDL_Window *window);
     void shutdown();
+    // Once per host event pump before polling SDL events to reset per-frame mouse edge flags.
+    void beginFrameEvents();
     // Before SDL_PollEvent: PS2X_INPUT_SIM=<file> turns held tokens into SDL events (tests).
     void pollSimulation();
     bool simulating(); // PS2X_INPUT_SIM is set
     void handleEvent(const SDL_Event &e);
     // Once per loop after the events: builds what the EE reads, applies rumble.
     void update(bool menuOpen);
+
+    // Thread-safe host mouse & active device queries for HUD/UI/prompts.
+    MouseState mouseState();
+    InputDeviceKind lastActiveDevice();
+    GamepadTypeFamily activeGamepadFamily();
+    bool hasConnectedGamepad();
+    GamepadTypeFamily classifyGamepadType(SDL_GamepadType type);
+    PromptDevice resolvePromptDevice(int promptModeChoice,
+                                     InputDeviceKind lastDevice,
+                                     GamepadTypeFamily padFamily,
+                                     bool padConnected);
+    PromptDevice resolvedPromptDevice(int promptModeChoice);
+    void injectInputStateForTest(InputDeviceKind lastDevice,
+                                 GamepadTypeFamily padFamily,
+                                 bool padConnected,
+                                 const MouseState *mouse = nullptr);
 
     // Bindings. Setters save the player file.
     SDL_Scancode keyBinding(int action, int slot);

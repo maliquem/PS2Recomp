@@ -136,6 +136,67 @@ namespace ps2post
         return enumByName(name, kAspectNames, AspectMode::Auto);
     }
 
+    UiMode uiModeByName(const char *name)
+    {
+        if (!name || !*name)
+            return UiMode::Original;
+        std::string_view sv(name);
+        if (eqAsciiNoCase(sv, "hd") || eqAsciiNoCase(sv, "1") || eqAsciiNoCase(sv, "on"))
+            return UiMode::Nova;
+        if (eqAsciiNoCase(sv, "ps2") || eqAsciiNoCase(sv, "0") || eqAsciiNoCase(sv, "off"))
+            return UiMode::Original;
+        return enumByName(name, kUiModeNames, UiMode::Original);
+    }
+
+    UiTextSpeed uiTextSpeedByName(const char *name)
+    {
+        return enumByName(name, kUiTextSpeedNames, UiTextSpeed::Normal);
+    }
+
+    UiPromptMode uiPromptModeByName(const char *name)
+    {
+        if (!name || !*name)
+            return UiPromptMode::Auto;
+        std::string_view sv(name);
+        if (eqAsciiNoCase(sv, "ps"))
+            return UiPromptMode::PlayStation;
+        if (eqAsciiNoCase(sv, "kb") || eqAsciiNoCase(sv, "teclado"))
+            return UiPromptMode::Keyboard;
+        return enumByName(name, kUiPromptNames, UiPromptMode::Auto);
+    }
+
+    int clampUiTextScalePct(int pct)
+    {
+        return std::clamp(pct, 80, 150);
+    }
+
+    int uiTextScaleChoiceIndex(int pct)
+    {
+        const int clamped = clampUiTextScalePct(pct);
+        int best = 0;
+        int bestDiff = std::abs(kUiTextScaleChoices[0] - clamped);
+        for (int i = 1; i < static_cast<int>(std::size(kUiTextScaleChoices)); ++i)
+        {
+            const int d = std::abs(kUiTextScaleChoices[i] - clamped);
+            if (d < bestDiff)
+            {
+                bestDiff = d;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    float uiTextScaleFactor()
+    {
+        return static_cast<float>(clampUiTextScalePct(uiTextScalePct.load(std::memory_order_relaxed))) / 100.0f;
+    }
+
+    bool isNovaUiActive()
+    {
+        return static_cast<UiMode>(uiMode.load(std::memory_order_relaxed)) == UiMode::Nova;
+    }
+
     HdrMode hdrModeByName(const char *name)
     {
         if (!name || !*name)
@@ -431,6 +492,13 @@ namespace ps2post
         hostWindowAspect.store(4.0f / 3.0f, std::memory_order_relaxed);
         smoothMotion.store(false, std::memory_order_relaxed);
         smoothMotionTargetFps.store(0, std::memory_order_relaxed);
+        uiMode.store(static_cast<int>(UiMode::Original), std::memory_order_relaxed);
+        uiTextScalePct.store(100, std::memory_order_relaxed);
+        uiTextSpeed.store(static_cast<int>(UiTextSpeed::Normal), std::memory_order_relaxed);
+        uiPromptMode.store(static_cast<int>(UiPromptMode::Auto), std::memory_order_relaxed);
+        uiHighContrast.store(false, std::memory_order_relaxed);
+        uiSubtitleBg.store(false, std::memory_order_relaxed);
+        uiColorblindSymbols.store(false, std::memory_order_relaxed);
         hdrMode.store(static_cast<int>(HdrMode::Off), std::memory_order_relaxed);
         hdrContrast.store(static_cast<int>(HdrContrast::Off), std::memory_order_relaxed);
         hdrContrastOverride.store(-1.0f, std::memory_order_relaxed);
@@ -523,6 +591,40 @@ namespace ps2post
         smoothMotion.store(ps2cfg::envBool("PS2X_SMOOTH_MOTION", "video.smooth_motion", false), std::memory_order_relaxed);
         const std::string smFpsStr = ps2cfg::envString("PS2X_SMOOTH_MOTION_FPS", "video.smooth_motion_fps", "auto");
         smoothMotionTargetFps.store(smoothMotionTargetFpsByName(smFpsStr.c_str()), std::memory_order_relaxed);
+
+        // Nova UI config: keeps Original (PS2) active in default hidden-window parity runs unless explicitly requested.
+        const char *uiModeEnv = std::getenv("PS2X_UI_MODE");
+        if (uiModeEnv && *uiModeEnv)
+        {
+            uiMode.store(static_cast<int>(uiModeByName(uiModeEnv)), std::memory_order_relaxed);
+        }
+        else
+        {
+            const char *hidden = std::getenv("PS2X_HIDDEN_WINDOW");
+            const char *chosen = std::getenv("PS2X_CONFIG");
+            const bool hiddenDefault = hidden && *hidden && std::strcmp(hidden, "0") != 0 && !(chosen && *chosen);
+            if (hiddenDefault)
+            {
+                uiMode.store(static_cast<int>(UiMode::Original), std::memory_order_relaxed);
+            }
+            else
+            {
+                const std::string uiModeStr = ps2cfg::getString("ui.mode", "original");
+                uiMode.store(static_cast<int>(uiModeByName(uiModeStr.c_str())), std::memory_order_relaxed);
+            }
+        }
+        uiTextScalePct.store(clampUiTextScalePct(ps2cfg::envInt("PS2X_UI_TEXT_SCALE", "ui.text_scale", 100)),
+                             std::memory_order_relaxed);
+        const std::string textSpeedStr = ps2cfg::envString("PS2X_UI_TEXT_SPEED", "ui.text_speed", "normal");
+        uiTextSpeed.store(static_cast<int>(uiTextSpeedByName(textSpeedStr.c_str())), std::memory_order_relaxed);
+        const std::string promptStr = ps2cfg::envString("PS2X_UI_PROMPTS", "ui.prompts", "auto");
+        uiPromptMode.store(static_cast<int>(uiPromptModeByName(promptStr.c_str())), std::memory_order_relaxed);
+        uiHighContrast.store(ps2cfg::envBool("PS2X_UI_HIGH_CONTRAST", "ui.high_contrast", false),
+                             std::memory_order_relaxed);
+        uiSubtitleBg.store(ps2cfg::envBool("PS2X_UI_SUBTITLE_BG", "ui.subtitle_bg", false),
+                           std::memory_order_relaxed);
+        uiColorblindSymbols.store(ps2cfg::envBool("PS2X_UI_COLORBLIND", "ui.colorblind_symbols", false),
+                                  std::memory_order_relaxed);
 
         // Etapa N: HDR config (follows the same hidden-window guard as aspect_ratio so test parity stays 8-bit SDR).
         const char *hdrEnv = std::getenv("PS2X_HDR");

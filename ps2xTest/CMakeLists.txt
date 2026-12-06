@@ -45,8 +45,14 @@ add_library(ps2_test_lib STATIC
     src/ps2_frame_packet_tests.cpp
     src/ps2_framegraph_tests.cpp
     src/ps2_ui_separation_tests.cpp
+    src/ps2_game_ui_tests.cpp
     src/gs_dump_replay.cpp
 )
+
+if(MSVC)
+    set_source_files_properties(src/ps2_game_ui_tests.cpp PROPERTIES
+        COMPILE_OPTIONS "/utf-8" SKIP_UNITY_BUILD_INCLUSION TRUE)
+endif()
 
 target_include_directories(ps2_test_lib PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
