@@ -28,6 +28,85 @@ namespace
         bytes[21] = static_cast<char>(a);
         return bytes;
     }
+
+    // Minimal valid uncompressed-deflate RGBA PNG generator so tests exercise stb_image PNG decode + alpha silhouette.
+    std::string makeTornTestPng(uint32_t w, uint32_t h)
+    {
+        auto be32 = [](std::string &out, uint32_t v) {
+            out.push_back(static_cast<char>((v >> 24) & 0xFFu));
+            out.push_back(static_cast<char>((v >> 16) & 0xFFu));
+            out.push_back(static_cast<char>((v >> 8) & 0xFFu));
+            out.push_back(static_cast<char>(v & 0xFFu));
+        };
+        auto crc32 = [](const uint8_t *data, size_t len) -> uint32_t {
+            uint32_t c = 0xFFFFFFFFu;
+            for (size_t i = 0; i < len; ++i)
+            {
+                c ^= data[i];
+                for (int b = 0; b < 8; ++b)
+                    c = (c >> 1) ^ ((c & 1u) ? 0xEDB88320u : 0u);
+            }
+            return c ^ 0xFFFFFFFFu;
+        };
+        auto appendChunk = [&](std::string &out, const char type[4], const std::string &payload) {
+            be32(out, static_cast<uint32_t>(payload.size()));
+            const size_t typeOff = out.size();
+            out.append(type, 4);
+            out.append(payload);
+            const uint32_t c = crc32(reinterpret_cast<const uint8_t *>(out.data() + typeOff), 4u + payload.size());
+            be32(out, c);
+        };
+
+        std::string raw;
+        const size_t stride = 1u + static_cast<size_t>(w) * 4u;
+        raw.reserve(static_cast<size_t>(h) * stride);
+        for (uint32_t y = 0; y < h; ++y)
+        {
+            raw.push_back(0); // filter None
+            const uint32_t leftMargin = 2u + (y % 3u);
+            for (uint32_t x = 0; x < w; ++x)
+            {
+                const bool opaque = (x >= leftMargin);
+                raw.push_back(opaque ? static_cast<char>(226) : '\0');
+                raw.push_back(opaque ? static_cast<char>(211) : '\0');
+                raw.push_back(opaque ? static_cast<char>(184) : '\0');
+                raw.push_back(opaque ? static_cast<char>(255) : '\0');
+            }
+        }
+        uint32_t s1 = 1u, s2 = 0u;
+        for (unsigned char ch : raw)
+        {
+            s1 = (s1 + ch) % 65521u;
+            s2 = (s2 + s1) % 65521u;
+        }
+        std::string zlib;
+        zlib.push_back(static_cast<char>(0x78));
+        zlib.push_back(static_cast<char>(0x01));
+        zlib.push_back(0x01); // final stored block
+        const uint16_t rawLen = static_cast<uint16_t>(raw.size());
+        const uint16_t nlen = static_cast<uint16_t>(~rawLen);
+        zlib.push_back(static_cast<char>(rawLen & 0xFFu));
+        zlib.push_back(static_cast<char>((rawLen >> 8) & 0xFFu));
+        zlib.push_back(static_cast<char>(nlen & 0xFFu));
+        zlib.push_back(static_cast<char>((nlen >> 8) & 0xFFu));
+        zlib.append(raw);
+        be32(zlib, (s2 << 16) | s1);
+
+        std::string ihdr;
+        be32(ihdr, w);
+        be32(ihdr, h);
+        ihdr.push_back(8); // bit depth
+        ihdr.push_back(6); // RGBA
+        ihdr.push_back(0);
+        ihdr.push_back(0);
+        ihdr.push_back(0);
+
+        std::string png("\x89PNG\r\n\x1A\n", 8);
+        appendChunk(png, "IHDR", ihdr);
+        appendChunk(png, "IDAT", zlib);
+        appendChunk(png, "IEND", {});
+        return png;
+    }
 } // namespace
 
 void register_ps2_game_ui_tests()
@@ -337,8 +416,8 @@ void register_ps2_game_ui_tests()
             if (!kwRects.empty())
                 c.Equals(kwRects[0].id, std::string("advance"), "KeyWait hit rect id is advance");
 
-            // Nova UI Menu Principal: embedded/virtual parchment canvas + 9 command items + party cards (16:9, 4:3, letterboxed 4:3).
-            ps2gameui::registerVirtualFile("mem://sh_menu_parchment.png", makeSolid1x1Tga(226, 211, 184, 255));
+            // Nova UI Menu Principal: real decoded RGBA PNG parchment canvas + 9 command items + party cards (16:9, 4:3, letterboxed 4:3).
+            ps2gameui::registerVirtualFile("mem://sh_menu_parchment.png", makeTornTestPng(16u, 32u));
             ps2gameui::registerVirtualFile("mem://menu_yuri.tga", makeSolid1x1Tga(176, 132, 92, 255));
             const ps2gameui::DialogPortraitHud testMenuPortrait{true, 0u, "mem://menu_yuri.tga", 64, 64, false};
             ps2gameui::HudSnapshot menuSnap;
@@ -414,6 +493,17 @@ void register_ps2_game_ui_tests()
                      "Nova Battle Command Box renders cleanly even when static preview ring is active");
             c.IsTrue(cmdPv > 120u, "Battle Command Box emits vertices without overlapping static preview ring");
 
+            // Battle Submenu (e.g. Fusion/Item): Command Box dimmed cleanly on left & static preview ring stays hidden.
+            btlSnap.battleMenuDimmed = true;
+            btlSnap.battleSubmenuOpen = true;
+            size_t subBv = 0;
+            c.IsTrue(ps2gameui::renderSnapshotForTest(
+                         btlSnap, 1280.0f, 720.0f, &subBv, nullptr, 0.0f, 0.0f, 1280.0f, 720.0f),
+                     "Battle Submenu state renders dimmed Command Box without overlapping static ring");
+            c.IsTrue(subBv > 100u && subBv < cmdPv + 20u, "Static preview ring excluded during Battle Submenu");
+            btlSnap.battleMenuDimmed = false;
+            btlSnap.battleSubmenuOpen = false;
+
             btlSnap.judgmentRing.rotating = true;
             for (const auto &vp : std::array<std::array<float, 6>, 3>{{
                      {1280.0f, 720.0f, 0.0f, 0.0f, 1280.0f, 720.0f},
@@ -427,6 +517,11 @@ void register_ps2_game_ui_tests()
                          "Nova Battle HUD + HD Judgment Ring renders cleanly across 16:9, 4:3, and letterboxed 4:3");
                 c.IsTrue(bv > 120u && bc >= 1u, "Battle HUD + Ring emits slash bars and ring arcs");
             }
+            size_t bvRepeat = 0;
+            c.IsTrue(ps2gameui::renderSnapshotForTest(
+                         btlSnap, 1280.0f, 720.0f, &bvRepeat, nullptr, 160.0f, 0.0f, 960.0f, 720.0f),
+                     "Cached Judgment Ring geometry renders consistently on repeated frames");
+            c.IsTrue(bvRepeat > 120u, "Repeated Battle HUD + Ring preserves cached geometry vertex output");
 
             ps2gameui::clearVirtualFiles();
             ps2gameui::releaseRmlHost();

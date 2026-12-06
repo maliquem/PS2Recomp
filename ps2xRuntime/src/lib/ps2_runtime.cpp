@@ -2804,7 +2804,9 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         // The ImGui frame is finished every loop (input and the F1 panel stay whole); frameskip only drops the present.
-        ps2host::drawOverlay(m_memory.gs().vsyncTick.load(std::memory_order_relaxed), !skipPresent);
+        ps2host::drawOverlay(m_memory.gs().vsyncTick.load(std::memory_order_relaxed),
+                             !skipPresent,
+                             freshField ? hostLatch.packet.contentAspect : 0.0f);
         if (!skipPresent)
         {
             if (ps2host::gpuPresent())

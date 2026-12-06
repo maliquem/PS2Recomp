@@ -626,8 +626,10 @@ namespace ps2host
 
     void imguiEndFrame() {} // the frame is rendered once in drawOverlay, after the counter and the menu
 
-    void drawOverlay(uint64_t vsyncTick, bool presented)
+    void drawOverlay(uint64_t vsyncTick, bool presented, float contentAspect)
     {
+        if (contentAspect > 0.1f)
+            g_lastContentAspect = contentAspect;
         if (g_showRate)
         {
             const uint64_t now = SDL_GetTicksNS();

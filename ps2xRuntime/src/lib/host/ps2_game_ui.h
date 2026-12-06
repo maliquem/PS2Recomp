@@ -252,6 +252,8 @@ namespace ps2gameui
 
         // Battle Command / Banner / Hint / Judgment Ring (Batalha)
         bool battleMenuOpen = false;
+        bool battleMenuDimmed = false;
+        bool battleSubmenuOpen = false;
         std::vector<CommandMenuItemHud> battleCommands;
         std::string battleBanner;
         std::string battleHint;

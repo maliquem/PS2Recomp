@@ -35,8 +35,9 @@ namespace
 {
     ImU32 straightColour(Rml::ColourbPremultiplied c)
     {
+        // Preserve straight RGB when alpha==0 so multi-stop fades hold edge hue without black halos.
         if (c.alpha == 0)
-            return 0;
+            return IM_COL32(c.red, c.green, c.blue, 0);
         auto un = [&](Rml::byte v) { return std::min(255, v * 255 / c.alpha); };
         return IM_COL32(un(c.red), un(c.green), un(c.blue), c.alpha);
     }
@@ -951,6 +952,13 @@ namespace
         return Rml::Colourb(r, g, b, a).ToPremultiplied(opacity);
     }
 
+    inline Rml::ColourbPremultiplied toStopPremul(Rml::Colourb c, float opacity)
+    {
+        if (c.alpha == 0 || opacity <= 0.0f)
+            return Rml::ColourbPremultiplied(c.red, c.green, c.blue, 0);
+        return c.ToPremultiplied(opacity);
+    }
+
     inline Rml::Colourb lerpColourb(Rml::Colourb a, Rml::Colourb b, float t)
     {
         const auto mix = [t](uint8_t c0, uint8_t c1) -> uint8_t {
@@ -997,13 +1005,26 @@ namespace
             const float t1 = stops[i + 1u].first;
             if (t1 <= t0)
                 continue;
-            const auto c0 = stops[i].second.ToPremultiplied(opacity);
-            const auto c1 = stops[i + 1u].second.ToPremultiplied(opacity);
+            const auto c0 = toStopPremul(stops[i].second, opacity);
+            const auto c1 = toStopPremul(stops[i + 1u].second, opacity);
             if (vertical)
                 appendColoredQuad(mesh, 0.0f, t0 * h, w, t1 * h, c0, c0, c1, c1);
             else
                 appendColoredQuad(mesh, t0 * w, 0.0f, t1 * w, h, c0, c1, c1, c0);
         }
+    }
+
+    uint64_t hashCombine(uint64_t seed, uint64_t val)
+    {
+        return seed ^ (val + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2));
+    }
+
+    uint64_t hashString(uint64_t seed, std::string_view s)
+    {
+        seed = hashCombine(seed, static_cast<uint64_t>(s.size()));
+        for (unsigned char c : s)
+            seed = hashCombine(seed * 1099511628211ull, c);
+        return seed;
     }
 
     class ShFxDecorator final : public Rml::Decorator
@@ -1041,7 +1062,7 @@ namespace
             {
             case Preset::DialogBand:
                 appendMultiStopMesh(mesh, sz.x, sz.y, true,
-                                    {{0.00f, {0, 0, 0, 0}},
+                                    {{0.00f, {4, 4, 6, 0}},
                                      {0.11f, {4, 4, 6, 179}},
                                      {0.88f, {4, 4, 6, 194}},
                                      {1.00f, {4, 4, 6, 31}}},
@@ -1049,7 +1070,7 @@ namespace
                 break;
             case Preset::DialogBandSubBg:
                 appendMultiStopMesh(mesh, sz.x, sz.y, true,
-                                    {{0.00f, {0, 0, 0, 0}},
+                                    {{0.00f, {2, 2, 4, 0}},
                                      {0.10f, {2, 2, 4, 212}},
                                      {0.89f, {2, 2, 4, 224}},
                                      {1.00f, {2, 2, 4, 44}}},
@@ -1223,7 +1244,8 @@ namespace
 
     bool shouldShowJudgmentRing(const ps2gameui::HudSnapshot &snap)
     {
-        return snap.judgmentRing.active && (snap.judgmentRing.rotating || !snap.battleMenuOpen);
+        return snap.judgmentRing.active &&
+               (snap.judgmentRing.rotating || (!snap.battleMenuOpen && !snap.battleSubmenuOpen));
     }
 
     class ShCanvasElement final : public Rml::Element
@@ -1238,6 +1260,11 @@ namespace
             if (changed.count("kind") || changed.count("src") || changed.count("pct") ||
                 changed.count("row") || changed.count("cb") || changed.count("hc"))
             {
+                if (changed.count("kind"))
+                {
+                    m_lastRingZonesSig = 0u;
+                    m_lastRingOverlaySig = 0u;
+                }
                 if (changed.count("src"))
                 {
                     const Rml::String newSrc = GetAttribute<Rml::String>("src", "");
@@ -1373,6 +1400,55 @@ namespace
             Rml::Texture tex = m_texSource ? m_texSource->GetTexture(rm) : Rml::Texture{};
             const bool hasTex = static_cast<bool>(tex);
 
+            auto appendTexturedQuad = [](Rml::Mesh &dst,
+                                         float x0,
+                                         float y0,
+                                         float x1,
+                                         float y1,
+                                         float v0,
+                                         float v1,
+                                         Rml::ColourbPremultiplied col) {
+                const int base = static_cast<int>(dst.vertices.size());
+                dst.vertices.push_back({{x0, y0}, col, {0.0f, v0}});
+                dst.vertices.push_back({{x1, y0}, col, {1.0f, v0}});
+                dst.vertices.push_back({{x1, y1}, col, {1.0f, v1}});
+                dst.vertices.push_back({{x0, y1}, col, {0.0f, v1}});
+                dst.indices.push_back(base + 0);
+                dst.indices.push_back(base + 1);
+                dst.indices.push_back(base + 2);
+                dst.indices.push_back(base + 0);
+                dst.indices.push_back(base + 2);
+                dst.indices.push_back(base + 3);
+            };
+            auto appendTornShadowPass = [&](Rml::Mesh &outShadow,
+                                            float dx,
+                                            float y0,
+                                            float y1,
+                                            float v0,
+                                            float v1,
+                                            float alphaScale) {
+                if (!hasTex)
+                {
+                    const auto sh0 = premulCol(0, 0, 0, static_cast<uint8_t>(std::lround(174.0f * alphaScale)));
+                    const auto shZero = premulCol(0, 0, 0, 0);
+                    appendColoredQuad(outShadow, dx - 9.0f, y0 + 2.0f, dx + 2.0f, y1 + 2.0f, shZero, sh0, sh0, shZero);
+                    appendColoredQuad(outShadow, dx + 2.0f, y0 + 2.0f, dx + sz.x * 0.14f, y1 + 2.0f, sh0, sh0, sh0, sh0);
+                    return;
+                }
+                // Alpha-masked shifted copies follow the exact jagged PNG silhouette like CSS drop-shadow(-7px 2px 9px).
+                static constexpr std::array<std::array<float, 3>, 3> kTaps = {{
+                    {-10.0f, 3.0f, 64.0f},
+                    {-7.0f, 2.0f, 102.0f},
+                    {-3.5f, 1.0f, 74.0f},
+                }};
+                for (const auto &tap : kTaps)
+                {
+                    const uint8_t a8 = static_cast<uint8_t>(std::clamp(std::lround(tap[2] * alphaScale), 0l, 255l));
+                    appendTexturedQuad(outShadow, dx + tap[0], y0 + tap[1], dx + sz.x + tap[0], y1 + tap[1],
+                                       v0, v1, premulCol(0, 0, 0, a8));
+                }
+            };
+
             auto buildMeshes = [&](Rml::Mesh &outShadow, Rml::Mesh &outBody, Rml::Mesh &outGlow) {
                 const float ease = 1.0f - std::pow(1.0f - p, 2.2f);
                 const float front = ease * 1.06f;
@@ -1382,24 +1458,10 @@ namespace
                 if (settled)
                 {
                     // Single contiguous quad when settled eliminates inter-strip overlap seams across scaled displays.
-                    const auto sh0 = premulCol(0, 0, 0, 174);
-                    const auto shZero = premulCol(0, 0, 0, 0);
-                    appendColoredQuad(outShadow, -9.0f, 2.0f, 2.0f, sz.y + 2.0f, shZero, sh0, sh0, shZero);
-                    appendColoredQuad(outShadow, 2.0f, 2.0f, sz.x * 0.14f, sz.y + 2.0f, sh0, sh0, sh0, sh0);
+                    appendTornShadowPass(outShadow, 0.0f, 0.0f, sz.y, 0.0f, 1.0f, 1.0f);
                     if (hasTex)
                     {
-                        const int base = static_cast<int>(outBody.vertices.size());
-                        const auto col = premulCol(255, 255, 255, 255);
-                        outBody.vertices.push_back({{0.0f, 0.0f}, col, {0.0f, 0.0f}});
-                        outBody.vertices.push_back({{sz.x, 0.0f}, col, {1.0f, 0.0f}});
-                        outBody.vertices.push_back({{sz.x, sz.y}, col, {1.0f, 1.0f}});
-                        outBody.vertices.push_back({{0.0f, sz.y}, col, {0.0f, 1.0f}});
-                        outBody.indices.push_back(base + 0);
-                        outBody.indices.push_back(base + 1);
-                        outBody.indices.push_back(base + 2);
-                        outBody.indices.push_back(base + 0);
-                        outBody.indices.push_back(base + 2);
-                        outBody.indices.push_back(base + 3);
+                        appendTexturedQuad(outBody, 0.0f, 0.0f, sz.x, sz.y, 0.0f, 1.0f, premulCol(255, 255, 255, 255));
                     }
                     else
                     {
@@ -1420,35 +1482,20 @@ namespace
                     const float prox = std::clamp(1.0f - std::abs(frac - front) / 0.18f, 0.0f, 1.0f);
                     const float dx = -prox * (sz.x * 0.048f) * std::sin(prox * 3.14159265f * 0.9f);
                     const float dy = prox * (sz.y * 0.008f);
-                    const float y0 = (k == 0) ? (k * stripH + dy) : prevY1;
-                    const float y1 = std::floor((k + 1) * stripH + dy + 0.5f);
+                    const float y0 = std::min(sz.y, (k == 0) ? (k * stripH + dy) : prevY1);
+                    const float y1 = std::min(sz.y, std::floor((k + 1) * stripH + dy + 0.5f));
                     prevY1 = y1;
+                    if (y1 <= y0)
+                        continue;
                     const float v0 = static_cast<float>(k) / kStrips;
                     const float v1 = static_cast<float>(k + 1) / kStrips;
 
-                    // Soft left-edge drop shadow behind each revealed strip
-                    const float shLeft = dx - 9.0f;
-                    const float shMid = dx + sz.x * 0.14f;
-                    const auto sh0 = premulCol(0, 0, 0, static_cast<uint8_t>(std::lround(174.0f * alpha)));
-                    const auto shZero = premulCol(0, 0, 0, 0);
-                    appendColoredQuad(outShadow, shLeft, y0 + 2.0f, dx + 2.0f, y1 + 2.0f, shZero, sh0, sh0, shZero);
-                    appendColoredQuad(outShadow, dx + 2.0f, y0 + 2.0f, shMid, y1 + 2.0f, sh0, sh0, sh0, sh0);
+                    appendTornShadowPass(outShadow, dx, y0, y1, v0, v1, alpha);
 
                     const uint8_t a8 = static_cast<uint8_t>(std::clamp(std::lround(255.0f * alpha), 0l, 255l));
                     if (hasTex)
                     {
-                        const int base = static_cast<int>(outBody.vertices.size());
-                        const auto col = premulCol(255, 255, 255, a8);
-                        outBody.vertices.push_back({{dx, y0}, col, {0.0f, v0}});
-                        outBody.vertices.push_back({{sz.x + dx, y0}, col, {1.0f, v0}});
-                        outBody.vertices.push_back({{sz.x + dx, y1}, col, {1.0f, v1}});
-                        outBody.vertices.push_back({{dx, y1}, col, {0.0f, v1}});
-                        outBody.indices.push_back(base + 0);
-                        outBody.indices.push_back(base + 1);
-                        outBody.indices.push_back(base + 2);
-                        outBody.indices.push_back(base + 0);
-                        outBody.indices.push_back(base + 2);
-                        outBody.indices.push_back(base + 3);
+                        appendTexturedQuad(outBody, dx, y0, sz.x + dx, y1, v0, v1, premulCol(255, 255, 255, a8));
                     }
                     else
                     {
@@ -1458,15 +1505,22 @@ namespace
                     }
                 }
 
-                if (!settled && p > 0.01f)
+                if (!settled && p > 0.01f && front < 0.99f)
                 {
                     const float fy = front * sz.y;
                     const float gh = sz.y * 0.036f;
-                    const uint8_t ga = static_cast<uint8_t>(std::clamp(std::lround(108.0f * (1.0f - ease)), 0l, 255l));
+                    const float endFade = std::clamp((0.99f - front) / 0.08f, 0.0f, 1.0f);
+                    const uint8_t ga =
+                        static_cast<uint8_t>(std::clamp(std::lround(108.0f * (1.0f - ease) * endFade), 0l, 255l));
                     const auto gPeak = premulCol(255, 222, 150, ga);
-                    const auto gZero = premulCol(255, 240, 200, 0);
-                    appendColoredQuad(outGlow, sz.x * 0.08f, fy - gh, sz.x, fy, gZero, gZero, gPeak, gPeak);
-                    appendColoredQuad(outGlow, sz.x * 0.08f, fy, sz.x, fy + gh * 0.65f, gPeak, gPeak, gZero, gZero);
+                    const auto gZero = toStopPremul({255, 240, 200, 0}, 1.0f);
+                    const float yTop = std::max(0.0f, fy - gh);
+                    const float yMid = std::clamp(fy, yTop, sz.y);
+                    const float yBot = std::min(sz.y, fy + gh * 0.65f);
+                    if (yMid > yTop)
+                        appendColoredQuad(outGlow, sz.x * 0.08f, yTop, sz.x, yMid, gZero, gZero, gPeak, gPeak);
+                    if (yBot > yMid)
+                        appendColoredQuad(outGlow, sz.x * 0.08f, yMid, sz.x, yBot, gPeak, gPeak, gZero, gZero);
                 }
             };
 
@@ -1484,7 +1538,7 @@ namespace
                     m_geoOverlay = Rml::Geometry{};
                 }
                 if (m_geoShadow)
-                    m_geoShadow.Render(pos);
+                    m_geoShadow.Render(pos, hasTex ? tex : Rml::Texture{});
                 if (m_geoMain)
                     m_geoMain.Render(pos, hasTex ? tex : Rml::Texture{});
             }
@@ -1495,7 +1549,7 @@ namespace
                 if (sh)
                 {
                     auto g = rm.MakeGeometry(std::move(sh));
-                    g.Render(pos);
+                    g.Render(pos, hasTex ? tex : Rml::Texture{});
                 }
                 if (body)
                 {
@@ -1582,6 +1636,19 @@ namespace
             if (!g_renderSnapPtr || !shouldShowJudgmentRing(*g_renderSnapPtr))
                 return;
             const auto &ring = g_renderSnapPtr->judgmentRing;
+            const bool cb = g_renderColorblind;
+
+            uint64_t zonesSig = hashCombine(1u, cb ? 1u : 0u);
+            zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(ring.zones.size()));
+            for (const auto &z : ring.zones)
+            {
+                zonesSig = hashCombine(zonesSig, z.isStrike ? 1u : 0u);
+                zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(std::llround(z.startDeg * 20.0f)));
+                zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(std::llround(z.sweepDeg * 20.0f)));
+            }
+            uint64_t overlaySig = hashCombine(1u, static_cast<uint64_t>(std::llround(ring.pointerDeg * 20.0f)));
+            overlaySig = hashCombine(overlaySig, static_cast<uint64_t>(std::llround(ring.sweepTrailDeg * 10.0f)));
+            overlaySig = hashCombine(overlaySig, (ring.hitFlash ? 1u : 0u) | (ring.missFlash ? 2u : 0u));
 
             const float cx = 0.5f * sz.x;
             const float cy = 0.5f * sz.y;
@@ -1598,128 +1665,149 @@ namespace
                 return {cx + lx * cosR - ly * sinR, cy + lx * sinR + ly * cosR + offY};
             };
 
-            Rml::Mesh mesh;
-            constexpr int kSegs = 64;
-            const float step = 360.0f / kSegs;
-
-            auto addAnnulus = [&](float rIn, float rOut, Rml::Colourb colIn, Rml::Colourb colOut, float offY = 0.0f) {
+            auto addAnnulus = [&](Rml::Mesh &dst, float rIn, float rOut, Rml::Colourb colIn, Rml::Colourb colOut, float offY = 0.0f) {
+                constexpr int kSegs = 64;
+                const float step = 360.0f / kSegs;
                 for (int i = 0; i < kSegs; ++i)
                 {
                     const float d0 = i * step;
                     const float d1 = (i + 1) * step;
-                    const int base = static_cast<int>(mesh.vertices.size());
-                    mesh.vertices.push_back({ringPt(rIn, d0, offY), colIn.ToPremultiplied(), {0.f, 0.f}});
-                    mesh.vertices.push_back({ringPt(rOut, d0, offY), colOut.ToPremultiplied(), {0.f, 0.f}});
-                    mesh.vertices.push_back({ringPt(rOut, d1, offY), colOut.ToPremultiplied(), {0.f, 0.f}});
-                    mesh.vertices.push_back({ringPt(rIn, d1, offY), colIn.ToPremultiplied(), {0.f, 0.f}});
-                    mesh.indices.push_back(base + 0);
-                    mesh.indices.push_back(base + 1);
-                    mesh.indices.push_back(base + 2);
-                    mesh.indices.push_back(base + 0);
-                    mesh.indices.push_back(base + 2);
-                    mesh.indices.push_back(base + 3);
+                    const int base = static_cast<int>(dst.vertices.size());
+                    dst.vertices.push_back({ringPt(rIn, d0, offY), toStopPremul(colIn, 1.0f), {0.f, 0.f}});
+                    dst.vertices.push_back({ringPt(rOut, d0, offY), toStopPremul(colOut, 1.0f), {0.f, 0.f}});
+                    dst.vertices.push_back({ringPt(rOut, d1, offY), toStopPremul(colOut, 1.0f), {0.f, 0.f}});
+                    dst.vertices.push_back({ringPt(rIn, d1, offY), toStopPremul(colIn, 1.0f), {0.f, 0.f}});
+                    dst.indices.push_back(base + 0);
+                    dst.indices.push_back(base + 1);
+                    dst.indices.push_back(base + 2);
+                    dst.indices.push_back(base + 0);
+                    dst.indices.push_back(base + 2);
+                    dst.indices.push_back(base + 3);
                 }
             };
 
-            // Shadow + dark ring plate
-            addAnnulus(0.0f, R * 1.04f, {0, 0, 0, 175}, {0, 0, 0, 0}, sz.y * 0.045f);
-            addAnnulus(0.0f, R * 0.90f, {16, 14, 12, 120}, {12, 10, 8, 165});
-
-            // Metallic rim bevel (#EAE2D0 top-left -> #9A8862 -> #4A3F2B bottom-right)
-            for (int i = 0; i < kSegs; ++i)
+            const bool staticDirty = m_dirty || m_lastSize != sz || m_lastCb != cb || m_lastRingZonesSig != zonesSig;
+            if (staticDirty)
             {
-                const float d0 = i * step;
-                const float d1 = (i + 1) * step;
-                const float light0 = 0.5f + 0.5f * std::sin((d0 - 125.0f) * 3.14159265f / 180.0f);
-                const float light1 = 0.5f + 0.5f * std::sin((d1 - 125.0f) * 3.14159265f / 180.0f);
-                const auto rimC0 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light0);
-                const auto rimC1 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light1);
-                const int base = static_cast<int>(mesh.vertices.size());
-                mesh.vertices.push_back({ringPt(R * 0.85f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
-                mesh.vertices.push_back({ringPt(R * 0.98f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
-                mesh.vertices.push_back({ringPt(R * 0.98f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
-                mesh.vertices.push_back({ringPt(R * 0.85f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
-                mesh.indices.push_back(base + 0);
-                mesh.indices.push_back(base + 1);
-                mesh.indices.push_back(base + 2);
-                mesh.indices.push_back(base + 0);
-                mesh.indices.push_back(base + 2);
-                mesh.indices.push_back(base + 3);
-            }
-            addAnnulus(R * 0.72f, R * 0.75f, {35, 29, 21, 240}, {35, 29, 21, 240});
+                m_lastSize = sz;
+                m_lastCb = cb;
+                m_lastRingZonesSig = zonesSig;
+                m_dirty = false;
 
-            // Hit & Strike sectors
-            for (const auto &z : ring.zones)
-            {
-                if (z.sweepDeg <= 0.1f)
-                    continue;
-                const int segs = std::max(3, static_cast<int>(std::ceil(z.sweepDeg / 6.0f)));
-                const float dStep = z.sweepDeg / segs;
-                const Rml::Colourb c = z.isStrike
-                                           ? (g_renderColorblind ? Rml::Colourb(255, 68, 128, 244) : Rml::Colourb(255, 32, 24, 242))
-                                           : (g_renderColorblind ? Rml::Colourb(64, 198, 255, 224) : Rml::Colourb(224, 152, 64, 226));
-                const Rml::Colourb cDark = {31, 20, 6, 220};
-                const float rIn = R * 0.58f;
-                const float rOut = R * 0.88f;
-                for (int s = 0; s < segs; ++s)
+                Rml::Mesh meshMain;
+                constexpr int kSegs = 64;
+                const float step = 360.0f / kSegs;
+
+                // Shadow + dark ring plate
+                addAnnulus(meshMain, 0.0f, R * 1.04f, {0, 0, 0, 175}, {0, 0, 0, 0}, sz.y * 0.045f);
+                addAnnulus(meshMain, 0.0f, R * 0.90f, {16, 14, 12, 120}, {12, 10, 8, 165});
+
+                // Metallic rim bevel (#EAE2D0 top-left -> #9A8862 -> #4A3F2B bottom-right)
+                for (int i = 0; i < kSegs; ++i)
                 {
-                    const float a0 = z.startDeg + s * dStep;
-                    const float a1 = z.startDeg + (s + 1) * dStep;
-                    const int base = static_cast<int>(mesh.vertices.size());
-                    mesh.vertices.push_back({ringPt(rIn, a0), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
-                    mesh.vertices.push_back({ringPt(rOut, a0), c.ToPremultiplied(), {0.f, 0.f}});
-                    mesh.vertices.push_back({ringPt(rOut, a1), c.ToPremultiplied(), {0.f, 0.f}});
-                    mesh.vertices.push_back({ringPt(rIn, a1), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
-                    mesh.indices.push_back(base + 0);
-                    mesh.indices.push_back(base + 1);
-                    mesh.indices.push_back(base + 2);
-                    mesh.indices.push_back(base + 0);
-                    mesh.indices.push_back(base + 2);
-                    mesh.indices.push_back(base + 3);
+                    const float d0 = i * step;
+                    const float d1 = (i + 1) * step;
+                    const float light0 = 0.5f + 0.5f * std::sin((d0 - 125.0f) * 3.14159265f / 180.0f);
+                    const float light1 = 0.5f + 0.5f * std::sin((d1 - 125.0f) * 3.14159265f / 180.0f);
+                    const auto rimC0 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light0);
+                    const auto rimC1 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light1);
+                    const int base = static_cast<int>(meshMain.vertices.size());
+                    meshMain.vertices.push_back({ringPt(R * 0.85f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
+                    meshMain.vertices.push_back({ringPt(R * 0.98f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
+                    meshMain.vertices.push_back({ringPt(R * 0.98f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
+                    meshMain.vertices.push_back({ringPt(R * 0.85f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
+                    meshMain.indices.push_back(base + 0);
+                    meshMain.indices.push_back(base + 1);
+                    meshMain.indices.push_back(base + 2);
+                    meshMain.indices.push_back(base + 0);
+                    meshMain.indices.push_back(base + 2);
+                    meshMain.indices.push_back(base + 3);
                 }
+                addAnnulus(meshMain, R * 0.72f, R * 0.75f, {35, 29, 21, 240}, {35, 29, 21, 240});
+
+                // Hit & Strike sectors
+                for (const auto &z : ring.zones)
+                {
+                    if (z.sweepDeg <= 0.1f)
+                        continue;
+                    const int segs = std::max(3, static_cast<int>(std::ceil(z.sweepDeg / 6.0f)));
+                    const float dStep = z.sweepDeg / segs;
+                    const Rml::Colourb c = z.isStrike
+                                               ? (cb ? Rml::Colourb(255, 68, 128, 244) : Rml::Colourb(255, 32, 24, 242))
+                                               : (cb ? Rml::Colourb(64, 198, 255, 224) : Rml::Colourb(224, 152, 64, 226));
+                    const Rml::Colourb cDark = {31, 20, 6, 220};
+                    const float rIn = R * 0.58f;
+                    const float rOut = R * 0.88f;
+                    for (int s = 0; s < segs; ++s)
+                    {
+                        const float a0 = z.startDeg + s * dStep;
+                        const float a1 = z.startDeg + (s + 1) * dStep;
+                        const int base = static_cast<int>(meshMain.vertices.size());
+                        meshMain.vertices.push_back({ringPt(rIn, a0), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
+                        meshMain.vertices.push_back({ringPt(rOut, a0), c.ToPremultiplied(), {0.f, 0.f}});
+                        meshMain.vertices.push_back({ringPt(rOut, a1), c.ToPremultiplied(), {0.f, 0.f}});
+                        meshMain.vertices.push_back({ringPt(rIn, a1), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
+                        meshMain.indices.push_back(base + 0);
+                        meshMain.indices.push_back(base + 1);
+                        meshMain.indices.push_back(base + 2);
+                        meshMain.indices.push_back(base + 0);
+                        meshMain.indices.push_back(base + 2);
+                        meshMain.indices.push_back(base + 3);
+                    }
+                }
+                m_geoMain = meshMain ? rm.MakeGeometry(std::move(meshMain)) : Rml::Geometry{};
             }
 
-            // Neon-green trailing sweep fan behind pointer ray
-            const float trail = std::clamp(ring.sweepTrailDeg, 4.0f, 90.0f);
-            constexpr int kTrailSegs = 12;
-            for (int t = 0; t < kTrailSegs; ++t)
+            if (staticDirty || m_lastRingOverlaySig != overlaySig)
             {
-                const float f0 = static_cast<float>(t) / kTrailSegs;
-                const float f1 = static_cast<float>(t + 1) / kTrailSegs;
-                const float d0 = ring.pointerDeg - trail * (1.0f - f0);
-                const float d1 = ring.pointerDeg - trail * (1.0f - f1);
-                const auto ca = premulCol(64, 255, 148, static_cast<uint8_t>(std::lround(f0 * 195.0f)));
-                const auto cb = premulCol(64, 255, 148, static_cast<uint8_t>(std::lround(f1 * 225.0f)));
-                const int base = static_cast<int>(mesh.vertices.size());
-                mesh.vertices.push_back({{cx, cy}, premulCol(64, 255, 148, 220), {0.f, 0.f}});
-                mesh.vertices.push_back({ringPt(R * 0.90f, d0), ca, {0.f, 0.f}});
-                mesh.vertices.push_back({ringPt(R * 0.90f, d1), cb, {0.f, 0.f}});
-                mesh.indices.push_back(base + 0);
-                mesh.indices.push_back(base + 1);
-                mesh.indices.push_back(base + 2);
+                m_lastRingOverlaySig = overlaySig;
+                Rml::Mesh meshOverlay;
+
+                // Neon-green trailing sweep fan behind pointer ray (or crimson tint on miss shatter)
+                const float trail = std::clamp(ring.sweepTrailDeg, 4.0f, 90.0f);
+                constexpr int kTrailSegs = 12;
+                const uint8_t trR = ring.missFlash ? 255u : (ring.hitFlash ? 235u : 64u);
+                const uint8_t trG = ring.missFlash ? 72u : 255u;
+                const uint8_t trB = ring.missFlash ? 64u : (ring.hitFlash ? 190u : 148u);
+                for (int t = 0; t < kTrailSegs; ++t)
+                {
+                    const float f0 = static_cast<float>(t) / kTrailSegs;
+                    const float f1 = static_cast<float>(t + 1) / kTrailSegs;
+                    const float d0 = ring.pointerDeg - trail * (1.0f - f0);
+                    const float d1 = ring.pointerDeg - trail * (1.0f - f1);
+                    const auto ca = toStopPremul({trR, trG, trB, static_cast<uint8_t>(std::lround(f0 * 195.0f))}, 1.0f);
+                    const auto cbCol = toStopPremul({trR, trG, trB, static_cast<uint8_t>(std::lround(f1 * 225.0f))}, 1.0f);
+                    const int base = static_cast<int>(meshOverlay.vertices.size());
+                    meshOverlay.vertices.push_back({{cx, cy}, premulCol(trR, trG, trB, 220), {0.f, 0.f}});
+                    meshOverlay.vertices.push_back({ringPt(R * 0.90f, d0), ca, {0.f, 0.f}});
+                    meshOverlay.vertices.push_back({ringPt(R * 0.90f, d1), cbCol, {0.f, 0.f}});
+                    meshOverlay.indices.push_back(base + 0);
+                    meshOverlay.indices.push_back(base + 1);
+                    meshOverlay.indices.push_back(base + 2);
+                }
+
+                // Sharp leading needle + hit/miss glow + center gold hub
+                {
+                    const int base = static_cast<int>(meshOverlay.vertices.size());
+                    const auto cTip = ring.hitFlash ? premulCol(255, 255, 210, 255)
+                                      : ring.missFlash ? premulCol(255, 80, 70, 255)
+                                                       : premulCol(190, 255, 224, 255);
+                    meshOverlay.vertices.push_back({ringPt(0.0f, ring.pointerDeg - 1.5f), cTip, {0.f, 0.f}});
+                    meshOverlay.vertices.push_back({ringPt(R * 0.96f, ring.pointerDeg - 1.2f), cTip, {0.f, 0.f}});
+                    meshOverlay.vertices.push_back({ringPt(R * 0.96f, ring.pointerDeg + 1.2f), cTip, {0.f, 0.f}});
+                    meshOverlay.indices.push_back(base + 0);
+                    meshOverlay.indices.push_back(base + 1);
+                    meshOverlay.indices.push_back(base + 2);
+                }
+                addAnnulus(meshOverlay, 0.0f, R * 0.11f, {235, 200, 110, 255}, {217, 180, 90, 255});
+                addAnnulus(meshOverlay, R * 0.10f, R * 0.125f, {30, 21, 8, 255}, {30, 21, 8, 255});
+                m_geoOverlay = meshOverlay ? rm.MakeGeometry(std::move(meshOverlay)) : Rml::Geometry{};
             }
 
-            // Sharp leading needle + hit/miss glow + center gold hub
-            {
-                const int base = static_cast<int>(mesh.vertices.size());
-                const auto cTip = ring.hitFlash ? premulCol(255, 255, 210, 255)
-                                  : ring.missFlash ? premulCol(255, 80, 70, 255)
-                                                   : premulCol(190, 255, 224, 255);
-                mesh.vertices.push_back({ringPt(0.0f, ring.pointerDeg - 1.5f), cTip, {0.f, 0.f}});
-                mesh.vertices.push_back({ringPt(R * 0.96f, ring.pointerDeg - 1.2f), cTip, {0.f, 0.f}});
-                mesh.vertices.push_back({ringPt(R * 0.96f, ring.pointerDeg + 1.2f), cTip, {0.f, 0.f}});
-                mesh.indices.push_back(base + 0);
-                mesh.indices.push_back(base + 1);
-                mesh.indices.push_back(base + 2);
-            }
-            addAnnulus(0.0f, R * 0.11f, {235, 200, 110, 255}, {217, 180, 90, 255});
-            addAnnulus(R * 0.10f, R * 0.125f, {30, 21, 8, 255}, {30, 21, 8, 255});
-
-            if (mesh)
-            {
-                auto g = rm.MakeGeometry(std::move(mesh));
-                g.Render(pos);
-            }
+            if (m_geoMain)
+                m_geoMain.Render(pos);
+            if (m_geoOverlay)
+                m_geoOverlay.Render(pos);
         }
 
         Rml::String m_src;
@@ -1730,6 +1818,8 @@ namespace
         int m_lastRow = -1;
         float m_lastPct = -1.0f;
         bool m_lastCb = false;
+        uint64_t m_lastRingZonesSig = 0u;
+        uint64_t m_lastRingOverlaySig = 0u;
         Rml::Geometry m_geoShadow;
         Rml::Geometry m_geoMain;
         Rml::Geometry m_geoOverlay;
@@ -2137,6 +2227,10 @@ span { display: inline; }
 .ar-16-9 #btl-cmd-box { left: 14%; width: 18%; }
 .ar-4-3  #btl-cmd-box { left: 16%; width: 23%; }
 #hud-viewport.hc #btl-cmd-box { decorator: sh-fx(btl-cmd-hc); }
+#btl-cmd-box.dimmed { opacity: 0.52; }
+.ar-16-9 #btl-cmd-box.dimmed { left: 5%; width: 16%; }
+.ar-4-3  #btl-cmd-box.dimmed { left: 4%; width: 19%; }
+#btl-cmd-box.dimmed .btl-cmd-row.active { color: #b8d8d6; }
 #btl-cmd-box.hidden { display: none; }
 
 .btl-cmd-row {
@@ -2263,7 +2357,7 @@ span { display: inline; }
 .prompt-svg { display: inline-block; vertical-align: middle; margin-right: 4dp; }
 .prompt-txt { display: inline-block; vertical-align: middle; color: #eaeaea; font-size: 0.72em; }
 </style></head><body><div id="hud-root">
-  <div id="hud-viewport" class="ar-16-9 scale-100">
+  <div id="hud-viewport" class="ar-16-9">
     <div id="dialog-stage" class="hidden">
       <div id="dialog-portrait-box" class="hidden"></div>
       <div id="dialog-band" class="band-p-none">
@@ -2308,6 +2402,8 @@ span { display: inline; }
     Rml::Context *g_hudCtx = nullptr;
     Rml::ElementDocument *g_hudDoc = nullptr;
     bool g_hudHasRmlRef = false;
+    std::vector<std::unique_ptr<Rml::TextureSource>> g_prewarmedTexSources;
+    bool g_staticTexPrewarmed = false;
     ImDrawListSharedData g_fallbackSharedData;
     std::unique_ptr<ImDrawList> g_hudDrawList;
     ImDrawData g_hudDrawData;
@@ -2363,6 +2459,41 @@ span { display: inline; }
     std::mutex g_hitRectsMutex;
     std::vector<ps2gameui::HudHitRect> g_dialogHitRects;
 
+    void resetPrewarmedTextures()
+    {
+        g_prewarmedTexSources.clear();
+        g_staticTexPrewarmed = false;
+    }
+
+    void prewarmStaticTexturesIfReady()
+    {
+        if (g_staticTexPrewarmed || !ps2post::isNovaUiActive() || !g_hudDoc || !g_renderInterface)
+            return;
+        if (!ps2gameui::hasVirtualFile("mem://sh_menu_parchment.png"))
+            return;
+        ensureStaticUiSvgs();
+        Rml::RenderManager *rm = g_hudDoc->GetRenderManager();
+        if (!rm)
+            return;
+        static constexpr std::array<const char *, 5> kPrewarmPaths = {{
+            "mem://sh_menu_parchment.png",
+            kTriRightPath,
+            kTriDownPath,
+            kPagerPrevPath,
+            kPagerNextPath,
+        }};
+        g_prewarmedTexSources.clear();
+        g_prewarmedTexSources.reserve(kPrewarmPaths.size());
+        for (const char *path : kPrewarmPaths)
+        {
+            auto src = std::make_unique<Rml::TextureSource>(path, "");
+            (void)src->GetTexture(*rm);
+            g_prewarmedTexSources.push_back(std::move(src));
+        }
+        g_renderInterface->syncPlatformTextures();
+        g_staticTexPrewarmed = true;
+    }
+
     void resetCachedSignatures()
     {
         g_lastRootSig = 0u;
@@ -2393,19 +2524,6 @@ span { display: inline; }
         g_lastParchmentOpenSeq = 0u;
         g_parchmentStartNs = 0u;
         g_parchmentWasOpen = false;
-    }
-
-    uint64_t hashCombine(uint64_t seed, uint64_t val)
-    {
-        return seed ^ (val + 0x9e3779b97f4a7c15ull + (seed << 6) + (seed >> 2));
-    }
-
-    uint64_t hashString(uint64_t seed, std::string_view s)
-    {
-        seed = hashCombine(seed, static_cast<uint64_t>(s.size()));
-        for (unsigned char c : s)
-            seed = hashCombine(seed * 1099511628211ull, c);
-        return seed;
     }
 
     bool snapshotsEqual(const ps2gameui::HudSnapshot &a, const ps2gameui::HudSnapshot &b)
@@ -2442,7 +2560,8 @@ span { display: inline; }
             a.commandMenuTotalPages != b.commandMenuTotalPages || a.commandMenuCursor != b.commandMenuCursor ||
             a.commandMenuNote != b.commandMenuNote || a.money != b.money || a.playTimeText != b.playTimeText ||
             !itemsEq(a.commandMenuItems, b.commandMenuItems) ||
-            a.battleMenuOpen != b.battleMenuOpen || !itemsEq(a.battleCommands, b.battleCommands) ||
+            a.battleMenuOpen != b.battleMenuOpen || a.battleMenuDimmed != b.battleMenuDimmed ||
+            a.battleSubmenuOpen != b.battleSubmenuOpen || !itemsEq(a.battleCommands, b.battleCommands) ||
             a.battleBanner != b.battleBanner || a.battleHint != b.battleHint ||
             a.judgmentRing.active != b.judgmentRing.active ||
             a.judgmentRing.rotating != b.judgmentRing.rotating ||
@@ -2554,22 +2673,6 @@ span { display: inline; }
         return (chars >= g_twTotalChars) ? std::string::npos : chars;
     }
 
-    int snapTextScaleClass(int pct)
-    {
-        int best = ps2post::kUiTextScaleChoices[0];
-        int bestDiff = std::abs(best - pct);
-        for (int candidate : ps2post::kUiTextScaleChoices)
-        {
-            const int d = std::abs(candidate - pct);
-            if (d < bestDiff)
-            {
-                bestDiff = d;
-                best = candidate;
-            }
-        }
-        return best;
-    }
-
     std::string formatMoney(int64_t amount, bool pt)
     {
         if (amount < 0)
@@ -2642,11 +2745,9 @@ span { display: inline; }
         }
 
         const bool is16_9 = (vpW_dp / std::max(1.0f, vpH_dp)) >= 1.55f;
-        const int snappedScale = snapTextScaleClass(scalePct);
 
-        // 1. Viewport geometry & class state (.ar-16-9 vs .ar-4-3, scale-*, hc, subbg, cb)
-        uint64_t rootSig = hashCombine(1u, static_cast<uint64_t>(snappedScale));
-        rootSig = hashCombine(rootSig, is16_9 ? 16u : 4u);
+        // 1. Viewport geometry & class state (.ar-16-9 vs .ar-4-3, hc, subbg, cb)
+        uint64_t rootSig = hashCombine(1u, is16_9 ? 16u : 4u);
         rootSig = hashCombine(rootSig, highContrast ? 1u : 0u);
         rootSig = hashCombine(rootSig, subtitleBg ? 2u : 0u);
         rootSig = hashCombine(rootSig, colorblind ? 4u : 0u);
@@ -2654,7 +2755,6 @@ span { display: inline; }
         {
             g_lastRootSig = rootSig;
             std::string cls = is16_9 ? "ar-16-9" : "ar-4-3";
-            cls += " scale-" + std::to_string(snappedScale);
             if (highContrast)
                 cls += " hc";
             if (subtitleBg)
@@ -3144,7 +3244,7 @@ span { display: inline; }
             // 4b. Left-mid Battle Command Box (hidden when Judgment Ring is rotating or !battleMenuOpen)
             const bool showRing = shouldShowJudgmentRing(snap);
             const bool showCmd = snap.battleMenuOpen && !snap.battleCommands.empty() && !showRing;
-            uint64_t cmdSig = hashCombine(1u, showCmd ? 1u : 0u);
+            uint64_t cmdSig = hashCombine(1u, (showCmd ? 1u : 0u) | (snap.battleMenuDimmed ? 2u : 0u));
             if (showCmd)
             {
                 for (const auto &c : snap.battleCommands)
@@ -3164,7 +3264,7 @@ span { display: inline; }
                 }
                 else
                 {
-                    btlCmdBox->SetAttribute("class", "");
+                    btlCmdBox->SetAttribute("class", snap.battleMenuDimmed ? "dimmed" : "");
                     std::string cRml;
                     for (const auto &c : snap.battleCommands)
                     {
@@ -3612,6 +3712,7 @@ namespace ps2gameui
         --g_rmlHostRefs;
         if (g_rmlHostRefs == 0 && g_rmlInitialised)
         {
+            resetPrewarmedTextures();
             if (g_renderInterface)
                 g_renderInterface->prepareShutdown();
             Rml::Shutdown();
@@ -3682,6 +3783,8 @@ namespace ps2gameui
     {
         if (virtualPath.empty())
             return;
+        if (virtualPath == "mem://sh_menu_parchment.png")
+            resetPrewarmedTextures();
         std::lock_guard<std::mutex> lock(g_virtualFileMutex);
         if (g_virtualFiles.erase(virtualPath) > 0u)
             queueVirtualSourceReleaseLocked(virtualPath);
@@ -3695,6 +3798,7 @@ namespace ps2gameui
 
     void clearVirtualFiles()
     {
+        resetPrewarmedTextures();
         std::lock_guard<std::mutex> lock(g_virtualFileMutex);
         for (const auto &kv : g_virtualFiles)
             queueVirtualSourceReleaseLocked(kv.first);
@@ -4382,10 +4486,12 @@ namespace ps2gameui
             }
         }
         resetCachedSignatures();
+        prewarmStaticTexturesIfReady();
     }
 
     void shutdown()
     {
+        resetPrewarmedTextures();
         g_hudDrawList.reset();
         g_hudDrawData.Clear();
         g_hudDrawDataValid = false;
@@ -4600,6 +4706,8 @@ namespace ps2gameui
                                 : (1.0f / 60.0f);
         g_lastFrameStepNs = nowNs;
 
+        prewarmStaticTexturesIfReady();
+
         if (!shouldRender())
         {
             if (g_renderInterface && g_renderInterface->hasPendingTextureOps())
@@ -4696,6 +4804,7 @@ namespace ps2gameui
 
         if (tempOwned)
         {
+            resetPrewarmedTextures();
             g_hudDrawList.reset();
             g_hudDrawData.Clear();
             g_hudDrawDataValid = false;
