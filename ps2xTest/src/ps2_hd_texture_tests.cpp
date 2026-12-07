@@ -2556,7 +2556,7 @@ void register_ps2_hd_texture_tests()
             };
 
             TempDirGuard tmp("ete_j3");
-            const uint32_t ow = 16u, oh = 8u, ww = 24u, sc = 2u, ax = 4u;
+            const uint32_t ow = 16u, oh = 8u, ww = 24u, sc = 2u;
             std::vector<uint16_t> dVals(size_t(ww * sc) * (oh * sc), 32768u);
             dVals[0] = 0u;
             dVals.back() = 65535u;
@@ -2613,6 +2613,8 @@ void register_ps2_hd_texture_tests()
             // Async GsHdTextureManager lookup & queryLights
             ps2gs::GsHdTextureManager mgr;
             t.IsTrue(mgr.configure(true, tmp.dir.string(), "SLUS-20347"), "GsHdTextureManager configures depth+lights pack");
+            t.IsTrue(mgr.hasDepthEntry(k1), "hasDepthEntry detects valid depth key");
+            t.IsFalse(mgr.hasDepthEntry(0x9999ull), "hasDepthEntry rejects unknown key");
             std::shared_ptr<const GSEteDepthMap> asyncMap;
             for (int attempt = 0; attempt < 100 && !asyncMap; ++attempt)
             {

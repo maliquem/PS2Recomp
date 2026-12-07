@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -145,11 +146,9 @@ namespace ps2gs
                 if (std::isspace(static_cast<unsigned char>(c)))
                     return false;
             }
-            char buf[65]{};
-            std::memcpy(buf, sv.data(), sv.size());
-            char *endPtr = nullptr;
-            const float val = std::strtof(buf, &endPtr);
-            if (!endPtr || endPtr != buf + sv.size() || !std::isfinite(val))
+            float val = 0.0f;
+            const auto res = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+            if (res.ec != std::errc{} || res.ptr != sv.data() + sv.size() || !std::isfinite(val))
                 return false;
             outVal = val;
             return true;

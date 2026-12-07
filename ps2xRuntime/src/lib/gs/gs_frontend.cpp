@@ -711,21 +711,35 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
             const bool wantHdrLights = ps2post::hdrActive.load(std::memory_order_relaxed) && ps2post::hdrLightsValue() > 0.0f;
             if (wantJ || wantHdrLights)
             {
+                bool eteDepthPending = false;
                 if (out.bgSceneKey != 0u)
                 {
                     std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
                     if (auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get()))
                     {
                         if (wantJ)
+                        {
                             out.eteDepth = vk->QueryEteDepth(out.bgSceneKey);
-                        vk->QueryEteLights(out.bgSceneKey, out.sceneLights);
+                            eteDepthPending = (!out.eteDepth && vk->HasEteDepthEntry(out.bgSceneKey));
+                        }
+                        if (!eteDepthPending)
+                            vk->QueryEteLights(out.bgSceneKey, out.sceneLights);
                     }
                 }
-                if (out.sceneLights.empty() && !latchedSceneLights.empty())
+                if (!eteDepthPending && !latchedSceneLights.empty() && out.sceneLights.size() < 32u)
                 {
-                    const size_t addN = std::min<size_t>(32u, latchedSceneLights.size());
-                    out.sceneLights.insert(out.sceneLights.end(), latchedSceneLights.begin(),
-                                           latchedSceneLights.begin() + static_cast<std::ptrdiff_t>(addN));
+                    // Prioritize directional and ambient runtime lights before point lights if cap is tight.
+                    for (int pass = 0; pass < 2 && out.sceneLights.size() < 32u; ++pass)
+                    {
+                        for (const GSSceneLight &lt : latchedSceneLights)
+                        {
+                            if (out.sceneLights.size() >= 32u)
+                                break;
+                            const bool highPrio = (lt.flags & (kSceneLightDirectional | kSceneLightAmbient)) != 0u;
+                            if ((pass == 0) == highPrio)
+                                out.sceneLights.push_back(lt);
+                        }
+                    }
                 }
                 if (wantHdrLights && !out.sceneLights.empty() && out.hdrLights.size() < 128u)
                 {
@@ -747,18 +761,16 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
                                 su = (lt.u - base) / span;
                                 sr = lt.radius2d / span;
                             }
-                            if (su + sr < 0.0f || su - sr > 1.0f)
-                                continue;
                             const float rx = std::clamp(sr, 0.008f, 0.25f);
                             const float ry = std::clamp(rx * aspect, 0.008f, 0.35f);
-                            out.hdrLights.push_back({
-                                std::clamp(su - rx, 0.0f, 1.0f),
-                                std::clamp(lt.v - ry, 0.0f, 1.0f),
-                                std::clamp(su + rx, 0.0f, 1.0f),
-                                std::clamp(lt.v + ry, 0.0f, 1.0f),
-                            });
+                            if (su + rx < 0.0f || su - rx > 1.0f || lt.v + ry < 0.0f || lt.v - ry > 1.0f)
+                                continue;
+                            out.hdrLights.push_back({su - rx, lt.v - ry, su + rx, lt.v + ry});
                         }
-                        else if ((lt.flags & kSceneLightHas3d) != 0u && out.camera.valid && out.camera.clipSpace)
+                        else if ((lt.flags & kSceneLightHas3d) != 0u && out.camera.valid && out.camera.clipSpace &&
+                                 (out.camera.depthProjKind == GSDepthProjKind::GsScreen ||
+                                  out.camera.depthProjKind == GSDepthProjKind::ClipNeg1To1 ||
+                                  out.camera.depthProjKind == GSDepthProjKind::Clip0To1))
                         {
                             const float *V = out.camera.view;
                             const float *P = out.camera.proj;
@@ -786,15 +798,10 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
                                 sv = (cy / cw) * 0.5f + 0.5f;
                                 sr = std::clamp((lt.radius3d * std::abs(P[0]) / cw) * 0.5f, 0.015f, 0.20f);
                             }
-                            if (su + sr < 0.0f || su - sr > 1.0f || sv + sr < 0.0f || sv - sr > 1.0f)
+                            const float ry = std::clamp(sr * aspect, 0.015f, 0.25f);
+                            if (su + sr < 0.0f || su - sr > 1.0f || sv + ry < 0.0f || sv - ry > 1.0f)
                                 continue;
-                            const float ry = std::clamp(sr * (vpW / vpH), 0.015f, 0.25f);
-                            out.hdrLights.push_back({
-                                std::clamp(su - sr, 0.0f, 1.0f),
-                                std::clamp(sv - ry, 0.0f, 1.0f),
-                                std::clamp(su + sr, 0.0f, 1.0f),
-                                std::clamp(sv + ry, 0.0f, 1.0f),
-                            });
+                            out.hdrLights.push_back({su - sr, sv - ry, su + sr, sv + ry});
                         }
                     }
                 }

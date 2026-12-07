@@ -98,6 +98,7 @@ namespace
         int jAo;
         bool jFog;
         bool jContact;
+        bool jSceneLight;
         int jDebug;
 
         PostStateGuard()
@@ -123,6 +124,7 @@ namespace
               jAo(ps2post::ao.load()),
               jFog(ps2post::depthFog.load()),
               jContact(ps2post::contactShadows.load()),
+              jSceneLight(ps2post::sceneLighting.load()),
               jDebug(ps2post::debugDepth.load())
         {
             ps2post::resetDefaults();
@@ -152,6 +154,7 @@ namespace
             ps2post::ao.store(jAo);
             ps2post::depthFog.store(jFog);
             ps2post::contactShadows.store(jContact);
+            ps2post::sceneLighting.store(jSceneLight);
             ps2post::debugDepth.store(jDebug);
             ps2post::bumpLutGeneration();
         }
@@ -1892,6 +1895,40 @@ void register_ps2_framegraph_tests()
                          "100% 3D battle scene directional light pass runs cleanly");
                 const uint8_t domeR = outRgba[(size_t(h / 2u) * w + (w / 2u)) * 4u];
                 t.IsTrue(domeR > 135u, "100% 3D battle scene directional light brightens lit 3D dome face");
+
+                // ETE depth without GS depthOverride (forward-Z default isReverseZ=false) must NOT be hidden by dummy near-plane.
+                FramePacket eteOnlyPkt = etePkt;
+                eteOnlyPkt.depth.valid = false;
+                eteOnlyPkt.depth.isReverseZ = false;
+                eteOnlyPkt.widescreen2dBackdrop = false; // also exercise 4:3 crop remap (anchorX=16, origW=32, wideW=64)
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w, h, w, h, scene, eteOnlyPkt, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, nullptr) && proc,
+                         "Tier 1 ETE depth without GS depthOverride (4:3 crop, isReverseZ=false) runs cleanly");
+                const uint8_t eteOnlyCenterR = outRgba[(size_t(h / 2u) * w + (w / 2u)) * 4u];
+                const uint8_t eteOnlyCornerR = outRgba[(size_t(2u) * w + 2u) * 4u];
+                t.IsTrue(eteOnlyCenterR > eteOnlyCornerR + 8u && eteOnlyCenterR > 135u,
+                         "ETE depth without GS depthOverride illuminates remapped 4:3 center");
+
+                // 3D point light far behind camera (vz < 0) must NOT mirror forward to brighten the dome.
+                FramePacket behindPkt = btlPkt;
+                GSSceneLight behindLt{};
+                behindLt.posX = 0.0f;
+                behindLt.posY = 0.0f;
+                behindLt.posZ = -50.0f;
+                behindLt.radius3d = 5.0f;
+                behindLt.intensity = 3.0f;
+                behindLt.r = 1.0f;
+                behindLt.g = 1.0f;
+                behindLt.b = 1.0f;
+                behindLt.flags = kSceneLightHas3d | kSceneLight3dAccent;
+                behindPkt.sceneLights = {behindLt};
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w, h, w, h, scene, behindPkt, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zDome) && proc,
+                         "3D point light behind camera runs cleanly");
+                const uint8_t behindDomeR = outRgba[(size_t(h / 2u) * w + (w / 2u)) * 4u];
+                t.IsTrue(behindDomeR <= 132u, "3D point light behind camera does not mirror forward");
             }
         });
     });

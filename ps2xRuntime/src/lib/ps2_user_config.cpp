@@ -93,6 +93,8 @@ ao = "off"
 depth_fog = false
 # Short-range screen-space contact shadows on 3D silhouettes.
 contact_shadows = false
+# Scene lighting and soft shadows from ETE lights.tsv and 3D scene lights.
+scene_lighting = false
 # Depth debug visualization: "off", "z", "normals" or "class".
 debug_z = "off"
 

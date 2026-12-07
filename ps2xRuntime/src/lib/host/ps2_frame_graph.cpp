@@ -932,6 +932,19 @@ namespace ps2vk
         {
             if (ete.width == 0u || ete.height == 0u || ete.depthData.empty())
                 return false;
+            size_t expectedBytes = 0u;
+            if (ete.depthFormat == 2u)
+            {
+                if ((ete.width % 4u) != 0u || (ete.height % 4u) != 0u)
+                    return false;
+                expectedBytes = static_cast<size_t>(ete.width / 4u) * static_cast<size_t>(ete.height / 4u) * 8u;
+            }
+            else
+            {
+                expectedBytes = static_cast<size_t>(ete.width) * static_cast<size_t>(ete.height) * 2u;
+            }
+            if (ete.depthData.size() < expectedBytes)
+                return false;
             const VkFormat fmt = (ete.depthFormat == 1u)
                                      ? VK_FORMAT_R16_SFLOAT
                                      : ((ete.depthFormat == 2u) ? VK_FORMAT_BC4_UNORM_BLOCK : VK_FORMAT_R16_UNORM);
@@ -982,6 +995,11 @@ namespace ps2vk
 
         void registerDepthPasses()
         {
+            auto hasJDepthReady = [](const FramePacket &pkt) {
+                const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
+                                      hasValidEteDepth(pkt);
+                return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth;
+            };
             auto hasActiveDepthUserPass = [](const FramePacket &pkt) {
                 if (ps2post::debugDepth.load(std::memory_order_relaxed) != static_cast<int>(ps2post::DebugDepthMode::Off))
                     return true;
@@ -1007,11 +1025,8 @@ namespace ps2vk
             insertBeforeTonemap(FramePass{
                 "j_depth_prepare",
                 true,
-                [hasActiveDepthUserPass](const FramePacket &pkt) {
-                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
-                                          hasValidEteDepth(pkt);
-                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
-                           hasActiveDepthUserPass(pkt);
+                [hasJDepthReady, hasActiveDepthUserPass](const FramePacket &pkt) {
+                    return hasJDepthReady(pkt) && hasActiveDepthUserPass(pkt);
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
@@ -1101,7 +1116,7 @@ namespace ps2vk
                         nearZ,
                         farZ,
                         std::max(1u, ctx.packet.scale),
-                        eteReady ? 1u : 0u,
+                        (eteReady ? 1u : 0u) | (ctx.depthOverride != VK_NULL_HANDLE ? 2u : 0u),
                         eteU0,
                         eteU1,
                         eteScale,
@@ -1192,10 +1207,8 @@ namespace ps2vk
             insertBeforeTonemap(FramePass{
                 "j_relight_2d_shadow",
                 true,
-                [](const FramePacket &pkt) {
-                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
-                                          hasValidEteDepth(pkt);
-                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
+                [hasJDepthReady](const FramePacket &pkt) {
+                    return hasJDepthReady(pkt) &&
                            classifyJScene(pkt) != 0u &&
                            ps2post::sceneLighting.load(std::memory_order_relaxed) &&
                            !pkt.sceneLights.empty() &&
@@ -1222,6 +1235,10 @@ namespace ps2vk
                     auto *gpuLights = static_cast<GpuSceneLight *>(jLightsMapped);
                     const bool hasCamView = ctx.packet.camera.valid && ctx.packet.camera.clipSpace;
                     const float *V = ctx.packet.camera.view;
+                    const float *P = ctx.packet.camera.proj;
+                    const float signX = (hasCamView && P[0] < 0.0f) ? -1.0f : 1.0f;
+                    const float signY = (hasCamView && P[5] < 0.0f) ? -1.0f : 1.0f;
+                    const float signZ = (hasCamView && P[11] < 0.0f) ? -1.0f : 1.0f;
                     const float timeSec = static_cast<float>(ctx.packet.vsyncTick % 360000ull) * (1.0f / 60.0f);
 
                     for (uint32_t i = 0u; i < nLights; ++i)
@@ -1254,9 +1271,9 @@ namespace ps2vk
                             float dx = lt.posX, dy = lt.posY, dz = lt.posZ;
                             if (hasCamView)
                             {
-                                dx = V[0] * lt.posX + V[4] * lt.posY + V[8] * lt.posZ;
-                                dy = V[1] * lt.posX + V[5] * lt.posY + V[9] * lt.posZ;
-                                dz = V[2] * lt.posX + V[6] * lt.posY + V[10] * lt.posZ;
+                                dx = (V[0] * lt.posX + V[4] * lt.posY + V[8] * lt.posZ) * signX;
+                                dy = (V[1] * lt.posX + V[5] * lt.posY + V[9] * lt.posZ) * signY;
+                                dz = (V[2] * lt.posX + V[6] * lt.posY + V[10] * lt.posZ) * signZ;
                             }
                             const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
                             if (len > 1e-5f)
@@ -1269,14 +1286,17 @@ namespace ps2vk
                         }
                         else if ((lt.flags & kSceneLightHas3d) != 0u && hasCamView)
                         {
-                            const float vx = V[0] * lt.posX + V[4] * lt.posY + V[8] * lt.posZ + V[12];
-                            const float vy = V[1] * lt.posX + V[5] * lt.posY + V[9] * lt.posZ + V[13];
-                            const float vz = V[2] * lt.posX + V[6] * lt.posY + V[10] * lt.posZ + V[14];
-                            gl.viewPosRad[0] = vx;
-                            gl.viewPosRad[1] = vy;
-                            gl.viewPosRad[2] = std::abs(vz);
-                            gl.viewPosRad[3] = lt.radius3d;
-                            gl.extra[1] = 1.0f;
+                            const float vx = (V[0] * lt.posX + V[4] * lt.posY + V[8] * lt.posZ + V[12]) * signX;
+                            const float vy = (V[1] * lt.posX + V[5] * lt.posY + V[9] * lt.posZ + V[13]) * signY;
+                            const float vz = (V[2] * lt.posX + V[6] * lt.posY + V[10] * lt.posZ + V[14]) * signZ;
+                            if (vz + lt.radius3d * 3.5f > 0.0f)
+                            {
+                                gl.viewPosRad[0] = vx;
+                                gl.viewPosRad[1] = vy;
+                                gl.viewPosRad[2] = vz;
+                                gl.viewPosRad[3] = lt.radius3d;
+                                gl.extra[1] = 1.0f;
+                            }
                         }
                         gpuLights[i] = gl;
                     }
@@ -1346,10 +1366,8 @@ namespace ps2vk
             insertBeforeTonemap(FramePass{
                 "j_gtao",
                 true,
-                [](const FramePacket &pkt) {
-                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
-                                          hasValidEteDepth(pkt);
-                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
+                [hasJDepthReady](const FramePacket &pkt) {
+                    return hasJDepthReady(pkt) &&
                            classifyJScene(pkt) != 0u &&
                            ps2post::ao.load(std::memory_order_relaxed) != static_cast<int>(ps2post::AoMode::Off) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
@@ -1440,10 +1458,8 @@ namespace ps2vk
             insertBeforeTonemap(FramePass{
                 "j_depth_fog",
                 true,
-                [](const FramePacket &pkt) {
-                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
-                                          hasValidEteDepth(pkt);
-                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
+                [hasJDepthReady](const FramePacket &pkt) {
+                    return hasJDepthReady(pkt) &&
                            pkt.fogEnabled && classifyJScene(pkt) != 0u &&
                            ps2post::depthFog.load(std::memory_order_relaxed) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
@@ -1502,10 +1518,8 @@ namespace ps2vk
             insertBeforeTonemap(FramePass{
                 "j_contact_shadow",
                 true,
-                [](const FramePacket &pkt) {
-                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
-                                          hasValidEteDepth(pkt);
-                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
+                [hasJDepthReady](const FramePacket &pkt) {
+                    return hasJDepthReady(pkt) &&
                            classifyJScene(pkt) != 0u &&
                            ps2post::contactShadows.load(std::memory_order_relaxed) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);

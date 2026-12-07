@@ -568,7 +568,9 @@ namespace ps2gs
                     map->depthScale = decoded.depthScale;
                     map->depthBias = decoded.depthBias;
                     map->depthData = std::move(decoded.depthData);
-                    map->normalData = std::move(decoded.normalData);
+                    // shortcut: normalData has no GPU pass yet; release host buffer until J.4 normal sampling
+                    map->normalFormat = 0u;
+                    map->normalData.clear();
                     if (m_depthCache.size() >= kMaxCachedDepthMaps)
                     {
                         auto oldest = m_depthCache.begin();

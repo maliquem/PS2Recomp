@@ -6834,6 +6834,16 @@ std::shared_ptr<const GSEteDepthMap> GSVulkanBackend::QueryEteDepth(uint64_t can
     return m_hdMgr->depthLookupOrRequest(canonicalKey);
 }
 
+bool GSVulkanBackend::HasEteDepthEntry(uint64_t canonicalKey) const
+{
+    if (canonicalKey == 0u)
+        return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_hdMgr || !m_hdMgr->active())
+        return false;
+    return m_hdMgr->hasDepthEntry(canonicalKey);
+}
+
 void GSVulkanBackend::QueryEteLights(uint64_t canonicalKey, std::vector<GSSceneLight> &out) const
 {
     if (canonicalKey == 0u)
@@ -9231,12 +9241,15 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     uint32_t redrawHdOrigW = m_redrawLastHdOrigW;
     uint32_t redrawHdOrigH = m_redrawLastHdOrigH;
     bool redrawIsWs = false;
+    const bool wantWide2d = ps2post::resolveTargetAspect() > (4.0f / 3.0f) + 0.01f;
     if (state.overrideHdId != 0u && state.overrideHdKey != 0u)
     {
         redrawHdKey = state.overrideHdKey;
         redrawHdOrigW = state.textureWidth;
         redrawHdOrigH = state.textureHeight;
         redrawIsWs = true;
+        if (wantWide2d)
+            m_frameHasWidescreen2d = true;
     }
     if (state.overrideHdId == 0u && state.drawTag == GSDrawTag::Background && hdCanonKey != 0u &&
         m_frameBgPs2tKeys.size() < 16u &&
@@ -9245,7 +9258,6 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         m_frameBgPs2tKeys.push_back(hdCanonKey);
     }
 
-    const bool wantWide2d = ps2post::resolveTargetAspect() > (4.0f / 3.0f) + 0.01f;
     if (hwKey >= 0 && state.overrideHdId == 0u && state.prim.tme && !routedUi &&
         (state.drawTag == GSDrawTag::Scene || state.drawTag == GSDrawTag::Background) &&
         m_hdMgr && hdActiveUnlocked() && m_hwRaster &&

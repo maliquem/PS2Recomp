@@ -24,7 +24,7 @@ layout(push_constant, std430) uniform JDepthPreparePush
     float nearZ;
     float farZ;
     uint scale;
-    uint eteEnabled;
+    uint eteEnabled; // bit0=eteReady, bit1=hasRawDepth
     float eteU0;
     float eteU1;
     float eteDepthScale;
@@ -94,9 +94,13 @@ void main()
     ivec2 px = ivec2(gl_GlobalInvocationID.xy);
     if (px.x >= jp.w || px.y >= jp.h)
         return;
-    float zNorm = clamp(texelFetch(rawDepthTex, px, 0).r, 0.0, 1.0);
-    float zEye = reconstructEyeDepth(zNorm);
-    if (jp.eteEnabled != 0u)
+    float zEye = 0.0;
+    if ((jp.eteEnabled & 2u) != 0u)
+    {
+        float zNorm = clamp(texelFetch(rawDepthTex, px, 0).r, 0.0, 1.0);
+        zEye = reconstructEyeDepth(zNorm);
+    }
+    if ((jp.eteEnabled & 1u) != 0u)
     {
         vec2 uv = (vec2(px) + 0.5) / vec2(max(jp.w, 1), max(jp.h, 1));
         vec2 eteUv = vec2(mix(jp.eteU0, jp.eteU1, uv.x), uv.y);
