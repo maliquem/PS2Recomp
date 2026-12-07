@@ -6824,6 +6824,26 @@ ps2gs::HdWidescreenResidency GSVulkanBackend::QueryWidescreenBackdrop(uint64_t c
                             : m_hdMgr->widescreenLookupResident(canonicalKey);
 }
 
+std::shared_ptr<const GSEteDepthMap> GSVulkanBackend::QueryEteDepth(uint64_t canonicalKey) const
+{
+    if (canonicalKey == 0u)
+        return nullptr;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_hdMgr || !m_hdMgr->active())
+        return nullptr;
+    return m_hdMgr->depthLookupOrRequest(canonicalKey);
+}
+
+void GSVulkanBackend::QueryEteLights(uint64_t canonicalKey, std::vector<GSSceneLight> &out) const
+{
+    if (canonicalKey == 0u)
+        return;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_hdMgr || !m_hdMgr->active())
+        return;
+    m_hdMgr->queryLights(canonicalKey, out);
+}
+
 void GSVulkanBackend::TouchHdLayerTag(uint8_t layerTag)
 {
     if ((layerTag & 0x80u) == 0u)

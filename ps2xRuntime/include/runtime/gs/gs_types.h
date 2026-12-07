@@ -450,6 +450,55 @@ struct GSHdrLightBox
     float y1 = 0.0f;
 };
 
+enum GSSceneLightFlags : uint32_t
+{
+    kSceneLightPoint2d3d = 1u << 0u,    // 0x01: Point 2D+3D (ETE lights.tsv)
+    kSceneLight2dOnly = 1u << 1u,       // 0x02: Emissive 2D-only (ETE lights.tsv)
+    kSceneLight3dAccent = 1u << 2u,     // 0x04: 3D highlight / practical
+    kSceneLightFlicker = 1u << 3u,      // 0x08: Warm flicker
+    kSceneLightHas2d = 1u << 8u,        // u, v, radius2d valid on canvas
+    kSceneLightHas3d = 1u << 9u,        // posX, posY, posZ, radius3d valid in world space
+    kSceneLightDirectional = 1u << 10u, // posX/Y/Z is world-space direction to light (e.g. GsxLight Direct)
+    kSceneLightAmbient = 1u << 11u,     // Ambient tint (e.g. GsxLight slot 0)
+};
+
+struct GSSceneLight
+{
+    float u = 0.0f;
+    float v = 0.0f;
+    float radius2d = 0.0f;
+    float intensity = 1.0f;
+    float r = 1.0f;
+    float g = 1.0f;
+    float b = 1.0f;
+    float posX = 0.0f;
+    float posY = 0.0f;
+    float posZ = 0.0f;
+    float radius3d = 0.0f;
+    uint16_t origW = 0u;
+    uint16_t origH = 0u;
+    uint16_t wideW = 0u;
+    uint16_t anchorX = 0u;
+    uint32_t flags = 0u;
+};
+
+struct GSEteDepthMap
+{
+    uint64_t key = 0u;
+    uint8_t depthFormat = 0u;  // 0: Png16 (R16_UNORM), 1: DdsR16f (R16_SFLOAT), 2: DdsBc4 (BC4_UNORM)
+    uint8_t normalFormat = 0u; // 0: None, 1: Png (RGBA8), 2: DdsBc5 (BC5_UNORM)
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    uint16_t origW = 0u;
+    uint16_t origH = 0u;
+    uint16_t wideW = 0u;
+    uint16_t anchorX = 0u;
+    float depthScale = 1.0f;
+    float depthBias = 0.0f;
+    std::vector<uint8_t> depthData;
+    std::vector<uint8_t> normalData;
+};
+
 // A presented field that stays on the GPU: rows of `rowPixels` RGBA8 texels in a device buffer.
 // `mapped` lets a caller read it back on demand (captures, parity); valid until the next latch.
 struct GSGpuFrame
@@ -495,6 +544,8 @@ struct GSGpuFrame
     float contentAspect = 0.0f;
     std::shared_ptr<const GSRedrawSnapshot> redraw;
     std::vector<GSHdrLightBox> hdrLights;
+    std::shared_ptr<const GSEteDepthMap> eteDepth;
+    std::vector<GSSceneLight> sceneLights;
 
     explicit operator bool() const { return buffer != 0u && width != 0u && height != 0u; }
 };
@@ -546,6 +597,8 @@ struct FramePacket
     float contentAspect = 0.0f;
     std::shared_ptr<const GSRedrawSnapshot> redraw;
     std::vector<GSHdrLightBox> hdrLights;
+    std::shared_ptr<const GSEteDepthMap> eteDepth;
+    std::vector<GSSceneLight> sceneLights;
 
     explicit operator bool() const { return static_cast<bool>(color); }
 
@@ -572,6 +625,8 @@ struct FramePacket
         pkt.contentAspect = gpu.contentAspect;
         pkt.redraw = gpu.redraw;
         pkt.hdrLights = gpu.hdrLights;
+        pkt.eteDepth = gpu.eteDepth;
+        pkt.sceneLights = gpu.sceneLights;
         if (gpu.depthValid && gpu.depthBuffer != 0u && gpu.depthWidth != 0u && gpu.depthHeight != 0u)
         {
             pkt.depth.buffer = gpu.depthBuffer;

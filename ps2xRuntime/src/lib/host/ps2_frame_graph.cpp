@@ -45,6 +45,7 @@ namespace
     X(vkCmdPushConstants)                \
     X(vkCmdDispatch)                     \
     X(vkCmdCopyImage)                    \
+    X(vkCmdCopyBufferToImage)            \
     X(vkCmdClearColorImage)
 
     struct FgVk
@@ -155,6 +156,25 @@ namespace
         float proj0, proj5, proj10, proj11, proj14, proj15;
         float zMax, vpW, vpH, nearZ, farZ;
         uint32_t scale;
+        uint32_t eteEnabled;
+        float eteU0, eteU1, eteDepthScale, eteDepthBias;
+    };
+
+    struct GpuSceneLight
+    {
+        float pos2d[4];
+        float colorFlags[4];
+        float viewPosRad[4];
+        float extra[4];
+    };
+    static_assert(sizeof(GpuSceneLight) == 64u, "GpuSceneLight std430 stride");
+    constexpr uint32_t kMaxGpuSceneLights = 32u;
+
+    struct JRelightPush
+    {
+        int32_t w, h;
+        uint32_t sceneClass, lightCount;
+        float tanHalfFovX, tanHalfFovY, aspect, timeSec;
     };
 
     struct JGtaoPush
@@ -178,8 +198,20 @@ namespace
         float tanHalfFovX, tanHalfFovY, strength, maxPxRadius;
     };
 
+    bool hasValidEteDepth(const FramePacket &pkt)
+    {
+        return pkt.eteDepth != nullptr &&
+               !pkt.eteDepth->depthData.empty() &&
+               pkt.eteDepth->width > 0u &&
+               pkt.eteDepth->height > 0u;
+    }
+
     uint32_t classifyJScene(const FramePacket &pkt)
     {
+        if (pkt.movie || (pkt.drawTagMask & kDrawTagTransitionMask) != 0u)
+            return 0u;
+        if (hasValidEteDepth(pkt))
+            return 3u;
         if (pkt.widescreen2dBackdrop && (pkt.drawTagMask & kDrawTagSceneMask) == 0u && !pkt.camera.valid)
             return 0u;
         return (pkt.drawTagMask & kDrawTagBackgroundMask) != 0u ? 2u : 1u;
@@ -355,9 +387,21 @@ namespace ps2vk
         ImageRes jHalfDepthImg{};
         ImageRes jNormalClassImg{};
         ImageRes jAoRawImg{};
+        ImageRes jEteDepthImg{};
+        ImageRes jDummyR32f{};
+        uint64_t jEteDepthKey = 0u;
+        const GSEteDepthMap *jEteDepthPtr = nullptr;
+        VkBuffer jEteStageBuf = VK_NULL_HANDLE;
+        VkDeviceMemory jEteStageMem = VK_NULL_HANDLE;
+        void *jEteStageMapped = nullptr;
+        VkDeviceSize jEteStageCap = 0u;
+        VkBuffer jLightsBuf = VK_NULL_HANDLE;
+        VkDeviceMemory jLightsMem = VK_NULL_HANDLE;
+        void *jLightsMapped = nullptr;
         bool jPreparedValid = false;
         ComputePassRes jDepthPreparePass{};
         ComputePassRes jDepthNormalsMipPass{};
+        ComputePassRes jRelight2dShadowPass{};
         ComputePassRes jGtaoPass{};
         ComputePassRes jGtaoApplyPass{};
         ComputePassRes jDepthFogPass{};
@@ -773,7 +817,8 @@ namespace ps2vk
 
         bool hasDepthResources() const
         {
-            return jEyeDepthImg.image || jHalfDepthImg.image || jNormalClassImg.image || jAoRawImg.image;
+            return jEyeDepthImg.image || jHalfDepthImg.image || jNormalClassImg.image || jAoRawImg.image ||
+                   jEteDepthImg.image || jDummyR32f.image || jEteStageBuf || jLightsBuf;
         }
 
         void destroyDepthResources()
@@ -782,7 +827,144 @@ namespace ps2vk
             destroyImage(jHalfDepthImg);
             destroyImage(jNormalClassImg);
             destroyImage(jAoRawImg);
+            destroyImage(jEteDepthImg);
+            destroyImage(jDummyR32f);
+            jEteDepthKey = 0u;
+            jEteDepthPtr = nullptr;
+            if (jEteStageBuf || jEteStageMem || jLightsBuf || jLightsMem)
+                ++resourceGen;
+            if (jEteStageBuf)
+                vk.vkDestroyBuffer(device, jEteStageBuf, nullptr);
+            if (jEteStageMem)
+                vk.vkFreeMemory(device, jEteStageMem, nullptr);
+            jEteStageBuf = VK_NULL_HANDLE;
+            jEteStageMem = VK_NULL_HANDLE;
+            jEteStageMapped = nullptr;
+            jEteStageCap = 0u;
+            if (jLightsBuf)
+                vk.vkDestroyBuffer(device, jLightsBuf, nullptr);
+            if (jLightsMem)
+                vk.vkFreeMemory(device, jLightsMem, nullptr);
+            jLightsBuf = VK_NULL_HANDLE;
+            jLightsMem = VK_NULL_HANDLE;
+            jLightsMapped = nullptr;
             jPreparedValid = false;
+        }
+
+        bool ensureEteStageBuffer(VkDeviceSize bytes)
+        {
+            if (jEteStageBuf && jEteStageMapped && bytes <= jEteStageCap)
+                return true;
+            if (jEteStageBuf)
+                vk.vkDestroyBuffer(device, jEteStageBuf, nullptr);
+            if (jEteStageMem)
+                vk.vkFreeMemory(device, jEteStageMem, nullptr);
+            jEteStageBuf = VK_NULL_HANDLE;
+            jEteStageMem = VK_NULL_HANDLE;
+            jEteStageMapped = nullptr;
+            jEteStageCap = 0u;
+
+            const VkDeviceSize allocBytes = std::max<VkDeviceSize>(bytes, 4096u);
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = allocBytes;
+            bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+            if (vk.vkCreateBuffer(device, &bi, nullptr, &jEteStageBuf) != VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vk.vkGetBufferMemoryRequirements(device, jEteStageBuf, &req);
+            const uint32_t type = findMemoryType(vk, physicalDevice, req.memoryTypeBits,
+                                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            if (type == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &jEteStageMem) != VK_SUCCESS ||
+                vk.vkBindBufferMemory(device, jEteStageBuf, jEteStageMem, 0) != VK_SUCCESS ||
+                vk.vkMapMemory(device, jEteStageMem, 0, allocBytes, 0, &jEteStageMapped) != VK_SUCCESS)
+            {
+                if (jEteStageBuf)
+                    vk.vkDestroyBuffer(device, jEteStageBuf, nullptr);
+                if (jEteStageMem)
+                    vk.vkFreeMemory(device, jEteStageMem, nullptr);
+                jEteStageBuf = VK_NULL_HANDLE;
+                jEteStageMem = VK_NULL_HANDLE;
+                jEteStageMapped = nullptr;
+                return false;
+            }
+            jEteStageCap = allocBytes;
+            return true;
+        }
+
+        bool ensureSceneLightsBuffer()
+        {
+            if (jLightsBuf && jLightsMapped)
+                return true;
+            const VkDeviceSize bytes = static_cast<VkDeviceSize>(kMaxGpuSceneLights) * sizeof(GpuSceneLight);
+            VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bi.size = bytes;
+            bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+            if (vk.vkCreateBuffer(device, &bi, nullptr, &jLightsBuf) != VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vk.vkGetBufferMemoryRequirements(device, jLightsBuf, &req);
+            const uint32_t type = findMemoryType(vk, physicalDevice, req.memoryTypeBits,
+                                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            if (type == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &jLightsMem) != VK_SUCCESS ||
+                vk.vkBindBufferMemory(device, jLightsBuf, jLightsMem, 0) != VK_SUCCESS ||
+                vk.vkMapMemory(device, jLightsMem, 0, bytes, 0, &jLightsMapped) != VK_SUCCESS)
+            {
+                if (jLightsBuf)
+                    vk.vkDestroyBuffer(device, jLightsBuf, nullptr);
+                if (jLightsMem)
+                    vk.vkFreeMemory(device, jLightsMem, nullptr);
+                jLightsBuf = VK_NULL_HANDLE;
+                jLightsMem = VK_NULL_HANDLE;
+                jLightsMapped = nullptr;
+                return false;
+            }
+            ++resourceGen;
+            return true;
+        }
+
+        bool ensureEteDepthUploaded(VkCommandBuffer cmd, const GSEteDepthMap &ete)
+        {
+            if (ete.width == 0u || ete.height == 0u || ete.depthData.empty())
+                return false;
+            const VkFormat fmt = (ete.depthFormat == 1u)
+                                     ? VK_FORMAT_R16_SFLOAT
+                                     : ((ete.depthFormat == 2u) ? VK_FORMAT_BC4_UNORM_BLOCK : VK_FORMAT_R16_UNORM);
+            if (jEteDepthImg.image && jEteDepthImg.w == ete.width && jEteDepthImg.h == ete.height &&
+                jEteDepthImg.format == fmt && jEteDepthKey == ete.key && jEteDepthPtr == &ete &&
+                jEteDepthImg.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+                return true;
+
+            if (!ensureImage(jEteDepthImg, ete.width, ete.height,
+                             VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, fmt))
+                return false;
+            if (!ensureEteStageBuffer(ete.depthData.size()))
+                return false;
+
+            std::memcpy(jEteStageMapped, ete.depthData.data(), ete.depthData.size());
+            const bool undef = (jEteDepthImg.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+            imageBarrier(vk, cmd, jEteDepthImg.image, jEteDepthImg.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         undef ? 0u : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                         undef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkBufferImageCopy region{};
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {ete.width, ete.height, 1};
+            vk.vkCmdCopyBufferToImage(cmd, jEteStageBuf, jEteDepthImg.image,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+            imageBarrier(vk, cmd, jEteDepthImg.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+            jEteDepthImg.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            jEteDepthKey = ete.key;
+            jEteDepthPtr = &ete;
+            return true;
         }
 
         void clearHistory()
@@ -807,6 +989,7 @@ namespace ps2vk
                     return false;
                 return ps2post::ao.load(std::memory_order_relaxed) != static_cast<int>(ps2post::AoMode::Off) ||
                        ps2post::contactShadows.load(std::memory_order_relaxed) ||
+                       (ps2post::sceneLighting.load(std::memory_order_relaxed) && !pkt.sceneLights.empty()) ||
                        (ps2post::depthFog.load(std::memory_order_relaxed) && pkt.fogEnabled);
             };
             auto insertBeforeTonemap = [&](FramePass p) {
@@ -825,17 +1008,21 @@ namespace ps2vk
                 "j_depth_prepare",
                 true,
                 [hasActiveDepthUserPass](const FramePacket &pkt) {
-                    return !pkt.movie && pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u &&
+                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
+                                          hasValidEteDepth(pkt);
+                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
                            hasActiveDepthUserPass(pkt);
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
                     jPreparedValid = false;
-                    if (ctx.depthOverride == VK_NULL_HANDLE)
+                    const bool hasEte = hasValidEteDepth(ctx.packet);
+                    if (ctx.depthOverride == VK_NULL_HANDLE && !hasEte)
                         return false;
                     const uint32_t hw = std::max(1u, src.width / 2u);
                     const uint32_t hh = std::max(1u, src.height / 2u);
                     if (!ensureSampler() ||
+                        !ensureZeroDummyImage(ctx.cmd, jDummyR32f, VK_FORMAT_R32_SFLOAT) ||
                         !ensureImage(jEyeDepthImg, src.width, src.height,
                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_FORMAT_R32_SFLOAT) ||
                         !ensureImage(jNormalClassImg, src.width, src.height,
@@ -844,7 +1031,9 @@ namespace ps2vk
                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_FORMAT_R32G32_SFLOAT) ||
                         !ensureComputePass(jDepthPreparePass, ps2vk_shaders::kPpJDepthPrepareSpv,
                                            sizeof(ps2vk_shaders::kPpJDepthPrepareSpv),
-                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
                                            sizeof(JDepthPreparePush)) ||
                         !ensureComputePass(jDepthNormalsMipPass, ps2vk_shaders::kPpJDepthNormalsMipSpv,
                                            sizeof(ps2vk_shaders::kPpJDepthNormalsMipSpv),
@@ -856,6 +1045,24 @@ namespace ps2vk
                                            sizeof(JDepthPreparePush)))
                         return false;
 
+                    bool eteReady = false;
+                    float eteU0 = 0.0f;
+                    float eteU1 = 1.0f;
+                    float eteScale = 1.0f;
+                    float eteBias = 0.0f;
+                    if (hasEte && ensureEteDepthUploaded(ctx.cmd, *ctx.packet.eteDepth))
+                    {
+                        const GSEteDepthMap &ete = *ctx.packet.eteDepth;
+                        eteReady = true;
+                        eteScale = ete.depthScale;
+                        eteBias = ete.depthBias;
+                        if (!ctx.packet.widescreen2dBackdrop && ete.wideW > ete.origW && ete.origW > 0u)
+                        {
+                            eteU0 = static_cast<float>(ete.anchorX) / static_cast<float>(ete.wideW);
+                            eteU1 = static_cast<float>(ete.anchorX + ete.origW) / static_cast<float>(ete.wideW);
+                        }
+                    }
+
                     const GSCameraData &cam = ctx.packet.camera;
                     const auto kind = cam.depthProjKind;
                     const bool metricCam =
@@ -866,7 +1073,9 @@ namespace ps2vk
                     float nearZ = 0.5f;
                     float farZ = 50.0f;
                     const bool camOk = metricCam && computeCameraNearFar(cam, ctx.packet.depth.zpsm, ctx.packet.depth.isReverseZ, nearZ, farZ);
-                    const uint32_t sceneClass = classifyJScene(ctx.packet);
+                    uint32_t sceneClass = classifyJScene(ctx.packet);
+                    if (sceneClass == 3u && !eteReady)
+                        sceneClass = (ctx.packet.drawTagMask & kDrawTagBackgroundMask) != 0u ? 2u : 1u;
                     const uint32_t debugMode = static_cast<uint32_t>(
                         std::clamp(ps2post::debugDepth.load(std::memory_order_relaxed), 0,
                                    static_cast<int>(ps2post::DebugDepthMode::Count) - 1));
@@ -892,11 +1101,41 @@ namespace ps2vk
                         nearZ,
                         farZ,
                         std::max(1u, ctx.packet.scale),
+                        eteReady ? 1u : 0u,
+                        eteU0,
+                        eteU1,
+                        eteScale,
+                        eteBias,
                     };
 
-                    // Dispatch 1: raw depth -> jEyeDepthImg.
-                    updateTwoImages(jDepthPreparePass, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                    ctx.depthOverride, jEyeDepthImg.view, nearestSampler);
+                    // Dispatch 1: raw GS depth + optional ETE depth -> fused jEyeDepthImg.
+                    const VkImageView rawDepthView = (ctx.depthOverride != VK_NULL_HANDLE) ? ctx.depthOverride : jDummyR32f.view;
+                    const VkImageView eteView = eteReady ? jEteDepthImg.view : jDummyR32f.view;
+                    if (jDepthPreparePass.boundGen != resourceGen ||
+                        jDepthPreparePass.boundViews[0] != rawDepthView ||
+                        jDepthPreparePass.boundViews[1] != jEyeDepthImg.view ||
+                        jDepthPreparePass.boundViews[2] != eteView)
+                    {
+                        const VkDescriptorImageInfo imgs1[3] = {
+                            {nearestSampler, rawDepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                            {VK_NULL_HANDLE, jEyeDepthImg.view, VK_IMAGE_LAYOUT_GENERAL},
+                            {linearSampler, eteView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                        };
+                        VkWriteDescriptorSet wr1[3]{};
+                        for (uint32_t i = 0u; i < 3u; ++i)
+                        {
+                            wr1[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                            wr1[i].dstSet = jDepthPreparePass.set;
+                            wr1[i].dstBinding = i;
+                            wr1[i].descriptorCount = 1u;
+                            wr1[i].descriptorType = (i == 1u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                              : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                            wr1[i].pImageInfo = &imgs1[i];
+                        }
+                        vk.vkUpdateDescriptorSets(device, 3u, wr1, 0u, nullptr);
+                        jDepthPreparePass.boundViews = {rawDepthView, jEyeDepthImg.view, eteView, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        jDepthPreparePass.boundGen = resourceGen;
+                    }
                     const bool eyeUndef = (jEyeDepthImg.layout == VK_IMAGE_LAYOUT_UNDEFINED);
                     imageBarrier(vk, ctx.cmd, jEyeDepthImg.image, jEyeDepthImg.layout, VK_IMAGE_LAYOUT_GENERAL,
                                  eyeUndef ? 0u : VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_SHADER_WRITE_BIT,
@@ -913,7 +1152,7 @@ namespace ps2vk
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     jEyeDepthImg.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
-                    // Dispatch 2: jEyeDepthImg -> view-space normals, Tier 2 mask, half-res min/max MIP & optional debug output.
+                    // Dispatch 2: jEyeDepthImg -> view-space normals, Tier 1/2 mask, half-res min/max MIP & optional debug output.
                     const VkDescriptorType types2[5] = {
                         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -951,10 +1190,166 @@ namespace ps2vk
             });
 
             insertBeforeTonemap(FramePass{
+                "j_relight_2d_shadow",
+                true,
+                [](const FramePacket &pkt) {
+                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
+                                          hasValidEteDepth(pkt);
+                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
+                           classifyJScene(pkt) != 0u &&
+                           ps2post::sceneLighting.load(std::memory_order_relaxed) &&
+                           !pkt.sceneLights.empty() &&
+                           ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
+                },
+                nullptr,
+                [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
+                    const uint32_t sceneClass = classifyJScene(ctx.packet);
+                    if (!jPreparedValid || sceneClass == 0u || ctx.packet.sceneLights.empty())
+                        return false;
+                    if (!ensureSampler() || !ensureSceneLightsBuffer() ||
+                        !ensureComputePass(jRelight2dShadowPass, ps2vk_shaders::kPpJRelight2dShadowSpv,
+                                           sizeof(ps2vk_shaders::kPpJRelight2dShadowSpv),
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                           sizeof(JRelightPush)))
+                        return false;
+
+                    const uint32_t nLights = static_cast<uint32_t>(
+                        std::min<size_t>(ctx.packet.sceneLights.size(), kMaxGpuSceneLights));
+                    auto *gpuLights = static_cast<GpuSceneLight *>(jLightsMapped);
+                    const bool hasCamView = ctx.packet.camera.valid && ctx.packet.camera.clipSpace;
+                    const float *V = ctx.packet.camera.view;
+                    const float timeSec = static_cast<float>(ctx.packet.vsyncTick % 360000ull) * (1.0f / 60.0f);
+
+                    for (uint32_t i = 0u; i < nLights; ++i)
+                    {
+                        const GSSceneLight &lt = ctx.packet.sceneLights[i];
+                        GpuSceneLight gl{};
+                        float su = lt.u;
+                        float sr = lt.radius2d;
+                        if ((lt.flags & kSceneLightHas2d) != 0u &&
+                            !ctx.packet.widescreen2dBackdrop && lt.wideW > lt.origW && lt.origW > 0u)
+                        {
+                            const float span = static_cast<float>(lt.origW) / static_cast<float>(lt.wideW);
+                            const float base = static_cast<float>(lt.anchorX) / static_cast<float>(lt.wideW);
+                            su = (lt.u - base) / span;
+                            sr = lt.radius2d / span;
+                        }
+                        gl.pos2d[0] = su;
+                        gl.pos2d[1] = lt.v;
+                        gl.pos2d[2] = sr;
+                        gl.pos2d[3] = lt.intensity;
+                        gl.colorFlags[0] = lt.r;
+                        gl.colorFlags[1] = lt.g;
+                        gl.colorFlags[2] = lt.b;
+                        std::memcpy(&gl.colorFlags[3], &lt.flags, sizeof(uint32_t));
+                        gl.extra[0] = timeSec;
+                        gl.extra[1] = 0.0f;
+
+                        if ((lt.flags & kSceneLightDirectional) != 0u)
+                        {
+                            float dx = lt.posX, dy = lt.posY, dz = lt.posZ;
+                            if (hasCamView)
+                            {
+                                dx = V[0] * lt.posX + V[4] * lt.posY + V[8] * lt.posZ;
+                                dy = V[1] * lt.posX + V[5] * lt.posY + V[9] * lt.posZ;
+                                dz = V[2] * lt.posX + V[6] * lt.posY + V[10] * lt.posZ;
+                            }
+                            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+                            if (len > 1e-5f)
+                            {
+                                gl.viewPosRad[0] = dx / len;
+                                gl.viewPosRad[1] = dy / len;
+                                gl.viewPosRad[2] = dz / len;
+                                gl.extra[1] = 1.0f;
+                            }
+                        }
+                        else if ((lt.flags & kSceneLightHas3d) != 0u && hasCamView)
+                        {
+                            const float vx = V[0] * lt.posX + V[4] * lt.posY + V[8] * lt.posZ + V[12];
+                            const float vy = V[1] * lt.posX + V[5] * lt.posY + V[9] * lt.posZ + V[13];
+                            const float vz = V[2] * lt.posX + V[6] * lt.posY + V[10] * lt.posZ + V[14];
+                            gl.viewPosRad[0] = vx;
+                            gl.viewPosRad[1] = vy;
+                            gl.viewPosRad[2] = std::abs(vz);
+                            gl.viewPosRad[3] = lt.radius3d;
+                            gl.extra[1] = 1.0f;
+                        }
+                        gpuLights[i] = gl;
+                    }
+
+                    if (jRelight2dShadowPass.boundGen != resourceGen ||
+                        jRelight2dShadowPass.boundViews[0] != src.view ||
+                        jRelight2dShadowPass.boundViews[1] != jEyeDepthImg.view ||
+                        jRelight2dShadowPass.boundViews[2] != jNormalClassImg.view ||
+                        jRelight2dShadowPass.boundViews[3] != dst.view ||
+                        jRelight2dShadowPass.boundBuffer != jLightsBuf)
+                    {
+                        const VkDescriptorImageInfo imgs[4] = {
+                            {nearestSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                            {nearestSampler, jEyeDepthImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                            {nearestSampler, jNormalClassImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                            {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL},
+                        };
+                        const VkDescriptorBufferInfo bufInfo{jLightsBuf, 0, VK_WHOLE_SIZE};
+                        VkWriteDescriptorSet wr[5]{};
+                        for (uint32_t i = 0u; i < 4u; ++i)
+                        {
+                            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                            wr[i].dstSet = jRelight2dShadowPass.set;
+                            wr[i].dstBinding = i;
+                            wr[i].descriptorCount = 1u;
+                            wr[i].descriptorType = (i == 3u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                             : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                            wr[i].pImageInfo = &imgs[i];
+                        }
+                        wr[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        wr[4].dstSet = jRelight2dShadowPass.set;
+                        wr[4].dstBinding = 4u;
+                        wr[4].descriptorCount = 1u;
+                        wr[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                        wr[4].pBufferInfo = &bufInfo;
+                        vk.vkUpdateDescriptorSets(device, 5u, wr, 0u, nullptr);
+                        jRelight2dShadowPass.boundViews = {src.view, jEyeDepthImg.view, jNormalClassImg.view, dst.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        jRelight2dShadowPass.boundBuffer = jLightsBuf;
+                        jRelight2dShadowPass.boundGen = resourceGen;
+                    }
+
+                    float tx = 0.73f, ty = 0.55f;
+                    computeTanHalfFov(ctx.packet.camera, tx, ty);
+                    const float aspect = (ctx.packet.contentAspect > 0.5f)
+                                             ? ctx.packet.contentAspect
+                                             : (static_cast<float>(src.width) / static_cast<float>(std::max(1u, src.height)));
+                    const JRelightPush push{
+                        static_cast<int32_t>(src.width),
+                        static_cast<int32_t>(src.height),
+                        sceneClass,
+                        nLights,
+                        tx,
+                        ty,
+                        aspect,
+                        timeSec,
+                    };
+                    vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jRelight2dShadowPass.pipeline);
+                    vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jRelight2dShadowPass.pipeLayout,
+                                               0u, 1u, &jRelight2dShadowPass.set, 0u, nullptr);
+                    vk.vkCmdPushConstants(ctx.cmd, jRelight2dShadowPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                          0u, sizeof(push), &push);
+                    vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
+                    return true;
+                },
+            });
+
+            insertBeforeTonemap(FramePass{
                 "j_gtao",
                 true,
                 [](const FramePacket &pkt) {
-                    return !pkt.movie && pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u &&
+                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
+                                          hasValidEteDepth(pkt);
+                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
                            classifyJScene(pkt) != 0u &&
                            ps2post::ao.load(std::memory_order_relaxed) != static_cast<int>(ps2post::AoMode::Off) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
@@ -1046,7 +1441,9 @@ namespace ps2vk
                 "j_depth_fog",
                 true,
                 [](const FramePacket &pkt) {
-                    return !pkt.movie && pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u &&
+                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
+                                          hasValidEteDepth(pkt);
+                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
                            pkt.fogEnabled && classifyJScene(pkt) != 0u &&
                            ps2post::depthFog.load(std::memory_order_relaxed) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
@@ -1106,7 +1503,9 @@ namespace ps2vk
                 "j_contact_shadow",
                 true,
                 [](const FramePacket &pkt) {
-                    return !pkt.movie && pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u &&
+                    const bool hasDepth = (pkt.depth.valid && pkt.depth.width > 0u && pkt.depth.height > 0u) ||
+                                          hasValidEteDepth(pkt);
+                    return !pkt.movie && (pkt.drawTagMask & kDrawTagTransitionMask) == 0u && hasDepth &&
                            classifyJScene(pkt) != 0u &&
                            ps2post::contactShadows.load(std::memory_order_relaxed) &&
                            ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
@@ -1984,6 +2383,7 @@ namespace ps2vk
         m->destroyPassRes(m->deinterlacePass);
         m->destroyPassRes(m->jDepthPreparePass);
         m->destroyPassRes(m->jDepthNormalsMipPass);
+        m->destroyPassRes(m->jRelight2dShadowPass);
         m->destroyPassRes(m->jGtaoPass);
         m->destroyPassRes(m->jGtaoApplyPass);
         m->destroyPassRes(m->jDepthFogPass);

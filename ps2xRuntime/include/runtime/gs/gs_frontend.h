@@ -137,6 +137,7 @@ public:
     float frameContentAspect() const;
     void setFrameBgSceneKey(uint64_t key);
     uint64_t frameBgSceneKey() const;
+    void setFrameSceneLights(const GSSceneLight *lights, size_t count);
     void setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx = 320.0f);
     ps2gs::HdWidescreenResidency queryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing = true) const;
     uint64_t lastBackgroundSetKey() const;
@@ -330,6 +331,7 @@ private:
     GSCameraData m_frameCamera{};
     float m_frameContentAspect = 0.0f;
     uint64_t m_frameBgSceneKey = 0u;
+    std::vector<GSSceneLight> m_frameSceneLights;
     std::array<float, 4> m_drawTagScaleX{1.0f, 1.0f, 1.0f, 1.0f};
     std::array<float, 4> m_drawTagCenterX{320.0f, 320.0f, 320.0f, 320.0f};
     std::atomic<uint64_t> m_frameCount{0u};

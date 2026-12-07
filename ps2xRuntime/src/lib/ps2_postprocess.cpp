@@ -301,6 +301,7 @@ namespace ps2post
         return ao.load(std::memory_order_relaxed) != static_cast<int>(AoMode::Off) ||
                depthFog.load(std::memory_order_relaxed) ||
                contactShadows.load(std::memory_order_relaxed) ||
+               sceneLighting.load(std::memory_order_relaxed) ||
                debugDepth.load(std::memory_order_relaxed) != static_cast<int>(DebugDepthMode::Off);
     }
 
@@ -521,6 +522,7 @@ namespace ps2post
         ao.store(static_cast<int>(AoMode::Off), std::memory_order_relaxed);
         depthFog.store(false, std::memory_order_relaxed);
         contactShadows.store(false, std::memory_order_relaxed);
+        sceneLighting.store(false, std::memory_order_relaxed);
         debugDepth.store(static_cast<int>(DebugDepthMode::Off), std::memory_order_relaxed);
         setLutPath("");
         bumpLutGeneration();
@@ -715,6 +717,16 @@ namespace ps2post
         else
         {
             contactShadows.store(ps2cfg::getBool("video.contact_shadows", false), std::memory_order_relaxed);
+        }
+
+        if (const char *slEnv = firstNonEmptyEnv("PS2X_J_RELIGHT", "PS2X_J_LIGHTING", "PS2X_SCENE_LIGHTING"))
+        {
+            const bool slOn = !eqAsciiNoCase(slEnv, "0") && !eqAsciiNoCase(slEnv, "false") && !eqAsciiNoCase(slEnv, "off");
+            sceneLighting.store(slOn, std::memory_order_relaxed);
+        }
+        else
+        {
+            sceneLighting.store(ps2cfg::getBool("video.scene_lighting", false), std::memory_order_relaxed);
         }
 
         if (const char *dbgZEnv = firstNonEmptyEnv("PS2X_J_DEBUG_Z", "PS2X_J_DEBUG_DEPTH", "PS2X_J_DEBUG"))

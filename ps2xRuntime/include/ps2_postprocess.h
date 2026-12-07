@@ -212,6 +212,7 @@ namespace ps2post
     inline std::atomic<int> ao{static_cast<int>(AoMode::Off)};
     inline std::atomic<bool> depthFog{false};
     inline std::atomic<bool> contactShadows{false};
+    inline std::atomic<bool> sceneLighting{false};
     inline std::atomic<int> debugDepth{static_cast<int>(DebugDepthMode::Off)};
 
     DeinterlaceMode deinterlaceByName(const char *name);

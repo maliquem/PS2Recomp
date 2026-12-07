@@ -1788,6 +1788,111 @@ void register_ps2_framegraph_tests()
                 t.IsTrue(slopedPx >= 120u,
                          "Fixed GTAO horizon integration does not darken unoccluded tilted 3D planes");
             }
+
+            // 9. Etapa J.3/J.4: Tier 1 ETE depth (4:3 anchor_x vs 16:9 wide_w) + j_relight_2d_shadow + Transition Tier 3 bypass
+            //    + 100% 3D battle scene directional/point light shading.
+            {
+                ps2post::resetDefaults();
+                ps2post::sceneLighting.store(true);
+                ps2post::ao.store(static_cast<int>(ps2post::AoMode::Medium));
+                ps2post::tonemap.store(static_cast<int>(ps2post::TonemapMode::Aces));
+
+                auto ete = std::make_shared<GSEteDepthMap>();
+                ete->key = 0x123456789ABCDEF0ull;
+                ete->depthFormat = 0u; // Png16 R16_UNORM
+                ete->width = 64u;
+                ete->height = 64u;
+                ete->origW = 32u;
+                ete->origH = 32u;
+                ete->wideW = 64u;
+                ete->anchorX = 16u;
+                ete->depthScale = 100.0f;
+                ete->depthBias = 10.0f;
+                ete->depthData.resize(size_t(64u) * 64u * 2u, 0u);
+                for (uint32_t y = 0u; y < 64u; ++y)
+                {
+                    for (uint32_t x = 0u; x < 64u; ++x)
+                    {
+                        const uint16_t val = static_cast<uint16_t>((x * 65535u) / 63u);
+                        const size_t idx = (size_t(y) * 64u + x) * 2u;
+                        ete->depthData[idx + 0u] = static_cast<uint8_t>(val & 0xFFu);
+                        ete->depthData[idx + 1u] = static_cast<uint8_t>(val >> 8u);
+                    }
+                }
+
+                GSSceneLight lt2d{};
+                lt2d.u = 0.5f;
+                lt2d.v = 0.5f;
+                lt2d.radius2d = 0.15f;
+                lt2d.intensity = 2.0f;
+                lt2d.r = 1.0f;
+                lt2d.g = 0.85f;
+                lt2d.b = 0.5f;
+                lt2d.origW = 32u;
+                lt2d.origH = 32u;
+                lt2d.wideW = 64u;
+                lt2d.anchorX = 16u;
+                lt2d.flags = kSceneLightPoint2d3d | kSceneLightHas2d;
+
+                FramePacket etePkt = ovPkt;
+                etePkt.depth.valid = true;
+                etePkt.depth.width = w;
+                etePkt.depth.height = h;
+                etePkt.drawTagMask = kDrawTagBackgroundMask | kDrawTagSceneMask;
+                etePkt.widescreen2dBackdrop = true;
+                etePkt.eteDepth = ete;
+                etePkt.sceneLights = {lt2d};
+
+                const auto j3Names = vk.fg.activePassNames(etePkt);
+                const std::vector<std::string> expJ3{"j_depth_prepare", "j_relight_2d_shadow", "j_gtao", "tonemap"};
+                t.IsTrue(j3Names == expJ3, "J.3 pass order places j_relight_2d_shadow between j_depth_prepare and j_gtao");
+
+                // Tier 3: Transition tag bypasses all J passes.
+                FramePacket transPkt = etePkt;
+                transPkt.drawTagMask |= kDrawTagTransitionMask;
+                t.IsTrue(vk.fg.activePassNames(transPkt) == std::vector<std::string>{"tonemap"},
+                         "Tier 3: kDrawTagTransitionMask bypasses all J passes");
+
+                // Execute j_relight_2d_shadow on Tier 1 ETE backdrop (center brightens near light u=0.5, v=0.5 vs corner).
+                ps2post::ao.store(static_cast<int>(ps2post::AoMode::Off));
+                ps2post::tonemap.store(static_cast<int>(ps2post::TonemapMode::Off));
+                std::vector<float> zEmpty(w * h, 0.0f);
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w, h, w, h, scene, etePkt, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zEmpty) && proc,
+                         "Tier 1 ETE depth + j_relight_2d_shadow runs cleanly even when GS Z is 0 (16:9 wings)");
+                const uint8_t centerR = outRgba[(size_t(h / 2u) * w + (w / 2u)) * 4u];
+                const uint8_t cornerR = outRgba[(size_t(2u) * w + 2u) * 4u];
+                t.IsTrue(centerR > cornerR + 8u && centerR > 135u,
+                         "j_relight_2d_shadow illuminates around ETE light (u,v) while keeping far corner unchanged");
+
+                // 100% 3D battle scene (sceneClass=1, no ETE depth) with directional GsxLight shades curved 3D dome.
+                FramePacket btlPkt = ovPkt;
+                btlPkt.depth.valid = true;
+                btlPkt.depth.width = w;
+                btlPkt.depth.height = h;
+                btlPkt.drawTagMask = kDrawTagSceneMask; // pure 3D battle arena
+                btlPkt.camera.view[0] = 1.0f;
+                btlPkt.camera.view[5] = 1.0f;
+                btlPkt.camera.view[10] = 1.0f;
+                btlPkt.camera.view[15] = 1.0f;
+                GSSceneLight dirLt{};
+                dirLt.posX = 0.0f;
+                dirLt.posY = 0.0f;
+                dirLt.posZ = -1.0f;
+                dirLt.intensity = 1.5f;
+                dirLt.r = 1.0f;
+                dirLt.g = 0.9f;
+                dirLt.b = 0.7f;
+                dirLt.flags = kSceneLightDirectional | kSceneLightHas3d;
+                btlPkt.sceneLights = {dirLt};
+                outRgba.clear();
+                t.IsTrue(vk.runPass(w, h, w, h, scene, btlPkt, true, outRgba, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, &zDome) && proc,
+                         "100% 3D battle scene directional light pass runs cleanly");
+                const uint8_t domeR = outRgba[(size_t(h / 2u) * w + (w / 2u)) * 4u];
+                t.IsTrue(domeR > 135u, "100% 3D battle scene directional light brightens lit 3D dome face");
+            }
         });
     });
 }

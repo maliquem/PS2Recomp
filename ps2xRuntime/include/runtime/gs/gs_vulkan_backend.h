@@ -96,6 +96,8 @@ public:
     void ClearDrawTagTextureHashes() override;
     void NotifyDisplayFbp(uint32_t fbpBlock) override;
     ps2gs::HdWidescreenResidency QueryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing = true) const;
+    std::shared_ptr<const GSEteDepthMap> QueryEteDepth(uint64_t canonicalKey) const;
+    void QueryEteLights(uint64_t canonicalKey, std::vector<GSSceneLight> &out) const;
     uint64_t LastBackgroundSetKey() const { return m_prevFrameBgSetKey.load(std::memory_order_relaxed); }
     void TouchHdLayerTag(uint8_t layerTag);
     uint32_t LastDrawTagMaskForTests() const { return m_lastDrawTagMask; }

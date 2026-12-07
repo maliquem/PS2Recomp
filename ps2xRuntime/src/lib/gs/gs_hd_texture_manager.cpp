@@ -94,6 +94,10 @@ namespace ps2gs
         m_wsPending.clear();
         m_wsFailed.clear();
         m_wsResident.clear();
+        m_depthPending.clear();
+        m_depthFailed.clear();
+        m_depthCache.clear();
+        m_depthTouchTick = 0u;
         m_pack.clear();
     }
 
@@ -104,7 +108,8 @@ namespace ps2gs
 
     bool GsHdTextureManager::isSameLoadedPack(const std::string &packDir, const std::string &gameId) const
     {
-        if (!m_active.load(std::memory_order_acquire) || (m_pack.empty() && m_pack.widescreenSize() == 0u))
+        if (!m_active.load(std::memory_order_acquire) ||
+            (m_pack.empty() && m_pack.widescreenSize() == 0u && m_pack.depthSize() == 0u && m_pack.lightsEntryCount() == 0u))
             return false;
         const fs::path targetDir = resolvePackDirectory(packDir, gameId).lexically_normal();
         if (targetDir != m_loadedDir)
@@ -129,7 +134,7 @@ namespace ps2gs
             m_pack.clear();
             return false;
         }
-        if (m_pack.empty() && m_pack.widescreenSize() == 0u)
+        if (m_pack.empty() && m_pack.widescreenSize() == 0u && m_pack.depthSize() == 0u && m_pack.lightsEntryCount() == 0u)
         {
             std::fprintf(stderr, "[gs:hd] disabled (%s): pack contains 0 entries\n",
                          resolvedDir.string().c_str());
@@ -148,8 +153,9 @@ namespace ps2gs
                 m_workers.emplace_back(&GsHdTextureManager::workerLoop, this);
         }
         m_active.store(true, std::memory_order_release);
-        std::fprintf(stderr, "[gs:hd] loaded %zu entries (%zu widescreen) from %s\n",
-                     m_pack.size(), m_pack.widescreenSize(), resolvedDir.string().c_str());
+        std::fprintf(stderr, "[gs:hd] loaded %zu entries (%zu widescreen, %zu depth, %zu lights) from %s\n",
+                     m_pack.size(), m_pack.widescreenSize(), m_pack.depthSize(), m_pack.lightsEntryCount(),
+                     resolvedDir.string().c_str());
         return true;
     }
 
@@ -223,7 +229,7 @@ namespace ps2gs
             if (!m_pending.emplace(canonicalKey).second)
                 return 0;
             QueueItem qi{};
-            qi.isWidescreen = false;
+            qi.kind = QueueItem::Kind::Texture;
             qi.tex = *entry;
             m_queue.push_back(std::move(qi));
         }
@@ -287,12 +293,83 @@ namespace ps2gs
             if (!m_wsPending.emplace(canonicalKey).second)
                 return res;
             QueueItem qi{};
-            qi.isWidescreen = true;
+            qi.kind = QueueItem::Kind::Widescreen;
             qi.ws = *entry;
             m_queue.push_back(std::move(qi));
         }
         m_cv.notify_one();
         return res;
+    }
+
+    bool GsHdTextureManager::hasDepthEntry(uint64_t canonicalKey) const
+    {
+        if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
+            return false;
+        return m_pack.findDepth(canonicalKey) != nullptr;
+    }
+
+    std::shared_ptr<const GSEteDepthMap> GsHdTextureManager::depthLookupOrRequest(uint64_t canonicalKey)
+    {
+        if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
+            return nullptr;
+        const HdDepthEntry *entry = m_pack.findDepth(canonicalKey);
+        if (!entry)
+            return nullptr;
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (m_stop)
+                return nullptr;
+            if (auto it = m_depthCache.find(canonicalKey); it != m_depthCache.end())
+            {
+                it->second.lastTouch = ++m_depthTouchTick;
+                return it->second.map;
+            }
+            if (m_depthFailed.find(canonicalKey) != m_depthFailed.end())
+                return nullptr;
+            if (!m_depthPending.emplace(canonicalKey).second)
+                return nullptr;
+            QueueItem qi{};
+            qi.kind = QueueItem::Kind::Depth;
+            qi.depth = *entry;
+            m_queue.push_front(std::move(qi));
+        }
+        m_cv.notify_one();
+        return nullptr;
+    }
+
+    void GsHdTextureManager::queryLights(uint64_t canonicalKey, std::vector<GSSceneLight> &out) const
+    {
+        if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
+            return;
+        const auto *entries = m_pack.findLights(canonicalKey);
+        if (!entries || entries->empty())
+            return;
+        const size_t n = std::min(entries->size(), kHdPackMaxLightsPerScene);
+        out.reserve(out.size() + n);
+        for (size_t i = 0u; i < n; ++i)
+        {
+            const HdLightEntry &e = (*entries)[i];
+            GSSceneLight lt{};
+            lt.u = e.u;
+            lt.v = e.v;
+            lt.radius2d = e.radius2d;
+            lt.intensity = e.intensity;
+            lt.r = static_cast<float>(e.r) / 255.0f;
+            lt.g = static_cast<float>(e.g) / 255.0f;
+            lt.b = static_cast<float>(e.b) / 255.0f;
+            lt.posX = e.posX;
+            lt.posY = e.posY;
+            lt.posZ = e.posZ;
+            lt.radius3d = e.radius3d;
+            lt.origW = e.origW;
+            lt.origH = e.origH;
+            lt.wideW = e.wideW;
+            lt.anchorX = e.anchorX;
+            lt.flags = e.flags | kSceneLightHas2d;
+            if ((e.flags & kSceneLight2dOnly) == 0u && e.radius3d > 0.0f)
+                lt.flags |= kSceneLightHas3d;
+            out.push_back(lt);
+        }
     }
 
     void GsHdTextureManager::touchLayersMask(uint32_t bc7Mask, uint32_t rgbaMask)
@@ -434,6 +511,10 @@ namespace ps2gs
         m_failed.clear();
         m_wsPending.clear();
         m_wsFailed.clear();
+        m_depthPending.clear();
+        m_depthFailed.clear();
+        m_depthCache.clear();
+        m_depthTouchTick = 0u;
         m_queue.clear();
     }
 
@@ -463,22 +544,69 @@ namespace ps2gs
                 m_queue.pop_front();
             }
 
+            if (item.kind == QueueItem::Kind::Depth)
+            {
+                HdDecodedDepth decoded{};
+                std::string err;
+                const bool ok = m_pack.decodeDepthEntry(item.depth, decoded, &err);
+                std::lock_guard<std::mutex> lock(m_mutex);
+                if (m_stop)
+                    return;
+                m_depthPending.erase(item.depth.key);
+                if (ok)
+                {
+                    auto map = std::make_shared<GSEteDepthMap>();
+                    map->key = item.depth.key;
+                    map->depthFormat = static_cast<uint8_t>(decoded.depthFormat);
+                    map->normalFormat = static_cast<uint8_t>(decoded.normalFormat);
+                    map->width = decoded.width;
+                    map->height = decoded.height;
+                    map->origW = decoded.origW;
+                    map->origH = decoded.origH;
+                    map->wideW = decoded.wideW;
+                    map->anchorX = decoded.anchorX;
+                    map->depthScale = decoded.depthScale;
+                    map->depthBias = decoded.depthBias;
+                    map->depthData = std::move(decoded.depthData);
+                    map->normalData = std::move(decoded.normalData);
+                    if (m_depthCache.size() >= kMaxCachedDepthMaps)
+                    {
+                        auto oldest = m_depthCache.begin();
+                        for (auto it = m_depthCache.begin(); it != m_depthCache.end(); ++it)
+                            if (it->second.lastTouch < oldest->second.lastTouch)
+                                oldest = it;
+                        m_depthCache.erase(oldest);
+                    }
+                    m_depthCache[item.depth.key] = CachedDepthEntry{std::move(map), ++m_depthTouchTick};
+                }
+                else
+                {
+                    std::fprintf(stderr, "[gs:hd] depth decode failed for %016llx (%s): %s\n",
+                                 static_cast<unsigned long long>(item.depth.key),
+                                 item.depth.relPathDepth.c_str(),
+                                 err.c_str());
+                    m_depthFailed.insert(item.depth.key);
+                }
+                continue;
+            }
+
+            const bool isWs = (item.kind == QueueItem::Kind::Widescreen);
             HdDecodedImage decoded{};
             std::string err;
-            const bool ok = item.isWidescreen
+            const bool ok = isWs
                                 ? m_pack.decodeWidescreenEntry(item.ws, decoded, &err)
                                 : m_pack.decodeEntry(item.tex, decoded, &err);
-            const uint64_t key = item.isWidescreen ? item.ws.key : item.tex.key;
-            const uint16_t origW = item.isWidescreen ? item.ws.wideW : item.tex.origW;
-            const uint16_t origH = item.isWidescreen ? item.ws.origH : item.tex.origH;
-            const char *relPath = item.isWidescreen ? item.ws.relPath.c_str() : item.tex.relPath.c_str();
+            const uint64_t key = isWs ? item.ws.key : item.tex.key;
+            const uint16_t origW = isWs ? item.ws.wideW : item.tex.origW;
+            const uint16_t origH = isWs ? item.ws.origH : item.tex.origH;
+            const char *relPath = isWs ? item.ws.relPath.c_str() : item.tex.relPath.c_str();
 
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stop)
                 return;
             if (ok)
             {
-                m_completed.push_back(CompletedHdImage{key, origW, origH, item.isWidescreen, std::move(decoded)});
+                m_completed.push_back(CompletedHdImage{key, origW, origH, isWs, std::move(decoded)});
             }
             else
             {
@@ -486,8 +614,8 @@ namespace ps2gs
                              static_cast<unsigned long long>(key),
                              relPath,
                              err.c_str());
-                (item.isWidescreen ? m_wsPending : m_pending).erase(key);
-                (item.isWidescreen ? m_wsFailed : m_failed).insert(key);
+                (isWs ? m_wsPending : m_pending).erase(key);
+                (isWs ? m_wsFailed : m_failed).insert(key);
             }
         }
     }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/gs/gs_hd_texture_pack.h"
+#include "runtime/gs/gs_types.h"
 
 #include <array>
 #include <atomic>
@@ -9,6 +10,7 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -62,7 +64,7 @@ namespace ps2gs
         void shutdown();
 
         bool active() const { return m_active.load(std::memory_order_acquire); }
-        size_t entryCount() const { return m_pack.size() + m_pack.widescreenSize(); }
+        size_t entryCount() const { return m_pack.size() + m_pack.widescreenSize() + m_pack.depthSize(); }
 
         // Returns resident hdId (> 0), or 0 if not yet resident.
         int32_t lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr) const;
@@ -72,6 +74,13 @@ namespace ps2gs
 
         HdWidescreenResidency widescreenLookupResident(uint64_t canonicalKey) const;
         HdWidescreenResidency widescreenLookupOrRequest(uint64_t canonicalKey);
+
+        // Async ETE depth map lookup (Tier 1 when resident, nullptr while decoding or absent -> Tier 3/2).
+        std::shared_ptr<const GSEteDepthMap> depthLookupOrRequest(uint64_t canonicalKey);
+        bool hasDepthEntry(uint64_t canonicalKey) const;
+
+        // Synchronous in-memory lookup of ETE lights.tsv entries (up to 16 per canonicalKey).
+        void queryLights(uint64_t canonicalKey, std::vector<GSSceneLight> &out) const;
 
         void touchLayersMask(uint32_t bc7Mask, uint32_t rgbaMask);
 
@@ -115,10 +124,25 @@ namespace ps2gs
 
         struct QueueItem
         {
-            bool isWidescreen = false;
+            enum class Kind : uint8_t
+            {
+                Texture = 0,
+                Widescreen = 1,
+                Depth = 2,
+            };
+            Kind kind = Kind::Texture;
             HdTextureEntry tex{};
             HdWidescreenEntry ws{};
+            HdDepthEntry depth{};
         };
+
+        struct CachedDepthEntry
+        {
+            std::shared_ptr<const GSEteDepthMap> map;
+            uint64_t lastTouch = 0u;
+        };
+
+        static constexpr size_t kMaxCachedDepthMaps = 8u;
 
         std::deque<QueueItem> m_queue;
         std::deque<CompletedHdImage> m_completed;
@@ -128,5 +152,9 @@ namespace ps2gs
         std::unordered_set<uint64_t> m_wsPending;
         std::unordered_set<uint64_t> m_wsFailed;
         std::unordered_map<uint64_t, ResidentInfo> m_wsResident;
+        std::unordered_set<uint64_t> m_depthPending;
+        std::unordered_set<uint64_t> m_depthFailed;
+        std::unordered_map<uint64_t, CachedDepthEntry> m_depthCache;
+        uint64_t m_depthTouchTick = 0u;
     };
 } // namespace ps2gs

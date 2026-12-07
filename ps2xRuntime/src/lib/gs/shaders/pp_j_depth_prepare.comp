@@ -24,12 +24,18 @@ layout(push_constant, std430) uniform JDepthPreparePush
     float nearZ;
     float farZ;
     uint scale;
+    uint eteEnabled;
+    float eteU0;
+    float eteU1;
+    float eteDepthScale;
+    float eteDepthBias;
 } jp;
 
 #ifndef J_DEPTH_NORMALS_MIP
 
 layout(set = 0, binding = 0) uniform sampler2D rawDepthTex;
 layout(set = 0, binding = 1, r32f) uniform writeonly image2D eyeDepthOut;
+layout(set = 0, binding = 2) uniform sampler2D eteDepthTex;
 
 float reconstructEyeDepth(float zNorm)
 {
@@ -90,6 +96,19 @@ void main()
         return;
     float zNorm = clamp(texelFetch(rawDepthTex, px, 0).r, 0.0, 1.0);
     float zEye = reconstructEyeDepth(zNorm);
+    if (jp.eteEnabled != 0u)
+    {
+        vec2 uv = (vec2(px) + 0.5) / vec2(max(jp.w, 1), max(jp.h, 1));
+        vec2 eteUv = vec2(mix(jp.eteU0, jp.eteU1, uv.x), uv.y);
+        float zEte = jp.eteDepthBias + jp.eteDepthScale * textureLod(eteDepthTex, eteUv, 0.0).r;
+        if (zEte > 0.0)
+        {
+            // Tier 1 3D-vs-2D occlusion: keep GS 3D character depth when closer than calibrated 2D ETE surface;
+            // otherwise use smooth 16-bit ETE metric depth (including 16:9 outpaint wings where GS Z is absent).
+            if (zEye <= 0.0 || zEye >= zEte * 0.96)
+                zEye = zEte;
+        }
+    }
     imageStore(eyeDepthOut, px, vec4(zEye, 0.0, 0.0, 1.0));
 }
 
@@ -170,7 +189,7 @@ void main()
                 normal = -normal;
         }
 
-        if (jp.sceneClass == 1u)
+        if (jp.sceneClass == 1u || jp.sceneClass == 3u)
         {
             pixelClass = 1.0;
         }

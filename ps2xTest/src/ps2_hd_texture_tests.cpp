@@ -2492,5 +2492,153 @@ void register_ps2_hd_texture_tests()
             ps2post::resetDefaults();
             gs.setRasterBackend(nullptr);
         });
+
+        tc.Run("Etapa J.3 depth.tsv (png16, anti-8bit, shared peer paths) + lights.tsv (cap 16) + async GsHdTextureManager",
+               [](TestCase &t)
+        {
+            auto makeTestPng16Gray = [](uint32_t w, uint32_t h, const std::vector<uint16_t> &vals) {
+                std::vector<uint8_t> png = {0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n'};
+                std::vector<uint8_t> ihdr;
+                pushU32Be(ihdr, w);
+                pushU32Be(ihdr, h);
+                ihdr.push_back(16u); // bit depth 16
+                ihdr.push_back(0u);  // grayscale
+                ihdr.push_back(0u);
+                ihdr.push_back(0u);
+                ihdr.push_back(0u);
+                appendPngChunk(png, "IHDR", ihdr);
+
+                std::vector<uint8_t> raw;
+                raw.reserve(static_cast<size_t>(h) * (1u + static_cast<size_t>(w) * 2u));
+                for (uint32_t y = 0u; y < h; ++y)
+                {
+                    raw.push_back(0u);
+                    for (uint32_t x = 0u; x < w; ++x)
+                    {
+                        const uint16_t v = vals[static_cast<size_t>(y) * w + x];
+                        raw.push_back(static_cast<uint8_t>(v >> 8u));
+                        raw.push_back(static_cast<uint8_t>(v & 0xFFu));
+                    }
+                }
+                std::vector<uint8_t> z;
+                z.push_back(0x78u);
+                z.push_back(0x01u);
+                size_t pos = 0u;
+                while (pos < raw.size())
+                {
+                    const size_t chunk = std::min<size_t>(raw.size() - pos, 65535u);
+                    const bool last = (pos + chunk == raw.size());
+                    z.push_back(last ? 1u : 0u);
+                    const uint16_t len16 = static_cast<uint16_t>(chunk);
+                    const uint16_t nlen16 = static_cast<uint16_t>(~len16);
+                    z.push_back(static_cast<uint8_t>(len16 & 0xFFu));
+                    z.push_back(static_cast<uint8_t>(len16 >> 8u));
+                    z.push_back(static_cast<uint8_t>(nlen16 & 0xFFu));
+                    z.push_back(static_cast<uint8_t>(nlen16 >> 8u));
+                    z.insert(z.end(), raw.begin() + static_cast<std::ptrdiff_t>(pos),
+                             raw.begin() + static_cast<std::ptrdiff_t>(pos + chunk));
+                    pos += chunk;
+                }
+                pushU32Be(z, adler32(raw.data(), raw.size()));
+                appendPngChunk(png, "IDAT", z);
+                appendPngChunk(png, "IEND", {});
+                return png;
+            };
+            auto writeBin = [](const fs::path &p, const std::vector<uint8_t> &b) {
+                fs::create_directories(p.parent_path());
+                std::ofstream f(p, std::ios::binary);
+                f.write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size()));
+            };
+            auto writeTxt = [](const fs::path &p, const std::string &s) {
+                fs::create_directories(p.parent_path());
+                std::ofstream f(p, std::ios::binary);
+                f.write(s.data(), static_cast<std::streamsize>(s.size()));
+            };
+
+            TempDirGuard tmp("ete_j3");
+            const uint32_t ow = 16u, oh = 8u, ww = 24u, sc = 2u, ax = 4u;
+            std::vector<uint16_t> dVals(size_t(ww * sc) * (oh * sc), 32768u);
+            dVals[0] = 0u;
+            dVals.back() = 65535u;
+            const std::vector<uint8_t> png16 = makeTestPng16Gray(ww * sc, oh * sc, dVals);
+            const uint64_t depthHash = ps2gs::xxh3_64(png16.data(), png16.size());
+            writeBin(tmp.dir / "depth" / "S0.png", png16);
+
+            const uint64_t k1 = ps2gs::computeCanonicalWidescreenSceneKey("mps:10");
+            const uint64_t k2 = ps2gs::computeCanonicalWidescreenSceneKey("mps:11");
+            writeTxt(tmp.dir / "pack.toml",
+                     "format_version = 1\n"
+                     "game_id = \"SLUS-20347\"\n"
+                     "hash = \"ps2t-v1-xxh3-64\"\n"
+                     "index = \"textures.tsv\"\n"
+                     "depth_index = \"depth.tsv\"\n"
+                     "lights_index = \"lights.tsv\"\n");
+            writeTxt(tmp.dir / "textures.tsv",
+                     "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n");
+            // Two peer keys sharing the same rel_path_depth + panoramic wide_w == orig_w row on k2.
+            writeTxt(tmp.dir / "depth.tsv",
+                     "key\torig_w\torig_h\twide_w\tscale\tanchor_x\tdepth_scale\tdepth_bias\t"
+                     "format_depth\tformat_normal\tfile_depth_xxh3\trel_path_depth\tfile_normal_xxh3\trel_path_normal\n" +
+                         hex64(k1) + "\t16\t8\t24\t2\t4\t100.0\t12.5\tpng16\tnone\t" + hex64(depthHash) +
+                         "\tdepth/S0.png\t0000000000000000\t-\n" +
+                         hex64(k2) + "\t24\t8\t24\t2\t0\t100.0\t12.5\tpng16\tnone\t" + hex64(depthHash) +
+                         "\tdepth/S0.png\t0000000000000000\t-\n");
+
+            // 18 lights for k1 -> must cap at 16 cleanly.
+            std::string lts =
+                "key\torig_w\torig_h\twide_w\tanchor_x\tu\tv\tradius_2d\tintensity\t"
+                "r\tg\tb\tpos_x\tpos_y\tpos_z\tradius_3d\tkind\tflags\n";
+            for (int i = 0; i < 18; ++i)
+            {
+                lts += hex64(k1) + "\t16\t8\t24\t4\t0.50\t0.25\t0.05\t1.2\t255\t180\t100\t1.0\t2.0\t3.0\t5.0\tlantern\t1\n";
+            }
+            writeTxt(tmp.dir / "lights.tsv", lts);
+
+            ps2gs::HdTexturePack pack;
+            const auto res = pack.load(tmp.dir, {"SLUS-20347", true});
+            t.IsTrue(res.ok, "ETE pack with depth.tsv (shared peer paths + panoramic) and lights.tsv loads cleanly: " + res.error);
+            t.Equals(pack.depthSize(), size_t(2u), "2 depth entries loaded");
+            t.Equals(pack.lightsSceneCount(), size_t(1u), "1 scene with lights");
+            t.Equals(pack.lightsEntryCount(), size_t(16u), "lights capped at 16 per scene");
+
+            const ps2gs::HdDepthEntry *de = pack.findDepth(k1);
+            t.IsTrue(de != nullptr, "findDepth locates k1");
+            ps2gs::HdDecodedDepth dec{};
+            std::string decErr;
+            t.IsTrue(de && pack.decodeDepthEntry(*de, dec, &decErr), "decodeDepthEntry decodes png16: " + decErr);
+            t.Equals(dec.width, ww * sc, "decoded depth width matches");
+            t.Equals(dec.height, oh * sc, "decoded depth height matches");
+            t.Equals(dec.depthData.size(), size_t(ww * sc) * (oh * sc) * 2u, "decoded png16 is 16-bit R16");
+
+            // Async GsHdTextureManager lookup & queryLights
+            ps2gs::GsHdTextureManager mgr;
+            t.IsTrue(mgr.configure(true, tmp.dir.string(), "SLUS-20347"), "GsHdTextureManager configures depth+lights pack");
+            std::shared_ptr<const GSEteDepthMap> asyncMap;
+            for (int attempt = 0; attempt < 100 && !asyncMap; ++attempt)
+            {
+                asyncMap = mgr.depthLookupOrRequest(k1);
+                if (!asyncMap)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(asyncMap != nullptr && asyncMap->width == ww * sc && asyncMap->depthScale == 100.0f,
+                     "GsHdTextureManager asynchronously decodes and caches ETE depth map");
+            std::vector<GSSceneLight> queried;
+            mgr.queryLights(k1, queried);
+            t.Equals(queried.size(), size_t(16u), "GsHdTextureManager::queryLights returns capped 16 lights");
+            mgr.shutdown();
+
+            // 8-bit PNG in depth.tsv must be rejected!
+            std::vector<uint8_t> rgba8(size_t(ww * sc) * (oh * sc) * 4u, 128u);
+            const std::vector<uint8_t> png8 = makeTestPng(ww * sc, oh * sc, rgba8);
+            const uint64_t h8 = ps2gs::xxh3_64(png8.data(), png8.size());
+            writeBin(tmp.dir / "depth" / "BAD8.png", png8);
+            writeTxt(tmp.dir / "depth.tsv",
+                     "key\torig_w\torig_h\twide_w\tscale\tanchor_x\tdepth_scale\tdepth_bias\t"
+                     "format_depth\tformat_normal\tfile_depth_xxh3\trel_path_depth\tfile_normal_xxh3\trel_path_normal\n" +
+                         hex64(k1) + "\t16\t8\t24\t2\t4\t100.0\t12.5\tpng16\tnone\t" + hex64(h8) +
+                         "\tdepth/BAD8.png\t0000000000000000\t-\n");
+            const auto bad8 = pack.load(tmp.dir, {"SLUS-20347", true});
+            t.IsFalse(bad8.ok, "8-bit PNG in depth.tsv must be rejected");
+        });
     });
 }

@@ -750,6 +750,13 @@ namespace
                                                ps2cfg::setBool("video.contact_shadows", on);
                                                ps2cfg::save();
                                            }));
+            display.items.push_back(toggle({"Dynamic lighting", "Iluminação dinâmica"},
+                                           [] { return ps2post::sceneLighting.load(std::memory_order_relaxed); },
+                                           [](bool on) {
+                                               ps2post::sceneLighting.store(on, std::memory_order_relaxed);
+                                               ps2cfg::setBool("video.scene_lighting", on);
+                                               ps2cfg::save();
+                                           }));
             {
                 Item it{Kind::Choice, {"Debug Z", "Debug Z"}};
                 it.choices = {{"Off", "Desligado"}, {"Linear Z", "Z linear"}, {"Normals", "Normais"}, {"Scene class", "Classe de cena"}};

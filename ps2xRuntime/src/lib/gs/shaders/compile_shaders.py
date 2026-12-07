@@ -54,9 +54,10 @@ SHADERS = (
     ('kGsDepthResolveScaledSpv', 'gs_depth_resolve.comp', 'GS_DEPTH_SCALED'),
     ('kGsDepthResolveImageSpv', 'gs_depth_resolve.comp', 'GS_DEPTH_IMAGE'),
     ('kGsDepthResolveRedrawSpv', 'gs_depth_resolve.comp', 'GS_DEPTH_REDRAW'),
-    # Etapa J.2 (frame graph lighting & depth passes).
+    # Etapa J.2/J.3 (frame graph lighting & depth passes).
     ('kPpJDepthPrepareSpv', 'pp_j_depth_prepare.comp'),
     ('kPpJDepthNormalsMipSpv', 'pp_j_depth_prepare.comp', 'J_DEPTH_NORMALS_MIP'),
+    ('kPpJRelight2dShadowSpv', 'pp_j_relight_2d_shadow.comp'),
     ('kPpJGtaoSpv', 'pp_j_gtao.comp'),
     ('kPpJGtaoApplySpv', 'pp_j_gtao.comp', 'J_GTAO_APPLY'),
     ('kPpJDepthFogSpv', 'pp_j_depth_fog.comp'),

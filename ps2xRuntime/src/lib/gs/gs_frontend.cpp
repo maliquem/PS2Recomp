@@ -649,6 +649,7 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     GSCameraData latchedCamera{};
     float latchedAspect = 0.0f;
     uint64_t latchedBgSceneKey = 0u;
+    std::vector<GSSceneLight> latchedSceneLights;
     GSPresentationRequest request{};
     {
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
@@ -668,9 +669,11 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
             latchedCamera = m_frameCamera;
             latchedAspect = m_frameContentAspect;
             latchedBgSceneKey = m_frameBgSceneKey;
+            latchedSceneLights = std::move(m_frameSceneLights);
         }
         m_frameCamera = {};
         m_frameBgSceneKey = 0u;
+        m_frameSceneLights.clear();
 
         {
             std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
@@ -691,6 +694,8 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
         if (movie)
         {
             out.bgSceneKey = 0u;
+            out.eteDepth.reset();
+            out.sceneLights.clear();
         }
         else
         {
@@ -701,6 +706,98 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
                 const float target = ps2post::resolveTargetAspect();
                 if (target > (4.0f / 3.0f) + 0.01f)
                     latchedAspect = 16.0f / 9.0f;
+            }
+            const bool wantJ = ps2post::isDepthEffectActive();
+            const bool wantHdrLights = ps2post::hdrActive.load(std::memory_order_relaxed) && ps2post::hdrLightsValue() > 0.0f;
+            if (wantJ || wantHdrLights)
+            {
+                if (out.bgSceneKey != 0u)
+                {
+                    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+                    if (auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get()))
+                    {
+                        if (wantJ)
+                            out.eteDepth = vk->QueryEteDepth(out.bgSceneKey);
+                        vk->QueryEteLights(out.bgSceneKey, out.sceneLights);
+                    }
+                }
+                if (out.sceneLights.empty() && !latchedSceneLights.empty())
+                {
+                    const size_t addN = std::min<size_t>(32u, latchedSceneLights.size());
+                    out.sceneLights.insert(out.sceneLights.end(), latchedSceneLights.begin(),
+                                           latchedSceneLights.begin() + static_cast<std::ptrdiff_t>(addN));
+                }
+                if (wantHdrLights && !out.sceneLights.empty() && out.hdrLights.size() < 128u)
+                {
+                    const float aspect = (latchedAspect > 0.5f) ? latchedAspect : (4.0f / 3.0f);
+                    for (const GSSceneLight &lt : out.sceneLights)
+                    {
+                        if (out.hdrLights.size() >= 128u)
+                            break;
+                        if ((lt.flags & (kSceneLightAmbient | kSceneLightDirectional)) != 0u)
+                            continue;
+                        if ((lt.flags & kSceneLightHas2d) != 0u && lt.radius2d > 0.0f)
+                        {
+                            float su = lt.u;
+                            float sr = lt.radius2d;
+                            if (!out.widescreen2dBackdrop && lt.wideW > lt.origW && lt.origW > 0u)
+                            {
+                                const float span = static_cast<float>(lt.origW) / static_cast<float>(lt.wideW);
+                                const float base = static_cast<float>(lt.anchorX) / static_cast<float>(lt.wideW);
+                                su = (lt.u - base) / span;
+                                sr = lt.radius2d / span;
+                            }
+                            if (su + sr < 0.0f || su - sr > 1.0f)
+                                continue;
+                            const float rx = std::clamp(sr, 0.008f, 0.25f);
+                            const float ry = std::clamp(rx * aspect, 0.008f, 0.35f);
+                            out.hdrLights.push_back({
+                                std::clamp(su - rx, 0.0f, 1.0f),
+                                std::clamp(lt.v - ry, 0.0f, 1.0f),
+                                std::clamp(su + rx, 0.0f, 1.0f),
+                                std::clamp(lt.v + ry, 0.0f, 1.0f),
+                            });
+                        }
+                        else if ((lt.flags & kSceneLightHas3d) != 0u && out.camera.valid && out.camera.clipSpace)
+                        {
+                            const float *V = out.camera.view;
+                            const float *P = out.camera.proj;
+                            const float vx = V[0] * lt.posX + V[4] * lt.posY + V[8] * lt.posZ + V[12];
+                            const float vy = V[1] * lt.posX + V[5] * lt.posY + V[9] * lt.posZ + V[13];
+                            const float vz = V[2] * lt.posX + V[6] * lt.posY + V[10] * lt.posZ + V[14];
+                            const float vw = V[3] * lt.posX + V[7] * lt.posY + V[11] * lt.posZ + V[15];
+                            const float cx = P[0] * vx + P[4] * vy + P[8] * vz + P[12] * vw;
+                            const float cy = P[1] * vx + P[5] * vy + P[9] * vz + P[13] * vw;
+                            const float cw = P[3] * vx + P[7] * vy + P[11] * vz + P[15] * vw;
+                            if (cw <= 1e-4f)
+                                continue;
+                            const float vpW = out.camera.viewport[2] > 1.0f ? out.camera.viewport[2] : 640.0f;
+                            const float vpH = out.camera.viewport[3] > 1.0f ? out.camera.viewport[3] : 448.0f;
+                            float su = 0.5f, sv = 0.5f, sr = 0.05f;
+                            if (out.camera.depthProjKind == GSDepthProjKind::GsScreen)
+                            {
+                                su = (cx / cw) / vpW + 0.5f;
+                                sv = (cy / cw) / vpH + 0.5f;
+                                sr = std::clamp((lt.radius3d * std::abs(P[0]) / cw) / vpW, 0.015f, 0.20f);
+                            }
+                            else
+                            {
+                                su = (cx / cw) * 0.5f + 0.5f;
+                                sv = (cy / cw) * 0.5f + 0.5f;
+                                sr = std::clamp((lt.radius3d * std::abs(P[0]) / cw) * 0.5f, 0.015f, 0.20f);
+                            }
+                            if (su + sr < 0.0f || su - sr > 1.0f || sv + sr < 0.0f || sv - sr > 1.0f)
+                                continue;
+                            const float ry = std::clamp(sr * (vpW / vpH), 0.015f, 0.25f);
+                            out.hdrLights.push_back({
+                                std::clamp(su - sr, 0.0f, 1.0f),
+                                std::clamp(sv - ry, 0.0f, 1.0f),
+                                std::clamp(su + sr, 0.0f, 1.0f),
+                                std::clamp(sv + ry, 0.0f, 1.0f),
+                            });
+                        }
+                    }
+                }
             }
         }
         out.contentAspect = latchedAspect;
@@ -905,6 +1002,16 @@ uint64_t GS::frameBgSceneKey() const
 {
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_frameBgSceneKey;
+}
+
+void GS::setFrameSceneLights(const GSSceneLight *lights, size_t count)
+{
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    m_frameSceneLights.clear();
+    if (!lights || count == 0u)
+        return;
+    const size_t n = std::min<size_t>(count, 32u);
+    m_frameSceneLights.assign(lights, lights + n);
 }
 
 void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)
