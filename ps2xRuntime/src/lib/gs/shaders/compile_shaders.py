@@ -62,6 +62,9 @@ SHADERS = (
     ('kPpJGtaoApplySpv', 'pp_j_gtao.comp', 'J_GTAO_APPLY'),
     ('kPpJDepthFogSpv', 'pp_j_depth_fog.comp'),
     ('kPpJContactShadowSpv', 'pp_j_contact_shadow.comp'),
+    # Nova UI dynamic radial Judgment Ring shaders.
+    ('kUiRingRadialVertSpv', 'ui_ring_radial.vert'),
+    ('kUiRingRadialFragSpv', 'ui_ring_radial.frag'),
 )
 
 

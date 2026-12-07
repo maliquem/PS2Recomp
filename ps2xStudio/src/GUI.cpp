@@ -154,6 +154,24 @@ static void DrawSettingsWindow(StudioState& state) {
 
 // ---- Main Draw ----
 void GUI::DrawStudio(StudioState& state) {
+    std::shared_ptr<ps2recomp::ElfAnalyzer> analyzerSnapshot;
+    bool isAnalysisCompleteSnapshot = false;
+    std::string elfPathSnapshot;
+    std::string configTomlContentSnapshot;
+    std::string configTomlPathSnapshot;
+    std::map<std::string, OverrideStatus> overridesSnapshot;
+    std::vector<uint8_t> rawElfSnapshot;
+    {
+        std::lock_guard<std::mutex> lock(state.stateMutex);
+        analyzerSnapshot = state.data.analyzer;
+        isAnalysisCompleteSnapshot = state.data.isAnalysisComplete;
+        elfPathSnapshot = state.data.elfPath;
+        configTomlContentSnapshot = state.data.configTomlContent;
+        configTomlPathSnapshot = state.configTomlPath;
+        overridesSnapshot = state.data.funcOverrides;
+        rawElfSnapshot = state.data.rawElfData;
+    }
+
     if (!editors_initialized) {
         code_editor.SetLanguageDefinition(TextEditor::LanguageDefinition::CPlusPlus());
         code_editor.SetPalette(TextEditor::GetDarkPalette());
@@ -162,7 +180,7 @@ void GUI::DrawStudio(StudioState& state) {
         config_editor.SetLanguageDefinition(TextEditor::LanguageDefinition::CPlusPlus());
         config_editor.SetPalette(TextEditor::GetDarkPalette());
         config_editor.SetReadOnly(false);
-        config_editor.SetText(state.data.configTomlContent);
+        config_editor.SetText(configTomlContentSnapshot);
 
         ghidra_editor.SetLanguageDefinition(TextEditor::LanguageDefinition::CPlusPlus());
         ghidra_editor.SetPalette(TextEditor::GetDarkPalette());
@@ -186,7 +204,7 @@ void GUI::DrawStudio(StudioState& state) {
 
     // Sync config editor if requested
     if (config_editor_needs_sync) {
-        config_editor.SetText(state.data.configTomlContent);
+        config_editor.SetText(configTomlContentSnapshot);
         config_editor_needs_sync = false;
     }
 
@@ -262,7 +280,12 @@ void GUI::DrawStudio(StudioState& state) {
                 state.data.importedCSVFiles.push_back(csvPath);
             }
             state.data.selectedCSVIndex = static_cast<int>(state.data.importedCSVFiles.size()) - 1;
-            ghidra_editor.SetText(state.data.ghidraCSVContent);
+            std::string importedCsvText;
+            {
+                std::lock_guard<std::mutex> lock(state.stateMutex);
+                importedCsvText = state.data.ghidraCSVContent;
+            }
+            ghidra_editor.SetText(importedCsvText);
         }
         ImGuiFileDialog::Instance()->Close();
     }
@@ -293,7 +316,7 @@ void GUI::DrawStudio(StudioState& state) {
                 ImGuiFileDialog::Instance()->OpenDialog("ChooseDirDlgKey", "Choose Output Dir", nullptr, config);
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Save Config", "Ctrl+S", false, state.data.isAnalysisComplete)) {
+            if (ImGui::MenuItem("Save Config", "Ctrl+S", false, isAnalysisCompleteSnapshot)) {
                 state.SaveConfigTOML();
                 config_editor_needs_sync = true;
             }
@@ -308,10 +331,10 @@ void GUI::DrawStudio(StudioState& state) {
 
         if (ImGui::BeginMenu("Tools")) {
             bool busy = state.isBusy.load();
-            if (ImGui::MenuItem("Analyze", "F5", false, !busy && !state.data.elfPath.empty())) {
+            if (ImGui::MenuItem("Analyze", "F5", false, !busy && !elfPathSnapshot.empty())) {
                 state.StartAnalysis();
             }
-            if (ImGui::MenuItem("Recompile", "F7", false, !busy && state.data.isAnalysisComplete)) {
+            if (ImGui::MenuItem("Recompile", "F7", false, !busy && isAnalysisCompleteSnapshot)) {
                 state.StartRecompilation();
             }
             ImGui::Separator();
@@ -349,15 +372,15 @@ void GUI::DrawStudio(StudioState& state) {
                 config.path = ".";
                 ImGuiFileDialog::Instance()->OpenDialog("ChooseFileDlgKey", "Choose File", ".*,.elf", config);
             }
-            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S) && state.data.isAnalysisComplete) {
+            if (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S) && isAnalysisCompleteSnapshot) {
                 state.SaveConfigTOML();
                 config_editor_needs_sync = true;
             }
             bool busy = state.isBusy.load();
-            if (ImGui::IsKeyPressed(ImGuiKey_F5) && !busy && !state.data.elfPath.empty()) {
+            if (ImGui::IsKeyPressed(ImGuiKey_F5) && !busy && !elfPathSnapshot.empty()) {
                 state.StartAnalysis();
             }
-            if (ImGui::IsKeyPressed(ImGuiKey_F7) && !busy && state.data.isAnalysisComplete) {
+            if (ImGui::IsKeyPressed(ImGuiKey_F7) && !busy && isAnalysisCompleteSnapshot) {
                 state.StartRecompilation();
             }
         }
@@ -372,9 +395,9 @@ void GUI::DrawStudio(StudioState& state) {
     ImGui::InputTextWithHint("##Search", "Search functions...", filterBuf, 128);
     ImGui::Separator();
 
-    if (state.data.isAnalysisComplete && state.data.analyzer) {
+    if (isAnalysisCompleteSnapshot && analyzerSnapshot) {
         ImGui::BeginChild("FuncList", ImVec2(0, 0), false);
-        const auto& funcs = state.data.analyzer->getFunctions();
+        const auto& funcs = analyzerSnapshot->getFunctions();
 
         // Build filtered index list so clipper works correctly
         std::string filterStr(filterBuf);
@@ -397,8 +420,8 @@ void GUI::DrawStudio(StudioState& state) {
                 const auto& func = funcs[i];
 
                 OverrideStatus status = OverrideStatus::Default;
-                auto it = state.data.funcOverrides.find(func.name);
-                if (it != state.data.funcOverrides.end()) {
+                auto it = overridesSnapshot.find(func.name);
+                if (it != overridesSnapshot.end()) {
                     status = it->second;
                 }
 
@@ -428,10 +451,10 @@ void GUI::DrawStudio(StudioState& state) {
                     code_editor.SetText(codeSS.str());
 
                     // Update hex view to highlight and jump to this function
-                    if (!state.data.rawElfData.empty() &&
-                        func.start < state.data.rawElfData.size()) {
+                    if (!rawElfSnapshot.empty() &&
+                        func.start < rawElfSnapshot.size()) {
                         mem_edit.GotoAddrAndHighlight(func.start,
-                            std::min(static_cast<size_t>(func.end), state.data.rawElfData.size()));
+                            std::min(static_cast<size_t>(func.end), rawElfSnapshot.size()));
                     }
                 }
                 ImGui::PopStyleColor();
@@ -448,7 +471,7 @@ void GUI::DrawStudio(StudioState& state) {
     } else {
         float winW = ImGui::GetWindowSize().x;
         float winH = ImGui::GetWindowSize().y;
-        if (state.data.elfPath.empty()) {
+        if (elfPathSnapshot.empty()) {
             const char* txt = "No ELF loaded";
             ImGui::SetCursorPos(ImVec2((winW - ImGui::CalcTextSize(txt).x) * 0.5f, winH * 0.4f));
             ImGui::TextDisabled("%s", txt);
@@ -466,8 +489,8 @@ void GUI::DrawStudio(StudioState& state) {
 
     // ---- Inspector Panel ----
     ImGui::Begin("Inspector");
-    if (state.data.analyzer && state.selectedFuncIndex >= 0) {
-        const auto& funcs = state.data.analyzer->getFunctions();
+    if (analyzerSnapshot && state.selectedFuncIndex >= 0) {
+        const auto& funcs = analyzerSnapshot->getFunctions();
         if (state.selectedFuncIndex < static_cast<int>(funcs.size())) {
             const auto& func = funcs[state.selectedFuncIndex];
 
@@ -482,8 +505,8 @@ void GUI::DrawStudio(StudioState& state) {
             ImGui::Spacing();
 
             OverrideStatus current = OverrideStatus::Default;
-            auto it = state.data.funcOverrides.find(func.name);
-            if (it != state.data.funcOverrides.end()) {
+            auto it = overridesSnapshot.find(func.name);
+            if (it != overridesSnapshot.end()) {
                 current = it->second;
             }
 
@@ -492,7 +515,10 @@ void GUI::DrawStudio(StudioState& state) {
             ImGui::TextDisabled("Strategy:");
             ImGui::SetNextItemWidth(-1);
             if (ImGui::Combo("##Action", &idx, options, 4)) {
-                state.data.funcOverrides[func.name] = static_cast<OverrideStatus>(idx);
+                {
+                    std::lock_guard<std::mutex> lock(state.stateMutex);
+                    state.data.funcOverrides[func.name] = static_cast<OverrideStatus>(idx);
+                }
                 state.Log("Strategy changed for " + func.name);
             }
 
@@ -550,19 +576,19 @@ void GUI::DrawStudio(StudioState& state) {
 
         // Hex View Tab - with highlighting
         if (ImGui::BeginTabItem("  Hex View  ")) {
-            if (state.data.rawElfData.empty()) {
+            if (rawElfSnapshot.empty()) {
                 ImGui::TextDisabled("No binary data available (File not loaded or read error)");
             } else {
                 // Setup hex highlights based on selected function
                 hex_highlight_ranges.clear();
-                if (state.data.analyzer && state.selectedFuncIndex >= 0) {
-                    const auto& funcs = state.data.analyzer->getFunctions();
+                if (analyzerSnapshot && state.selectedFuncIndex >= 0) {
+                    const auto& funcs = analyzerSnapshot->getFunctions();
                     if (state.selectedFuncIndex < static_cast<int>(funcs.size())) {
                         const auto& func = funcs[state.selectedFuncIndex];
-                        if (func.start < state.data.rawElfData.size()) {
+                        if (func.start < rawElfSnapshot.size()) {
                             HexHighlightRange hl;
                             hl.start = func.start;
-                            hl.end = std::min(static_cast<size_t>(func.end), state.data.rawElfData.size());
+                            hl.end = std::min(static_cast<size_t>(func.end), rawElfSnapshot.size());
                             hl.color = IM_COL32(0, 120, 215, 80);
                             hl.label = "Function: " + func.name;
                             hex_highlight_ranges.push_back(hl);
@@ -571,7 +597,7 @@ void GUI::DrawStudio(StudioState& state) {
                 }
 
                 // Also highlight ELF header (first 52 bytes for 32-bit ELF)
-                if (state.data.rawElfData.size() >= 52) {
+                if (rawElfSnapshot.size() >= 52) {
                     HexHighlightRange elfHeader;
                     elfHeader.start = 0;
                     elfHeader.end = 52;
@@ -580,7 +606,7 @@ void GUI::DrawStudio(StudioState& state) {
                     hex_highlight_ranges.push_back(elfHeader);
                 }
 
-                mem_edit.DrawContents(state.data.rawElfData.data(), state.data.rawElfData.size());
+                mem_edit.DrawContents(rawElfSnapshot.data(), rawElfSnapshot.size());
             }
             ImGui::EndTabItem();
         }
@@ -592,9 +618,14 @@ void GUI::DrawStudio(StudioState& state) {
                 state.SaveConfigTomlFromEditor(config_editor.GetText());
             }
             ImGui::SameLine();
+            std::string reloadedConfigText;
             if (ImGui::Button("Reload from Disk")) {
                 state.LoadConfigToml();
-                config_editor.SetText(state.data.configTomlContent);
+                {
+                    std::lock_guard<std::mutex> lock(state.stateMutex);
+                    reloadedConfigText = state.data.configTomlContent;
+                }
+                config_editor.SetText(reloadedConfigText);
                 state.Log("config.toml reloaded from disk");
             }
             ImGui::SameLine();
@@ -603,8 +634,8 @@ void GUI::DrawStudio(StudioState& state) {
                 state.Log("config.toml copied to clipboard");
             }
             ImGui::SameLine();
-            if (!state.configTomlPath.empty()) {
-                ImGui::TextDisabled("Path: %s", state.configTomlPath.c_str());
+            if (!configTomlPathSnapshot.empty()) {
+                ImGui::TextDisabled("Path: %s", configTomlPathSnapshot.c_str());
             }
             ImGui::Separator();
 

@@ -98,7 +98,7 @@ namespace ps2_stubs
             return;
         }
 
-        const uint8_t *src = getConstMemPtr(rdram, strAddr);
+        const uint8_t *src = getConstMemRange(rdram, strAddr, 1u);
         if (!src)
         {
             setReturnS32(ctx, -1);
@@ -108,7 +108,7 @@ namespace ps2_stubs
         const uint8_t ch = *src;
         if (wcAddr != 0u)
         {
-            if (uint8_t *dst = getMemPtr(rdram, wcAddr))
+            if (uint8_t *dst = getMemRange(rdram, wcAddr, sizeof(uint32_t)))
             {
                 const uint32_t out = static_cast<uint32_t>(ch);
                 std::memcpy(dst, &out, sizeof(out));

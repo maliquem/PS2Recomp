@@ -644,7 +644,7 @@ namespace ps2_stubs
     {
         (void)runtime;
         const uint32_t dmaAddr = getRegU32(ctx, 6);
-        uint8_t *dmaStr = getMemPtr(rdram, dmaAddr);
+        uint8_t *dmaStr = (dmaAddr != 0u) ? getMemRange(rdram, dmaAddr, 32u) : nullptr;
         std::lock_guard<std::mutex> lock(g_padStateMutex);
         PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
                                                            static_cast<int>(getRegU32(ctx, 5)));
@@ -674,7 +674,7 @@ namespace ps2_stubs
         const int port = static_cast<int>(getRegU32(ctx, 4));
         const int slot = static_cast<int>(getRegU32(ctx, 5));
         const uint32_t dataAddr = getRegU32(ctx, 6);
-        uint8_t *data = getMemPtr(rdram, dataAddr);
+        uint8_t *data = getMemRange(rdram, dataAddr, 32u);
         if (!data)
         {
             setReturnS32(ctx, 0);
@@ -723,7 +723,7 @@ namespace ps2_stubs
         (void)runtime;
         const uint32_t state = getRegU32(ctx, 4);
         const uint32_t strAddr = getRegU32(ctx, 5);
-        char *buf = reinterpret_cast<char *>(getMemPtr(rdram, strAddr));
+        char *buf = reinterpret_cast<char *>(getMemRange(rdram, strAddr, 32u));
         if (!buf)
         {
             setReturnS32(ctx, -1);
@@ -739,7 +739,7 @@ namespace ps2_stubs
     void scePadSetActAlign(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         (void)runtime;
-        const uint8_t *align = getConstMemPtr(rdram, getRegU32(ctx, 6));
+        const uint8_t *align = getConstMemRange(rdram, getRegU32(ctx, 6), 6u);
         std::lock_guard<std::mutex> lock(g_padStateMutex);
         PadPortState *portState = lookupPadPortStateLocked(static_cast<int>(getRegU32(ctx, 4)),
                                                            static_cast<int>(getRegU32(ctx, 5)));
@@ -756,7 +756,7 @@ namespace ps2_stubs
     {
         (void)runtime;
         const int port = static_cast<int>(getRegU32(ctx, 4));
-        const uint8_t *direct = getConstMemPtr(rdram, getRegU32(ctx, 6));
+        const uint8_t *direct = getConstMemRange(rdram, getRegU32(ctx, 6), 6u);
         uint8_t small = 0, large = 0;
         {
             std::lock_guard<std::mutex> lock(g_padStateMutex);
@@ -850,7 +850,7 @@ namespace ps2_stubs
         (void)runtime;
         const uint32_t state = getRegU32(ctx, 4);
         const uint32_t strAddr = getRegU32(ctx, 5);
-        char *buf = reinterpret_cast<char *>(getMemPtr(rdram, strAddr));
+        char *buf = reinterpret_cast<char *>(getMemRange(rdram, strAddr, 32u));
         if (!buf)
         {
             setReturnS32(ctx, -1);

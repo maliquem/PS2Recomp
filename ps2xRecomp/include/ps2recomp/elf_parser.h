@@ -29,6 +29,7 @@ namespace ps2recomp
                 std::vector<Function> extractExtraFunctions() const;
                 std::vector<Symbol> extractSymbols();
                 std::vector<Section> getSections();
+                const std::vector<Section> &getSectionsRef() const { return m_sections; }
                 std::vector<Relocation> getRelocations();
 
                 // Helper methods

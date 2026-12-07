@@ -1584,7 +1584,7 @@ namespace ps2_stubs
                     break;
                 }
 
-                const uint8_t *src = getConstMemPtr(rdram, curAddr);
+                const uint8_t *src = getConstMemRange(rdram, curAddr, chunk);
                 if (!src)
                 {
                     break;
@@ -1661,7 +1661,8 @@ namespace ps2_stubs
                 return false;
             }
 
-            uint8_t *data = getMemPtr(rdram, addr);
+            const size_t totalBytes = static_cast<size_t>(kMpegCallbackDataSize) + event.ownedPayload.size();
+            uint8_t *data = getMemRange(rdram, addr, totalBytes);
             if (!data)
             {
                 return false;
@@ -1722,6 +1723,10 @@ namespace ps2_stubs
             {
                 runtime->guestFree(cbDataAddr);
             };
+            invocation.onCancel = [runtime, cbDataAddr]()
+            {
+                runtime->guestFree(cbDataAddr);
+            };
             runtime->eeScheduler().queueInvocation(std::move(invocation));
         }
 
@@ -1773,9 +1778,12 @@ namespace ps2_stubs
                     static_cast<size_t>(mbx) * static_cast<size_t>(outHeight) * 16u * 4u;
                 for (uint32_t y = 0u; y < outHeight; ++y)
                 {
-                    uint8_t *dst = getMemPtr(
-                        rdram,
-                        destAddr + static_cast<uint32_t>(stripOffset + static_cast<size_t>(y) * 16u * 4u));
+                    const size_t rowOffset = stripOffset + static_cast<size_t>(y) * 16u * 4u;
+                    if (rowOffset > std::numeric_limits<uint32_t>::max() - destAddr)
+                    {
+                        continue;
+                    }
+                    uint8_t *dst = getMemRange(rdram, destAddr + static_cast<uint32_t>(rowOffset), 16u * 4u);
                     if (!dst)
                     {
                         continue;
@@ -1810,9 +1818,12 @@ namespace ps2_stubs
                     static_cast<size_t>(mbx) * static_cast<size_t>(outHeight) * 16u * 4u;
                 for (uint32_t y = 0u; y < outHeight; ++y)
                 {
-                    uint8_t *dst = getMemPtr(
-                        rdram,
-                        destAddr + static_cast<uint32_t>(stripOffset + static_cast<size_t>(y) * 16u * 4u));
+                    const size_t rowOffset = stripOffset + static_cast<size_t>(y) * 16u * 4u;
+                    if (rowOffset > std::numeric_limits<uint32_t>::max() - destAddr)
+                    {
+                        continue;
+                    }
+                    uint8_t *dst = getMemRange(rdram, destAddr + static_cast<uint32_t>(rowOffset), 16u * 4u);
                     if (!dst)
                     {
                         continue;
@@ -2008,7 +2019,7 @@ namespace ps2_stubs
                 const uint32_t curAddr = dataAddr + static_cast<uint32_t>(copied);
                 const uint32_t offset = curAddr & PS2_RAM_MASK;
                 const size_t chunk = std::min<size_t>(static_cast<size_t>(byteCount) - copied, PS2_RAM_SIZE - offset);
-                const uint8_t *src = getConstMemPtr(rdram, curAddr);
+                const uint8_t *src = getConstMemRange(rdram, curAddr, chunk);
                 if (!src || chunk == 0u)
                 {
                     break;
@@ -2073,13 +2084,13 @@ namespace ps2_stubs
             0x171800u, 0x17180Cu, 0x171818u, 0x171804u, 0x171810u, 0x17181Cu};
         for (uint32_t addr : kRefGlobalAddrs)
         {
-            uint8_t *p = getMemPtr(rdram, addr);
+            const uint8_t *p = getConstMemRange(rdram, addr, sizeof(uint32_t));
             if (!p)
                 continue;
-            uint32_t ptr = *reinterpret_cast<uint32_t *>(p);
-            if (ptr != 0u)
+            uint32_t ptr = *reinterpret_cast<const uint32_t *>(p);
+            if (ptr != 0u && ptr <= std::numeric_limits<uint32_t>::max() - 0x28u)
             {
-                uint8_t *q = getMemPtr(rdram, ptr + 0x28u);
+                uint8_t *q = getMemRange(rdram, ptr + 0x28u, sizeof(uint32_t));
                 if (q)
                     *reinterpret_cast<uint32_t *>(q) = 0u;
             }
@@ -2089,12 +2100,12 @@ namespace ps2_stubs
 
     static void mpegGuestWrite32(uint8_t *rdram, uint32_t addr, uint32_t value)
     {
-        if (uint8_t *p = getMemPtr(rdram, addr))
+        if (uint8_t *p = getMemRange(rdram, addr, sizeof(uint32_t)))
             *reinterpret_cast<uint32_t *>(p) = value;
     }
     static void mpegGuestWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
     {
-        if (uint8_t *p = getMemPtr(rdram, addr))
+        if (uint8_t *p = getMemRange(rdram, addr, sizeof(uint64_t)))
         {
             *reinterpret_cast<uint32_t *>(p) = static_cast<uint32_t>(value);
             *reinterpret_cast<uint32_t *>(p + 4) = static_cast<uint32_t>(value >> 32);
@@ -2173,8 +2184,8 @@ namespace ps2_stubs
             mpegGuestWrite32(rdram, 0x171800u + i * 4u, s_refValues[i]);
 
         uint32_t setDynamicRet = a1_init;
-        if (uint8_t *p = getMemPtr(rdram, puVar4 + 8))
-            setDynamicRet = *reinterpret_cast<uint32_t *>(p);
+        if (const uint8_t *p = getConstMemRange(rdram, puVar4 + 8, sizeof(uint32_t)))
+            setDynamicRet = *reinterpret_cast<const uint32_t *>(p);
         mpegGuestWrite32(rdram, puVar4 + 12, setDynamicRet);
 
         setReturnU32(ctx, setDynamicRet);
@@ -2519,10 +2530,10 @@ namespace ps2_stubs
         mpegGuestWrite32(rdram, mpegAddr + 0x04u, height);
         mpegGuestWrite32(rdram, mpegAddr + 0x08u, frameCount);
 
-        if (uint8_t *base = getMemPtr(rdram, mpegAddr))
+        if (const uint8_t *base = getConstMemRange(rdram, mpegAddr + 0x40u, sizeof(uint32_t)))
         {
-            const uint32_t iVar1 = *reinterpret_cast<uint32_t *>(base + 0x40);
-            if (uint8_t *inner = getMemPtr(rdram, iVar1))
+            const uint32_t iVar1 = *reinterpret_cast<const uint32_t *>(base);
+            if (uint8_t *inner = getMemRange(rdram, iVar1, 0xE8u))
             {
                 *reinterpret_cast<uint32_t *>(inner + 0xb0) = 1;
                 *reinterpret_cast<uint32_t *>(inner + 0xd8) = (getRegU32(ctx, 5) & 0x0FFFFFFFu) | 0x20000000u;
@@ -2644,12 +2655,12 @@ namespace ps2_stubs
             playback = std::move(resetState);
             g_mpegPresentationHeight.store(0u, std::memory_order_release);
         }
-        uint8_t *base = getMemPtr(rdram, param_1);
+        const uint8_t *base = getConstMemRange(rdram, param_1 + 0x40u, sizeof(uint32_t));
         if (!base)
         {
             return;
         }
-        uint32_t inner = *reinterpret_cast<uint32_t *>(base + 0x40);
+        uint32_t inner = *reinterpret_cast<const uint32_t *>(base);
         if (inner == 0u)
             return;
         mpegGuestWrite32(rdram, param_1 + 0x00u, 0u);

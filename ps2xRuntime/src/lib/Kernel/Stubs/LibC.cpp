@@ -32,17 +32,19 @@ namespace ps2_stubs
 
         uint32_t guestContiguousBytes(uint32_t guestAddr)
         {
-            uint32_t offset = 0u;
-            bool scratch = false;
-            if (!ps2ResolveGuestPointer(guestAddr, offset, scratch))
-            {
-                return 0u;
-            }
-            if (scratch)
-            {
-                return (offset < PS2_SCRATCHPAD_SIZE) ? (PS2_SCRATCHPAD_SIZE - offset) : 0u;
-            }
-            return (offset < PS2_RAM_SIZE) ? (PS2_RAM_SIZE - offset) : 0u;
+            return static_cast<uint32_t>(std::min<size_t>(ps2GuestContiguousBytes(guestAddr), PS2_RAM_SIZE));
+        }
+
+        const char *resolveGuestConstCStr(const uint8_t *rdram, uint32_t addr, size_t &maxBytes)
+        {
+            maxBytes = ps2GuestContiguousBytes(addr);
+            return reinterpret_cast<const char *>(getConstMemRange(rdram, addr, 1u));
+        }
+
+        char *resolveGuestMutCStr(uint8_t *rdram, uint32_t addr, size_t &maxBytes)
+        {
+            maxBytes = ps2GuestContiguousBytes(addr);
+            return reinterpret_cast<char *>(getMemRange(rdram, addr, 1u));
         }
 
     }
@@ -99,17 +101,17 @@ namespace ps2_stubs
         uint32_t curSrc = srcAddr;
         while (copied < size)
         {
-            uint8_t *hostDest = getMemPtr(rdram, curDst);
-            const uint8_t *hostSrc = getConstMemPtr(rdram, curSrc);
-            if (!hostDest || !hostSrc)
-            {
-                break;
-            }
-
             uint32_t chunk = size - copied;
             chunk = std::min(chunk, guestContiguousBytes(curDst));
             chunk = std::min(chunk, guestContiguousBytes(curSrc));
             if (chunk == 0u)
+            {
+                break;
+            }
+
+            uint8_t *hostDest = getMemRange(rdram, curDst, chunk);
+            const uint8_t *hostSrc = getConstMemRange(rdram, curSrc, chunk);
+            if (!hostDest || !hostSrc)
             {
                 break;
             }
@@ -140,15 +142,15 @@ namespace ps2_stubs
         uint32_t curDst = destAddr;
         while (written < size)
         {
-            uint8_t *hostDest = getMemPtr(rdram, curDst);
-            if (!hostDest)
+            uint32_t chunk = size - written;
+            chunk = std::min(chunk, guestContiguousBytes(curDst));
+            if (chunk == 0u)
             {
                 break;
             }
 
-            uint32_t chunk = size - written;
-            chunk = std::min(chunk, guestContiguousBytes(curDst));
-            if (chunk == 0u)
+            uint8_t *hostDest = getMemRange(rdram, curDst, chunk);
+            if (!hostDest)
             {
                 break;
             }
@@ -177,15 +179,15 @@ namespace ps2_stubs
         uint32_t curDst = destAddr;
         while (written < size)
         {
-            uint8_t *hostDest = getMemPtr(rdram, curDst);
-            if (!hostDest)
+            uint32_t chunk = size - written;
+            chunk = std::min(chunk, guestContiguousBytes(curDst));
+            if (chunk == 0u)
             {
                 break;
             }
 
-            uint32_t chunk = size - written;
-            chunk = std::min(chunk, guestContiguousBytes(curDst));
-            if (chunk == 0u)
+            uint8_t *hostDest = getMemRange(rdram, curDst, chunk);
+            if (!hostDest)
             {
                 break;
             }
@@ -210,33 +212,15 @@ namespace ps2_stubs
         uint32_t size = getRegU32(ctx, 6);     // $a2
         size = sanitizeMemTransferSize(size, "memmove");
 
-        uint32_t copied = 0u;
-        std::vector<uint8_t> tmp;
-        tmp.reserve(size);
-        for (uint32_t i = 0u; i < size; ++i)
+        if (size > 0u)
         {
-            const uint8_t *src = getConstMemPtr(rdram, srcAddr + i);
-            if (!src)
+            uint8_t *hostDest = getMemRange(rdram, destAddr, size);
+            const uint8_t *hostSrc = getConstMemRange(rdram, srcAddr, size);
+            if (hostDest && hostSrc)
             {
-                break;
+                ::memmove(hostDest, hostSrc, size);
+                ps2TraceGuestRangeWrite(rdram, destAddr, size, "memmove", ctx);
             }
-            tmp.push_back(*src);
-        }
-
-        for (uint32_t i = 0u; i < static_cast<uint32_t>(tmp.size()); ++i)
-        {
-            uint8_t *dst = getMemPtr(rdram, destAddr + i);
-            if (!dst)
-            {
-                break;
-            }
-            *dst = tmp[i];
-            ++copied;
-        }
-
-        if (copied != 0u)
-        {
-            ps2TraceGuestRangeWrite(rdram, destAddr, copied, "memmove", ctx);
         }
 
         // returns dest pointer ($v0 = $a0)
@@ -253,8 +237,12 @@ namespace ps2_stubs
 
         for (uint32_t i = 0u; i < size; ++i)
         {
-            const uint8_t *lhs = getConstMemPtr(rdram, ptr1Addr + i);
-            const uint8_t *rhs = getConstMemPtr(rdram, ptr2Addr + i);
+            const uint8_t *lhs = (i <= std::numeric_limits<uint32_t>::max() - ptr1Addr)
+                                     ? getConstMemRange(rdram, ptr1Addr + i, 1u)
+                                     : nullptr;
+            const uint8_t *rhs = (i <= std::numeric_limits<uint32_t>::max() - ptr2Addr)
+                                     ? getConstMemRange(rdram, ptr2Addr + i, 1u)
+                                     : nullptr;
             if (!lhs || !rhs)
             {
                 result = (!lhs && !rhs) ? 0 : (lhs ? 1 : -1);
@@ -274,17 +262,20 @@ namespace ps2_stubs
         uint32_t destAddr = getRegU32(ctx, 4); // $a0
         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
 
-        char *hostDest = reinterpret_cast<char *>(getMemPtr(rdram, destAddr));
-        const char *hostSrc = reinterpret_cast<const char *>(getConstMemPtr(rdram, srcAddr));
+        size_t dstMax = 0u;
+        size_t srcMax = 0u;
+        char *hostDest = resolveGuestMutCStr(rdram, destAddr, dstMax);
+        const char *hostSrc = resolveGuestConstCStr(rdram, srcAddr, srcMax);
+        const size_t srcLen = hostSrc ? ::strnlen(hostSrc, srcMax) : 0u;
 
-        if (hostDest && hostSrc)
+        if (hostDest && hostSrc && srcLen < srcMax && (srcLen + 1u) <= dstMax)
         {
-            ::strcpy(hostDest, hostSrc);
-            ps2TraceGuestRangeWrite(rdram, destAddr, static_cast<uint32_t>(::strlen(hostSrc) + 1u), "strcpy", ctx);
+            std::memmove(hostDest, hostSrc, srcLen + 1u);
+            ps2TraceGuestRangeWrite(rdram, destAddr, static_cast<uint32_t>(srcLen + 1u), "strcpy", ctx);
         }
         else
         {
-            std::cerr << "strcpy error: Invalid address provided."
+            std::cerr << "strcpy error: Invalid or out-of-range address provided."
                       << " Dest: 0x" << std::hex << destAddr << " (host ptr valid: " << (hostDest != nullptr) << ")"
                       << ", Src: 0x" << srcAddr << " (host ptr valid: " << (hostSrc != nullptr) << ")" << std::dec
                       << std::endl;
@@ -298,19 +289,31 @@ namespace ps2_stubs
     {
         uint32_t destAddr = getRegU32(ctx, 4); // $a0
         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
-        uint32_t size = getRegU32(ctx, 6);     // $a2
+        uint32_t size = sanitizeMemTransferSize(getRegU32(ctx, 6), "strncpy");
 
-        char *hostDest = reinterpret_cast<char *>(getMemPtr(rdram, destAddr));
-        const char *hostSrc = reinterpret_cast<const char *>(getConstMemPtr(rdram, srcAddr));
+        uint8_t *hostDest = getMemRange(rdram, destAddr, size);
+        size_t srcMax = 0u;
+        const char *hostSrc = resolveGuestConstCStr(rdram, srcAddr, srcMax);
 
         if (hostDest && hostSrc)
         {
-            ::strncpy(hostDest, hostSrc, size);
-            ps2TraceGuestRangeWrite(rdram, destAddr, size, "strncpy", ctx);
+            const size_t copyLen = ::strnlen(hostSrc, std::min<size_t>(size, srcMax));
+            if (copyLen > 0u)
+            {
+                std::memmove(hostDest, hostSrc, copyLen);
+            }
+            if (copyLen < size)
+            {
+                std::memset(hostDest + copyLen, 0, size - copyLen);
+            }
+            if (size > 0u)
+            {
+                ps2TraceGuestRangeWrite(rdram, destAddr, size, "strncpy", ctx);
+            }
         }
         else
         {
-            std::cerr << "strncpy error: Invalid address provided."
+            std::cerr << "strncpy error: Invalid or out-of-range address provided."
                       << " Dest: 0x" << std::hex << destAddr << " (host ptr valid: " << (hostDest != nullptr) << ")"
                       << ", Src: 0x" << srcAddr << " (host ptr valid: " << (hostSrc != nullptr) << ")" << std::dec
                       << std::endl;
@@ -322,12 +325,13 @@ namespace ps2_stubs
     void strlen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t strAddr = getRegU32(ctx, 4); // $a0
-        const char *hostStr = reinterpret_cast<const char *>(getConstMemPtr(rdram, strAddr));
+        size_t strMax = 0u;
+        const char *hostStr = resolveGuestConstCStr(rdram, strAddr, strMax);
         size_t len = 0;
 
         if (hostStr)
         {
-            len = ::strlen(hostStr);
+            len = ::strnlen(hostStr, strMax);
         }
         else
         {
@@ -341,13 +345,36 @@ namespace ps2_stubs
         uint32_t str1Addr = getRegU32(ctx, 4); // $a0
         uint32_t str2Addr = getRegU32(ctx, 5); // $a1
 
-        const char *hostStr1 = reinterpret_cast<const char *>(getConstMemPtr(rdram, str1Addr));
-        const char *hostStr2 = reinterpret_cast<const char *>(getConstMemPtr(rdram, str2Addr));
+        size_t max1 = 0u;
+        size_t max2 = 0u;
+        const char *hostStr1 = resolveGuestConstCStr(rdram, str1Addr, max1);
+        const char *hostStr2 = resolveGuestConstCStr(rdram, str2Addr, max2);
         int result = 0;
 
         if (hostStr1 && hostStr2)
         {
-            result = ::strcmp(hostStr1, hostStr2);
+            const size_t limit = std::min(max1, max2);
+            size_t i = 0u;
+            for (; i < limit; ++i)
+            {
+                const unsigned char lhs = static_cast<unsigned char>(hostStr1[i]);
+                const unsigned char rhs = static_cast<unsigned char>(hostStr2[i]);
+                if (lhs != rhs)
+                {
+                    result = static_cast<int>(lhs) - static_cast<int>(rhs);
+                    break;
+                }
+                if (lhs == 0u)
+                {
+                    break;
+                }
+            }
+            if (result == 0 && i == limit && max1 != max2)
+            {
+                const unsigned char lhs = (i < max1) ? static_cast<unsigned char>(hostStr1[i]) : 0u;
+                const unsigned char rhs = (i < max2) ? static_cast<unsigned char>(hostStr2[i]) : 0u;
+                result = static_cast<int>(lhs) - static_cast<int>(rhs);
+            }
         }
         else
         {
@@ -355,10 +382,9 @@ namespace ps2_stubs
                       << " Str1: 0x" << std::hex << str1Addr << " (host ptr valid: " << (hostStr1 != nullptr) << ")"
                       << ", Str2: 0x" << str2Addr << " (host ptr valid: " << (hostStr2 != nullptr) << ")" << std::dec
                       << std::endl;
-            // Return non-zero on error, consistent with memcmp error handling
             result = (hostStr1 == nullptr) - (hostStr2 == nullptr);
             if (result == 0 && hostStr1 == nullptr)
-                result = 1; // Both null -> treat as different? Or 0? Let's say different.
+                result = 1;
         }
         setReturnS32(ctx, result);
     }
@@ -369,13 +395,36 @@ namespace ps2_stubs
         uint32_t str2Addr = getRegU32(ctx, 5); // $a1
         uint32_t size = getRegU32(ctx, 6);     // $a2
 
-        const char *hostStr1 = reinterpret_cast<const char *>(getConstMemPtr(rdram, str1Addr));
-        const char *hostStr2 = reinterpret_cast<const char *>(getConstMemPtr(rdram, str2Addr));
+        size_t max1 = 0u;
+        size_t max2 = 0u;
+        const char *hostStr1 = resolveGuestConstCStr(rdram, str1Addr, max1);
+        const char *hostStr2 = resolveGuestConstCStr(rdram, str2Addr, max2);
         int result = 0;
 
         if (hostStr1 && hostStr2)
         {
-            result = ::strncmp(hostStr1, hostStr2, size);
+            const size_t limit = std::min<size_t>(size, std::min(max1, max2));
+            size_t i = 0u;
+            for (; i < limit; ++i)
+            {
+                const unsigned char lhs = static_cast<unsigned char>(hostStr1[i]);
+                const unsigned char rhs = static_cast<unsigned char>(hostStr2[i]);
+                if (lhs != rhs)
+                {
+                    result = static_cast<int>(lhs) - static_cast<int>(rhs);
+                    break;
+                }
+                if (lhs == 0u)
+                {
+                    break;
+                }
+            }
+            if (result == 0 && i == limit && i < size && max1 != max2)
+            {
+                const unsigned char lhs = (i < max1) ? static_cast<unsigned char>(hostStr1[i]) : 0u;
+                const unsigned char rhs = (i < max2) ? static_cast<unsigned char>(hostStr2[i]) : 0u;
+                result = static_cast<int>(lhs) - static_cast<int>(rhs);
+            }
         }
         else
         {
@@ -385,7 +434,7 @@ namespace ps2_stubs
                       << std::endl;
             result = (hostStr1 == nullptr) - (hostStr2 == nullptr);
             if (result == 0 && hostStr1 == nullptr)
-                result = 1; // Both null -> different
+                result = 1;
         }
         setReturnS32(ctx, result);
     }
@@ -395,16 +444,21 @@ namespace ps2_stubs
         uint32_t destAddr = getRegU32(ctx, 4); // $a0
         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
 
-        char *hostDest = reinterpret_cast<char *>(getMemPtr(rdram, destAddr));
-        const char *hostSrc = reinterpret_cast<const char *>(getConstMemPtr(rdram, srcAddr));
+        size_t dstMax = 0u;
+        size_t srcMax = 0u;
+        char *hostDest = resolveGuestMutCStr(rdram, destAddr, dstMax);
+        const char *hostSrc = resolveGuestConstCStr(rdram, srcAddr, srcMax);
+        const size_t dstLen = hostDest ? ::strnlen(hostDest, dstMax) : 0u;
+        const size_t srcLen = hostSrc ? ::strnlen(hostSrc, srcMax) : 0u;
 
-        if (hostDest && hostSrc)
+        if (hostDest && hostSrc && dstLen < dstMax && srcLen < srcMax && (srcLen + 1u) <= (dstMax - dstLen))
         {
-            ::strcat(hostDest, hostSrc);
+            std::memmove(hostDest + dstLen, hostSrc, srcLen + 1u);
+            ps2TraceGuestRangeWrite(rdram, destAddr + static_cast<uint32_t>(dstLen), static_cast<uint32_t>(srcLen + 1u), "strcat", ctx);
         }
         else
         {
-            std::cerr << "strcat error: Invalid address provided."
+            std::cerr << "strcat error: Invalid or out-of-range address provided."
                       << " Dest: 0x" << std::hex << destAddr << " (host ptr valid: " << (hostDest != nullptr) << ")"
                       << ", Src: 0x" << srcAddr << " (host ptr valid: " << (hostSrc != nullptr) << ")" << std::dec
                       << std::endl;
@@ -420,16 +474,25 @@ namespace ps2_stubs
         uint32_t srcAddr = getRegU32(ctx, 5);  // $a1
         uint32_t size = getRegU32(ctx, 6);     // $a2
 
-        char *hostDest = reinterpret_cast<char *>(getMemPtr(rdram, destAddr));
-        const char *hostSrc = reinterpret_cast<const char *>(getConstMemPtr(rdram, srcAddr));
+        size_t dstMax = 0u;
+        size_t srcMax = 0u;
+        char *hostDest = resolveGuestMutCStr(rdram, destAddr, dstMax);
+        const char *hostSrc = resolveGuestConstCStr(rdram, srcAddr, srcMax);
+        const size_t dstLen = hostDest ? ::strnlen(hostDest, dstMax) : 0u;
+        const size_t srcCopy = hostSrc ? ::strnlen(hostSrc, std::min<size_t>(size, srcMax)) : 0u;
 
-        if (hostDest && hostSrc)
+        if (hostDest && hostSrc && dstLen < dstMax && (srcCopy + 1u) <= (dstMax - dstLen))
         {
-            ::strncat(hostDest, hostSrc, size);
+            if (srcCopy > 0u)
+            {
+                std::memmove(hostDest + dstLen, hostSrc, srcCopy);
+            }
+            hostDest[dstLen + srcCopy] = '\0';
+            ps2TraceGuestRangeWrite(rdram, destAddr + static_cast<uint32_t>(dstLen), static_cast<uint32_t>(srcCopy + 1u), "strncat", ctx);
         }
         else
         {
-            std::cerr << "strncat error: Invalid address provided."
+            std::cerr << "strncat error: Invalid or out-of-range address provided."
                       << " Dest: 0x" << std::hex << destAddr << " (host ptr valid: " << (hostDest != nullptr) << ")"
                       << ", Src: 0x" << srcAddr << " (host ptr valid: " << (hostSrc != nullptr) << ")" << std::dec
                       << std::endl;
@@ -444,16 +507,27 @@ namespace ps2_stubs
         uint32_t strAddr = getRegU32(ctx, 4);            // $a0
         int char_code = (int)(getRegU32(ctx, 5) & 0xFF); // $a1 (char value)
 
-        const char *hostStr = reinterpret_cast<const char *>(getConstMemPtr(rdram, strAddr));
-        char *foundPtr = nullptr;
+        size_t strMax = 0u;
+        const char *hostStr = resolveGuestConstCStr(rdram, strAddr, strMax);
         uint32_t resultAddr = 0;
 
         if (hostStr)
         {
-            foundPtr = ::strchr(const_cast<char *>(hostStr), char_code);
-            if (foundPtr)
+            const size_t len = ::strnlen(hostStr, strMax);
+            if (char_code == 0)
             {
-                resultAddr = hostPtrToPs2Addr(rdram, foundPtr);
+                if (len < strMax)
+                {
+                    resultAddr = strAddr + static_cast<uint32_t>(len);
+                }
+            }
+            else
+            {
+                const size_t pos = std::string_view(hostStr, len).find(static_cast<char>(char_code));
+                if (pos != std::string_view::npos)
+                {
+                    resultAddr = strAddr + static_cast<uint32_t>(pos);
+                }
             }
         }
         else
@@ -470,16 +544,27 @@ namespace ps2_stubs
         uint32_t strAddr = getRegU32(ctx, 4);            // $a0
         int char_code = (int)(getRegU32(ctx, 5) & 0xFF); // $a1 (char value)
 
-        const char *hostStr = reinterpret_cast<const char *>(getConstMemPtr(rdram, strAddr));
-        char *foundPtr = nullptr;
+        size_t strMax = 0u;
+        const char *hostStr = resolveGuestConstCStr(rdram, strAddr, strMax);
         uint32_t resultAddr = 0;
 
         if (hostStr)
         {
-            foundPtr = ::strrchr(const_cast<char *>(hostStr), char_code); // Use const_cast carefully
-            if (foundPtr)
+            const size_t len = ::strnlen(hostStr, strMax);
+            if (char_code == 0)
             {
-                resultAddr = hostPtrToPs2Addr(rdram, foundPtr);
+                if (len < strMax)
+                {
+                    resultAddr = strAddr + static_cast<uint32_t>(len);
+                }
+            }
+            else
+            {
+                const size_t pos = std::string_view(hostStr, len).rfind(static_cast<char>(char_code));
+                if (pos != std::string_view::npos)
+                {
+                    resultAddr = strAddr + static_cast<uint32_t>(pos);
+                }
             }
         }
         else
@@ -496,17 +581,27 @@ namespace ps2_stubs
         uint32_t haystackAddr = getRegU32(ctx, 4); // $a0
         uint32_t needleAddr = getRegU32(ctx, 5);   // $a1
 
-        const char *hostHaystack = reinterpret_cast<const char *>(getConstMemPtr(rdram, haystackAddr));
-        const char *hostNeedle = reinterpret_cast<const char *>(getConstMemPtr(rdram, needleAddr));
-        char *foundPtr = nullptr;
+        size_t hayMax = 0u;
+        size_t needleMax = 0u;
+        const char *hostHaystack = resolveGuestConstCStr(rdram, haystackAddr, hayMax);
+        const char *hostNeedle = resolveGuestConstCStr(rdram, needleAddr, needleMax);
         uint32_t resultAddr = 0;
 
         if (hostHaystack && hostNeedle)
         {
-            foundPtr = ::strstr(const_cast<char *>(hostHaystack), hostNeedle);
-            if (foundPtr)
+            const size_t hayLen = ::strnlen(hostHaystack, hayMax);
+            const size_t needleLen = ::strnlen(hostNeedle, needleMax);
+            if (needleLen == 0u)
             {
-                resultAddr = hostPtrToPs2Addr(rdram, foundPtr);
+                resultAddr = haystackAddr;
+            }
+            else if (needleLen < needleMax)
+            {
+                const size_t pos = std::string_view(hostHaystack, hayLen).find(std::string_view(hostNeedle, needleLen));
+                if (pos != std::string_view::npos)
+                {
+                    resultAddr = haystackAddr + static_cast<uint32_t>(pos);
+                }
             }
         }
         else
@@ -671,13 +766,15 @@ namespace ps2_stubs
     void puts(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t strAddr = getRegU32(ctx, 4); // $a0
-        const char *hostStr = reinterpret_cast<const char *>(getConstMemPtr(rdram, strAddr));
+        size_t strMax = 0u;
+        const char *hostStr = resolveGuestConstCStr(rdram, strAddr, strMax);
         int result = EOF;
 
         if (hostStr)
         {
-            result = std::puts(hostStr); // std::puts adds a newline
-            std::fflush(stdout);         // Ensure output appears
+            const std::string line(hostStr, ::strnlen(hostStr, strMax));
+            result = std::puts(line.c_str()); // std::puts adds a newline
+            std::fflush(stdout);              // Ensure output appears
         }
         else
         {
@@ -693,16 +790,22 @@ namespace ps2_stubs
         uint32_t pathAddr = getRegU32(ctx, 4); // $a0
         uint32_t modeAddr = getRegU32(ctx, 5); // $a1
 
-        const char *hostPath = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
-        const char *hostMode = reinterpret_cast<const char *>(getConstMemPtr(rdram, modeAddr));
+        size_t pathMax = 0u;
+        size_t modeMax = 0u;
+        const char *hostPath = resolveGuestConstCStr(rdram, pathAddr, pathMax);
+        const char *hostMode = resolveGuestConstCStr(rdram, modeAddr, modeMax);
+        const size_t pathLen = hostPath ? ::strnlen(hostPath, pathMax) : 0u;
+        const size_t modeLen = hostMode ? ::strnlen(hostMode, modeMax) : 0u;
         uint32_t file_handle = 0;
 
-        if (hostPath && hostMode)
+        if (hostPath && hostMode && pathLen < pathMax && modeLen < modeMax)
         {
+            const std::string pathStr(hostPath, pathLen);
+            const std::string modeStr(hostMode, modeLen);
             // TODO: Add translation for PS2 paths like mc0:, host:, cdrom:, etc.
             // treating as direct host path
-            RUNTIME_LOG("ps2_stub fopen: path='" << hostPath << "', mode='" << hostMode << "'");
-            FILE *fp = ::fopen(hostPath, hostMode);
+            RUNTIME_LOG("ps2_stub fopen: path='" << pathStr << "', mode='" << modeStr << "'");
+            FILE *fp = ::fopen(pathStr.c_str(), modeStr.c_str());
             if (fp)
             {
                 std::lock_guard<std::mutex> lock(g_file_mutex);
@@ -712,7 +815,7 @@ namespace ps2_stubs
             }
             else
             {
-                std::cerr << "ps2_stub fopen error: Failed to open '" << hostPath << "' with mode '" << hostMode << "'. Error: " << strerror(errno) << std::endl;
+                std::cerr << "ps2_stub fopen error: Failed to open '" << pathStr << "' with mode '" << modeStr << "'. Error: " << strerror(errno) << std::endl;
             }
         }
         else
@@ -764,7 +867,10 @@ namespace ps2_stubs
         uint32_t file_handle = getRegU32(ctx, 7); // $a3 (file handle)
         size_t items_read = 0;
 
-        uint8_t *hostPtr = getMemPtr(rdram, ptrAddr);
+        const uint64_t totalBytes64 = static_cast<uint64_t>(size) * static_cast<uint64_t>(count);
+        uint8_t *hostPtr = (totalBytes64 <= PS2_RAM_SIZE)
+                               ? getMemRange(rdram, ptrAddr, static_cast<size_t>(totalBytes64))
+                               : nullptr;
         FILE *fp = get_file_ptr(file_handle);
 
         if (hostPtr && fp && size > 0 && count > 0)
@@ -790,7 +896,10 @@ namespace ps2_stubs
         uint32_t file_handle = getRegU32(ctx, 7); // $a3 (file handle)
         size_t items_written = 0;
 
-        const uint8_t *hostPtr = getConstMemPtr(rdram, ptrAddr);
+        const uint64_t totalBytes64 = static_cast<uint64_t>(size) * static_cast<uint64_t>(count);
+        const uint8_t *hostPtr = (totalBytes64 <= PS2_RAM_SIZE)
+                                     ? getConstMemRange(rdram, ptrAddr, static_cast<size_t>(totalBytes64))
+                                     : nullptr;
         FILE *fp = get_file_ptr(file_handle);
 
         if (hostPtr && fp && size > 0 && count > 0)
@@ -981,13 +1090,10 @@ namespace ps2_stubs
         const float y1 = 0.0f;
 
         const uint32_t yOutAddr = getRegU32(ctx, 4);
-        if (float *yOut0 = reinterpret_cast<float *>(getMemPtr(rdram, yOutAddr)); yOut0)
+        if (float *yOut = reinterpret_cast<float *>(getMemRange(rdram, yOutAddr, 2u * sizeof(float))); yOut)
         {
-            *yOut0 = y0;
-        }
-        if (float *yOut1 = reinterpret_cast<float *>(getMemPtr(rdram, yOutAddr + 4)); yOut1)
-        {
-            *yOut1 = y1;
+            yOut[0] = y0;
+            yOut[1] = y1;
         }
 
         setReturnS32(ctx, n);
@@ -1059,16 +1165,13 @@ namespace ps2_stubs
         const uint8_t needle = static_cast<uint8_t>(getRegU32(ctx, 5) & 0xFFu);
         const uint32_t size = getRegU32(ctx, 6);
 
-        for (uint32_t i = 0; i < size; ++i)
+        const size_t scanLen = std::min<size_t>(size, ps2GuestContiguousBytes(srcAddr));
+        if (const uint8_t *src = (scanLen > 0u) ? getConstMemRange(rdram, srcAddr, scanLen) : nullptr)
         {
-            const uint8_t *src = getConstMemPtr(rdram, srcAddr + i);
-            if (!src)
+            if (const void *found = std::memchr(src, needle, scanLen))
             {
-                break;
-            }
-            if (*src == needle)
-            {
-                setReturnU32(ctx, srcAddr + i);
+                const size_t offset = static_cast<const uint8_t *>(found) - src;
+                setReturnU32(ctx, srcAddr + static_cast<uint32_t>(offset));
                 return;
             }
         }

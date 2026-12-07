@@ -63,16 +63,13 @@ namespace
         }
 
         out.resize(byteCount);
-        for (uint32_t i = 0; i < byteCount; ++i)
+        const uint8_t *src = getConstMemRange(rdram, guestAddr, byteCount);
+        if (!src)
         {
-            const uint8_t *src = getConstMemPtr(rdram, guestAddr + i);
-            if (!src)
-            {
-                out.clear();
-                return false;
-            }
-            out[i] = *src;
+            out.clear();
+            return false;
         }
+        std::memcpy(out.data(), src, byteCount);
         return true;
     }
 
@@ -447,7 +444,7 @@ namespace
 
         if (execDataAddr != 0u)
         {
-            GuestExecData *guestExec = reinterpret_cast<GuestExecData *>(getMemPtr(rdram, execDataAddr));
+            GuestExecData *guestExec = reinterpret_cast<GuestExecData *>(getMemRange(rdram, execDataAddr, sizeof(GuestExecData)));
             if (!guestExec)
             {
                 return -1;

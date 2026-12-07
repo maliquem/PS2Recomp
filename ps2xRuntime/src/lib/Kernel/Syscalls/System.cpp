@@ -97,15 +97,14 @@ namespace ps2_syscalls
     {
         uint32_t paramAddr = getRegU32(ctx, 4); // $a0 - pointer to parameter structure
 
-        if (!getMemPtr(rdram, paramAddr))
+        uint32_t *param = reinterpret_cast<uint32_t *>(getMemRange(rdram, paramAddr, sizeof(uint32_t)));
+        if (!param)
         {
             std::cerr << "PS2 GetOsdConfigParam error: Invalid parameter address: 0x"
                       << std::hex << paramAddr << std::dec << std::endl;
             setReturnS32(ctx, -1);
             return;
         }
-
-        uint32_t *param = reinterpret_cast<uint32_t *>(getMemPtr(rdram, paramAddr));
 
         ensureOsdConfigInitialized();
         uint32_t raw;
@@ -123,7 +122,8 @@ namespace ps2_syscalls
     {
         uint32_t paramAddr = getRegU32(ctx, 4); // $a0 - pointer to parameter structure
 
-        if (!getConstMemPtr(rdram, paramAddr))
+        const uint32_t *param = reinterpret_cast<const uint32_t *>(getConstMemRange(rdram, paramAddr, sizeof(uint32_t)));
+        if (!param)
         {
             std::cerr << "PS2 SetOsdConfigParam error: Invalid parameter address: 0x"
                       << std::hex << paramAddr << std::dec << std::endl;
@@ -131,8 +131,7 @@ namespace ps2_syscalls
             return;
         }
 
-        const uint32_t *param = reinterpret_cast<const uint32_t *>(getConstMemPtr(rdram, paramAddr));
-        uint32_t raw = param ? *param : 0;
+        uint32_t raw = *param;
         raw = sanitizeOsdConfigRaw(raw);
         {
             std::lock_guard<std::mutex> lock(g_osd_mutex);
@@ -172,17 +171,17 @@ namespace ps2_syscalls
             static_cast<uint8_t>((raw >> 24) & 0xFFu),
         };
 
+        const uint8_t *src = getConstMemRange(rdram, paramAddr, copyBytes);
+        if (!src)
+        {
+            std::cerr << "PS2 SetOsdConfigParam2 error: Invalid parameter address: 0x"
+                      << std::hex << paramAddr << std::dec << std::endl;
+            setReturnS32(ctx, -1);
+            return;
+        }
         for (uint32_t i = 0; i < copyBytes; ++i)
         {
-            const uint8_t *src = getConstMemPtr(rdram, paramAddr + i);
-            if (!src)
-            {
-                std::cerr << "PS2 SetOsdConfigParam2 error: Invalid parameter address: 0x"
-                          << std::hex << (paramAddr + i) << std::dec << std::endl;
-                setReturnS32(ctx, -1);
-                return;
-            }
-            rawBytes[i] = *src;
+            rawBytes[i] = src[i];
         }
 
         raw = static_cast<uint32_t>(rawBytes[0]) |
@@ -236,18 +235,15 @@ namespace ps2_syscalls
         };
         const uint32_t copyBytes = std::min<uint32_t>(size, 4u);
 
-        for (uint32_t i = 0; i < copyBytes; ++i)
+        uint8_t *dst = getMemRange(rdram, paramAddr, copyBytes);
+        if (!dst)
         {
-            uint8_t *dst = getMemPtr(rdram, paramAddr + i);
-            if (!dst)
-            {
-                std::cerr << "PS2 GetOsdConfigParam2 error: Invalid parameter address: 0x"
-                          << std::hex << (paramAddr + i) << std::dec << std::endl;
-                setReturnS32(ctx, -1);
-                return;
-            }
-            *dst = rawBytes[i];
+            std::cerr << "PS2 GetOsdConfigParam2 error: Invalid parameter address: 0x"
+                      << std::hex << paramAddr << std::dec << std::endl;
+            setReturnS32(ctx, -1);
+            return;
         }
+        std::memcpy(dst, rawBytes, copyBytes);
 
         setReturnS32(ctx, 0);
     }
@@ -446,7 +442,7 @@ namespace ps2_syscalls
             return;
         }
 
-        if (uint8_t *ptr = getMemPtr(rdram, guestAddr))
+        if (uint8_t *ptr = getMemRange(rdram, guestAddr, sizeof(value)))
         {
             std::memcpy(ptr, &value, sizeof(value));
         }
@@ -493,21 +489,21 @@ namespace ps2_syscalls
                                        : 0u;
         if (stack == 0xFFFFFFFFu)
         {
+            constexpr uint32_t kMainStackCapacity = PS2_RAM_SIZE - PS2Runtime::kRdramMainStackFloor;
             if (stackSizeSigned > 0)
             {
                 const uint32_t requestedSize = static_cast<uint32_t>(stackSizeSigned);
-                if (requestedSize < PS2_RAM_SIZE)
+                const uint32_t clampedSize = std::min(requestedSize, kMainStackCapacity);
+                const uint32_t minTop = PS2Runtime::kRdramMainStackFloor + clampedSize;
+                sp = std::max(PS2_RAM_SIZE - clampedSize, minTop);
+                if (sp >= PS2_RAM_SIZE)
                 {
-                    sp = PS2_RAM_SIZE - requestedSize;
-                }
-                else
-                {
-                    sp = PS2_RAM_SIZE;
+                    sp = PS2_RAM_SIZE - 0x10u;
                 }
             }
             else
             {
-                sp = PS2_RAM_SIZE;
+                sp = PS2_RAM_SIZE - 0x10u;
             }
         }
         else if (stack != 0u)
@@ -545,7 +541,7 @@ namespace ps2_syscalls
         const uint32_t heapBase = (heapBaseRaw + 0xFu) & ~0xFu;
 
         // Silent Hill and other games often pass -1 (0xFFFFFFFF) to mean "rest of RAM".
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        static constexpr uint32_t kDefaultGuestHeapEnd = PS2Runtime::kRdramKernelPoolBase;
         uint32_t heapLimit = kDefaultGuestHeapEnd;
 
         if (heapSize != 0u && heapSize != 0xFFFFFFFFu)
@@ -585,7 +581,7 @@ namespace ps2_syscalls
     {
         (void)rdram;
 
-        static constexpr uint32_t kDefaultGuestHeapEnd = 0x01F00000u;
+        static constexpr uint32_t kDefaultGuestHeapEnd = PS2Runtime::kRdramKernelPoolBase;
 
         const uint32_t ret = runtime
                                  ? runtime->guestHeapLimit()
@@ -649,7 +645,7 @@ namespace ps2_syscalls
         const uint32_t targetNorm = normalizeKernelAlias(target);
         for (uint32_t addr = start; addr < end; addr += sizeof(uint32_t))
         {
-            const uint8_t *entryPtr = getConstMemPtr(rdram, addr);
+            const uint8_t *entryPtr = getConstMemRange(rdram, addr, sizeof(uint32_t));
             if (!entryPtr)
             {
                 break;
@@ -850,7 +846,7 @@ namespace ps2_syscalls
 
         for (uint32_t addr = start; addr < end; addr += sizeof(uint32_t))
         {
-            const uint8_t *entryPtr = getConstMemPtr(rdram, addr);
+            const uint8_t *entryPtr = getConstMemRange(rdram, addr, sizeof(uint32_t));
             if (!entryPtr)
             {
                 aborted = true;
@@ -950,6 +946,16 @@ namespace ps2_syscalls
         setReturnU32(ctx, info->tlsBase);
     }
 
+    void freeThreadTlsAddr(uint32_t addr)
+    {
+        freeTlsAddr(addr);
+    }
+
+    void resetThreadTlsPool()
+    {
+        resetTlsPool();
+    }
+
     void Copy(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t dest = getRegU32(ctx, 4);
@@ -958,12 +964,12 @@ namespace ps2_syscalls
 
         if (rdram && size > 0)
         {
-            uint8_t *destPtr = getMemPtr(rdram, dest);
-            const uint8_t *srcPtr = getConstMemPtr(rdram, src);
+            uint8_t *destPtr = getMemRange(rdram, dest, size);
+            const uint8_t *srcPtr = getConstMemRange(rdram, src, size);
             if (destPtr && srcPtr)
             {
                 ps2TraceGuestRangeWrite(rdram, dest, size, "syscallCopy", ctx);
-                std::memcpy(destPtr, srcPtr, size);
+                std::memmove(destPtr, srcPtr, size);
             }
         }
         setReturnS32(ctx, 0);
@@ -975,7 +981,7 @@ namespace ps2_syscalls
 
         const uint32_t entryAddr = kGuestSyscallTableGuestBase + (syscallNum * 4u);
         uint32_t handler = 0;
-        if (const uint8_t *ptr = getConstMemPtr(rdram, entryAddr))
+        if (const uint8_t *ptr = getConstMemRange(rdram, entryAddr, sizeof(handler)))
         {
             std::memcpy(&handler, ptr, sizeof(handler));
         }

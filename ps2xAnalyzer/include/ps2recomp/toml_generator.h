@@ -17,8 +17,10 @@ namespace ps2recomp
     {
         const std::string &elfPath;
         const ElfAnalysisContext &context;
-        const std::unordered_set<std::string> &libFunctions;
-        const std::unordered_set<std::string> &untrackedStubFunctions;
+        const std::unordered_set<uint32_t> &libFunctionStarts;
+        const std::unordered_set<uint32_t> &untrackedStubFunctionStarts;
+        const std::map<uint32_t, std::string> &libSymbolNamesByStart;
+        const std::map<uint32_t, std::string> &untrackedStubSymbolNamesByStart;
         const std::unordered_map<uint32_t, uint32_t> &mmioByInstructionAddress;
         const std::vector<JumpTable> &jumpTables;
         const std::map<uint32_t, uint32_t> &patches;

@@ -172,6 +172,9 @@ namespace ps2_stubs
     CdDebugSnapshot getCdDebugSnapshot()
     {
         CdDebugSnapshot snapshot{};
+        snapshot.cdRoot = getCdRootPath();
+        snapshot.cdImage = getCdImagePath();
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         snapshot.initialized = g_cdInitialized;
         snapshot.lastError = g_lastCdError;
         snapshot.mode = g_cdMode;
@@ -180,8 +183,6 @@ namespace ps2_stubs
         snapshot.nextPseudoLbn = g_nextPseudoLbn;
         snapshot.imageSizeBytes = g_cdImageSizeBytes;
         snapshot.imageSizeValid = g_cdImageSizeValid;
-        snapshot.cdRoot = getCdRootPath();
-        snapshot.cdImage = getCdImagePath();
         snapshot.imageSizePath = g_cdImageSizePath;
         snapshot.leafIndexRoot = g_cdLeafIndexRoot;
         snapshot.leafIndexBuilt = g_cdLeafIndexBuilt;
@@ -206,7 +207,12 @@ namespace ps2_stubs
 
     bool readMappedCdSectors(uint32_t lbn, uint32_t sectors, uint8_t *dst, size_t byteCount)
     {
-        if (!dst || sectors == 0u || byteCount == 0u || !isResolvableCdLbn(lbn))
+        if (!dst || sectors == 0u || byteCount == 0u)
+        {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
+        if (!isResolvableCdLbn(lbn))
         {
             return false;
         }
@@ -218,6 +224,7 @@ namespace ps2_stubs
         const uint32_t a0 = getRegU32(ctx, 4); // usually lbn
         const uint32_t a1 = getRegU32(ctx, 5); // usually sector count
         const uint32_t a2 = getRegU32(ctx, 6); // usually destination buffer
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
 
         struct CdReadArgs
         {
@@ -339,6 +346,7 @@ namespace ps2_stubs
 
     void sceCdGetError(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         setReturnS32(ctx, g_lastCdError);
     }
 
@@ -390,13 +398,14 @@ namespace ps2_stubs
 
     void sceCdGetReadPos(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         setReturnU32(ctx, g_cdStreamingLbn);
     }
 
     void sceCdGetToc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t tocAddr = getRegU32(ctx, 4);
-        if (uint8_t *toc = getMemPtr(rdram, tocAddr))
+        if (uint8_t *toc = getMemRange(rdram, tocAddr, 1024u))
         {
             std::memset(toc, 0, 1024);
         }
@@ -405,6 +414,7 @@ namespace ps2_stubs
 
     void sceCdInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         g_cdInitialized = true;
         g_lastCdError = 0;
         g_cdStreamTiming = {};
@@ -420,7 +430,7 @@ namespace ps2_stubs
     {
         uint32_t lsn = getRegU32(ctx, 4);
         uint32_t posAddr = getRegU32(ctx, 5);
-        uint8_t *pos = getMemPtr(rdram, posAddr);
+        uint8_t *pos = getMemRange(rdram, posAddr, 4u);
         if (!pos)
         {
             setReturnS32(ctx, 0);
@@ -442,6 +452,7 @@ namespace ps2_stubs
 
     void sceCdMmode(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         g_cdMode = getRegU32(ctx, 4);
         setReturnS32(ctx, 1);
     }
@@ -459,7 +470,7 @@ namespace ps2_stubs
     void sceCdPosToInt(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t posAddr = getRegU32(ctx, 4);
-        const uint8_t *pos = getConstMemPtr(rdram, posAddr);
+        const uint8_t *pos = getConstMemRange(rdram, posAddr, 4u);
         if (!pos)
         {
             setReturnS32(ctx, -1);
@@ -478,10 +489,14 @@ namespace ps2_stubs
     {
         uint32_t chainAddr = getRegU32(ctx, 4);
         bool ok = true;
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
 
         for (int i = 0; i < 64; ++i)
         {
-            uint32_t *entry = reinterpret_cast<uint32_t *>(getMemPtr(rdram, chainAddr + (i * 16)));
+            const uint32_t byteOff = static_cast<uint32_t>(i * 16);
+            const uint32_t *entry = byteOff <= std::numeric_limits<uint32_t>::max() - chainAddr
+                                        ? reinterpret_cast<const uint32_t *>(getConstMemRange(rdram, chainAddr + byteOff, 16u))
+                                        : nullptr;
             if (!entry)
             {
                 ok = false;
@@ -519,7 +534,7 @@ namespace ps2_stubs
     void sceCdReadClock(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t clockAddr = getRegU32(ctx, 4);
-        uint8_t *clockData = getMemPtr(rdram, clockAddr);
+        uint8_t *clockData = getMemRange(rdram, clockAddr, 8u);
         if (!clockData)
         {
             setReturnS32(ctx, 0);
@@ -580,7 +595,10 @@ namespace ps2_stubs
                 preview << std::hex;
                 for (uint32_t i = 0; i < 16; ++i)
                 {
-                    const uint8_t byte = *getConstMemPtr(rdram, pathAddr + i);
+                    const uint8_t *bytePtr = (i <= std::numeric_limits<uint32_t>::max() - pathAddr)
+                                                 ? getConstMemRange(rdram, pathAddr + i, 1u)
+                                                 : nullptr;
+                    const uint8_t byte = bytePtr ? *bytePtr : 0u;
                     preview << (i == 0 ? "" : " ") << static_cast<uint32_t>(byte);
                 }
                 std::cerr << "[sceCdSearchFile] empty path at 0x" << std::hex << pathAddr
@@ -588,6 +606,7 @@ namespace ps2_stubs
                           << " ra=0x" << callerRa << std::dec << std::endl;
             }
             ++emptyPathCount;
+            std::lock_guard<std::mutex> lock(g_cdStateMutex);
             g_lastCdError = -1;
             setReturnS32(ctx, 0);
             return;
@@ -603,11 +622,13 @@ namespace ps2_stubs
                           << std::endl;
             }
             ++emptyNormalizedCount;
+            std::lock_guard<std::mutex> lock(g_cdStateMutex);
             g_lastCdError = -1;
             setReturnS32(ctx, 0);
             return;
         }
 
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         CdFileEntry entry;
         bool found = registerCdFile(path, entry);
         CdFileEntry resolvedEntry = entry;
@@ -659,6 +680,7 @@ namespace ps2_stubs
 
     void sceCdSeek(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         restartCdStreamAt(getRegU32(ctx, 4), runtime);
         setReturnS32(ctx, 1);
     }
@@ -670,6 +692,7 @@ namespace ps2_stubs
 
     void sceCdStatus(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         setReturnS32(ctx, g_cdInitialized ? 6 : 0);
     }
 
@@ -685,6 +708,7 @@ namespace ps2_stubs
             return;
         }
 
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         g_cdStreamTiming.initialized = true;
         g_cdStreamTiming.active = false;
         g_cdStreamTiming.paused = false;
@@ -702,6 +726,7 @@ namespace ps2_stubs
 
     void sceCdStPause(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         updateCdStreamProduction(runtime);
         g_cdStreamTiming.paused = true;
         setReturnS32(ctx, 1);
@@ -719,7 +744,7 @@ namespace ps2_stubs
 
         void finishCdStRead(uint8_t *rdram, R5900Context *ctx, const CdStReadContinuation &state, int32_t error)
         {
-            if (int32_t *errorOut = reinterpret_cast<int32_t *>(getMemPtr(rdram, state.errorAddress)); errorOut)
+            if (int32_t *errorOut = reinterpret_cast<int32_t *>(getMemRange(rdram, state.errorAddress, sizeof(int32_t))); errorOut)
             {
                 *errorOut = error;
             }
@@ -731,8 +756,10 @@ namespace ps2_stubs
                               PS2Runtime *runtime,
                               CdStReadContinuation state)
         {
+            std::unique_lock<std::mutex> lock(g_cdStateMutex);
             if (!g_cdStreamTiming.active || state.requestedSectors == 0u)
             {
+                lock.unlock();
                 finishCdStRead(rdram, ctx, state, 0);
                 return;
             }
@@ -761,7 +788,9 @@ namespace ps2_stubs
 
                 if (remaining == 0u)
                 {
-                    if (atEnd || (g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn))
+                    const bool signalEof = atEnd || (g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn);
+                    lock.unlock();
+                    if (signalEof)
                     {
                         notifyMpegCdStreamEof(runtime);
                     }
@@ -779,6 +808,7 @@ namespace ps2_stubs
                 {
                     if (!runtime)
                     {
+                        lock.unlock();
                         finishCdStRead(rdram, ctx, state, 0);
                         return;
                     }
@@ -788,6 +818,7 @@ namespace ps2_stubs
                     const uint32_t buffered = bufferedCdStreamSectors(runtime);
                     const uint32_t needed = wakeSectors > buffered ? wakeSectors - buffered : 1u;
                     const uint64_t wakeTick = cdStreamWakeTickForSectors(runtime, needed);
+                    lock.unlock();
                     runtime->eeScheduler().waitVSync(
                         wakeTick - 1u,
                         -1,
@@ -811,7 +842,9 @@ namespace ps2_stubs
                 if (sectors == 0u)
                 {
                     g_lastCdError = -1;
-                    finishCdStRead(rdram, ctx, state, g_lastCdError);
+                    const int32_t err = g_lastCdError;
+                    lock.unlock();
+                    finishCdStRead(rdram, ctx, state, err);
                     return;
                 }
 
@@ -819,7 +852,9 @@ namespace ps2_stubs
                 const size_t readBytes = static_cast<size_t>(sectors) * kCdSectorSize;
                 if (!readCdSectors(readLbn, sectors, rdram + offset, readBytes))
                 {
-                    finishCdStRead(rdram, ctx, state, g_lastCdError);
+                    const int32_t err = g_lastCdError;
+                    lock.unlock();
+                    finishCdStRead(rdram, ctx, state, err);
                     return;
                 }
 
@@ -832,7 +867,6 @@ namespace ps2_stubs
                 state.sectorsRead += sectors;
 
                 const bool hitStreamEnd = g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn;
-                notifyMpegCdStreamDataProduced(static_cast<uint32_t>(readBytes), hitStreamEnd);
 
                 if (g_cdStReadTraceCount < 32u)
                 {
@@ -846,11 +880,15 @@ namespace ps2_stubs
                     ++g_cdStReadTraceCount;
                 }
 
-                if (state.sectorsRead >= state.requestedSectors || hitStreamEnd)
+                const bool done = state.sectorsRead >= state.requestedSectors || hitStreamEnd;
+                lock.unlock();
+                notifyMpegCdStreamDataProduced(static_cast<uint32_t>(readBytes), hitStreamEnd);
+                if (done)
                 {
                     finishCdStRead(rdram, ctx, state, 0);
                     return;
                 }
+                lock.lock();
 
                 // STMBLK is implemented by repeatedly consuming the stream ring.
                 // If a complete bank is still available, keep draining it before
@@ -871,19 +909,22 @@ namespace ps2_stubs
         state.buffer = buffer;
         state.errorAddress = errorAddress;
 
-        if (int32_t *errorOut = reinterpret_cast<int32_t *>(getMemPtr(rdram, errorAddress)); errorOut)
+        if (int32_t *errorOut = reinterpret_cast<int32_t *>(getMemRange(rdram, errorAddress, sizeof(int32_t))); errorOut)
         {
             *errorOut = 0;
         }
 
+        std::unique_lock<std::mutex> lock(g_cdStateMutex);
         if (!g_cdStreamTiming.active || requestedSectors == 0u)
         {
+            lock.unlock();
             setReturnS32(ctx, 0);
             return;
         }
 
         if (mode == kCdStreamBlocking)
         {
+            lock.unlock();
             continueCdStRead(rdram, ctx, runtime, state);
             return;
         }
@@ -902,7 +943,9 @@ namespace ps2_stubs
         const uint32_t sectors = std::min(remaining, available);
         if (sectors == 0u)
         {
-            if (g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn)
+            const bool eof = g_cdStreamingEndLbn != 0xFFFFFFFFu && g_cdStreamingLbn >= g_cdStreamingEndLbn;
+            lock.unlock();
+            if (eof)
             {
                 notifyMpegCdStreamEof(runtime);
             }
@@ -911,6 +954,7 @@ namespace ps2_stubs
         }
 
         state.requestedSectors = sectors;
+        lock.unlock();
         continueCdStRead(rdram, ctx, runtime, state);
     }
 
@@ -921,6 +965,7 @@ namespace ps2_stubs
 
     void sceCdStResume(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         g_cdStreamTiming.paused = false;
         g_cdStreamTiming.lastVSyncTick = currentCdStreamTick(runtime);
         setReturnS32(ctx, 1);
@@ -928,12 +973,14 @@ namespace ps2_stubs
 
     void sceCdStSeek(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         restartCdStreamAt(getRegU32(ctx, 4), runtime);
         setReturnS32(ctx, 1);
     }
 
     void sceCdStSeekF(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         restartCdStreamAt(getRegU32(ctx, 4), runtime);
         setReturnS32(ctx, 1);
     }
@@ -943,18 +990,17 @@ namespace ps2_stubs
         const uint32_t lbn = getRegU32(ctx, 4);
         const uint32_t modeAddr = getRegU32(ctx, 5);
         uint8_t spindleControl = 0u;
-        if (const uint8_t *mode = getConstMemPtr(rdram, modeAddr); mode)
+        if (const uint8_t *mode = getConstMemRange(rdram, modeAddr, 2u); mode)
         {
             spindleControl = mode[1u];
         }
 
+        std::unique_lock<std::mutex> lock(g_cdStateMutex);
         restartCdStreamAt(lbn, runtime);
         g_cdStreamTiming.active = true;
         g_cdStreamTiming.paused = false;
         g_cdStreamTiming.sectorsPerSecond = dvdStreamSectorsPerSecond(spindleControl);
         g_cdStReadTraceCount = 0u;
-
-        notifyMpegCdStreamStart(runtime);
 
         std::cerr << "[sceCdStStart] lbn=0x" << std::hex << g_cdStreamingLbn
                   << " endLbn=0x" << g_cdStreamingEndLbn << std::dec
@@ -962,11 +1008,15 @@ namespace ps2_stubs
                   << " buffer=" << g_cdStreamTiming.capacitySectors << " sectors"
                   << " bank=" << g_cdStreamTiming.sectorsPerBank << " sectors"
                   << std::endl;
+        lock.unlock();
+
+        notifyMpegCdStreamStart(runtime);
         setReturnS32(ctx, 1);
     }
 
     void sceCdStStat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         const uint32_t buffered = bufferedCdStreamSectors(runtime);
         const uint32_t bankSize = std::max(1u, g_cdStreamTiming.sectorsPerBank);
         setReturnS32(ctx, static_cast<int32_t>((buffered / bankSize) * bankSize));
@@ -974,9 +1024,12 @@ namespace ps2_stubs
 
     void sceCdStStop(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        updateCdStreamProduction(runtime);
-        g_cdStreamTiming.active = false;
-        g_cdStreamTiming.paused = false;
+        {
+            std::lock_guard<std::mutex> lock(g_cdStateMutex);
+            updateCdStreamProduction(runtime);
+            g_cdStreamTiming.active = false;
+            g_cdStreamTiming.paused = false;
+        }
         notifyMpegCdStreamEof(runtime);
         setReturnS32(ctx, 1);
     }
@@ -989,7 +1042,7 @@ namespace ps2_stubs
     void sceCdTrayReq(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t statusPtr = getRegU32(ctx, 5);
-        if (uint32_t *status = reinterpret_cast<uint32_t *>(getMemPtr(rdram, statusPtr)); status)
+        if (uint32_t *status = reinterpret_cast<uint32_t *>(getMemRange(rdram, statusPtr, sizeof(uint32_t))); status)
         {
             *status = 0;
         }
@@ -1005,6 +1058,7 @@ namespace ps2_stubs
 {
     void cdStubStateIo(ps2x::state::Archive &ar)
     {
+        std::lock_guard<std::mutex> lock(g_cdStateMutex);
         ar(g_cdStreamTiming, g_lastCdError, g_cdMode, g_cdStreamingLbn, g_cdStreamingEndLbn, g_cdInitialized,
            g_nextPseudoLbn);
 

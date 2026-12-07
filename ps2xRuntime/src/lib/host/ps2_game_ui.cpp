@@ -22,6 +22,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -266,6 +268,130 @@ namespace
         return true;
     }
 
+    struct CachedRgbaPng
+    {
+        int w = 0;
+        int h = 0;
+        std::vector<uint8_t> pixels;
+    };
+
+    std::mutex g_pngCacheMutex;
+    std::unordered_map<std::string, std::shared_ptr<const CachedRgbaPng>> g_pngCache;
+
+    void invalidatePngCache(const std::string &path)
+    {
+        std::lock_guard<std::mutex> lock(g_pngCacheMutex);
+        if (path.empty())
+            g_pngCache.clear();
+        else
+            g_pngCache.erase(path);
+    }
+
+    std::shared_ptr<const CachedRgbaPng> loadVirtualPngRgba(const char *path)
+    {
+        if (!path || !*path)
+            return nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_pngCacheMutex);
+            const auto it = g_pngCache.find(path);
+            if (it != g_pngCache.end())
+                return it->second;
+        }
+        std::vector<uint8_t> bytes;
+        if (!readWholeRmlFile(path, bytes))
+            return nullptr;
+        int w = 0, h = 0, comp = 0;
+        stbi_uc *decoded = stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &comp, 4);
+        if (!decoded || w <= 0 || h <= 0)
+        {
+            if (decoded)
+                stbi_image_free(decoded);
+            return nullptr;
+        }
+        auto entry = std::make_shared<CachedRgbaPng>();
+        entry->w = w;
+        entry->h = h;
+        const size_t nbytes = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        entry->pixels.assign(decoded, decoded + nbytes);
+        stbi_image_free(decoded);
+
+        std::lock_guard<std::mutex> lock(g_pngCacheMutex);
+        auto [it, inserted] = g_pngCache.emplace(path, entry);
+        return it->second;
+    }
+
+    void sampleRgbaBilinear(const CachedRgbaPng &img, float u, float v, uint8_t out[4])
+    {
+        const float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(std::max(1, img.w - 1));
+        const float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(std::max(1, img.h - 1));
+        const int x0 = std::clamp(static_cast<int>(std::floor(fx)), 0, img.w - 1);
+        const int y0 = std::clamp(static_cast<int>(std::floor(fy)), 0, img.h - 1);
+        const int x1 = std::min(x0 + 1, img.w - 1);
+        const int y1 = std::min(y0 + 1, img.h - 1);
+        const float tx = fx - static_cast<float>(x0);
+        const float ty = fy - static_cast<float>(y0);
+        const size_t idx00 = (static_cast<size_t>(y0) * img.w + x0) * 4u;
+        const size_t idx10 = (static_cast<size_t>(y0) * img.w + x1) * 4u;
+        const size_t idx01 = (static_cast<size_t>(y1) * img.w + x0) * 4u;
+        const size_t idx11 = (static_cast<size_t>(y1) * img.w + x1) * 4u;
+        for (int c = 0; c < 4; ++c)
+        {
+            const float a = img.pixels[idx00 + c] + (img.pixels[idx10 + c] - img.pixels[idx00 + c]) * tx;
+            const float b = img.pixels[idx01 + c] + (img.pixels[idx11 + c] - img.pixels[idx01 + c]) * tx;
+            out[c] = static_cast<uint8_t>(std::clamp(std::lround(a + (b - a) * ty), 0l, 255l));
+        }
+    }
+
+    void alphaOverPremulPixel(uint8_t *dstStraight, uint8_t pr, uint8_t pg, uint8_t pb, uint8_t pa)
+    {
+        if (pa == 0u)
+            return;
+        const float sa = static_cast<float>(pa) / 255.0f;
+        const float invSa = 1.0f - sa;
+        const float da = static_cast<float>(dstStraight[3]) / 255.0f;
+        const float outA = sa + da * invSa;
+        if (outA <= 1e-4f)
+        {
+            dstStraight[0] = dstStraight[1] = dstStraight[2] = dstStraight[3] = 0u;
+            return;
+        }
+        const float srcPrem[3] = {static_cast<float>(pr), static_cast<float>(pg), static_cast<float>(pb)};
+        for (int c = 0; c < 3; ++c)
+        {
+            const float dstPrem = static_cast<float>(dstStraight[c]) * da;
+            const float outPrem = srcPrem[c] + dstPrem * invSa;
+            dstStraight[c] = static_cast<uint8_t>(std::clamp(std::lround(outPrem / outA), 0l, 255l));
+        }
+        dstStraight[3] = static_cast<uint8_t>(std::clamp(std::lround(outA * 255.0f), 0l, 255l));
+    }
+
+    ps2gameui::JudgmentRingShaderDrawFn g_ringShaderDrawFn = nullptr;
+    void *g_ringShaderUserData = nullptr;
+    float g_renderTimeSec = 0.0f;
+
+    struct RingShaderPayload
+    {
+        ps2gameui::JudgmentRingShaderParams params;
+        ImTextureData *dialTex = nullptr;
+        ImTextureData *hubTex = nullptr;
+        float displayW = 0.0f;
+        float displayH = 0.0f;
+    };
+
+    void executeJudgmentRingCallback(const ImDrawList *, const ImDrawCmd *pcmd)
+    {
+        if (!pcmd || !pcmd->UserCallbackData || !g_ringShaderDrawFn)
+            return;
+        const auto *payload = static_cast<const RingShaderPayload *>(pcmd->UserCallbackData);
+        ps2gameui::JudgmentRingShaderParams resolved = payload->params;
+        if (payload->dialTex)
+            resolved.dialTexId = static_cast<uint64_t>(payload->dialTex->GetTexID());
+        if (payload->hubTex)
+            resolved.hubTexId = static_cast<uint64_t>(payload->hubTex->GetTexID());
+        const float clip[4] = {pcmd->ClipRect.x, pcmd->ClipRect.y, pcmd->ClipRect.z, pcmd->ClipRect.w};
+        g_ringShaderDrawFn(resolved, clip, payload->displayW, payload->displayH, g_ringShaderUserData);
+    }
+
     // ---- Shared RenderInterface targeting either pause-menu ImDrawList or HUD ImDrawList ----
 
     class RmlImGuiRenderInterface final : public Rml::RenderInterface
@@ -277,6 +403,54 @@ namespace
         {
             m_targetDrawList = dl;
             m_display = ImVec2(width, height);
+        }
+
+        void clearRingCallbacks()
+        {
+            m_ringCallbacks.clear();
+        }
+
+        ImTextureData *findTextureBySource(const std::string &source) const
+        {
+            const auto it = m_sourceMap.find(source);
+            return (it != m_sourceMap.end()) ? it->second : nullptr;
+        }
+
+        void markTextureUsed(ImTextureData *tex)
+        {
+            if (tex)
+                m_usedThisFrame.insert(tex);
+        }
+
+        bool emitJudgmentRingCallback(const ps2gameui::JudgmentRingShaderParams &params,
+                                      ImTextureData *dialTex,
+                                      ImTextureData *hubTex)
+        {
+            if (!g_ringShaderDrawFn || !dialTex || !hubTex)
+                return false;
+            ImDrawList *dl = m_targetDrawList;
+            if (!dl && ImGui::GetCurrentContext())
+                dl = ImGui::GetForegroundDrawList();
+            if (!dl || m_display.x <= 1.0f || m_display.y <= 1.0f)
+                return false;
+
+            m_usedThisFrame.insert(dialTex);
+            m_usedThisFrame.insert(hubTex);
+
+            auto &payload = m_ringCallbacks.emplace_back();
+            payload.params = params;
+            payload.dialTex = dialTex;
+            payload.hubTex = hubTex;
+            payload.displayW = m_display.x;
+            payload.displayH = m_display.y;
+
+            dl->PushClipRect(m_scissor ? m_clipMin : ImVec2(0.0f, 0.0f),
+                             m_scissor ? m_clipMax : m_display,
+                             false);
+            dl->AddCallback(&executeJudgmentRingCallback, &payload, 0u);
+            dl->AddCallback(ImDrawCallback_ResetRenderState, nullptr, 0u);
+            dl->PopClipRect();
+            return true;
         }
 
         Rml::CompiledGeometryHandle CompileGeometry(Rml::Span<const Rml::Vertex> vertices,
@@ -360,17 +534,75 @@ namespace
                                                            fileBytes.size());
                 if (!doc)
                     return 0;
+
+                auto renderBgraToRgba = [&](int rw, int rh) -> lunasvg::Bitmap {
+                    lunasvg::Bitmap rendered = doc->renderToBitmap(rw, rh);
+                    if (rendered.valid() && rendered.data())
+                    {
+                        const size_t n = static_cast<size_t>(rendered.width()) * static_cast<size_t>(rendered.height()) * 4u;
+                        uint8_t *p = rendered.data();
+                        for (size_t i = 0; i < n; i += 4u)
+                            std::swap(p[i], p[i + 2u]);
+                    }
+                    return rendered;
+                };
+
+                if (source.rfind("mem://sh_prompt_", 0) == 0 && source.find("_hc") == std::string::npos)
+                {
+                    const bool wide = (doc->width() > doc->height() * 1.15);
+                    if (auto bezel = loadVirtualPngRgba(wide ? "mem://sh_prompt_pill.png" : "mem://sh_prompt_bezel.png"))
+                    {
+                        lunasvg::Bitmap glyphBmp = renderBgraToRgba(bezel->w, bezel->h);
+                        if (glyphBmp.valid() && glyphBmp.data())
+                        {
+                            const uint8_t *gp = glyphBmp.data();
+                            std::vector<uint8_t> comp = bezel->pixels;
+                            const int bw = bezel->w;
+                            const int bh = bezel->h;
+                            const int gw = static_cast<int>(glyphBmp.width());
+                            const int gh = static_cast<int>(glyphBmp.height());
+                            // Dark engraved drop shadow under glyph strokes
+                            for (int y = 0; y < bh; ++y)
+                            {
+                                const int sy = y - 2;
+                                if (sy < 0 || sy >= gh)
+                                    continue;
+                                for (int x = 0; x < bw; ++x)
+                                {
+                                    const int sx = x - 1;
+                                    if (sx < 0 || sx >= gw)
+                                        continue;
+                                    const uint8_t ga = gp[(static_cast<size_t>(sy) * gw + sx) * 4u + 3u];
+                                    if (ga > 4u)
+                                    {
+                                        const uint8_t sa = static_cast<uint8_t>((static_cast<int>(ga) * 185) / 255);
+                                        alphaOverPremulPixel(&comp[(static_cast<size_t>(y) * bw + x) * 4u], 0u, 0u, 0u, sa);
+                                    }
+                                }
+                            }
+                            for (int y = 0; y < bh && y < gh; ++y)
+                            {
+                                for (int x = 0; x < bw && x < gw; ++x)
+                                {
+                                    const uint8_t *spx = &gp[(static_cast<size_t>(y) * gw + x) * 4u];
+                                    alphaOverPremulPixel(&comp[(static_cast<size_t>(y) * bw + x) * 4u],
+                                                         spx[0], spx[1], spx[2], spx[3]);
+                                }
+                            }
+                            textureDimensions = {bw, bh};
+                            return rememberSource(source, createTextureFromStraightRgba(comp.data(), bw, bh));
+                        }
+                    }
+                }
+
                 const int w = std::max(1, static_cast<int>(std::lround(doc->width() > 0.5 ? doc->width() : 64.0)));
                 const int h = std::max(1, static_cast<int>(std::lround(doc->height() > 0.5 ? doc->height() : 64.0)));
-                lunasvg::Bitmap bmp = doc->renderToBitmap(w, h);
+                lunasvg::Bitmap bmp = renderBgraToRgba(w, h);
                 if (!bmp.valid() || !bmp.data())
                     return 0;
-                const size_t byteCount = static_cast<size_t>(bmp.width()) * static_cast<size_t>(bmp.height()) * 4u;
-                uint8_t *px = bmp.data();
-                for (size_t i = 0; i < byteCount; i += 4u)
-                    std::swap(px[i], px[i + 2u]);
+
                 textureDimensions = {static_cast<int>(bmp.width()), static_cast<int>(bmp.height())};
-                return createTextureFromPremultipliedRgba(px, textureDimensions.x, textureDimensions.y);
+                return rememberSource(source, createTextureFromPremultipliedRgba(bmp.data(), textureDimensions.x, textureDimensions.y));
             }
 
             int w = 0, h = 0, comp = 0;
@@ -381,7 +613,7 @@ namespace
                 if (w > 0 && h > 0)
                 {
                     textureDimensions = {w, h};
-                    tex = createTextureFromStraightRgba(decoded, w, h);
+                    tex = rememberSource(source, createTextureFromStraightRgba(decoded, w, h));
                 }
                 stbi_image_free(decoded);
                 return tex;
@@ -390,8 +622,50 @@ namespace
             std::vector<uint8_t> tgaRgba;
             if (decodeUncompressedTga(fileBytes, tgaRgba, w, h))
             {
+                if (source.rfind("mem://sh_face_", 0) == 0)
+                {
+                    bool hasSculptedAlpha = false;
+                    for (size_t pi = 3u; pi < tgaRgba.size(); pi += 4u)
+                    {
+                        if (tgaRgba[pi] < 240u)
+                        {
+                            hasSculptedAlpha = true;
+                            break;
+                        }
+                    }
+                    if (!hasSculptedAlpha)
+                    {
+                        if (auto mask = loadVirtualPngRgba("mem://sh_portrait_mask.png"))
+                        {
+                            for (int y = 0; y < h; ++y)
+                            {
+                                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
+                                for (int x = 0; x < w; ++x)
+                                {
+                                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
+                                    uint8_t mpx[4];
+                                    sampleRgbaBilinear(*mask, u, v, mpx);
+                                    uint8_t *px = &tgaRgba[(static_cast<size_t>(y) * w + x) * 4u];
+                                    const int ma = mpx[3];
+                                    const int newA = (static_cast<int>(px[3]) * ma) / 255;
+                                    if (ma > 10 && ma < 245)
+                                    {
+                                        // Torn paper fiber warmth at frayed border
+                                        const float rim = (1.0f - static_cast<float>(ma) / 255.0f) * 0.52f;
+                                        for (int c = 0; c < 3; ++c)
+                                        {
+                                            const float blended = px[c] + (static_cast<float>(mpx[c]) - px[c]) * rim;
+                                            px[c] = static_cast<uint8_t>(std::clamp(std::lround(blended), 0l, 255l));
+                                        }
+                                    }
+                                    px[3] = static_cast<uint8_t>(newA);
+                                }
+                            }
+                        }
+                    }
+                }
                 textureDimensions = {w, h};
-                return createTextureFromStraightRgba(tgaRgba.data(), w, h);
+                return rememberSource(source, createTextureFromStraightRgba(tgaRgba.data(), w, h));
             }
 
             return 0;
@@ -409,6 +683,7 @@ namespace
             auto *tex = reinterpret_cast<ImTextureData *>(texture);
             if (!tex || shuttingDown)
                 return;
+            eraseSourceForTexture(tex);
             if (std::find(m_dying.begin(), m_dying.end(), tex) != m_dying.end())
                 return;
             m_textures.erase(std::remove(m_textures.begin(), m_textures.end(), tex), m_textures.end());
@@ -526,9 +801,28 @@ namespace
             m_textures.clear();
             m_dying.clear();
             m_usedThisFrame.clear();
+            m_sourceMap.clear();
+            m_ringCallbacks.clear();
         }
 
     private:
+        Rml::TextureHandle rememberSource(const std::string &source, Rml::TextureHandle tex)
+        {
+            if (tex != 0 && !source.empty())
+                m_sourceMap[source] = reinterpret_cast<ImTextureData *>(tex);
+            return tex;
+        }
+
+        void eraseSourceForTexture(ImTextureData *tex)
+        {
+            for (auto it = m_sourceMap.begin(); it != m_sourceMap.end();)
+            {
+                if (it->second == tex)
+                    it = m_sourceMap.erase(it);
+                else
+                    ++it;
+            }
+        }
         static void eraseTextureFromImGui(ImTextureData *tex)
         {
             if (!tex || !ImGui::GetCurrentContext())
@@ -605,6 +899,8 @@ namespace
         std::vector<ImTextureData *> m_textures;
         std::vector<ImTextureData *> m_dying;
         std::unordered_set<ImTextureData *> m_usedThisFrame;
+        std::unordered_map<std::string, ImTextureData *> m_sourceMap;
+        std::deque<RingShaderPayload> m_ringCallbacks;
     };
 
     std::unique_ptr<RmlHostFileInterface> g_fileInterface;
@@ -819,8 +1115,8 @@ namespace
         const bool wide = (g.svgMarkup.find("width=\"36dp\"") != std::string::npos);
         out += "<img class=\"prompt-svg-img\" src=\"";
         appendXmlEscaped(out, path);
-        out += wide ? "\" style=\"width: 27dp; height: 18dp;\"/>"
-                    : "\" style=\"width: 18dp; height: 18dp;\"/>";
+        out += wide ? "\" style=\"width: 33dp; height: 22dp;\"/>"
+                    : "\" style=\"width: 22dp; height: 22dp;\"/>";
     }
 
     // Maps remapped 0x100030[0..3] physical slots (0=East/Circle, 1=South/Cross, 2=North/Triangle, 3=West/Square)
@@ -846,6 +1142,7 @@ namespace
                               bool pillWide = false)
     {
         const int w = pillWide ? 36 : 24;
+        const bool useMedallion = (bgHex != "#000000") && ps2gameui::hasVirtualFile("mem://sh_prompt_bezel.png");
         std::string s;
         s.reserve(256);
         s += "<svg width=\"";
@@ -853,7 +1150,22 @@ namespace
         s += "dp\" height=\"24dp\" viewBox=\"0 0 ";
         s += std::to_string(w);
         s += " 24\">";
-        if (pillWide)
+        if (useMedallion)
+        {
+            if (pillWide)
+            {
+                s += "<rect x=\"3\" y=\"4\" width=\"30\" height=\"16\" rx=\"5\" fill=\"none\" stroke=\"";
+                s += strokeHex;
+                s += "\" stroke-opacity=\"0.38\" stroke-width=\"1.0\"/>";
+            }
+            else
+            {
+                s += "<circle cx=\"12\" cy=\"12\" r=\"9.0\" fill=\"none\" stroke=\"";
+                s += strokeHex;
+                s += "\" stroke-opacity=\"0.42\" stroke-width=\"1.0\"/>";
+            }
+        }
+        else if (pillWide)
         {
             s += "<rect x=\"1.5\" y=\"3\" width=\"33\" height=\"18\" rx=\"5\" fill=\"";
             s += bgHex;
@@ -887,24 +1199,24 @@ namespace
         switch (ch)
         {
         case 'A':
-            s += "<path d=\"M8.4 17 L12 7 L15.6 17 M9.5 13.8 H14.5\" fill=\"none\" stroke=\"";
+            s += "<path d=\"M8.2 17 L12 6.8 L15.8 17 M9.4 13.8 H14.6\" fill=\"none\" stroke=\"";
             s += colorHex;
-            s += "\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>";
+            s += "\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>";
             break;
         case 'B':
-            s += "<path d=\"M9 7 V17 H13.2 C15.2 17 15.4 12.2 12.9 12 H9 M12.9 12 C15 11.8 14.8 7 12.7 7 H9\" fill=\"none\" stroke=\"";
+            s += "<path d=\"M8.8 6.8 V17.2 H13.2 C15.4 17.2 15.6 12.2 12.9 12 H8.8 M12.9 12 C15.2 11.8 15 6.8 12.7 6.8 H8.8\" fill=\"none\" stroke=\"";
             s += colorHex;
-            s += "\" stroke-width=\"2.0\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>";
+            s += "\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>";
             break;
         case 'X':
-            s += "<path d=\"M8.3 7.5 L15.7 16.5 M15.7 7.5 L8.3 16.5\" fill=\"none\" stroke=\"";
+            s += "<path d=\"M8.1 7.3 L15.9 16.7 M15.9 7.3 L8.1 16.7\" fill=\"none\" stroke=\"";
             s += colorHex;
-            s += "\" stroke-width=\"2.2\" stroke-linecap=\"round\"/>";
+            s += "\" stroke-width=\"2.6\" stroke-linecap=\"round\"/>";
             break;
         case 'Y':
-            s += "<path d=\"M8.2 7.5 L12 12.6 L15.8 7.5 M12 12.6 V17.2\" fill=\"none\" stroke=\"";
+            s += "<path d=\"M8.0 7.3 L12 12.6 L16.0 7.3 M12 12.6 V17.4\" fill=\"none\" stroke=\"";
             s += colorHex;
-            s += "\" stroke-width=\"2.1\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>";
+            s += "\" stroke-width=\"2.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/>";
             break;
         default:
             s += "<circle cx=\"12\" cy=\"12\" r=\"4\" fill=\"";
@@ -947,6 +1259,26 @@ namespace
             g_virtualFiles.emplace(kPagerNextPath, kPagerNextSvg);
     }
 
+    const char *triRightSrc()
+    {
+        return ps2gameui::hasVirtualFile("mem://sh_cursor_gold.png") ? "mem://sh_cursor_gold.png" : kTriRightPath;
+    }
+
+    const char *triDownSrc()
+    {
+        return ps2gameui::hasVirtualFile("mem://sh_keywait_gold.png") ? "mem://sh_keywait_gold.png" : kTriDownPath;
+    }
+
+    const char *pagerPrevSrc()
+    {
+        return ps2gameui::hasVirtualFile("mem://sh_pager_prev.png") ? "mem://sh_pager_prev.png" : kPagerPrevPath;
+    }
+
+    const char *pagerNextSrc()
+    {
+        return ps2gameui::hasVirtualFile("mem://sh_pager_next.png") ? "mem://sh_pager_next.png" : kPagerNextPath;
+    }
+
     inline Rml::ColourbPremultiplied premulCol(uint8_t r, uint8_t g, uint8_t b, uint8_t a, float opacity = 1.0f)
     {
         return Rml::Colourb(r, g, b, a).ToPremultiplied(opacity);
@@ -967,6 +1299,33 @@ namespace
         return Rml::Colourb(mix(a.red, b.red), mix(a.green, b.green), mix(a.blue, b.blue), mix(a.alpha, b.alpha));
     }
 
+    void appendUvQuad(Rml::Mesh &mesh,
+                      float x0,
+                      float y0,
+                      float x1,
+                      float y1,
+                      float u0,
+                      float v0,
+                      float u1,
+                      float v1,
+                      Rml::ColourbPremultiplied tl,
+                      Rml::ColourbPremultiplied tr,
+                      Rml::ColourbPremultiplied br,
+                      Rml::ColourbPremultiplied bl)
+    {
+        const int base = static_cast<int>(mesh.vertices.size());
+        mesh.vertices.push_back({{x0, y0}, tl, {u0, v0}});
+        mesh.vertices.push_back({{x1, y0}, tr, {u1, v0}});
+        mesh.vertices.push_back({{x1, y1}, br, {u1, v1}});
+        mesh.vertices.push_back({{x0, y1}, bl, {u0, v1}});
+        mesh.indices.push_back(base + 0);
+        mesh.indices.push_back(base + 1);
+        mesh.indices.push_back(base + 2);
+        mesh.indices.push_back(base + 0);
+        mesh.indices.push_back(base + 2);
+        mesh.indices.push_back(base + 3);
+    }
+
     void appendColoredQuad(Rml::Mesh &mesh,
                            float x0,
                            float y0,
@@ -977,17 +1336,7 @@ namespace
                            Rml::ColourbPremultiplied br,
                            Rml::ColourbPremultiplied bl)
     {
-        const int base = static_cast<int>(mesh.vertices.size());
-        mesh.vertices.push_back({{x0, y0}, tl, {0.0f, 0.0f}});
-        mesh.vertices.push_back({{x1, y0}, tr, {1.0f, 0.0f}});
-        mesh.vertices.push_back({{x1, y1}, br, {1.0f, 1.0f}});
-        mesh.vertices.push_back({{x0, y1}, bl, {0.0f, 1.0f}});
-        mesh.indices.push_back(base + 0);
-        mesh.indices.push_back(base + 1);
-        mesh.indices.push_back(base + 2);
-        mesh.indices.push_back(base + 0);
-        mesh.indices.push_back(base + 2);
-        mesh.indices.push_back(base + 3);
+        appendUvQuad(mesh, x0, y0, x1, y1, 0.0f, 0.0f, 1.0f, 1.0f, tl, tr, br, bl);
     }
 
     void appendMultiStopMesh(Rml::Mesh &mesh,
@@ -1008,10 +1357,66 @@ namespace
             const auto c0 = toStopPremul(stops[i].second, opacity);
             const auto c1 = toStopPremul(stops[i + 1u].second, opacity);
             if (vertical)
-                appendColoredQuad(mesh, 0.0f, t0 * h, w, t1 * h, c0, c0, c1, c1);
+                appendUvQuad(mesh, 0.0f, t0 * h, w, t1 * h, 0.0f, t0, 1.0f, t1, c0, c0, c1, c1);
             else
-                appendColoredQuad(mesh, t0 * w, 0.0f, t1 * w, h, c0, c1, c1, c0);
+                appendUvQuad(mesh, t0 * w, 0.0f, t1 * w, h, t0, 0.0f, t1, 1.0f, c0, c1, c1, c0);
         }
+    }
+
+    void appendNineSliceMesh(Rml::Mesh &mesh,
+                             float w,
+                             float h,
+                             float cornerPx,
+                             float uvMargin,
+                             Rml::ColourbPremultiplied col)
+    {
+        if (w <= 1.0f || h <= 1.0f)
+            return;
+        const float c = std::min({cornerPx, w * 0.36f, h * 0.36f});
+        const float cw = c;
+        const float ch = c;
+        const float xs[4] = {0.0f, cw, w - cw, w};
+        const float ys[4] = {0.0f, ch, h - ch, h};
+        const float us[4] = {0.0f, uvMargin, 1.0f - uvMargin, 1.0f};
+        const float vs[4] = {0.0f, uvMargin, 1.0f - uvMargin, 1.0f};
+        for (int r = 0; r < 3; ++r)
+        {
+            if (ys[r + 1] <= ys[r])
+                continue;
+            for (int c = 0; c < 3; ++c)
+            {
+                if (xs[c + 1] <= xs[c])
+                    continue;
+                appendUvQuad(mesh, xs[c], ys[r], xs[c + 1], ys[r + 1],
+                             us[c], vs[r], us[c + 1], vs[r + 1], col, col, col, col);
+            }
+        }
+    }
+
+    void appendHollowShadow(Rml::Mesh &mesh, float w, float h, float opacity)
+    {
+        const float ox = 1.5f;
+        const float oy = 2.0f;
+        const float bar = 1.5f;
+        const auto cIn = premulCol(0, 0, 0, 72, opacity);
+        const auto cOut = toStopPremul({0, 0, 0, 0}, opacity);
+        // Outer edge shadow strips only (keeps center glass 100% transparent for stacked WINFRAME windows).
+        appendUvQuad(mesh, ox, h, w + ox, h + oy + bar, 0.f, 0.f, 1.f, 1.f, cIn, cIn, cOut, cOut);
+        appendUvQuad(mesh, w, oy, w + ox + bar, h, 0.f, 0.f, 1.f, 1.f, cIn, cOut, cOut, cIn);
+    }
+
+    void appendPanelDropShadow(Rml::Mesh &mesh, float w, float h, float opacity)
+    {
+        const float ox = 3.0f;
+        const float oy = 5.0f;
+        const float spread = 6.0f;
+        const auto cIn = premulCol(0, 0, 0, 148, opacity);
+        const auto cOut = toStopPremul({0, 0, 0, 0}, opacity);
+        appendUvQuad(mesh, ox, oy, w + ox, h + oy, 0.f, 0.f, 1.f, 1.f, cIn, cIn, cIn, cIn);
+        appendUvQuad(mesh, ox, oy - spread, w + ox, oy, 0.f, 0.f, 1.f, 1.f, cOut, cOut, cIn, cIn);
+        appendUvQuad(mesh, ox, h + oy, w + ox, h + oy + spread, 0.f, 0.f, 1.f, 1.f, cIn, cIn, cOut, cOut);
+        appendUvQuad(mesh, ox - spread, oy, ox, h + oy, 0.f, 0.f, 1.f, 1.f, cOut, cIn, cIn, cOut);
+        appendUvQuad(mesh, w + ox, oy, w + ox + spread, h + oy, 0.f, 0.f, 1.f, 1.f, cIn, cOut, cOut, cIn);
     }
 
     uint64_t hashCombine(uint64_t seed, uint64_t val)
@@ -1043,6 +1448,23 @@ namespace
             BtlCmdHc,
             BtlHint,
             BtlHintHc,
+            PromptStrip,
+            GothicPanel,
+            GothicSearch,
+            GothicAlarm,
+            GothicTimer,
+            GothicEnd,
+            GothicTitleMenu,
+            TitleRibbon,
+            StatusSeal,
+            WinFrameHd,
+        };
+
+        struct DecoData
+        {
+            Rml::Geometry geo;
+            Rml::Geometry shadowGeo;
+            std::unique_ptr<Rml::TextureSource> tex;
         };
 
         explicit ShFxDecorator(Preset p) : m_preset(p) {}
@@ -1058,22 +1480,43 @@ namespace
             const float opacity = element->GetComputedValues().opacity();
 
             Rml::Mesh mesh;
+            Rml::Mesh shadowMesh;
+            const char *texPath = nullptr;
+            const bool hasWash = ps2gameui::hasVirtualFile("mem://sh_wash_grain.png");
+            const bool hasGothic = ps2gameui::hasVirtualFile("mem://sh_gothic_panel.png");
+            const bool hasWinFrame = ps2gameui::hasVirtualFile("mem://sh_winframe_hd.png");
+            const bool hasFlourish = ps2gameui::hasVirtualFile("mem://sh_title_flourish.png");
+            const bool hasStatusSeal = ps2gameui::hasVirtualFile("mem://sh_status_seal.png");
+
+            auto addFallbackPanel = [&](Rml::Colourb bg, Rml::Colourb borderCol, float bPx) {
+                appendPanelDropShadow(shadowMesh, sz.x, sz.y, opacity);
+                const auto bc = toStopPremul(borderCol, opacity);
+                const auto fc = toStopPremul(bg, opacity);
+                appendColoredQuad(mesh, 0.0f, 0.0f, sz.x, sz.y, bc, bc, bc, bc);
+                if (sz.x > bPx * 2.0f && sz.y > bPx * 2.0f)
+                    appendColoredQuad(mesh, bPx, bPx, sz.x - bPx, sz.y - bPx, fc, fc, fc, fc);
+            };
+
             switch (m_preset)
             {
             case Preset::DialogBand:
+                if (hasWash)
+                    texPath = "mem://sh_wash_grain.png";
                 appendMultiStopMesh(mesh, sz.x, sz.y, true,
-                                    {{0.00f, {4, 4, 6, 0}},
-                                     {0.11f, {4, 4, 6, 179}},
-                                     {0.88f, {4, 4, 6, 194}},
-                                     {1.00f, {4, 4, 6, 31}}},
+                                    {{0.00f, {6, 6, 8, 0}},
+                                     {0.11f, {8, 8, 12, 184}},
+                                     {0.88f, {7, 7, 10, 198}},
+                                     {1.00f, {6, 6, 8, 32}}},
                                     opacity);
                 break;
             case Preset::DialogBandSubBg:
+                if (hasWash)
+                    texPath = "mem://sh_wash_grain.png";
                 appendMultiStopMesh(mesh, sz.x, sz.y, true,
-                                    {{0.00f, {2, 2, 4, 0}},
-                                     {0.10f, {2, 2, 4, 212}},
-                                     {0.89f, {2, 2, 4, 224}},
-                                     {1.00f, {2, 2, 4, 44}}},
+                                    {{0.00f, {4, 4, 6, 0}},
+                                     {0.10f, {4, 4, 7, 214}},
+                                     {0.89f, {4, 4, 7, 226}},
+                                     {1.00f, {4, 4, 6, 44}}},
                                     opacity);
                 break;
             case Preset::DialogBandHc:
@@ -1130,11 +1573,13 @@ namespace
                 break;
             }
             case Preset::BtlBanner:
+                if (hasWash)
+                    texPath = "mem://sh_wash_grain.png";
                 appendMultiStopMesh(mesh, sz.x, sz.y, false,
-                                    {{0.00f, {42, 36, 30, 0}},
-                                     {0.14f, {62, 53, 43, 224}},
-                                     {0.86f, {94, 81, 66, 230}},
-                                     {1.00f, {94, 81, 66, 0}}},
+                                    {{0.00f, {52, 44, 36, 0}},
+                                     {0.14f, {78, 66, 54, 226}},
+                                     {0.86f, {112, 96, 78, 232}},
+                                     {1.00f, {112, 96, 78, 0}}},
                                     opacity);
                 break;
             case Preset::BtlBannerHc:
@@ -1146,11 +1591,13 @@ namespace
                                     opacity);
                 break;
             case Preset::BtlCmd:
+                if (hasWash)
+                    texPath = "mem://sh_wash_grain.png";
                 appendMultiStopMesh(mesh, sz.x, sz.y, true,
-                                    {{0.00f, {110, 96, 78, 224}},
-                                     {0.55f, {64, 54, 42, 214}},
-                                     {0.88f, {20, 16, 12, 189}},
-                                     {1.00f, {14, 12, 10, 0}}},
+                                    {{0.00f, {132, 114, 92, 226}},
+                                     {0.55f, {78, 66, 51, 216}},
+                                     {0.88f, {26, 21, 16, 192}},
+                                     {1.00f, {18, 15, 12, 0}}},
                                     opacity);
                 break;
             case Preset::BtlCmdHc:
@@ -1161,10 +1608,12 @@ namespace
                                     opacity);
                 break;
             case Preset::BtlHint:
+                if (hasWash)
+                    texPath = "mem://sh_wash_grain.png";
                 appendMultiStopMesh(mesh, sz.x, sz.y, false,
-                                    {{0.00f, {58, 48, 38, 224}},
-                                     {0.72f, {38, 32, 26, 209}},
-                                     {1.00f, {24, 20, 16, 0}}},
+                                    {{0.00f, {72, 60, 48, 226}},
+                                     {0.72f, {48, 40, 32, 212}},
+                                     {1.00f, {28, 24, 20, 0}}},
                                     opacity);
                 break;
             case Preset::BtlHintHc:
@@ -1174,22 +1623,155 @@ namespace
                                      {1.00f, {8, 8, 8, 40}}},
                                     opacity);
                 break;
+            case Preset::PromptStrip:
+                if (hasWash)
+                    texPath = "mem://sh_wash_grain.png";
+                appendMultiStopMesh(mesh, sz.x, sz.y, false,
+                                    {{0.00f, {24, 20, 16, 0}},
+                                     {0.08f, {26, 21, 17, 224}},
+                                     {0.85f, {22, 18, 14, 218}},
+                                     {1.00f, {18, 14, 11, 0}}},
+                                    opacity);
+                break;
+            case Preset::GothicPanel:
+            case Preset::GothicEnd:
+            case Preset::GothicTitleMenu:
+                if (hasGothic)
+                {
+                    texPath = "mem://sh_gothic_panel.png";
+                    appendPanelDropShadow(shadowMesh, sz.x, sz.y, opacity);
+                    if (m_preset == Preset::GothicTitleMenu)
+                    {
+                        // Solid dark backing inside title gothic plate so underlying PS2 title text never ghosts through.
+                        const auto plate = premulCol(12, 10, 8, 255, opacity);
+                        appendUvQuad(shadowMesh, 4.0f, 4.0f, std::max(4.0f, sz.x - 4.0f), std::max(4.0f, sz.y - 4.0f),
+                                     0.f, 0.f, 1.f, 1.f, plate, plate, plate, plate);
+                    }
+                    const float corner = (m_preset == Preset::GothicEnd) ? 38.0f : 26.0f;
+                    const auto tint = (m_preset == Preset::GothicEnd)
+                                          ? premulCol(255, 248, 232, 246, opacity)
+                                          : premulCol(248, 242, 232, (m_preset == Preset::GothicTitleMenu) ? 255 : 242, opacity);
+                    appendNineSliceMesh(mesh, sz.x, sz.y, corner, 0.1875f, tint);
+                }
+                else
+                {
+                    const Rml::byte fallbackA = (m_preset == Preset::GothicTitleMenu) ? Rml::byte(255) : Rml::byte(232);
+                    addFallbackPanel({16, 14, 12, fallbackA}, {184, 152, 92, 200}, 1.5f);
+                }
+                break;
+            case Preset::GothicSearch:
+                if (hasGothic)
+                {
+                    texPath = "mem://sh_gothic_panel.png";
+                    appendPanelDropShadow(shadowMesh, sz.x, sz.y, opacity);
+                    appendNineSliceMesh(mesh, sz.x, sz.y, 26.0f, 0.1875f, premulCol(182, 228, 255, 244, opacity));
+                }
+                else
+                {
+                    addFallbackPanel({12, 14, 20, 234}, {104, 200, 216, 200}, 1.5f);
+                }
+                break;
+            case Preset::GothicAlarm:
+                if (hasGothic)
+                {
+                    texPath = "mem://sh_gothic_panel.png";
+                    appendPanelDropShadow(shadowMesh, sz.x, sz.y, opacity);
+                    appendNineSliceMesh(mesh, sz.x, sz.y, 16.0f, 0.1875f, premulCol(255, 126, 118, 242, opacity));
+                }
+                else
+                {
+                    addFallbackPanel({36, 4, 4, 232}, {255, 64, 64, 220}, 2.0f);
+                }
+                break;
+            case Preset::GothicTimer:
+                if (hasGothic)
+                {
+                    texPath = "mem://sh_gothic_panel.png";
+                    appendPanelDropShadow(shadowMesh, sz.x, sz.y, opacity);
+                    appendNineSliceMesh(mesh, sz.x, sz.y, 16.0f, 0.1875f, premulCol(255, 228, 174, 240, opacity));
+                }
+                else
+                {
+                    addFallbackPanel({12, 10, 10, 228}, {200, 164, 88, 210}, 1.5f);
+                }
+                break;
+            case Preset::TitleRibbon:
+                appendMultiStopMesh(shadowMesh, sz.x, sz.y, false,
+                                    {{0.00f, {10, 8, 8, 0}},
+                                     {0.18f, {12, 10, 10, 198}},
+                                     {0.82f, {12, 10, 10, 198}},
+                                     {1.00f, {10, 8, 8, 0}}},
+                                    opacity);
+                if (hasFlourish)
+                {
+                    texPath = "mem://sh_title_flourish.png";
+                    const auto col = premulCol(255, 236, 182, 180, opacity);
+                    appendUvQuad(mesh, sz.x * 0.04f, -sz.y * 0.12f, sz.x * 0.96f, sz.y * 1.12f,
+                                 0.0f, 0.0f, 1.0f, 1.0f, col, col, col, col);
+                }
+                else
+                {
+                    const auto bar = premulCol(200, 164, 88, 150, opacity);
+                    appendColoredQuad(mesh, 0.0f, 0.0f, sz.x, 1.0f, bar, bar, bar, bar);
+                    appendColoredQuad(mesh, 0.0f, sz.y - 1.0f, sz.x, sz.y, bar, bar, bar, bar);
+                }
+                break;
+            case Preset::StatusSeal:
+                if (hasStatusSeal)
+                {
+                    texPath = "mem://sh_status_seal.png";
+                    const auto col = premulCol(255, 232, 224, 248, opacity);
+                    appendUvQuad(mesh, 0.0f, 0.0f, sz.x, sz.y, 0.0f, 0.0f, 1.0f, 1.0f, col, col, col, col);
+                }
+                else
+                {
+                    addFallbackPanel({74, 20, 20, 232}, {255, 112, 112, 220}, 1.0f);
+                }
+                break;
+            case Preset::WinFrameHd:
+                if (hasWinFrame)
+                {
+                    texPath = "mem://sh_winframe_hd.png";
+                    appendHollowShadow(shadowMesh, sz.x, sz.y, opacity);
+                    appendNineSliceMesh(mesh, sz.x, sz.y, 6.5f, 0.117f, premulCol(255, 250, 240, 248, opacity));
+                }
+                break;
             }
-            if (!mesh)
+            if (!mesh && !shadowMesh)
                 return INVALID_DECORATORDATAHANDLE;
-            return reinterpret_cast<Rml::DecoratorDataHandle>(
-                new Rml::Geometry(element->GetRenderManager()->MakeGeometry(std::move(mesh))));
+            auto *d = new DecoData();
+            if (shadowMesh)
+                d->shadowGeo = element->GetRenderManager()->MakeGeometry(std::move(shadowMesh));
+            if (mesh)
+                d->geo = element->GetRenderManager()->MakeGeometry(std::move(mesh));
+            if (texPath)
+                d->tex = std::make_unique<Rml::TextureSource>(texPath, "");
+            return reinterpret_cast<Rml::DecoratorDataHandle>(d);
         }
 
         void ReleaseElementData(Rml::DecoratorDataHandle data) const override
         {
-            delete reinterpret_cast<Rml::Geometry *>(data);
+            delete reinterpret_cast<DecoData *>(data);
         }
 
         void RenderElement(Rml::Element *element, Rml::DecoratorDataHandle data) const override
         {
-            if (auto *geo = reinterpret_cast<Rml::Geometry *>(data))
-                geo->Render(element->GetAbsoluteOffset(Rml::BoxArea::Padding));
+            auto *d = reinterpret_cast<DecoData *>(data);
+            if (!d || !element)
+                return;
+            const Rml::Vector2f off = element->GetAbsoluteOffset(Rml::BoxArea::Padding);
+            if (d->shadowGeo)
+                d->shadowGeo.Render(off);
+            if (d->geo)
+            {
+                Rml::Texture tex{};
+                if (d->tex && element->GetRenderManager())
+                    tex = d->tex->GetTexture(*element->GetRenderManager());
+                if (tex)
+                    d->geo.Render(off, tex);
+                else
+                    d->geo.Render(off);
+            }
         }
 
     private:
@@ -1224,6 +1806,16 @@ namespace
                 {"btl-cmd-hc", P::BtlCmdHc},
                 {"btl-hint", P::BtlHint},
                 {"btl-hint-hc", P::BtlHintHc},
+                {"prompt-strip", P::PromptStrip},
+                {"gothic-panel", P::GothicPanel},
+                {"gothic-search", P::GothicSearch},
+                {"gothic-alarm", P::GothicAlarm},
+                {"gothic-timer", P::GothicTimer},
+                {"gothic-end", P::GothicEnd},
+                {"gothic-title-menu", P::GothicTitleMenu},
+                {"title-ribbon", P::TitleRibbon},
+                {"status-seal", P::StatusSeal},
+                {"winframe-hd", P::WinFrameHd},
             };
             for (const auto &kv : kTable)
             {
@@ -1258,7 +1850,8 @@ namespace
         {
             Rml::Element::OnAttributeChange(changed);
             if (changed.count("kind") || changed.count("src") || changed.count("pct") ||
-                changed.count("row") || changed.count("cb") || changed.count("hc"))
+                changed.count("row") || changed.count("mini") || changed.count("exp") ||
+                changed.count("cb") || changed.count("hc"))
             {
                 if (changed.count("kind"))
                 {
@@ -1301,6 +1894,8 @@ namespace
                 renderParchment(*rm, pos, sz);
             else if (kind == "slash-bars")
                 renderSlashBar(*rm, pos, sz);
+            else if (kind == "malice")
+                renderMalice(*rm, pos, sz);
             else if (kind == "ring")
                 renderJudgmentRing(*rm, pos, sz);
         }
@@ -1308,89 +1903,118 @@ namespace
     private:
         void renderPortrait(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
         {
-            if (m_dirty || m_lastSize != sz)
+            const bool hasMask = ps2gameui::hasVirtualFile("mem://sh_portrait_mask.png");
+            if (m_dirty || m_lastSize != sz || m_lastPortraitMasked != hasMask)
             {
                 m_lastSize = sz;
+                m_lastPortraitMasked = hasMask;
                 m_dirty = false;
-                static constexpr std::array<std::pair<float, float>, 20> kPoly = {{
-                    {10.f, 14.f}, {22.f, 7.f},  {36.f, 11.f}, {52.f, 5.f},  {68.f, 10.f},
-                    {84.f, 6.f},  {94.f, 16.f}, {91.f, 34.f}, {96.f, 52.f}, {90.f, 72.f},
-                    {95.f, 92.f}, {88.f, 110.f},{72.f, 117.f},{54.f, 113.f},{34.f, 119.f},
-                    {14.f, 114.f},{8.f, 96.f},  {12.f, 74.f}, {5.f, 54.f},  {11.f, 34.f},
-                }};
-                const int N = static_cast<int>(kPoly.size());
 
-                // Pass 1: soft feathered drop shadow (+2.5dp, +4dp)
-                Rml::Mesh shadowMesh;
-                const float shOx = sz.x * 0.025f;
-                const float shOy = sz.y * 0.032f;
-                const float cx = 0.5f * sz.x;
-                const float cy = 0.5f * sz.y;
-                shadowMesh.vertices.push_back({{cx + shOx, cy + shOy}, premulCol(0, 0, 0, 174), {0.f, 0.f}});
-                for (int i = 0; i < N; ++i)
+                if (hasMask)
                 {
-                    const float px = (kPoly[i].first / 102.0f) * sz.x;
-                    const float py = (kPoly[i].second / 122.0f) * sz.y;
-                    const float vx = px - cx;
-                    const float vy = py - cy;
-                    const float len = std::max(1.0f, std::sqrt(vx * vx + vy * vy));
-                    const float expand = 5.0f;
-                    shadowMesh.vertices.push_back({{px + shOx, py + shOy}, premulCol(0, 0, 0, 174), {0.f, 0.f}});
-                    shadowMesh.vertices.push_back({{px + shOx + (vx / len) * expand, py + shOy + (vy / len) * expand},
-                                                   premulCol(0, 0, 0, 0),
-                                                   {0.f, 0.f}});
-                }
-                for (int i = 0; i < N; ++i)
-                {
-                    const int i0 = 1 + i * 2;
-                    const int i1 = 1 + ((i + 1) % N) * 2;
-                    shadowMesh.indices.push_back(0);
-                    shadowMesh.indices.push_back(i0);
-                    shadowMesh.indices.push_back(i1);
-                    shadowMesh.indices.push_back(i0);
-                    shadowMesh.indices.push_back(i0 + 1);
-                    shadowMesh.indices.push_back(i1 + 1);
-                    shadowMesh.indices.push_back(i0);
-                    shadowMesh.indices.push_back(i1 + 1);
-                    shadowMesh.indices.push_back(i1);
-                }
-                m_geoShadow = rm.MakeGeometry(std::move(shadowMesh));
+                    // Native FCE portraits already hold sculpted cutouts/inks; shifted black copies bleed through collar/hair slits.
+                    m_geoShadow = Rml::Geometry{};
 
-                // Pass 2 & 3: 20-vertex torn polygon portrait + sepia tint glaze
-                Rml::Mesh faceMesh;
-                Rml::Mesh glazeMesh;
-                const Rml::ColourbPremultiplied baseTint = premulCol(255, 245, 228, 255);
-                const Rml::ColourbPremultiplied sepiaGlaze = premulCol(216, 174, 114, 56);
-                faceMesh.vertices.push_back({{cx, cy}, baseTint, {0.5f, 0.5f}});
-                glazeMesh.vertices.push_back({{cx, cy}, sepiaGlaze, {0.5f, 0.5f}});
-                for (int i = 0; i < N; ++i)
-                {
-                    const float u = kPoly[i].first / 102.0f;
-                    const float v = kPoly[i].second / 122.0f;
-                    faceMesh.vertices.push_back({{u * sz.x, v * sz.y}, baseTint, {u, v}});
-                    glazeMesh.vertices.push_back({{u * sz.x, v * sz.y}, sepiaGlaze, {u, v}});
+                    Rml::Mesh faceMesh;
+                    const auto warmTint = premulCol(255, 246, 232, 255);
+                    appendUvQuad(faceMesh, 0.0f, 0.0f, sz.x, sz.y, 0.f, 0.f, 1.f, 1.f,
+                                 warmTint, warmTint, warmTint, warmTint);
+                    m_geoMain = rm.MakeGeometry(std::move(faceMesh));
+                    m_geoOverlay = Rml::Geometry{};
                 }
-                for (int i = 0; i < N; ++i)
+                else
                 {
-                    const int a = 1 + i;
-                    const int b = 1 + ((i + 1) % N);
-                    faceMesh.indices.push_back(0);
-                    faceMesh.indices.push_back(a);
-                    faceMesh.indices.push_back(b);
-                    glazeMesh.indices.push_back(0);
-                    glazeMesh.indices.push_back(a);
-                    glazeMesh.indices.push_back(b);
+                    static constexpr std::array<std::pair<float, float>, 20> kPoly = {{
+                        {10.f, 14.f}, {22.f, 7.f},  {36.f, 11.f}, {52.f, 5.f},  {68.f, 10.f},
+                        {84.f, 6.f},  {94.f, 16.f}, {91.f, 34.f}, {96.f, 52.f}, {90.f, 72.f},
+                        {95.f, 92.f}, {88.f, 110.f},{72.f, 117.f},{54.f, 113.f},{34.f, 119.f},
+                        {14.f, 114.f},{8.f, 96.f},  {12.f, 74.f}, {5.f, 54.f},  {11.f, 34.f},
+                    }};
+                    const int N = static_cast<int>(kPoly.size());
+
+                    Rml::Mesh shadowMesh;
+                    const float shOx = sz.x * 0.025f;
+                    const float shOy = sz.y * 0.032f;
+                    const float cx = 0.5f * sz.x;
+                    const float cy = 0.5f * sz.y;
+                    shadowMesh.vertices.push_back({{cx + shOx, cy + shOy}, premulCol(0, 0, 0, 174), {0.f, 0.f}});
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const float px = (kPoly[i].first / 102.0f) * sz.x;
+                        const float py = (kPoly[i].second / 122.0f) * sz.y;
+                        const float vx = px - cx;
+                        const float vy = py - cy;
+                        const float len = std::max(1.0f, std::sqrt(vx * vx + vy * vy));
+                        const float expand = 5.0f;
+                        shadowMesh.vertices.push_back({{px + shOx, py + shOy}, premulCol(0, 0, 0, 174), {0.f, 0.f}});
+                        shadowMesh.vertices.push_back({{px + shOx + (vx / len) * expand, py + shOy + (vy / len) * expand},
+                                                       premulCol(0, 0, 0, 0),
+                                                       {0.f, 0.f}});
+                    }
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const int i0 = 1 + i * 2;
+                        const int i1 = 1 + ((i + 1) % N) * 2;
+                        shadowMesh.indices.push_back(0);
+                        shadowMesh.indices.push_back(i0);
+                        shadowMesh.indices.push_back(i1);
+                        shadowMesh.indices.push_back(i0);
+                        shadowMesh.indices.push_back(i0 + 1);
+                        shadowMesh.indices.push_back(i1 + 1);
+                        shadowMesh.indices.push_back(i0);
+                        shadowMesh.indices.push_back(i1 + 1);
+                        shadowMesh.indices.push_back(i1);
+                    }
+                    m_geoShadow = rm.MakeGeometry(std::move(shadowMesh));
+
+                    Rml::Mesh faceMesh;
+                    Rml::Mesh glazeMesh;
+                    const Rml::ColourbPremultiplied baseTint = premulCol(255, 245, 228, 255);
+                    const Rml::ColourbPremultiplied sepiaGlaze = premulCol(216, 174, 114, 56);
+                    faceMesh.vertices.push_back({{cx, cy}, baseTint, {0.5f, 0.5f}});
+                    glazeMesh.vertices.push_back({{cx, cy}, sepiaGlaze, {0.5f, 0.5f}});
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const float u = kPoly[i].first / 102.0f;
+                        const float v = kPoly[i].second / 122.0f;
+                        faceMesh.vertices.push_back({{u * sz.x, v * sz.y}, baseTint, {u, v}});
+                        glazeMesh.vertices.push_back({{u * sz.x, v * sz.y}, sepiaGlaze, {u, v}});
+                    }
+                    for (int i = 0; i < N; ++i)
+                    {
+                        const int a = 1 + i;
+                        const int b = 1 + ((i + 1) % N);
+                        faceMesh.indices.push_back(0);
+                        faceMesh.indices.push_back(a);
+                        faceMesh.indices.push_back(b);
+                        glazeMesh.indices.push_back(0);
+                        glazeMesh.indices.push_back(a);
+                        glazeMesh.indices.push_back(b);
+                    }
+                    m_geoMain = rm.MakeGeometry(std::move(faceMesh));
+                    m_geoOverlay = rm.MakeGeometry(std::move(glazeMesh));
                 }
-                m_geoMain = rm.MakeGeometry(std::move(faceMesh));
-                m_geoOverlay = rm.MakeGeometry(std::move(glazeMesh));
             }
             Rml::Texture tex = m_texSource ? m_texSource->GetTexture(rm) : Rml::Texture{};
-            m_geoShadow.Render(pos);
-            if (tex)
-                m_geoMain.Render(pos, tex);
+            if (hasMask)
+            {
+                if (tex)
+                {
+                    if (m_geoShadow)
+                        m_geoShadow.Render(pos, tex);
+                    if (m_geoMain)
+                        m_geoMain.Render(pos, tex);
+                }
+            }
             else
-                m_geoMain.Render(pos);
-            m_geoOverlay.Render(pos);
+            {
+                m_geoShadow.Render(pos);
+                if (tex)
+                    m_geoMain.Render(pos, tex);
+                else
+                    m_geoMain.Render(pos);
+                m_geoOverlay.Render(pos);
+            }
         }
 
         void renderParchment(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
@@ -1569,66 +2193,242 @@ namespace
         {
             const int row = std::clamp(GetAttribute<int>("row", 0), 0, 2);
             const float pct = std::clamp(GetAttribute<float>("pct", 0.0f), 0.0f, 100.0f);
+            const bool mini = GetAttribute<int>("mini", 0) != 0;
+            const bool expMode = GetAttribute<int>("exp", 0) != 0;
             const bool cb = g_renderColorblind;
-            if (m_dirty || m_lastSize != sz || m_lastRow != row || std::fabs(m_lastPct - pct) > 0.25f || m_lastCb != cb)
+            const bool hasTexArt = ps2gameui::hasVirtualFile("mem://sh_slash_track.png") &&
+                                   ps2gameui::hasVirtualFile("mem://sh_slash_fill.png");
+
+            if (!m_trackTexSource && hasTexArt)
+                m_trackTexSource = std::make_unique<Rml::TextureSource>("mem://sh_slash_track.png", "");
+            if (!m_fillTexSource && hasTexArt)
+                m_fillTexSource = std::make_unique<Rml::TextureSource>("mem://sh_slash_fill.png", "");
+
+            Rml::Texture trackTex = (hasTexArt && m_trackTexSource) ? m_trackTexSource->GetTexture(rm) : Rml::Texture{};
+            Rml::Texture fillTex = (hasTexArt && m_fillTexSource) ? m_fillTexSource->GetTexture(rm) : Rml::Texture{};
+            const bool useTex = static_cast<bool>(trackTex) && static_cast<bool>(fillTex);
+
+            if (m_dirty || m_lastSize != sz || m_lastRow != row || m_lastMini != mini ||
+                m_lastExp != expMode || std::fabs(m_lastPct - pct) > 0.25f ||
+                m_lastCb != cb || m_lastSlashTex != useTex)
             {
                 m_lastSize = sz;
                 m_lastRow = row;
+                m_lastMini = mini;
+                m_lastExp = expMode;
                 m_lastPct = pct;
                 m_lastCb = cb;
+                m_lastSlashTex = useTex;
                 m_dirty = false;
 
-                Rml::Mesh mesh;
-                const float skew = std::min(sz.y * 0.72f, sz.x * 0.08f);
+                const float skew = (mini || expMode)
+                                       ? std::min(sz.y * 0.48f, sz.x * 0.03f)
+                                       : std::min(sz.y * 0.72f, sz.x * 0.08f);
                 const float shadowDx = 1.5f;
                 const float shadowDy = 1.5f;
-                auto addSkewPoly = [&](float xTopL, float xTopR, float xBotR, float xBotL,
-                                       float y0, float y1, Rml::ColourbPremultiplied cL, Rml::ColourbPremultiplied cR) {
-                    const int base = static_cast<int>(mesh.vertices.size());
-                    mesh.vertices.push_back({{xTopL, y0}, cL, {0.f, 0.f}});
-                    mesh.vertices.push_back({{xTopR, y0}, cR, {1.f, 0.f}});
-                    mesh.vertices.push_back({{xBotR, y1}, cR, {1.f, 1.f}});
-                    mesh.vertices.push_back({{xBotL, y1}, cL, {0.f, 1.f}});
-                    mesh.indices.push_back(base + 0);
-                    mesh.indices.push_back(base + 1);
-                    mesh.indices.push_back(base + 2);
-                    mesh.indices.push_back(base + 0);
-                    mesh.indices.push_back(base + 2);
-                    mesh.indices.push_back(base + 3);
+                auto addSkewQuad = [](Rml::Mesh &dst,
+                                      float xTopL, float xTopR, float xBotR, float xBotL,
+                                      float y0, float y1,
+                                      float u0, float u1,
+                                      Rml::ColourbPremultiplied cL, Rml::ColourbPremultiplied cR) {
+                    const int base = static_cast<int>(dst.vertices.size());
+                    dst.vertices.push_back({{xTopL, y0}, cL, {u0, 0.f}});
+                    dst.vertices.push_back({{xTopR, y0}, cR, {u1, 0.f}});
+                    dst.vertices.push_back({{xBotR, y1}, cR, {u1, 1.f}});
+                    dst.vertices.push_back({{xBotL, y1}, cL, {u0, 1.f}});
+                    dst.indices.push_back(base + 0);
+                    dst.indices.push_back(base + 1);
+                    dst.indices.push_back(base + 2);
+                    dst.indices.push_back(base + 0);
+                    dst.indices.push_back(base + 2);
+                    dst.indices.push_back(base + 3);
                 };
 
-                // Hard shadow + black outline + dark track (#1B1815)
-                const auto cBlack = premulCol(0, 0, 0, 235);
-                const auto cTrack = premulCol(27, 24, 21, 245);
-                addSkewPoly(skew * 0.35f + shadowDx, sz.x + shadowDx, sz.x - skew + shadowDx, shadowDx,
-                            shadowDy, sz.y + shadowDy, premulCol(0, 0, 0, 180), premulCol(0, 0, 0, 180));
-                addSkewPoly(skew * 0.35f, sz.x, sz.x - skew, 0.0f, 0.0f, sz.y, cBlack, cBlack);
-                addSkewPoly(skew * 0.35f + 1.0f, sz.x - 1.0f, sz.x - skew - 1.0f, 1.0f, 1.0f, sz.y - 1.0f, cTrack, cTrack);
-
-                if (pct > 0.2f)
+                Rml::Colourb colA, colB;
+                if (expMode)
                 {
-                    Rml::Colourb colA, colB;
-                    if (cb)
-                    {
-                        if (row == 0) { colA = {74, 212, 255, 255}; colB = {24, 108, 200, 255}; }
-                        else if (row == 1) { colA = {196, 132, 255, 255}; colB = {112, 48, 208, 255}; }
-                        else { colA = {255, 214, 48, 255}; colB = {208, 128, 16, 255}; }
-                    }
-                    else
-                    {
-                        if (row == 0) { colA = {90, 139, 184, 255}; colB = {50, 80, 115, 255}; }
-                        else if (row == 1) { colA = {160, 48, 184, 255}; colB = {216, 56, 208, 255}; }
-                        else { colA = {158, 74, 54, 255}; colB = {168, 48, 40, 255}; }
-                    }
-                    const float fillEndTop = std::max(skew * 0.35f + 2.5f, (sz.x - 1.5f) * (pct * 0.01f));
-                    const float fillEndBot = std::max(2.5f, fillEndTop - skew * 0.85f);
-                    addSkewPoly(skew * 0.35f + 1.5f, fillEndTop, fillEndBot, 1.5f, 1.5f, sz.y - 1.5f,
-                                colA.ToPremultiplied(), colB.ToPremultiplied());
+                    colA = {56, 200, 168, 255};
+                    colB = {112, 255, 224, 255};
                 }
-                m_geoMain = rm.MakeGeometry(std::move(mesh));
+                else if (cb)
+                {
+                    if (row == 0) { colA = {88, 224, 255, 255}; colB = {32, 128, 232, 255}; }
+                    else if (row == 1) { colA = {210, 148, 255, 255}; colB = {132, 64, 230, 255}; }
+                    else { colA = {255, 224, 68, 255}; colB = {230, 148, 24, 255}; }
+                }
+                else
+                {
+                    if (row == 0) { colA = {104, 168, 232, 255}; colB = {52, 98, 164, 255}; }
+                    else if (row == 1) { colA = {188, 68, 212, 255}; colB = {244, 88, 236, 255}; }
+                    else { colA = {216, 92, 66, 255}; colB = {236, 52, 42, 255}; }
+                }
+
+                if (useTex)
+                {
+                    Rml::Mesh trackMesh;
+                    const auto shC = premulCol(0, 0, 0, 168);
+                    const auto trC = premulCol(255, 255, 255, 248);
+                    addSkewQuad(trackMesh, skew * 0.35f + shadowDx, sz.x + shadowDx, sz.x - skew + shadowDx, shadowDx,
+                                shadowDy, sz.y + shadowDy, 0.f, 1.f, shC, shC);
+                    addSkewQuad(trackMesh, skew * 0.35f, sz.x, sz.x - skew, 0.0f, 0.0f, sz.y, 0.f, 1.f, trC, trC);
+                    m_geoShadow = rm.MakeGeometry(std::move(trackMesh));
+
+                    Rml::Mesh fillMesh;
+                    if (pct > 0.2f)
+                    {
+                        const float frac = std::clamp(pct * 0.01f, 0.0f, 1.0f);
+                        const float padX = mini ? 1.0f : 1.5f;
+                        const float padY = mini ? 0.4f : 1.0f;
+                        const float x0Top = skew * 0.35f + padX;
+                        const float x0Bot = padX;
+                        const float xMaxTop = sz.x - padX;
+                        const float xMaxBot = sz.x - skew - padX;
+                        const float x1Top = std::max(x0Top + 1.5f, x0Top + (xMaxTop - x0Top) * frac);
+                        const float x1Bot = std::max(x0Bot + 1.5f, x0Bot + (xMaxBot - x0Bot) * frac);
+                        addSkewQuad(fillMesh, x0Top, x1Top, x1Bot, x0Bot, padY, sz.y - padY, 0.0f, frac,
+                                    colA.ToPremultiplied(), colB.ToPremultiplied());
+                        const float tipW = std::min(5.0f, (x1Top - x0Top) * 0.25f);
+                        if (tipW > 0.8f)
+                        {
+                            const auto cEdge = lerpColourb(colB, {255, 250, 232, 255}, 0.55f).ToPremultiplied();
+                            addSkewQuad(fillMesh, x1Top - tipW, x1Top, x1Bot, x1Bot - tipW, padY, sz.y - padY,
+                                        std::max(0.0f, frac - 0.04f), frac, colB.ToPremultiplied(), cEdge);
+                        }
+                    }
+                    m_geoMain = fillMesh ? rm.MakeGeometry(std::move(fillMesh)) : Rml::Geometry{};
+                }
+                else
+                {
+                    Rml::Mesh mesh;
+                    const auto cBlack = premulCol(0, 0, 0, 235);
+                    const auto cTrack = premulCol(27, 24, 21, 245);
+                    addSkewQuad(mesh, skew * 0.35f + shadowDx, sz.x + shadowDx, sz.x - skew + shadowDx, shadowDx,
+                                shadowDy, sz.y + shadowDy, 0.f, 1.f, premulCol(0, 0, 0, 180), premulCol(0, 0, 0, 180));
+                    addSkewQuad(mesh, skew * 0.35f, sz.x, sz.x - skew, 0.0f, 0.0f, sz.y, 0.f, 1.f, cBlack, cBlack);
+                    addSkewQuad(mesh, skew * 0.35f + 1.0f, sz.x - 1.0f, sz.x - skew - 1.0f, 1.0f, 1.0f, sz.y - 1.0f, 0.f, 1.f, cTrack, cTrack);
+                    if (pct > 0.2f)
+                    {
+                        const float fillEndTop = std::max(skew * 0.35f + 2.5f, (sz.x - 1.5f) * (pct * 0.01f));
+                        const float fillEndBot = std::max(2.5f, fillEndTop - skew * 0.85f);
+                        addSkewQuad(mesh, skew * 0.35f + 1.5f, fillEndTop, fillEndBot, 1.5f, 1.5f, sz.y - 1.5f,
+                                    0.f, 1.f, colA.ToPremultiplied(), colB.ToPremultiplied());
+                    }
+                    m_geoShadow = Rml::Geometry{};
+                    m_geoMain = rm.MakeGeometry(std::move(mesh));
+                }
             }
-            if (m_geoMain)
+            if (useTex)
+            {
+                if (m_geoShadow)
+                    m_geoShadow.Render(pos, trackTex);
+                if (m_geoMain)
+                    m_geoMain.Render(pos, fillTex);
+            }
+            else if (m_geoMain)
+            {
                 m_geoMain.Render(pos);
+            }
+        }
+
+        void renderMalice(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
+        {
+            if (!g_renderSnapPtr || !g_renderSnapPtr->field.maliceVisible)
+                return;
+            const auto &fld = g_renderSnapPtr->field;
+            const bool hasTexArt = ps2gameui::hasVirtualFile("mem://sh_malice_talisman.png");
+            if (!m_maliceTexSource && hasTexArt)
+                m_maliceTexSource = std::make_unique<Rml::TextureSource>("mem://sh_malice_talisman.png", "");
+            Rml::Texture talismanTex = (hasTexArt && m_maliceTexSource) ? m_maliceTexSource->GetTexture(rm) : Rml::Texture{};
+            const bool useTex = static_cast<bool>(talismanTex);
+
+            if (m_dirty || m_lastSize != sz || m_lastMaliceTex != useTex)
+            {
+                m_lastSize = sz;
+                m_lastMaliceTex = useTex;
+                m_dirty = false;
+                if (useTex)
+                {
+                    Rml::Mesh sh, body;
+                    const auto sc = premulCol(0, 0, 0, 150);
+                    appendUvQuad(sh, 2.0f, 3.0f, sz.x + 2.0f, sz.y + 3.0f, 0.f, 0.f, 1.f, 1.f, sc, sc, sc, sc);
+                    const auto wc = premulCol(255, 255, 255, 255);
+                    appendUvQuad(body, 0.f, 0.f, sz.x, sz.y, 0.f, 0.f, 1.f, 1.f, wc, wc, wc, wc);
+                    m_geoShadow = rm.MakeGeometry(std::move(sh));
+                    m_geoMain = rm.MakeGeometry(std::move(body));
+                }
+                else
+                {
+                    Rml::Mesh fallback;
+                    appendColoredQuad(fallback, 0.f, 0.f, sz.x, sz.y,
+                                      premulCol(20, 16, 12, 224), premulCol(20, 16, 12, 224),
+                                      premulCol(20, 16, 12, 224), premulCol(20, 16, 12, 224));
+                    m_geoShadow = Rml::Geometry{};
+                    m_geoMain = rm.MakeGeometry(std::move(fallback));
+                }
+            }
+
+            // Dynamic glowing radial Soul orb centered in talisman socket (normalized center 0.3012, 0.5000, rY=0.2630)
+            const float cx = (useTex ? 0.3012f : 0.18f) * sz.x;
+            const float cy = 0.5000f * sz.y;
+            const float orbR = (useTex ? 0.278f : 0.25f) * sz.y;
+            const float freq = fld.alarmVisible ? 6.5f : 2.5f;
+            const float pulse = 0.88f + 0.12f * std::sin(g_renderTimeSec * freq);
+            const Rml::Colourb baseC(fld.maliceR, fld.maliceG, fld.maliceB, 255);
+            const Rml::Colourb hotC = lerpColourb(baseC, {255, 252, 236, 255}, 0.72f * pulse);
+            const Rml::Colourb midC = lerpColourb(baseC, {255, 244, 210, 255}, 0.24f);
+            const Rml::Colourb outerZ(fld.maliceR, fld.maliceG, fld.maliceB, 0);
+
+            Rml::Mesh orbMesh;
+            constexpr int kSegs = 28;
+            const float step = (2.0f * 3.14159265f) / kSegs;
+            orbMesh.vertices.push_back({{cx, cy}, hotC.ToPremultiplied(), {0.5f, 0.5f}});
+            for (int i = 0; i <= kSegs; ++i)
+            {
+                const float ang = i * step;
+                const float ca = std::cos(ang);
+                const float sa = std::sin(ang);
+                orbMesh.vertices.push_back({{cx + ca * orbR * 0.52f, cy + sa * orbR * 0.52f}, midC.ToPremultiplied(), {0.5f, 0.5f}});
+                orbMesh.vertices.push_back({{cx + ca * orbR * 0.94f, cy + sa * orbR * 0.94f}, baseC.ToPremultiplied(), {0.5f, 0.5f}});
+                orbMesh.vertices.push_back({{cx + ca * orbR * 1.24f * pulse, cy + sa * orbR * 1.24f * pulse}, toStopPremul(outerZ, 1.0f), {0.5f, 0.5f}});
+            }
+            for (int i = 0; i < kSegs; ++i)
+            {
+                const int a0 = 1 + i * 3;
+                const int b0 = 1 + (i + 1) * 3;
+                orbMesh.indices.push_back(0);
+                orbMesh.indices.push_back(a0);
+                orbMesh.indices.push_back(b0);
+
+                orbMesh.indices.push_back(a0);
+                orbMesh.indices.push_back(a0 + 1);
+                orbMesh.indices.push_back(b0 + 1);
+                orbMesh.indices.push_back(a0);
+                orbMesh.indices.push_back(b0 + 1);
+                orbMesh.indices.push_back(b0);
+
+                orbMesh.indices.push_back(a0 + 1);
+                orbMesh.indices.push_back(a0 + 2);
+                orbMesh.indices.push_back(b0 + 2);
+                orbMesh.indices.push_back(a0 + 1);
+                orbMesh.indices.push_back(b0 + 2);
+                orbMesh.indices.push_back(b0 + 1);
+            }
+            auto orbGeo = rm.MakeGeometry(std::move(orbMesh));
+
+            if (useTex)
+            {
+                if (m_geoShadow)
+                    m_geoShadow.Render(pos, talismanTex);
+                orbGeo.Render(pos);
+                if (m_geoMain)
+                    m_geoMain.Render(pos, talismanTex);
+            }
+            else
+            {
+                if (m_geoMain)
+                    m_geoMain.Render(pos);
+                orbGeo.Render(pos);
+            }
         }
 
         void renderJudgmentRing(Rml::RenderManager &rm, Rml::Vector2f pos, Rml::Vector2f sz)
@@ -1637,32 +2437,55 @@ namespace
                 return;
             const auto &ring = g_renderSnapPtr->judgmentRing;
             const bool cb = g_renderColorblind;
+            const bool hc = g_renderHighContrast;
 
-            uint64_t zonesSig = hashCombine(1u, cb ? 1u : 0u);
-            zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(ring.zones.size()));
-            for (const auto &z : ring.zones)
+            const bool hasRingArt = ps2gameui::hasVirtualFile("mem://sh_ring_dial.png") &&
+                                    ps2gameui::hasVirtualFile("mem://sh_ring_hub.png");
+            if (hasRingArt)
             {
-                zonesSig = hashCombine(zonesSig, z.isStrike ? 1u : 0u);
-                zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(std::llround(z.startDeg * 20.0f)));
-                zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(std::llround(z.sweepDeg * 20.0f)));
+                if (!m_ringDialTexSource)
+                    m_ringDialTexSource = std::make_unique<Rml::TextureSource>("mem://sh_ring_dial.png", "");
+                if (!m_ringHubTexSource)
+                    m_ringHubTexSource = std::make_unique<Rml::TextureSource>("mem://sh_ring_hub.png", "");
             }
-            uint64_t overlaySig = hashCombine(1u, static_cast<uint64_t>(std::llround(ring.pointerDeg * 20.0f)));
-            overlaySig = hashCombine(overlaySig, static_cast<uint64_t>(std::llround(ring.sweepTrailDeg * 10.0f)));
-            overlaySig = hashCombine(overlaySig, (ring.hitFlash ? 1u : 0u) | (ring.missFlash ? 2u : 0u));
+            Rml::Texture dialRmlTex = (hasRingArt && m_ringDialTexSource) ? m_ringDialTexSource->GetTexture(rm) : Rml::Texture{};
+            Rml::Texture hubRmlTex = (hasRingArt && m_ringHubTexSource) ? m_ringHubTexSource->GetTexture(rm) : Rml::Texture{};
+            if (dialRmlTex)
+                (void)dialRmlTex.GetDimensions();
+            if (hubRmlTex)
+                (void)hubRmlTex.GetDimensions();
+            ImTextureData *dialImgTex = (hasRingArt && g_renderInterface) ? g_renderInterface->findTextureBySource("mem://sh_ring_dial.png") : nullptr;
+            ImTextureData *hubImgTex = (hasRingArt && g_renderInterface) ? g_renderInterface->findTextureBySource("mem://sh_ring_hub.png") : nullptr;
 
             const float cx = 0.5f * sz.x;
             const float cy = 0.5f * sz.y;
-            const float R = std::min(sz.x, sz.y) * 0.44f;
-            const float tiltY = 0.67f;
+            const float R = std::min(sz.x, sz.y) * 0.415f;
+            const float pitchDeg = 46.0f;
+            const float pitchRad = pitchDeg * (3.14159265f / 180.0f);
+            const float tiltY = std::cos(pitchRad);
+            const float sinP = std::sin(pitchRad);
+            const float camD = 3.2f;
             const float rotRad = -8.0f * (3.14159265f / 180.0f);
             const float cosR = std::cos(rotRad);
             const float sinR = std::sin(rotRad);
 
+            auto projectNorm = [&](float nx, float ny, float radScale = 1.0f, float offY = 0.0f) -> Rml::Vector2f {
+                float sx = nx;
+                float sy = ny * tiltY;
+                if (dialRmlTex)
+                {
+                    const float denom = camD + ny * sinP;
+                    sx = (nx * camD) / denom;
+                    sy = (sy * camD) / denom;
+                }
+                return {cx + (sx * cosR - sy * sinR) * (R * radScale),
+                        cy + (sx * sinR + sy * cosR) * (R * radScale) + offY};
+            };
+
             auto ringPt = [&](float r, float degClockwiseFromTop, float offY = 0.0f) -> Rml::Vector2f {
                 const float rad = (degClockwiseFromTop - 90.0f) * (3.14159265f / 180.0f);
-                const float lx = r * std::cos(rad);
-                const float ly = r * tiltY * std::sin(rad);
-                return {cx + lx * cosR - ly * sinR, cy + lx * sinR + ly * cosR + offY};
+                const float n = r / std::max(1.0f, R);
+                return projectNorm(n * std::cos(rad), n * std::sin(rad), 1.0f, offY);
             };
 
             auto addAnnulus = [&](Rml::Mesh &dst, float rIn, float rOut, Rml::Colourb colIn, Rml::Colourb colOut, float offY = 0.0f) {
@@ -1686,6 +2509,64 @@ namespace
                 }
             };
 
+            // Hardware Vulkan shader path (dynamic glow arcs, comet sweep, runes, shockwave, shatter)
+            if (g_ringShaderDrawFn && g_renderInterface && dialImgTex && hubImgTex)
+            {
+                if (m_dirty || m_lastSize != sz || m_lastRingShaderShadow)
+                {
+                    m_lastSize = sz;
+                    m_lastRingShaderShadow = false;
+                    m_dirty = false;
+                    Rml::Mesh shadowAnchor;
+                    addAnnulus(shadowAnchor, 0.0f, R * 0.96f, {0, 0, 0, 56}, {0, 0, 0, 0}, sz.y * 0.04f);
+                    m_geoShadow = shadowAnchor ? rm.MakeGeometry(std::move(shadowAnchor)) : Rml::Geometry{};
+                }
+                if (m_geoShadow)
+                    m_geoShadow.Render(pos);
+
+                ps2gameui::JudgmentRingShaderParams params;
+                params.cx = pos.x + cx;
+                params.cy = pos.y + cy;
+                params.radius = R;
+                params.pitchDeg = pitchDeg;
+                params.rotRad = rotRad;
+                params.pointerDeg = ring.pointerDeg;
+                params.trailDeg = std::clamp(ring.sweepTrailDeg, 4.0f, 90.0f);
+                params.timeSec = g_renderTimeSec;
+                params.flags = (ring.rotating ? 1u : 0u) |
+                               (ring.hitFlash ? 2u : 0u) |
+                               (ring.missFlash ? 4u : 0u) |
+                               (cb ? 8u : 0u) |
+                               (hc ? 16u : 0u);
+                const size_t zn = std::min<size_t>(ring.zones.size(), params.packedZones.size());
+                params.numZones = static_cast<uint32_t>(zn);
+                for (size_t i = 0; i < zn; ++i)
+                {
+                    const auto &z = ring.zones[i];
+                    const float sDeg = std::fmod(std::fmod(z.startDeg, 360.0f) + 360.0f, 360.0f);
+                    const float wDeg = std::clamp(z.sweepDeg, 0.0f, 360.0f);
+                    const uint32_t sFixed = static_cast<uint32_t>(std::lround(sDeg * 32.0f)) & 0x7FFFu;
+                    const uint32_t wFixed = static_cast<uint32_t>(std::lround(wDeg * 32.0f)) & 0xFFFFu;
+                    params.packedZones[i] = (sFixed << 17) | (wFixed << 1) | (z.isStrike ? 1u : 0u);
+                }
+                g_renderInterface->emitJudgmentRingCallback(params, dialImgTex, hubImgTex);
+                return;
+            }
+            m_lastRingShaderShadow = true;
+
+            // Textured tilted fallback (SDL / headless test when shader callback is unbound)
+            uint64_t zonesSig = hashCombine(1u, (cb ? 1u : 0u) | (dialRmlTex ? 2u : 0u));
+            zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(ring.zones.size()));
+            for (const auto &z : ring.zones)
+            {
+                zonesSig = hashCombine(zonesSig, z.isStrike ? 1u : 0u);
+                zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(std::llround(z.startDeg * 20.0f)));
+                zonesSig = hashCombine(zonesSig, static_cast<uint64_t>(std::llround(z.sweepDeg * 20.0f)));
+            }
+            uint64_t overlaySig = hashCombine(1u, static_cast<uint64_t>(std::llround(ring.pointerDeg * 20.0f)));
+            overlaySig = hashCombine(overlaySig, static_cast<uint64_t>(std::llround(ring.sweepTrailDeg * 10.0f)));
+            overlaySig = hashCombine(overlaySig, (ring.hitFlash ? 1u : 0u) | (ring.missFlash ? 2u : 0u) | (hubRmlTex ? 4u : 0u));
+
             const bool staticDirty = m_dirty || m_lastSize != sz || m_lastCb != cb || m_lastRingZonesSig != zonesSig;
             if (staticDirty)
             {
@@ -1694,38 +2575,72 @@ namespace
                 m_lastRingZonesSig = zonesSig;
                 m_dirty = false;
 
-                Rml::Mesh meshMain;
-                constexpr int kSegs = 64;
-                const float step = 360.0f / kSegs;
+                Rml::Mesh meshShadow;
+                Rml::Mesh meshDial;
+                Rml::Mesh meshZones;
 
-                // Shadow + dark ring plate
-                addAnnulus(meshMain, 0.0f, R * 1.04f, {0, 0, 0, 175}, {0, 0, 0, 0}, sz.y * 0.045f);
-                addAnnulus(meshMain, 0.0f, R * 0.90f, {16, 14, 12, 120}, {12, 10, 8, 165});
-
-                // Metallic rim bevel (#EAE2D0 top-left -> #9A8862 -> #4A3F2B bottom-right)
-                for (int i = 0; i < kSegs; ++i)
+                if (dialRmlTex)
                 {
-                    const float d0 = i * step;
-                    const float d1 = (i + 1) * step;
-                    const float light0 = 0.5f + 0.5f * std::sin((d0 - 125.0f) * 3.14159265f / 180.0f);
-                    const float light1 = 0.5f + 0.5f * std::sin((d1 - 125.0f) * 3.14159265f / 180.0f);
-                    const auto rimC0 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light0);
-                    const auto rimC1 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light1);
-                    const int base = static_cast<int>(meshMain.vertices.size());
-                    meshMain.vertices.push_back({ringPt(R * 0.85f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
-                    meshMain.vertices.push_back({ringPt(R * 0.98f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
-                    meshMain.vertices.push_back({ringPt(R * 0.98f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
-                    meshMain.vertices.push_back({ringPt(R * 0.85f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
-                    meshMain.indices.push_back(base + 0);
-                    meshMain.indices.push_back(base + 1);
-                    meshMain.indices.push_back(base + 2);
-                    meshMain.indices.push_back(base + 0);
-                    meshMain.indices.push_back(base + 2);
-                    meshMain.indices.push_back(base + 3);
+                    const auto addTiltedQuad = [&](Rml::Mesh &dst, float radScale, Rml::ColourbPremultiplied c, float offY) {
+                        constexpr int kG = 6;
+                        const int base = static_cast<int>(dst.vertices.size());
+                        for (int gy = 0; gy <= kG; ++gy)
+                        {
+                            const float v = static_cast<float>(gy) / kG;
+                            const float ly = v * 2.0f - 1.0f;
+                            for (int gx = 0; gx <= kG; ++gx)
+                            {
+                                const float u = static_cast<float>(gx) / kG;
+                                const float lx = u * 2.0f - 1.0f;
+                                dst.vertices.push_back({projectNorm(lx, ly, radScale, offY), c, {u, v}});
+                            }
+                        }
+                        for (int gy = 0; gy < kG; ++gy)
+                        {
+                            for (int gx = 0; gx < kG; ++gx)
+                            {
+                                const int v00 = base + gy * (kG + 1) + gx;
+                                dst.indices.push_back(v00);
+                                dst.indices.push_back(v00 + 1);
+                                dst.indices.push_back(v00 + (kG + 1) + 1);
+                                dst.indices.push_back(v00);
+                                dst.indices.push_back(v00 + (kG + 1) + 1);
+                                dst.indices.push_back(v00 + (kG + 1));
+                            }
+                        }
+                    };
+                    addTiltedQuad(meshShadow, 1.02f, premulCol(0, 0, 0, 145), sz.y * 0.045f);
+                    addTiltedQuad(meshDial, 1.0f, premulCol(255, 255, 255, 255), 0.0f);
                 }
-                addAnnulus(meshMain, R * 0.72f, R * 0.75f, {35, 29, 21, 240}, {35, 29, 21, 240});
+                else
+                {
+                    constexpr int kSegs = 64;
+                    const float step = 360.0f / kSegs;
+                    addAnnulus(meshDial, 0.0f, R * 1.04f, {0, 0, 0, 175}, {0, 0, 0, 0}, sz.y * 0.045f);
+                    addAnnulus(meshDial, 0.0f, R * 0.90f, {16, 14, 12, 120}, {12, 10, 8, 165});
+                    for (int i = 0; i < kSegs; ++i)
+                    {
+                        const float d0 = i * step;
+                        const float d1 = (i + 1) * step;
+                        const float light0 = 0.5f + 0.5f * std::sin((d0 - 125.0f) * 3.14159265f / 180.0f);
+                        const float light1 = 0.5f + 0.5f * std::sin((d1 - 125.0f) * 3.14159265f / 180.0f);
+                        const auto rimC0 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light0);
+                        const auto rimC1 = lerpColourb({74, 63, 43, 255}, {234, 226, 208, 255}, light1);
+                        const int base = static_cast<int>(meshDial.vertices.size());
+                        meshDial.vertices.push_back({ringPt(R * 0.85f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
+                        meshDial.vertices.push_back({ringPt(R * 0.98f, d0), rimC0.ToPremultiplied(), {0.f, 0.f}});
+                        meshDial.vertices.push_back({ringPt(R * 0.98f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
+                        meshDial.vertices.push_back({ringPt(R * 0.85f, d1), rimC1.ToPremultiplied(), {0.f, 0.f}});
+                        meshDial.indices.push_back(base + 0);
+                        meshDial.indices.push_back(base + 1);
+                        meshDial.indices.push_back(base + 2);
+                        meshDial.indices.push_back(base + 0);
+                        meshDial.indices.push_back(base + 2);
+                        meshDial.indices.push_back(base + 3);
+                    }
+                    addAnnulus(meshDial, R * 0.72f, R * 0.75f, {35, 29, 21, 240}, {35, 29, 21, 240});
+                }
 
-                // Hit & Strike sectors
                 for (const auto &z : ring.zones)
                 {
                     if (z.sweepDeg <= 0.1f)
@@ -1736,34 +2651,35 @@ namespace
                                                ? (cb ? Rml::Colourb(255, 68, 128, 244) : Rml::Colourb(255, 32, 24, 242))
                                                : (cb ? Rml::Colourb(64, 198, 255, 224) : Rml::Colourb(224, 152, 64, 226));
                     const Rml::Colourb cDark = {31, 20, 6, 220};
-                    const float rIn = R * 0.58f;
-                    const float rOut = R * 0.88f;
+                    const float rIn = R * (dialRmlTex ? 0.51f : 0.58f);
+                    const float rOut = R * (dialRmlTex ? 0.70f : 0.88f);
+                    Rml::Mesh &dst = dialRmlTex ? meshZones : meshDial;
                     for (int s = 0; s < segs; ++s)
                     {
                         const float a0 = z.startDeg + s * dStep;
                         const float a1 = z.startDeg + (s + 1) * dStep;
-                        const int base = static_cast<int>(meshMain.vertices.size());
-                        meshMain.vertices.push_back({ringPt(rIn, a0), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
-                        meshMain.vertices.push_back({ringPt(rOut, a0), c.ToPremultiplied(), {0.f, 0.f}});
-                        meshMain.vertices.push_back({ringPt(rOut, a1), c.ToPremultiplied(), {0.f, 0.f}});
-                        meshMain.vertices.push_back({ringPt(rIn, a1), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
-                        meshMain.indices.push_back(base + 0);
-                        meshMain.indices.push_back(base + 1);
-                        meshMain.indices.push_back(base + 2);
-                        meshMain.indices.push_back(base + 0);
-                        meshMain.indices.push_back(base + 2);
-                        meshMain.indices.push_back(base + 3);
+                        const int base = static_cast<int>(dst.vertices.size());
+                        dst.vertices.push_back({ringPt(rIn, a0), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
+                        dst.vertices.push_back({ringPt(rOut, a0), c.ToPremultiplied(), {0.f, 0.f}});
+                        dst.vertices.push_back({ringPt(rOut, a1), c.ToPremultiplied(), {0.f, 0.f}});
+                        dst.vertices.push_back({ringPt(rIn, a1), lerpColourb(cDark, c, 0.75f).ToPremultiplied(), {0.f, 0.f}});
+                        dst.indices.push_back(base + 0);
+                        dst.indices.push_back(base + 1);
+                        dst.indices.push_back(base + 2);
+                        dst.indices.push_back(base + 0);
+                        dst.indices.push_back(base + 2);
+                        dst.indices.push_back(base + 3);
                     }
                 }
-                m_geoMain = meshMain ? rm.MakeGeometry(std::move(meshMain)) : Rml::Geometry{};
+                m_geoShadow = meshShadow ? rm.MakeGeometry(std::move(meshShadow)) : Rml::Geometry{};
+                m_geoMain = meshDial ? rm.MakeGeometry(std::move(meshDial)) : Rml::Geometry{};
+                m_geoRingZones = meshZones ? rm.MakeGeometry(std::move(meshZones)) : Rml::Geometry{};
             }
 
             if (staticDirty || m_lastRingOverlaySig != overlaySig)
             {
                 m_lastRingOverlaySig = overlaySig;
                 Rml::Mesh meshOverlay;
-
-                // Neon-green trailing sweep fan behind pointer ray (or crimson tint on miss shatter)
                 const float trail = std::clamp(ring.sweepTrailDeg, 4.0f, 90.0f);
                 constexpr int kTrailSegs = 12;
                 const uint8_t trR = ring.missFlash ? 255u : (ring.hitFlash ? 235u : 64u);
@@ -1785,8 +2701,6 @@ namespace
                     meshOverlay.indices.push_back(base + 1);
                     meshOverlay.indices.push_back(base + 2);
                 }
-
-                // Sharp leading needle + hit/miss glow + center gold hub
                 {
                     const int base = static_cast<int>(meshOverlay.vertices.size());
                     const auto cTip = ring.hitFlash ? premulCol(255, 255, 210, 255)
@@ -1799,22 +2713,80 @@ namespace
                     meshOverlay.indices.push_back(base + 1);
                     meshOverlay.indices.push_back(base + 2);
                 }
-                addAnnulus(meshOverlay, 0.0f, R * 0.11f, {235, 200, 110, 255}, {217, 180, 90, 255});
-                addAnnulus(meshOverlay, R * 0.10f, R * 0.125f, {30, 21, 8, 255}, {30, 21, 8, 255});
+                if (!hubRmlTex)
+                {
+                    addAnnulus(meshOverlay, 0.0f, R * 0.11f, {235, 200, 110, 255}, {217, 180, 90, 255});
+                    addAnnulus(meshOverlay, R * 0.10f, R * 0.125f, {30, 21, 8, 255}, {30, 21, 8, 255});
+                }
                 m_geoOverlay = meshOverlay ? rm.MakeGeometry(std::move(meshOverlay)) : Rml::Geometry{};
+                Rml::Mesh hubMesh;
+                if (hubRmlTex)
+                {
+                    const auto wc = premulCol(255, 255, 255, 255);
+                    constexpr int kHg = 4;
+                    for (int gy = 0; gy <= kHg; ++gy)
+                    {
+                        const float v = static_cast<float>(gy) / kHg;
+                        const float ly = v * 2.0f - 1.0f;
+                        for (int gx = 0; gx <= kHg; ++gx)
+                        {
+                            const float u = static_cast<float>(gx) / kHg;
+                            const float lx = u * 2.0f - 1.0f;
+                            hubMesh.vertices.push_back({projectNorm(lx * 0.215f, ly * 0.215f), wc, {u, v}});
+                        }
+                    }
+                    for (int gy = 0; gy < kHg; ++gy)
+                    {
+                        for (int gx = 0; gx < kHg; ++gx)
+                        {
+                            const int v00 = gy * (kHg + 1) + gx;
+                            hubMesh.indices.push_back(v00);
+                            hubMesh.indices.push_back(v00 + 1);
+                            hubMesh.indices.push_back(v00 + (kHg + 1) + 1);
+                            hubMesh.indices.push_back(v00);
+                            hubMesh.indices.push_back(v00 + (kHg + 1) + 1);
+                            hubMesh.indices.push_back(v00 + (kHg + 1));
+                        }
+                    }
+                }
+                m_geoRingHub = hubMesh ? rm.MakeGeometry(std::move(hubMesh)) : Rml::Geometry{};
             }
 
-            if (m_geoMain)
+            if (dialRmlTex)
+            {
+                if (m_geoShadow)
+                    m_geoShadow.Render(pos, dialRmlTex);
+                if (m_geoMain)
+                    m_geoMain.Render(pos, dialRmlTex);
+                if (m_geoRingZones)
+                    m_geoRingZones.Render(pos);
+            }
+            else if (m_geoMain)
+            {
                 m_geoMain.Render(pos);
+            }
             if (m_geoOverlay)
                 m_geoOverlay.Render(pos);
+            if (hubRmlTex && m_geoRingHub)
+                m_geoRingHub.Render(pos, hubRmlTex);
         }
 
         Rml::String m_src;
         std::unique_ptr<Rml::TextureSource> m_texSource;
+        std::unique_ptr<Rml::TextureSource> m_trackTexSource;
+        std::unique_ptr<Rml::TextureSource> m_fillTexSource;
+        std::unique_ptr<Rml::TextureSource> m_maliceTexSource;
+        std::unique_ptr<Rml::TextureSource> m_ringDialTexSource;
+        std::unique_ptr<Rml::TextureSource> m_ringHubTexSource;
         Rml::Vector2f m_lastSize{0.0f, 0.0f};
         bool m_dirty = true;
+        bool m_lastPortraitMasked = false;
         bool m_lastParchmentTex = false;
+        bool m_lastMini = false;
+        bool m_lastExp = false;
+        bool m_lastSlashTex = false;
+        bool m_lastMaliceTex = false;
+        bool m_lastRingShaderShadow = false;
         int m_lastRow = -1;
         float m_lastPct = -1.0f;
         bool m_lastCb = false;
@@ -1823,10 +2795,13 @@ namespace
         Rml::Geometry m_geoShadow;
         Rml::Geometry m_geoMain;
         Rml::Geometry m_geoOverlay;
+        Rml::Geometry m_geoRingZones;
+        Rml::Geometry m_geoRingHub;
     };
 
     std::unique_ptr<ShFxDecoratorInstancer> g_shFxDecoratorInstancer;
     std::unique_ptr<Rml::ElementInstancerGeneric<ShCanvasElement>> g_shCanvasInstancer;
+    std::vector<std::vector<Rml::byte>> g_osFontBuffers;
 
     // ---- HUD Runtime Context & Snapshot Document ----
 
@@ -1904,13 +2879,13 @@ span { display: inline; }
 #hud-viewport.subbg #dialog-band { decorator: sh-fx(dialog-band-subbg); }
 #hud-viewport.hc #dialog-band    { decorator: sh-fx(dialog-band-hc); }
 
-.ar-16-9 #dialog-band.band-p-left  { left: 17%; right: 7%; padding: 1.2% 2.4% 1.6% 3.0%; }
-.ar-16-9 #dialog-band.band-p-right { left: 7%; right: 17%; padding: 1.2% 3.0% 1.6% 2.4%; }
-.ar-16-9 #dialog-band.band-p-none  { left: 10%; right: 10%; padding: 1.2% 2.8% 1.6% 2.8%; }
-.ar-4-3  #dialog-band.band-p-left  { left: 19%; right: 4.5%; padding: 1.4% 2.6% 1.8% 3.4%; }
-.ar-4-3  #dialog-band.band-p-right { left: 4.5%; right: 19%; padding: 1.4% 3.4% 1.8% 2.6%; }
-.ar-4-3  #dialog-band.band-p-none  { left: 7%; right: 7%; padding: 1.4% 3.0% 1.8% 3.0%; }
-#dialog-band.info-box              { left: 11%; right: 11%; bottom: 6%; padding: 1.4% 3.0%; }
+.ar-16-9 #dialog-band.band-p-left  { left: 19.5%; right: 6.5%; padding: 1.2% 2.4% 1.6% 3.2%; }
+.ar-16-9 #dialog-band.band-p-right { left: 6.5%; right: 19.5%; padding: 1.2% 3.2% 1.6% 2.4%; }
+.ar-16-9 #dialog-band.band-p-none  { left: 9%; right: 9%; padding: 1.2% 2.8% 1.6% 2.8%; }
+.ar-4-3  #dialog-band.band-p-left  { left: 22.0%; right: 4.0%; padding: 1.4% 2.6% 1.8% 3.4%; }
+.ar-4-3  #dialog-band.band-p-right { left: 4.0%; right: 22.0%; padding: 1.4% 3.4% 1.8% 2.6%; }
+.ar-4-3  #dialog-band.band-p-none  { left: 6%; right: 6%; padding: 1.4% 3.0% 1.8% 3.0%; }
+#dialog-band.info-box              { left: 10%; right: 10%; bottom: 6%; padding: 1.4% 3.0%; }
 
 #dialog-head { margin-bottom: 0.22em; }
 #dialog-head.hidden { display: none; }
@@ -1918,20 +2893,21 @@ span { display: inline; }
 #speaker-name {
   display: inline;
   color: #36f0d8;
+  font-family: ShSerif;
   font-weight: bold;
-  font-size: 0.94em;
-  letter-spacing: 0.2dp;
+  font-size: 1.14em;
+  letter-spacing: 0.3dp;
   font-effect: shadow(2px 2px #000000);
 }
-#speaker-name.danger { color: #e10000; }
+#speaker-name.danger { color: #ff7870; }
 #hud-viewport.hc #speaker-name { color: #4fffc7; }
-#hud-viewport.hc #speaker-name.danger { color: #ff4444; }
+#hud-viewport.hc #speaker-name.danger { color: #ff6666; }
 
 #dialog-text {
   color: #eaeaea;
-  font-size: 1.0em;
+  font-size: 1.14em;
   line-height: 1.32;
-  letter-spacing: -0.2dp;
+  letter-spacing: -0.15dp;
   font-effect: shadow(2px 2px #000000);
 }
 #hud-viewport.hc #dialog-text { color: #ffffff; }
@@ -1966,8 +2942,8 @@ span { display: inline; }
 }
 .tri-right-img {
   display: inline-block;
-  width: 0.72em;
-  height: 0.63em;
+  width: 1.22em;
+  height: 1.12em;
   vertical-align: middle;
 }
 
@@ -1975,8 +2951,8 @@ span { display: inline; }
   position: absolute;
   right: 2.2%;
   bottom: 12%;
-  min-width: 18dp;
-  min-height: 16dp;
+  min-width: 24dp;
+  min-height: 22dp;
 }
 #dialog-footer.hidden { display: none; }
 #dialog-keywait {
@@ -1984,13 +2960,13 @@ span { display: inline; }
   flex-direction: row;
   align-items: center;
   justify-content: center;
-  min-width: 18dp;
-  min-height: 16dp;
+  min-width: 24dp;
+  min-height: 22dp;
 }
 .tri-down-img {
   display: block;
-  width: 0.68em;
-  height: 0.58em;
+  width: 1.26em;
+  height: 1.12em;
 }
 
 .inline-prompt-svg { display: inline-block; vertical-align: middle; margin: 0dp 3dp; }
@@ -2034,14 +3010,15 @@ span { display: inline; }
 
 #menu-title {
   position: absolute;
-  left: 6%;
-  top: 4.5%;
+  left: 3.8%;
+  top: 2.4%;
   z-index: 4;
   color: #38f2e6;
+  font-family: ShSerif;
   font-style: italic;
   font-weight: bold;
-  font-size: 1.46em;
-  letter-spacing: 0.6dp;
+  font-size: 2.70em;
+  letter-spacing: 0.8dp;
   font-effect: shadow(2px 2px #000000);
 }
 
@@ -2059,23 +3036,23 @@ span { display: inline; }
   flex-direction: row;
   align-items: flex-start;
 }
-.ar-16-9 .menu-party-card { width: 26%; }
-.ar-4-3  .menu-party-card { width: 30%; }
-.menu-slot-0 { left: 5.5%; top: 20%; }
-.ar-16-9 .menu-slot-1 { left: 35%; top: 20%; }
-.ar-4-3  .menu-slot-1 { left: 36%; top: 20%; }
-.menu-slot-2 { left: 5.5%; top: 47%; }
-.ar-16-9 .menu-slot-3 { left: 35%; top: 47%; }
-.ar-4-3  .menu-slot-3 { left: 36%; top: 47%; }
+.ar-16-9 .menu-party-card { width: 32%; }
+.ar-4-3  .menu-party-card { width: 34%; }
+.menu-slot-0 { left: 3.5%; top: 15.5%; }
+.ar-16-9 .menu-slot-1 { left: 36.0%; top: 15.5%; }
+.ar-4-3  .menu-slot-1 { left: 34.5%; top: 15.5%; }
+.menu-slot-2 { left: 3.5%; top: 48.5%; }
+.ar-16-9 .menu-slot-3 { left: 36.0%; top: 48.5%; }
+.ar-4-3  .menu-slot-3 { left: 34.5%; top: 48.5%; }
 
 .menu-portrait-holder { flex: 0 0 auto; }
 .menu-portrait-canvas { display: block; width: 100%; height: 100%; }
 
 .menu-party-stats {
   color: #eaeaea;
-  font-size: 0.74em;
-  line-height: 1.30;
-  padding-top: 2%;
+  font-size: 1.46em;
+  line-height: 1.24;
+  padding-top: 1.2%;
   margin-left: 3.5%;
   white-space: nowrap;
   font-effect: shadow(2px 2px #000000);
@@ -2089,8 +3066,8 @@ span { display: inline; }
   bottom: 0;
   z-index: 4;
 }
-.ar-16-9 #menu-parchment-wrap { width: 24.5%; }
-.ar-4-3  #menu-parchment-wrap { width: 29%; }
+.ar-16-9 #menu-parchment-wrap { width: 31%; }
+.ar-4-3  #menu-parchment-wrap { width: 34%; }
 
 #menu-parchment-mesh {
   position: absolute;
@@ -2110,19 +3087,19 @@ span { display: inline; }
 
 #menu-items {
   position: absolute;
-  left: 17%;
-  right: 7%;
-  top: 3%;
+  left: 22%;
+  right: 4%;
+  top: 3.0%;
   display: flex;
   flex-direction: column;
-  gap: 0.13em;
+  gap: 0.14em;
 }
-#menu-items.sparse { gap: 0.45em; }
+#menu-items.sparse { gap: 0.36em; }
 
 .menu-cmd-row {
   position: relative;
   display: block;
-  font-size: 0.82em;
+  font-size: 1.58em;
   color: #eaeaea;
   white-space: nowrap;
   font-effect: shadow(2px 2px #000000);
@@ -2134,38 +3111,38 @@ span { display: inline; }
 .menu-cmd-row.disabled { color: #8c877f; }
 .menu-tri-edge {
   position: absolute;
-  left: -13%;
-  top: 0.18em;
-  width: 0.68em;
-  height: 0.60em;
+  left: -17%;
+  top: 0.04em;
+  width: 1.48em;
+  height: 1.38em;
 }
 
 #menu-pager {
   position: absolute;
-  right: 8%;
-  top: 55.5%;
+  right: 6%;
+  top: 68.5%;
   color: #eaeaea;
-  font-size: 0.68em;
+  font-size: 1.30em;
   white-space: nowrap;
   font-effect: shadow(2px 2px #000000);
 }
 #menu-pager.hidden { display: none; }
 .pager-arrow-img {
   display: inline-block;
-  width: 0.72em;
-  height: 0.72em;
+  width: 1.22em;
+  height: 1.22em;
   vertical-align: middle;
   margin: 0dp 3dp;
 }
 
 #menu-economy {
   position: absolute;
-  left: 15%;
-  right: 7%;
-  bottom: 5.5%;
-  font-size: 0.68em;
+  left: 19%;
+  right: 5%;
+  bottom: 3.5%;
+  font-size: 1.26em;
   color: #eaeaea;
-  line-height: 1.45;
+  line-height: 1.32;
   font-effect: shadow(2px 2px #000000);
 }
 .econ-row {
@@ -2177,13 +3154,13 @@ span { display: inline; }
 
 #menu-footer-note {
   position: absolute;
-  left: 6%;
-  bottom: 5.8%;
-  width: 56%;
+  left: 3.8%;
+  bottom: 3.2%;
+  width: 62%;
   z-index: 4;
-  font-size: 0.68em;
+  font-size: 1.24em;
   color: #eaeaea;
-  line-height: 1.35;
+  line-height: 1.30;
   font-effect: shadow(2px 2px #000000);
 }
 .note-hdr { margin-bottom: 0.15em; }
@@ -2206,45 +3183,45 @@ span { display: inline; }
   padding: 0.7% 2%;
   text-align: center;
   color: #eaeaea;
-  font-size: 0.89em;
+  font-size: 0.96em;
   z-index: 4;
   font-effect: shadow(2px 2px #000000);
   decorator: sh-fx(btl-banner);
 }
-.ar-16-9 #btl-banner { width: 26%; }
-.ar-4-3  #btl-banner { width: 32%; }
+.ar-16-9 #btl-banner { width: 28%; }
+.ar-4-3  #btl-banner { width: 34%; }
 #hud-viewport.hc #btl-banner { decorator: sh-fx(btl-banner-hc); color: #ffffff; }
 #btl-banner.hidden { display: none; }
 
 #btl-cmd-box {
   position: absolute;
-  top: 41%;
+  top: 40%;
   padding: 1.0% 1.5%;
   z-index: 4;
   display: block;
   decorator: sh-fx(btl-cmd);
 }
-.ar-16-9 #btl-cmd-box { left: 14%; width: 18%; }
-.ar-4-3  #btl-cmd-box { left: 16%; width: 23%; }
+.ar-16-9 #btl-cmd-box { left: 13%; width: 20%; }
+.ar-4-3  #btl-cmd-box { left: 14%; width: 25%; }
 #hud-viewport.hc #btl-cmd-box { decorator: sh-fx(btl-cmd-hc); }
 #btl-cmd-box.dimmed { opacity: 0.52; }
-.ar-16-9 #btl-cmd-box.dimmed { left: 5%; width: 16%; }
-.ar-4-3  #btl-cmd-box.dimmed { left: 4%; width: 19%; }
+.ar-16-9 #btl-cmd-box.dimmed { left: 5%; width: 17%; }
+.ar-4-3  #btl-cmd-box.dimmed { left: 4%; width: 20%; }
 #btl-cmd-box.dimmed .btl-cmd-row.active { color: #b8d8d6; }
 #btl-cmd-box.hidden { display: none; }
 
 .btl-cmd-row {
   position: relative;
   display: block;
-  margin-bottom: 0.14em;
-  font-size: 0.84em;
+  margin-bottom: 0.16em;
+  font-size: 1.04em;
   color: #eaeaea;
   line-height: 1.28;
   font-effect: shadow(2px 2px #000000);
 }
 .btl-cmd-row.active { color: #4af6e8; font-weight: bold; }
 .btl-cmd-row.disabled { color: #8c877f; }
-.btl-cmd-tri-slot { width: 0.68em; margin-right: 0.32em; display: inline-block; vertical-align: middle; }
+.btl-cmd-tri-slot { width: 1.26em; margin-right: 0.28em; display: inline-block; vertical-align: middle; }
 
 #btl-ring-wrap {
   position: absolute;
@@ -2259,25 +3236,26 @@ span { display: inline; }
 
 #btl-active-bars {
   position: absolute;
-  bottom: 25%;
+  bottom: 27%;
   z-index: 4;
   display: flex;
   flex-direction: column;
-  gap: 0.24em;
+  gap: 0.26em;
 }
-.ar-16-9 #btl-active-bars { right: 5%; width: 23%; }
-.ar-4-3  #btl-active-bars { right: 4%; width: 29%; }
+.ar-16-9 #btl-active-bars { right: 5%; width: 25%; }
+.ar-4-3  #btl-active-bars { right: 4%; width: 31%; }
 #btl-active-bars.hidden { display: none; }
 
 .btl-slash-row { display: flex; flex-direction: column; gap: 1dp; }
 .btl-slash-lbl {
   color: #4af6f0;
+  font-family: ShSerif;
   font-style: italic;
   font-weight: bold;
-  font-size: 0.76em;
+  font-size: 0.92em;
   font-effect: shadow(2px 2px #000000);
 }
-.btl-slash-canvas { display: block; height: 9dp; }
+.btl-slash-canvas { display: block; height: 14.5dp; }
 .btl-slash-w0 { width: 75%; }
 .btl-slash-w1 { width: 87.5%; }
 .btl-slash-w2 { width: 100%; }
@@ -2288,32 +3266,39 @@ span { display: inline; }
   display: flex;
   flex-direction: row;
   justify-content: flex-end;
-  gap: 4%;
+  gap: 3.5%;
   z-index: 4;
 }
-.ar-16-9 #btl-footer-party { right: 5%; width: 44%; }
-.ar-4-3  #btl-footer-party { right: 4%; width: 54%; }
+.ar-16-9 #btl-footer-party { right: 4%; width: 50%; }
+.ar-4-3  #btl-footer-party { right: 3%; width: 60%; }
 #btl-footer-party.hidden { display: none; }
 
 .btl-foot-col {
-  flex: 0 0 30%;
-  width: 30%;
+  flex: 0 0 31%;
+  width: 31%;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  font-size: 0.66em;
+  font-size: 0.76em;
   color: #eaeaea;
-  line-height: 1.15;
+  line-height: 1.18;
   font-effect: shadow(2px 2px #000000);
 }
-.btl-foot-name { font-weight: bold; margin-bottom: 1dp; }
+.btl-foot-name { font-family: ShSerif; font-weight: bold; margin-bottom: 1dp; }
 .btl-foot-name.actor { color: #4af6f0; }
 .btl-foot-stat {
   display: flex;
   flex-direction: row;
   justify-content: space-between;
+  white-space: nowrap;
 }
 .btl-foot-stat span { display: block; }
+.btl-foot-canvas {
+  display: block;
+  width: 100%;
+  height: 6.5dp;
+  margin-bottom: 2dp;
+}
 .btl-foot-track {
   width: 100%;
   height: 3dp;
@@ -2335,7 +3320,7 @@ span { display: inline; }
   bottom: 1.2%;
   padding: 0.35% 1.4%;
   color: #eaeaea;
-  font-size: 0.66em;
+  font-size: 0.76em;
   z-index: 4;
   font-effect: shadow(2px 2px #000000);
   decorator: sh-fx(btl-hint);
@@ -2348,64 +3333,100 @@ span { display: inline; }
   position: absolute;
   left: 16dp;
   top: 14dp;
-  padding: 4dp 10dp;
-  background-color: #14100de0;
+  padding: 5dp 14dp;
+  background-color: transparent;
+  decorator: sh-fx(prompt-strip);
   z-index: 2;
+}
+#hud-viewport.hc #standalone-prompts {
+  decorator: none;
+  background-color: #000000f4;
+  border: 1.5dp #ffffff;
 }
 #standalone-prompts.hidden { display: none; }
 .prompt-item { display: inline-block; margin-right: 9dp; white-space: nowrap; vertical-align: middle; }
 .prompt-svg { display: inline-block; vertical-align: middle; margin-right: 4dp; }
-.prompt-txt { display: inline-block; vertical-align: middle; color: #eaeaea; font-size: 0.72em; }
+.prompt-txt { display: inline-block; vertical-align: middle; color: #eaeaea; font-size: 0.72em; font-effect: shadow(1dp 1dp #000000); }
 
 /* ---- FIELD HUD (Malice, MAlarm, CMark, ScriptTimer) ---- */
 )";
-
     const char *kHudDocumentRmlPart2 = R"(
 #field-stage { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 3; }
 #field-stage.hidden { display: none; }
 #field-malice {
   position: absolute;
-  left: 2.8%;
-  top: 3.2%;
-  padding: 0.25em 0.65em;
-  background-color: #100c0ae0;
-  border: 2dp #8c7040;
-  color: #f0e4cc;
-  font-size: 0.76em;
-  font-weight: bold;
+  left: 2.4%;
+  top: 2.6%;
+  width: 10.8em;
+  height: 4.32em;
+  padding: 0;
+  color: #f4ead6;
 }
 #field-malice.hidden { display: none; }
-.malice-orb { display: inline-block; width: 0.75em; height: 0.75em; margin-right: 0.45em; vertical-align: middle; border: 1dp #fff8d0; }
-#hud-viewport.hc #field-malice { background-color: #000000f4; border-color: #ffffff; color: #ffffff; }
+#field-malice-canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; z-index: 1; }
+#field-malice-txt {
+  position: absolute;
+  left: 44%;
+  top: 34%;
+  right: 8%;
+  font-family: ShSerif;
+  font-size: 0.78em;
+  font-weight: bold;
+  color: #f4ead6;
+  font-effect: shadow(1dp 1dp #000000);
+  z-index: 2;
+  white-space: nowrap;
+}
+#hud-viewport.hc #field-malice {
+  width: auto;
+  height: auto;
+  padding: 0.25em 0.65em;
+  background-color: #000000f4;
+  border: 2dp #ffffff;
+  color: #ffffff;
+}
+#hud-viewport.hc #field-malice-canvas { display: none; }
+#hud-viewport.hc #field-malice-txt { position: relative; left: auto; top: auto; right: auto; color: #ffffff; }
 #field-alarm {
   position: absolute;
   left: 2.8%;
-  top: 10.5%;
-  padding: 0.22em 0.65em;
-  background-color: #240404e6;
-  border: 2dp #ff3838;
-  color: #ffd0d0;
-  font-size: 0.74em;
+  top: 12.2%;
+  padding: 0.42em 0.96em;
+  background-color: transparent;
+  decorator: sh-fx(gothic-alarm);
+  color: #ffd8d8;
+  font-family: ShSerif;
+  font-size: 0.76em;
   font-weight: bold;
+  letter-spacing: 0.5dp;
+  font-effect: shadow(2px 2px #000000);
 }
 #field-alarm.hidden { display: none; }
-#hud-viewport.hc #field-alarm { background-color: #000000f8; border-color: #ff4444; color: #ffffff; }
+#hud-viewport.hc #field-alarm { decorator: none; background-color: #000000f8; border: 2dp #ff4444; color: #ffffff; }
 #field-timer {
   position: absolute;
   right: 3.2%;
   top: 3.2%;
-  padding: 0.24em 0.72em;
-  background-color: #0c0a0ae0;
-  border: 1.5dp #c8a458;
-  color: #ffd200;
-  font-size: 0.92em;
+  padding: 0.36em 0.92em;
+  background-color: transparent;
+  decorator: sh-fx(gothic-timer);
+  color: #ffdc68;
+  font-family: ShSerif;
+  font-size: 0.96em;
   font-weight: bold;
+  font-effect: shadow(2px 2px #000000);
 }
-#field-timer.urgent { color: #ff4040; border-color: #ff4040; }
+#field-timer.urgent { color: #ff5858; decorator: sh-fx(gothic-alarm); }
 #field-timer.hidden { display: none; }
-#hud-viewport.hc #field-timer { background-color: #000000f8; border-color: #ffffff; color: #ffff00; }
+#hud-viewport.hc #field-timer { decorator: none; background-color: #000000f8; border: 2dp #ffffff; color: #ffff00; }
 #field-mark {
   position: absolute;
+  width: 1.65em;
+  height: 1.65em;
+  margin-left: -0.825em;
+  margin-top: -0.825em;
+}
+#field-mark.fallback {
   width: 1.1em;
   height: 1.1em;
   margin-left: -0.55em;
@@ -2413,7 +3434,9 @@ span { display: inline; }
   border: 2dp #ffd200;
   background-color: #4fffc755;
 }
-#field-mark.alt { border-color: #ff5050; background-color: #ff303066; }
+#field-mark.fallback.alt { border-color: #ff5050; background-color: #ff303066; }
+#field-mark.alt .field-mark-img { image-color: #ff6060; }
+.field-mark-img { display: block; width: 100%; height: 100%; }
 #field-mark.hidden { display: none; }
 
 /* ---- TITLE SCREEN ---- */
@@ -2421,38 +3444,42 @@ span { display: inline; }
 #title-stage.hidden { display: none; }
 #title-press-start {
   position: absolute;
-  left: 30%;
-  width: 40%;
-  bottom: 11%;
-  padding: 0.36em 0.8em;
+  left: 28%;
+  width: 44%;
+  bottom: 22.5%;
+  padding: 0.48em 1.0em;
   text-align: center;
-  background-color: #0a0808c8;
-  border-top: 1dp #c8a45890;
-  border-bottom: 1dp #c8a45890;
-  color: #ffd978;
-  font-size: 0.95em;
+  background-color: transparent;
+  decorator: sh-fx(title-ribbon);
+  color: #ffe69c;
+  font-family: ShSerif;
+  font-size: 1.12em;
   font-weight: bold;
+  letter-spacing: 1.4dp;
+  font-effect: shadow(2px 2px #000000);
 }
 #title-press-start.hidden { display: none; }
-#hud-viewport.hc #title-press-start { background-color: #000000f6; border: 2dp #ffffff; color: #ffff00; }
+#hud-viewport.hc #title-press-start { decorator: none; background-color: #000000f6; border: 2dp #ffffff; color: #ffff00; }
 #title-menu {
   position: absolute;
-  bottom: 7%;
-  left: 37%;
-  width: 26%;
-  padding: 0.55em 0.95em;
-  background-color: #0c0a0ae2;
-  border: 1.5dp #b89854a0;
+  bottom: 20.0%;
+  left: 33%;
+  width: 34%;
+  padding: 0.85em 1.45em 1.25em 1.45em;
+  background-color: transparent;
+  decorator: sh-fx(gothic-title-menu);
 }
-.ar-4-3 #title-menu { left: 33%; width: 34%; }
+.ar-4-3 #title-menu { left: 29%; width: 42%; }
 #title-menu.hidden { display: none; }
-#hud-viewport.hc #title-menu { background-color: #000000f8; border: 2dp #ffffff; }
+#hud-viewport.hc #title-menu { decorator: none; background-color: #000000f8; border: 2dp #ffffff; }
 .title-opt {
-  padding: 0.24em 0.35em;
-  color: #e6e6e6;
-  font-size: 0.94em;
+  padding: 0.28em 0.35em;
+  color: #ece6da;
+  font-family: ShSerif;
+  font-size: 1.06em;
   font-weight: bold;
   white-space: nowrap;
+  font-effect: shadow(2px 2px #000000);
 }
 .title-opt.active { color: #4fffc7; }
 .title-opt.disabled { color: #7a7670; }
@@ -2462,24 +3489,25 @@ span { display: inline; }
 /* ---- BATTLE EXTRAS (Submenu, Search, Status Badges, Post-Battle) ---- */
 #btl-sub-box {
   position: absolute;
-  top: 18%;
-  left: 23%;
-  width: 44%;
+  top: 19%;
+  left: 16%;
+  width: 41%;
   max-height: 52%;
-  padding: 0.5em 0.85em;
-  background-color: #100e0ce6;
-  border: 1.5dp #a88d56a8;
+  padding: 0.72em 1.18em;
+  background-color: transparent;
+  decorator: sh-fx(gothic-panel);
   overflow: hidden;
   z-index: 6;
 }
-.ar-4-3 #btl-sub-box { left: 25%; width: 52%; }
+.ar-4-3 #btl-sub-box { left: 14%; width: 46%; }
 #btl-sub-box.hidden { display: none; }
-#hud-viewport.hc #btl-sub-box { background-color: #000000f8; border: 2dp #ffffff; }
+#hud-viewport.hc #btl-sub-box { decorator: none; background-color: #000000f8; border: 2dp #ffffff; }
 .btl-sub-row {
   padding: 0.16em 0.25em;
   color: #eae4d8;
   font-size: 0.84em;
   white-space: nowrap;
+  font-effect: shadow(2px 2px #000000);
 }
 .btl-sub-row.active { color: #4fffc7; font-weight: bold; }
 .btl-sub-row.disabled { color: #7c766c; }
@@ -2491,51 +3519,57 @@ span { display: inline; }
   top: 11%;
   left: 25%;
   width: 50%;
-  padding: 0.55em 0.9em;
-  background-color: #0c0e14ea;
-  border: 1.5dp #68c8d8b0;
+  padding: 0.78em 1.25em;
+  background-color: transparent;
+  decorator: sh-fx(gothic-search);
   color: #eef6ff;
   font-size: 0.82em;
   line-height: 1.35;
+  font-effect: shadow(2px 2px #000000);
   z-index: 7;
 }
 #btl-search-box.hidden { display: none; }
-#hud-viewport.hc #btl-search-box { background-color: #000000f8; border: 2dp #ffffff; color: #ffffff; }
+#hud-viewport.hc #btl-search-box { decorator: none; background-color: #000000f8; border: 2dp #ffffff; color: #ffffff; }
 
-.btl-status-badges { margin-top: 0.14em; }
+.btl-status-badges { margin-top: 0.18em; }
 .btl-st-badge {
   display: inline-block;
-  margin-right: 0.22em;
-  padding: 0.04em 0.28em;
-  background-color: #4a1414e8;
-  border: 1dp #ff7070;
-  color: #ffe8e8;
+  margin-right: 0.24em;
+  padding: 0.14em 0.50em;
+  background-color: transparent;
+  decorator: sh-fx(status-seal);
+  color: #ffeae6;
   font-size: 0.56em;
   font-weight: bold;
+  font-effect: shadow(1dp 1dp #000000);
 }
-#hud-viewport.hc .btl-st-badge { background-color: #000000; border-color: #ffff00; color: #ffff00; }
+#hud-viewport.hc .btl-st-badge { decorator: none; background-color: #000000; border: 1dp #ffff00; color: #ffff00; }
 
 #btl-end-stage {
   position: absolute;
   left: 9%;
   top: 9%;
   width: 82%;
-  padding: 0.8em 1.1em;
-  background-color: #0d0a0ae8;
-  border: 2dp #c9a65eb8;
+  padding: 1.12em 1.50em;
+  background-color: transparent;
+  decorator: sh-fx(gothic-end);
   color: #f0ece4;
+  font-effect: shadow(2px 2px #000000);
   z-index: 8;
 }
 #btl-end-stage.hidden { display: none; }
-#hud-viewport.hc #btl-end-stage { background-color: #000000f8; border: 2dp #ffffff; color: #ffffff; }
-.btlend-hdr { color: #4fffc7; font-size: 1.15em; font-weight: bold; margin-bottom: 0.45em; border-bottom: 1dp #c9a65e66; padding-bottom: 0.2em; }
+#hud-viewport.hc #btl-end-stage { decorator: none; background-color: #000000f8; border: 2dp #ffffff; color: #ffffff; }
+.btlend-hdr { color: #4fffc7; font-family: ShSerif; font-size: 1.22em; font-weight: bold; margin-bottom: 0.22em; }
+.btlend-flourish-img { display: block; width: 16em; height: 1.75em; margin-bottom: 0.35em; }
 .btlend-rewards { margin-bottom: 0.55em; font-size: 0.88em; }
 .btlend-rew-item { display: inline-block; margin-right: 1.3em; color: #ffd978; font-weight: bold; }
 .btlend-party { margin-top: 0.35em; }
-.btlend-member { display: inline-block; width: 31%; margin-right: 2%; vertical-align: top; padding: 0.35em 0.5em; background-color: #181412cc; border: 1dp #6e5c3e88; }
-.btlend-m-name { font-weight: bold; font-size: 0.86em; color: #ffffff; }
+.btlend-member { display: inline-block; width: 30%; margin-right: 2%; vertical-align: top; padding: 0.58em 0.82em; background-color: transparent; decorator: sh-fx(gothic-panel); }
+#hud-viewport.hc .btlend-member { decorator: none; background-color: #000000; border: 1dp #ffffff; }
+.btlend-m-name { font-family: ShSerif; font-weight: bold; font-size: 0.88em; color: #ffffff; }
 .btlend-lvup { color: #ffd200; font-weight: bold; font-size: 0.78em; margin-left: 0.4em; }
 .btlend-exp-txt { font-size: 0.72em; color: #d0ccc4; margin-top: 0.14em; }
+.btlend-exp-canvas { display: block; width: 100%; height: 6.5dp; margin-top: 0.26em; }
 .btlend-exp-track { width: 100%; height: 5dp; background-color: #2c2622; margin-top: 0.2em; }
 .btlend-exp-fill { height: 100%; background-color: #4fffc7; }
 .btlend-drops { margin-top: 0.55em; padding-top: 0.35em; border-top: 1dp #c9a65e55; font-size: 0.82em; color: #ffe598; }
@@ -2548,12 +3582,34 @@ span { display: inline; }
   position: absolute;
   overflow: hidden;
   box-sizing: border-box;
-  padding: 0.22em 0.36em;
+  padding: 0;
 }
 .gwin-clear,
-.gwin-dark,
+.gwin-dark {
+  background-color: transparent;
+}
 .gwin-frame {
   background-color: transparent;
+  decorator: sh-fx(winframe-hd);
+}
+.gwin-inner {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  overflow: hidden;
+}
+.gwin-frame .gwin-inner {
+  left: 4dp;
+  top: 3dp;
+  right: 4dp;
+  bottom: 3dp;
+}
+#hud-viewport.hc .gwin-frame {
+  decorator: none;
+  background-color: #000000ee;
+  border: 1.5dp #ffffff;
 }
 #hud-viewport.hc .gwin-item {
   background-color: #000000e8;
@@ -2561,7 +3617,7 @@ span { display: inline; }
 }
 .gwin-item {
   position: absolute;
-  white-space: nowrap;
+  white-space: pre;
   font-size: 0.76em;
   color: #e6e6e6;
   font-effect: shadow(1dp 1dp #000000);
@@ -2577,8 +3633,8 @@ span { display: inline; }
 #hud-viewport.hc .gwin-item.sel { color: #ffff00; }
 .gwin-tri {
   display: inline-block;
-  width: 0.65em;
-  height: 0.65em;
+  width: 0.86em;
+  height: 0.82em;
   margin-right: 0.25em;
   vertical-align: middle;
 }
@@ -2724,8 +3780,26 @@ span { display: inline; }
         Rml::RenderManager *rm = g_hudDoc->GetRenderManager();
         if (!rm)
             return;
-        static constexpr std::array<const char *, 5> kPrewarmPaths = {{
+        static constexpr std::array<const char *, 23> kPrewarmPaths = {{
             "mem://sh_menu_parchment.png",
+            "mem://sh_ring_dial.png",
+            "mem://sh_ring_hub.png",
+            "mem://sh_malice_talisman.png",
+            "mem://sh_gothic_panel.png",
+            "mem://sh_slash_fill.png",
+            "mem://sh_slash_track.png",
+            "mem://sh_cursor_gold.png",
+            "mem://sh_keywait_gold.png",
+            "mem://sh_pager_prev.png",
+            "mem://sh_pager_next.png",
+            "mem://sh_prompt_bezel.png",
+            "mem://sh_prompt_pill.png",
+            "mem://sh_status_seal.png",
+            "mem://sh_field_mark.png",
+            "mem://sh_title_flourish.png",
+            "mem://sh_wash_grain.png",
+            "mem://sh_winframe_hd.png",
+            "mem://sh_portrait_mask.png",
             kTriRightPath,
             kTriDownPath,
             kPagerPrevPath,
@@ -2735,8 +3809,11 @@ span { display: inline; }
         g_prewarmedTexSources.reserve(kPrewarmPaths.size());
         for (const char *path : kPrewarmPaths)
         {
+            if (!ps2gameui::hasVirtualFile(path))
+                continue;
             auto src = std::make_unique<Rml::TextureSource>(path, "");
-            (void)src->GetTexture(*rm);
+            if (Rml::Texture t = src->GetTexture(*rm))
+                (void)t.GetDimensions();
             g_prewarmedTexSources.push_back(std::move(src));
         }
         g_renderInterface->syncPlatformTextures();
@@ -3174,7 +4251,7 @@ span { display: inline; }
                 g_lastDialogPortraitSig = portraitSig;
                 if (hasPortrait)
                 {
-                    const float pw = vpW_dp * (is16_9 ? 0.098f : 0.125f);
+                    const float pw = vpW_dp * (is16_9 ? 0.132f : 0.162f);
                     const float ph = pw * (122.0f / 102.0f);
                     char boxStyle[96];
                     std::snprintf(boxStyle, sizeof(boxStyle), "width: %.1fdp; height: %.1fdp;", pw, ph);
@@ -3276,7 +4353,11 @@ span { display: inline; }
                             chRml += " disabled";
                         chRml += "\"><span class=\"choice-cursor\">";
                         if (isSel)
-                            chRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        {
+                            chRml += "<img class=\"tri-right-img\" src=\"";
+                            chRml += triRightSrc();
+                            chRml += "\"/>";
+                        }
                         else
                             chRml += " ";
                         chRml += "</span><span>";
@@ -3294,7 +4375,7 @@ span { display: inline; }
             if (showKeyWait && g_lastDialogKeyWaitSig != 2u)
             {
                 g_lastDialogKeyWaitSig = 2u;
-                dialogKeyWait->SetInnerRML("<img class=\"tri-down-img\" src=\"mem://sh_tri_down.svg\"/>");
+                dialogKeyWait->SetInnerRML(std::string("<img class=\"tri-down-img\" src=\"") + triDownSrc() + "\"/>");
             }
             if (showKeyWait != g_dialogFooterVisible)
             {
@@ -3370,9 +4451,10 @@ span { display: inline; }
             if (mPartySig != g_lastMenuPartySig)
             {
                 g_lastMenuPartySig = mPartySig;
-                const float cardW = vpW_dp * (is16_9 ? 0.26f : 0.30f);
-                const float pw = cardW * 0.42f;
-                const float ph = pw * (122.0f / 102.0f);
+                const float cardW = vpW_dp * (is16_9 ? 0.32f : 0.34f);
+                const float maxPh = vpH_dp * 0.305f;
+                const float ph = std::min(cardW * 0.58f * (122.0f / 102.0f), maxPh);
+                const float pw = ph * (102.0f / 122.0f);
                 char pStyle[96];
                 std::snprintf(pStyle, sizeof(pStyle), "width: %.1fdp; height: %.1fdp;", pw, ph);
 
@@ -3432,7 +4514,11 @@ span { display: inline; }
                         iRml += " disabled";
                     iRml += "\">";
                     if (isSel)
-                        iRml += "<img class=\"menu-tri-edge\" src=\"mem://sh_tri_right.svg\"/>";
+                    {
+                        iRml += "<img class=\"menu-tri-edge\" src=\"";
+                        iRml += triRightSrc();
+                        iRml += "\"/>";
+                    }
                     const auto lblFmt = ps2gameui::formatShTextToRml(it.label, promptDev, btnMap);
                     iRml += lblFmt.rml;
                     iRml += "</div>";
@@ -3457,10 +4543,18 @@ span { display: inline; }
                     const int pg = std::clamp(snap.commandMenuPage + 1, 1, snap.commandMenuTotalPages);
                     std::string pgRml;
                     if (pg > 1)
-                        pgRml += "<img id=\"menu-page-prev\" class=\"pager-arrow-img\" src=\"mem://sh_pager_prev.svg\"/>";
+                    {
+                        pgRml += "<img id=\"menu-page-prev\" class=\"pager-arrow-img\" src=\"";
+                        pgRml += pagerPrevSrc();
+                        pgRml += "\"/>";
+                    }
                     pgRml += "<span>" + std::to_string(pg) + "/" + std::to_string(snap.commandMenuTotalPages) + "</span>";
                     if (pg < snap.commandMenuTotalPages)
-                        pgRml += "<img id=\"menu-page-next\" class=\"pager-arrow-img\" src=\"mem://sh_pager_next.svg\"/>";
+                    {
+                        pgRml += "<img id=\"menu-page-next\" class=\"pager-arrow-img\" src=\"";
+                        pgRml += pagerNextSrc();
+                        pgRml += "\"/>";
+                    }
                     menuPager->SetInnerRML(pgRml);
                 }
             }
@@ -3601,7 +4695,11 @@ span { display: inline; }
                             cRml += " disabled";
                         cRml += "\"><span class=\"btl-cmd-tri-slot\">";
                         if (c.selected)
-                            cRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        {
+                            cRml += "<img class=\"tri-right-img\" src=\"";
+                            cRml += triRightSrc();
+                            cRml += "\"/>";
+                        }
                         cRml += "</span><span>";
                         const auto lblFmt = ps2gameui::formatShTextToRml(c.label, promptDev, btnMap);
                         cRml += lblFmt.rml;
@@ -3628,9 +4726,11 @@ span { display: inline; }
                 }
                 else
                 {
-                    const float ringSz = vpW_dp * (is16_9 ? 0.26f : 0.33f);
-                    const float ringL = 0.5f * vpW_dp - 0.5f * ringSz;
-                    const float ringT = 0.46f * vpH_dp - 0.5f * ringSz;
+                    const float ringSz = vpH_dp * (is16_9 ? 0.54f : 0.56f);
+                    const float ringL = std::clamp((is16_9 ? 0.72f : 0.70f) * vpW_dp - 0.5f * ringSz, 0.0f,
+                                                   std::max(0.0f, vpW_dp - ringSz));
+                    const float ringT = std::clamp(0.38f * vpH_dp - 0.5f * ringSz, 0.0f,
+                                                   std::max(0.0f, vpH_dp - ringSz));
                     char rStyle[128];
                     std::snprintf(rStyle, sizeof(rStyle),
                                   "left: %.1fdp; top: %.1fdp; width: %.1fdp; height: %.1fdp;",
@@ -3640,24 +4740,27 @@ span { display: inline; }
                 }
             }
 
-            // 4d. Active Actor Floating Skewed Slash Bars (right-mid)
+            // 4d. Active Actor Floating Skewed Slash Bars (hidden during active Judgment Ring to match PS2)
             const ps2gameui::PartyMemberHud *activeActor = nullptr;
-            for (const auto &m : snap.party)
-            {
-                if (m.active && m.isActiveActor)
-                {
-                    activeActor = &m;
-                    break;
-                }
-            }
-            if (!activeActor)
+            if (!showRing)
             {
                 for (const auto &m : snap.party)
                 {
-                    if (m.active)
+                    if (m.active && m.isActiveActor)
                     {
                         activeActor = &m;
                         break;
+                    }
+                }
+                if (!activeActor)
+                {
+                    for (const auto &m : snap.party)
+                    {
+                        if (m.active)
+                        {
+                            activeActor = &m;
+                            break;
+                        }
                     }
                 }
             }
@@ -3759,21 +4862,21 @@ span { display: inline; }
                         fRml += "<div class=\"btl-foot-stat\"><span>";
                         if (colorblind)
                             fRml += (hpPct <= 25 ? "[!] " : "[+] ");
-                        fRml += "HP</span><span>" + std::to_string(m.hp) + "</span></div>";
-                        fRml += "<div class=\"btl-foot-track\"><div class=\"btl-foot-fill bf-hp\" style=\"width: " +
-                                std::to_string(hpPct) + "%;\"></div></div>";
+                        fRml += "HP</span><span>" + std::to_string(m.hp) + " / " + std::to_string(m.maxHp) + "</span></div>";
+                        fRml += "<shcanvas class=\"btl-foot-canvas\" kind=\"slash-bars\" mini=\"1\" row=\"0\" pct=\"" +
+                                std::to_string(hpPct) + "\"></shcanvas>";
                         fRml += "<div class=\"btl-foot-stat\"><span>";
                         if (colorblind)
                             fRml += "[~] ";
-                        fRml += "MP</span><span>" + std::to_string(m.mp) + "</span></div>";
-                        fRml += "<div class=\"btl-foot-track\"><div class=\"btl-foot-fill bf-mp\" style=\"width: " +
-                                std::to_string(mpPct) + "%;\"></div></div>";
+                        fRml += "MP</span><span>" + std::to_string(m.mp) + " / " + std::to_string(m.maxMp) + "</span></div>";
+                        fRml += "<shcanvas class=\"btl-foot-canvas\" kind=\"slash-bars\" mini=\"1\" row=\"1\" pct=\"" +
+                                std::to_string(mpPct) + "\"></shcanvas>";
                         fRml += "<div class=\"btl-foot-stat\"><span>";
                         if (colorblind)
                             fRml += (m.sp <= 2 ? "[!!] " : "[^] ");
-                        fRml += "SP</span><span>" + std::to_string(m.sp) + "</span></div>";
-                        fRml += "<div class=\"btl-foot-track\"><div class=\"btl-foot-fill bf-sp\" style=\"width: " +
-                                std::to_string(spPct) + "%;\"></div></div>";
+                        fRml += "SP</span><span>" + std::to_string(m.sp) + " / " + std::to_string(m.maxSp) + "</span></div>";
+                        fRml += "<shcanvas class=\"btl-foot-canvas\" kind=\"slash-bars\" mini=\"1\" row=\"2\" pct=\"" +
+                                std::to_string(spPct) + "\"></shcanvas>";
                         if (m.statusMask != 0u)
                         {
                             static constexpr const char *kStNames[8] = {"PSN", "PET", "PAR", "SIL", "CNF", "BRK", "SLW", "STS"};
@@ -3862,7 +4965,11 @@ span { display: inline; }
                             sRml += " disabled";
                         sRml += "\"><span class=\"btl-cmd-tri-slot\">";
                         if (sel)
-                            sRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        {
+                            sRml += "<img class=\"tri-right-img\" src=\"";
+                            sRml += triRightSrc();
+                            sRml += "\"/>";
+                        }
                         sRml += "</span><span>";
                         const auto lFmt = ps2gameui::formatShTextToRml(it.label, promptDev, btnMap);
                         sRml += lFmt.rml;
@@ -3929,7 +5036,10 @@ span { display: inline; }
                     static constexpr const char *kSoulPt[6] = {"Trevas", "Terra", "Água", "Fogo", "Vento", "Luz"};
                     std::string eRml = "<div class=\"btlend-hdr\">";
                     eRml += pt ? "Resultado da Batalha" : "Battle Results";
-                    eRml += "</div><div class=\"btlend-rewards\">";
+                    eRml += "</div>";
+                    if (ps2gameui::hasVirtualFile("mem://sh_title_flourish.png"))
+                        eRml += "<img class=\"btlend-flourish-img\" src=\"mem://sh_title_flourish.png\"/>";
+                    eRml += "<div class=\"btlend-rewards\">";
                     eRml += "<span class=\"btlend-rew-item\">EXP +" + std::to_string(snap.battleEnd.expGained) + "</span>";
                     eRml += "<span class=\"btlend-rew-item\">";
                     eRml += pt ? "Dinheiro +" : "Cash +";
@@ -3955,8 +5065,8 @@ span { display: inline; }
                             eRml += "<span class=\"btlend-lvup\">LEVEL UP!</span>";
                         eRml += "</div><div class=\"btlend-exp-txt\">EXP " + std::to_string(m.expTotal) +
                                 " / Next " + std::to_string(m.expNext) + "</div>";
-                        eRml += "<div class=\"btlend-exp-track\"><div class=\"btlend-exp-fill\" style=\"width: " +
-                                std::to_string(pct) + "%;\"></div></div></div>";
+                        eRml += "<shcanvas class=\"btlend-exp-canvas\" kind=\"slash-bars\" exp=\"1\" row=\"0\" pct=\"" +
+                                std::to_string(pct) + "\"></shcanvas></div>";
                     }
                     eRml += "</div>";
                     if (!snap.battleEnd.drops.empty())
@@ -4019,17 +5129,10 @@ span { display: inline; }
                 fieldStage->SetAttribute("class", "");
                 if (snap.field.maliceVisible)
                 {
-                    char orbStyle[96];
-                    std::snprintf(orbStyle, sizeof(orbStyle),
-                                  "background-color: rgb(%u,%u,%u);",
-                                  static_cast<unsigned>(snap.field.maliceR),
-                                  static_cast<unsigned>(snap.field.maliceG),
-                                  static_cast<unsigned>(snap.field.maliceB));
-                    std::string mRml = "<span class=\"malice-orb\" style=\"";
-                    mRml += orbStyle;
-                    mRml += "\"></span><span>";
+                    std::string mRml = "<shcanvas id=\"field-malice-canvas\" kind=\"malice\"></shcanvas>";
+                    mRml += "<div id=\"field-malice-txt\">";
                     mRml += pt ? "Malícia" : "Malice";
-                    mRml += "</span>";
+                    mRml += "</div>";
                     fieldMalice->SetAttribute("class", "");
                     fieldMalice->SetInnerRML(mRml);
                 }
@@ -4039,13 +5142,10 @@ span { display: inline; }
                 }
                 if (snap.field.alarmVisible)
                 {
-                    char alStyle[128];
+                    char alStyle[64];
                     std::snprintf(alStyle, sizeof(alStyle),
-                                  "opacity: %.2f; border-color: rgb(%u,%u,%u);",
-                                  std::clamp(snap.field.alarmAlpha, 0.25f, 1.0f),
-                                  static_cast<unsigned>(snap.field.alarmR),
-                                  static_cast<unsigned>(snap.field.alarmG),
-                                  static_cast<unsigned>(snap.field.alarmB));
+                                  "opacity: %.2f;",
+                                  std::clamp(snap.field.alarmAlpha, 0.25f, 1.0f));
                     fieldAlarm->SetAttribute("class", "");
                     fieldAlarm->SetAttribute("style", alStyle);
                     fieldAlarm->SetInnerRML(pt ? "ALERTA DE MALÍCIA" : "MALICE ALARM");
@@ -4081,8 +5181,13 @@ span { display: inline; }
                     const float py = std::clamp(snap.field.markY / 448.0f * 100.0f, 1.0f, 99.0f);
                     char mkStyle[96];
                     std::snprintf(mkStyle, sizeof(mkStyle), "left: %.2f%%; top: %.2f%%;", px, py);
-                    fieldMark->SetAttribute("class", snap.field.markState ? "alt" : "");
+                    const bool hasMarkArt = ps2gameui::hasVirtualFile("mem://sh_field_mark.png");
+                    std::string mkCls = hasMarkArt ? "" : "fallback";
+                    if (snap.field.markState)
+                        mkCls += mkCls.empty() ? "alt" : " alt";
+                    fieldMark->SetAttribute("class", mkCls);
                     fieldMark->SetAttribute("style", mkStyle);
+                    fieldMark->SetInnerRML(hasMarkArt ? "<img class=\"field-mark-img\" src=\"mem://sh_field_mark.png\"/>" : "");
                 }
                 else
                 {
@@ -4137,7 +5242,11 @@ span { display: inline; }
                             tmRml += " disabled";
                         tmRml += "\"><span class=\"btl-cmd-tri-slot\">";
                         if (sel)
-                            tmRml += "<img class=\"tri-right-img\" src=\"mem://sh_tri_right.svg\"/>";
+                        {
+                            tmRml += "<img class=\"tri-right-img\" src=\"";
+                            tmRml += triRightSrc();
+                            tmRml += "\"/>";
+                        }
                         tmRml += "</span><span>";
                         tmRml += pt ? kTtlPt[i] : kTtlEn[i];
                         tmRml += "</span></div>";
@@ -4189,51 +5298,86 @@ span { display: inline; }
             }
             else
             {
+                // PS2 UI panels in GSDrawTag::Ui stay inside the centered 4:3 anchorRect even in 16:9+.
+                const float vpAspect = vpW_dp / std::max(1.0f, vpH_dp);
+                constexpr float kBaseUiAspect = 4.0f / 3.0f;
+                const float uiWFrac = (vpAspect > kBaseUiAspect + 0.01f)
+                                          ? std::clamp(kBaseUiAspect / vpAspect, 0.1f, 1.0f)
+                                          : 1.0f;
+                const float uiLFrac = (1.0f - uiWFrac) * 0.5f;
                 std::string gRml;
                 for (size_t wi = 0; wi < snap.genericWindows.size(); ++wi)
                 {
                     const auto &w = snap.genericWindows[wi];
-                    const float lPct = std::clamp(w.x / 640.0f * 100.0f, 0.5f, 95.0f);
+                    const bool isFramed = (w.type >= 0);
+                    const float lPct = std::clamp((uiLFrac + (w.x / 640.0f) * uiWFrac) * 100.0f, 0.5f, 95.0f);
                     const float tPct = std::clamp(w.y / 448.0f * 100.0f, 0.5f, 95.0f);
-                    const float wPct = std::clamp(w.w / 640.0f * 100.0f, 4.0f, 99.5f - lPct);
+                    const float wPct = std::clamp((w.w / 640.0f) * uiWFrac * 100.0f, 4.0f, 99.5f - lPct);
                     const float hPct = std::clamp(w.h / 448.0f * 100.0f, 4.0f, 99.5f - tPct);
                     char wStyle[128];
                     std::snprintf(wStyle, sizeof(wStyle),
                                   "left: %.2f%%; top: %.2f%%; width: %.2f%%; height: %.2f%%;",
                                   lPct, tPct, wPct, hPct);
-                    const char *winCls = (w.type >= 0) ? "gwin-frame"
+                    const char *winCls = isFramed ? "gwin-frame"
                                          : (w.type <= -3) ? "gwin-dark"
                                                           : "gwin-clear";
                     gRml += "<div class=\"gwin ";
                     gRml += winCls;
                     gRml += "\" style=\"";
                     gRml += wStyle;
-                    gRml += "\">";
+                    gRml += "\"><div class=\"gwin-inner\">";
                     const float effW = std::max(16.0f, w.w);
                     const float effH = std::max(16.0f, w.h);
+                    const bool scrolledList = (w.scrollY > 0.5f || w.items.size() > 16u);
                     for (size_t ii = 0; ii < w.items.size(); ++ii)
                     {
                         const auto &it = w.items[ii];
-                        const float ixPct = (it.x - w.scrollX) / effW * 100.0f;
-                        const float iyPct = (it.y - w.scrollY) / effH * 100.0f;
-                        char iStyle[96];
-                        std::snprintf(iStyle, sizeof(iStyle), "left: %.2f%%; top: %.2f%%;", ixPct, iyPct);
+                        const float iyLocal = it.y - w.scrollY;
+                        if (scrolledList && (iyLocal < -4.0f || iyLocal > effH - 12.0f))
+                            continue;
+                        const float xLocal = it.x - w.scrollX;
+                        float iyPct = iyLocal / effH * 100.0f;
+                        const bool scrollEdgeDim =
+                            (w.scrollY > 0.5f && !w.hasCursor && (iyLocal < 10.0f || iyLocal > effH * 0.55f));
+                        char iStyle[128];
+                        if (it.alignX == 2 || it.alignX == 3)
+                        {
+                            const float rightPct = std::clamp((effW - xLocal) / effW * 100.0f, 0.0f, 98.5f);
+                            std::snprintf(iStyle, sizeof(iStyle),
+                                          "right: %.2f%%; top: %.2f%%; text-align: right;",
+                                          rightPct, iyPct);
+                        }
+                        else
+                        {
+                            // WinItem alignX == 1 is cursor-grid col in SH; PS2 already stores left-edge x.
+                            float ixPct = xLocal / effW * 100.0f;
+                            if (isFramed && it.y >= 0.0f && w.scrollY == 0.0f)
+                            {
+                                if (ixPct < 1.5f) ixPct = 1.5f;
+                                if (w.items.size() == 1u && iyPct < 10.0f) iyPct = 10.0f;
+                            }
+                            std::snprintf(iStyle, sizeof(iStyle), "left: %.2f%%; top: %.2f%%;", ixPct, iyPct);
+                        }
                         gRml += "<div id=\"gwin-" + std::to_string(wi) + "-item-" + std::to_string(ii) +
                                 "\" class=\"gwin-item";
                         if (it.selected)
                             gRml += " sel";
-                        if (it.disabled)
+                        if (it.disabled || scrollEdgeDim)
                             gRml += " dis";
                         gRml += "\" style=\"";
                         gRml += iStyle;
                         gRml += "\">";
                         if (it.selected && w.hasCursor)
-                            gRml += "<img class=\"gwin-tri\" src=\"mem://sh_tri_right.svg\"/>";
+                        {
+                            gRml += "<img class=\"gwin-tri\" src=\"";
+                            gRml += triRightSrc();
+                            gRml += "\"/>";
+                        }
                         const auto iFmt = ps2gameui::formatShTextToRml(it.text, promptDev, btnMap);
                         gRml += iFmt.rml;
                         gRml += "</div>";
                     }
-                    gRml += "</div>";
+                    gRml += "</div></div>";
                 }
                 genericWinStage->SetAttribute("class", "");
                 genericWinStage->SetInnerRML(gRml);
@@ -4370,6 +5514,7 @@ span { display: inline; }
         g_hudDrawList->_OwnerName = "ps2gameui_hud";
         g_hudDrawList->PushClipRect(ImVec2(0.0f, 0.0f), ImVec2(width, height), false);
 
+        g_renderInterface->clearRingCallbacks();
         g_renderInterface->setTarget(g_hudDrawList.get(), width, height);
         g_hudCtx->Update();
         {
@@ -4450,8 +5595,13 @@ span { display: inline; }
                         const auto &it = w.items[ii];
                         if (!it.selectable || it.disabled)
                             continue;
-                        const float ixPct = (it.x - w.scrollX) / effW * 100.0f;
-                        const float iyPct = (it.y - w.scrollY) / effH * 100.0f;
+                        float ixPct = (it.x - w.scrollX) / effW * 100.0f;
+                        float iyPct = (it.y - w.scrollY) / effH * 100.0f;
+                        if (w.type >= 0 && w.items.size() == 1u && w.h <= 56.0f)
+                        {
+                            ixPct = std::max(ixPct, 3.0f);
+                            iyPct = std::max(iyPct, 16.0f);
+                        }
                         if (ixPct < -2.0f || ixPct > 98.0f || iyPct < -2.0f || iyPct > 98.0f)
                             continue;
                         recordRect("gwin_" + std::to_string(wi) + "_" + std::to_string(ii),
@@ -4522,6 +5672,42 @@ namespace ps2gameui
                  Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Bold, false);
         loadFont(kPs2xMenuFont, sizeof(kPs2xMenuFont), "Roboto",
                  Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Auto, true);
+
+        auto loadOsFontFile = [&](const char *path, const char *family,
+                                  Rml::Style::FontStyle style, Rml::Style::FontWeight weight) -> bool {
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec))
+                return false;
+            std::FILE *fp = std::fopen(path, "rb");
+            if (!fp)
+                return false;
+            std::fseek(fp, 0, SEEK_END);
+            const long len = std::ftell(fp);
+            std::fseek(fp, 0, SEEK_SET);
+            bool ok = false;
+            if (len > 0 && len < (32L << 20))
+            {
+                std::vector<Rml::byte> buf(static_cast<size_t>(len));
+                if (std::fread(buf.data(), 1u, buf.size(), fp) == buf.size())
+                {
+                    g_osFontBuffers.push_back(std::move(buf));
+                    const auto &pinned = g_osFontBuffers.back();
+                    ok = Rml::LoadFontFace(Rml::Span<const Rml::byte>(pinned.data(), pinned.size()), family, style, weight, false);
+                    if (!ok)
+                        g_osFontBuffers.pop_back();
+                }
+            }
+            std::fclose(fp);
+            return ok;
+        };
+        if (!loadOsFontFile("C:\\Windows\\Fonts\\pala.ttf", "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal))
+            loadFont(kPs2xLatoRegular, kPs2xLatoRegularSize, "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal, false);
+        if (!loadOsFontFile("C:\\Windows\\Fonts\\palab.ttf", "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Bold))
+            loadFont(kPs2xLatoBold, kPs2xLatoBoldSize, "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Bold, false);
+        if (!loadOsFontFile("C:\\Windows\\Fonts\\palai.ttf", "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Normal))
+            loadFont(kPs2xLatoItalic, kPs2xLatoItalicSize, "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Normal, false);
+        if (!loadOsFontFile("C:\\Windows\\Fonts\\palabi.ttf", "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Bold))
+            loadFont(kPs2xLatoBoldItalic, kPs2xLatoBoldItalicSize, "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Bold, false);
         g_shFxDecoratorInstancer = std::make_unique<ShFxDecoratorInstancer>();
         g_shCanvasInstancer = std::make_unique<Rml::ElementInstancerGeneric<ShCanvasElement>>();
         Rml::Factory::RegisterDecoratorInstancer("sh-fx", g_shFxDecoratorInstancer.get());
@@ -4541,6 +5727,7 @@ namespace ps2gameui
             if (g_renderInterface)
                 g_renderInterface->prepareShutdown();
             Rml::Shutdown();
+            g_osFontBuffers.clear();
             g_shCanvasInstancer.reset();
             g_shFxDecoratorInstancer.reset();
             g_rmlInitialised = false;
@@ -4581,6 +5768,7 @@ namespace ps2gameui
 
     void registerVirtualFile(const std::string &virtualPath, std::string bytes)
     {
+        invalidatePngCache(virtualPath);
         std::lock_guard<std::mutex> lock(g_virtualFileMutex);
         auto it = g_virtualFiles.find(virtualPath);
         if (it != g_virtualFiles.end() && it->second != bytes)
@@ -4608,6 +5796,7 @@ namespace ps2gameui
     {
         if (virtualPath.empty())
             return;
+        invalidatePngCache(virtualPath);
         if (virtualPath == "mem://sh_menu_parchment.png")
             resetPrewarmedTextures();
         std::lock_guard<std::mutex> lock(g_virtualFileMutex);
@@ -4624,6 +5813,7 @@ namespace ps2gameui
     void clearVirtualFiles()
     {
         resetPrewarmedTextures();
+        invalidatePngCache("");
         std::lock_guard<std::mutex> lock(g_virtualFileMutex);
         for (const auto &kv : g_virtualFiles)
             queueVirtualSourceReleaseLocked(kv.first);
@@ -5548,6 +6738,7 @@ namespace ps2gameui
                                 ? std::clamp(static_cast<float>(nowNs - g_lastFrameStepNs) / 1e9f, 0.0f, 0.25f)
                                 : (1.0f / 60.0f);
         g_lastFrameStepNs = nowNs;
+        g_renderTimeSec = std::fmod(g_renderTimeSec + dtSec, 3600.0f);
 
         prewarmStaticTexturesIfReady();
 
@@ -5601,6 +6792,12 @@ namespace ps2gameui
         if ((g_hudDrawDataValid && g_hudDrawData.TotalVtxCount > 0) || g_hudDrawDataPendingTex)
             return &g_hudDrawData;
         return nullptr;
+    }
+
+    void setJudgmentRingShaderDrawFn(JudgmentRingShaderDrawFn fn, void *userData)
+    {
+        g_ringShaderDrawFn = fn;
+        g_ringShaderUserData = userData;
     }
 
     bool renderSnapshotForTest(const HudSnapshot &snapshot,

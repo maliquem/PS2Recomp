@@ -737,11 +737,11 @@ namespace ps2x::iop::detail
     {
         out[0] = out[1] = 0;
         const Config &cfg = m_cfg[c];
-        if (!m_reverbEnabled || cfg.esa >= cfg.eea)
-            return;
-        Reverb &rv = m_cores[c].reverb[static_cast<size_t>(bus)];
         const uint32_t start = cfg.esa & 0x3FFFFFu;
         const uint32_t end = (cfg.eea & 0x3FFFFFu) | 0xFFFFu;
+        if (!m_reverbEnabled || start >= end)
+            return;
+        Reverb &rv = m_cores[c].reverb[static_cast<size_t>(bus)];
         const uint32_t size = end - start + 1u;
         int16_t *area = nullptr;
         if (bus != 0)

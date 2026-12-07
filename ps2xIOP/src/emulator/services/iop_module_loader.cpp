@@ -383,7 +383,7 @@ namespace ps2x::iop::detail
         }
 
         uint32_t minVaddr = std::numeric_limits<uint32_t>::max();
-        uint32_t maxVaddr = 0u;
+        uint64_t maxVaddr = 0ull;
         bool hasLoad = false;
         std::vector<Elf32Phdr> programHeaders;
         if (header.phnum != 0u && header.phentsize >= sizeof(Elf32Phdr) && checkedRange(image.size(), header.phoff, static_cast<uint32_t>(header.phentsize) * header.phnum))
@@ -396,9 +396,15 @@ namespace ps2x::iop::detail
                 programHeaders.push_back(program);
                 if (program.type == PT_LOAD && program.memsz != 0u)
                 {
+                    const uint64_t segEnd = static_cast<uint64_t>(program.vaddr) + program.memsz;
+                    if (segEnd > 0x100000000ull)
+                    {
+                        result.error = IopImageLoadError::InvalidElf;
+                        return result;
+                    }
                     hasLoad = true;
                     minVaddr = std::min(minVaddr, program.vaddr);
-                    maxVaddr = std::max(maxVaddr, program.vaddr + program.memsz);
+                    maxVaddr = std::max(maxVaddr, segEnd);
                 }
             }
         }
@@ -414,16 +420,28 @@ namespace ps2x::iop::detail
                 sectionHeaders.push_back(section);
                 if (!hasLoad && (section.flags & SHF_ALLOC) != 0u && section.size != 0u)
                 {
+                    const uint64_t secEnd = static_cast<uint64_t>(section.addr) + section.size;
+                    if (secEnd > 0x100000000ull)
+                    {
+                        result.error = IopImageLoadError::InvalidElf;
+                        return result;
+                    }
                     minVaddr = std::min(minVaddr, section.addr);
-                    maxVaddr = std::max(maxVaddr, section.addr + section.size);
+                    maxVaddr = std::max(maxVaddr, secEnd);
                 }
             }
         }
 
         if (minVaddr == std::numeric_limits<uint32_t>::max())
             minVaddr = 0u;
-        uint32_t span = maxVaddr > minVaddr ? maxVaddr - minVaddr : 0x1000u;
-        span = alignUp(span, 0x100u);
+        const uint64_t rawSpan = maxVaddr > minVaddr ? (maxVaddr - minVaddr) : 0x1000ull;
+        const uint64_t alignedSpan = (rawSpan + 0xFFull) & ~0xFFull;
+        if (alignedSpan > IopMemory::RamSize)
+        {
+            result.error = IopImageLoadError::ArenaExhausted;
+            return result;
+        }
+        const uint32_t span = static_cast<uint32_t>(alignedSpan);
         const bool relocate = header.type != ET_EXEC ||
                               maxVaddr > IopMemory::RamSize ||
                               (minVaddr < kModuleLoadBase && minVaddr != 0u);
@@ -431,13 +449,14 @@ namespace ps2x::iop::detail
         int64_t delta = 0;
         if (relocate)
         {
-            base = alignUp(moduleCursor, 0x100u);
-            if (base + span >= IopMemory::HeapBase)
+            const uint64_t alignedBase = (static_cast<uint64_t>(moduleCursor) + 0xFFull) & ~0xFFull;
+            if (alignedBase + alignedSpan >= IopMemory::HeapBase)
             {
                 result.error = IopImageLoadError::ArenaExhausted;
                 return result;
             }
-            delta = static_cast<int64_t>(base) - minVaddr;
+            base = static_cast<uint32_t>(alignedBase);
+            delta = static_cast<int64_t>(base) - static_cast<int64_t>(minVaddr);
             result.nextModuleCursor = base + span;
         }
         else
@@ -454,8 +473,11 @@ namespace ps2x::iop::detail
                 if (!checkedRange(image.size(), program.offset, program.filesz) ||
                     program.memsz < program.filesz)
                     return result;
-                const uint32_t destination = static_cast<uint32_t>(static_cast<int64_t>(program.vaddr) + delta);
-                if (destination >= IopMemory::RamSize || program.memsz > IopMemory::RamSize - destination)
+                const int64_t destination64 = static_cast<int64_t>(program.vaddr) + delta;
+                if (destination64 < 0 || destination64 >= static_cast<int64_t>(IopMemory::RamSize))
+                    return result;
+                const uint32_t destination = static_cast<uint32_t>(destination64);
+                if (program.memsz > IopMemory::RamSize - destination)
                     return result;
                 if (!memory.writeRam(destination, image.data() + program.offset, program.filesz))
                     return result;
@@ -465,24 +487,29 @@ namespace ps2x::iop::detail
         }
         else
         {
-            uint32_t sectionCursor = base;
+            uint64_t sectionCursor = base;
             for (auto &section : sectionHeaders)
             {
                 if ((section.flags & SHF_ALLOC) == 0u || section.size == 0u)
                     continue;
-                uint32_t destination = 0u;
+                int64_t destination64 = 0;
                 if (section.addr != 0u)
                 {
-                    destination = static_cast<uint32_t>(static_cast<int64_t>(section.addr) + delta);
+                    destination64 = static_cast<int64_t>(section.addr) + delta;
                 }
                 else
                 {
-                    sectionCursor = alignUp(sectionCursor, std::max<uint32_t>(section.addralign, 4u));
-                    destination = sectionCursor;
-                    section.addr = static_cast<uint32_t>(static_cast<int64_t>(destination) - delta);
+                    const uint64_t alignment = std::max<uint32_t>(section.addralign, 4u);
+                    const uint64_t mask = alignment - 1ull;
+                    sectionCursor = (sectionCursor + mask) & ~mask;
+                    destination64 = static_cast<int64_t>(sectionCursor);
+                    section.addr = static_cast<uint32_t>(destination64 - delta);
                     sectionCursor += section.size;
                 }
-                if (destination >= IopMemory::RamSize || section.size > IopMemory::RamSize - destination)
+                if (destination64 < 0 || destination64 >= static_cast<int64_t>(IopMemory::RamSize))
+                    return result;
+                const uint32_t destination = static_cast<uint32_t>(destination64);
+                if (section.size > IopMemory::RamSize - destination)
                     return result;
                 if (section.type == SHT_NOBITS)
                 {

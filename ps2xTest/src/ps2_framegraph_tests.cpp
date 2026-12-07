@@ -1931,5 +1931,110 @@ void register_ps2_framegraph_tests()
                 t.IsTrue(behindDomeR <= 132u, "3D point light behind camera does not mirror forward");
             }
         });
+
+        tc.Run("FrameGraph fresh=false preserves adaptive deinterlace history and HDR dynamic exposure", [](TestCase &t)
+        {
+            PostStateGuard guard;
+            VkTestRunner vk;
+            if (!vk.init())
+                return;
+
+            // 1. Adaptive deinterlace: interpolated subframes (fresh=false) must not clobber field history parity.
+            {
+                const uint32_t w = 8u, h = 8u;
+                std::vector<uint8_t> progDark(size_t(w) * h * 4u, 0u);
+                std::vector<uint8_t> progBright(size_t(w) * h * 4u, 200u);
+                std::vector<uint8_t> interpImg(size_t(w) * h * 4u, 100u);
+                for (size_t i = 0u; i < size_t(w) * h; ++i)
+                {
+                    progDark[i * 4u + 3u] = 255u;
+                    progBright[i * 4u + 3u] = 255u;
+                    interpImg[i * 4u + 3u] = 255u;
+                }
+                const auto f0 = makeInterlacedFieldImage(w, h, 1u, 0u, progDark);
+                const auto f1 = makeInterlacedFieldImage(w, h, 1u, 1u, progBright);
+
+                ps2post::deinterlace.store(static_cast<int>(ps2post::DeinterlaceMode::Adaptive));
+                FramePacket pkt{};
+                pkt.nativeWidth = w;
+                pkt.nativeHeight = h;
+                pkt.scale = 1u;
+                pkt.fieldMode = true;
+
+                std::vector<uint8_t> out;
+                uint32_t ow = 0u, oh = 0u;
+                bool proc = false;
+
+                pkt.vsyncTick = 1ull;
+                pkt.oddField = false;
+                t.IsTrue(vk.runPass(w, h, w, h, f0, pkt, true, out, ow, oh, proc) && proc, "field 0 passes");
+
+                pkt.vsyncTick = 2ull;
+                pkt.oddField = true;
+                t.IsTrue(vk.runPass(w, h, w, h, f1, pkt, true, out, ow, oh, proc) && proc, "field 1 passes");
+
+                // Interpolated subframes pass fresh=false twice with same packet metadata.
+                for (int sub = 0; sub < 2; ++sub)
+                    t.IsTrue(vk.runPass(w, h, w, h, interpImg, pkt, false, out, ow, oh, proc) && proc,
+                             "interpolated subframe (fresh=false) passes");
+
+                // Next real even field (parity 0) must still find odd field 1 (~200) in history and weave odd row >= 160.
+                pkt.vsyncTick = 3ull;
+                pkt.oddField = false;
+                t.IsTrue(vk.runPass(w, h, w, h, f0, pkt, true, out, ow, oh, proc) && proc, "field 2 passes");
+                const uint8_t oddRowVal = out[(size_t(1u) * w + 4u) * 4u];
+                t.IsTrue(oddRowVal >= 160u,
+                         "fresh=false subframes must preserve adaptive deinterlace history for next real field");
+            }
+
+            // 2. Dynamic HDR exposure adaptation: fresh=false subframes reuse previous adaptation without advancing it.
+            {
+                ps2post::resetDefaults();
+                ps2post::hdrActive.store(true);
+                ps2post::hdrPaperNits.store(160);
+                ps2post::hdrPeakNits.store(800);
+                ps2post::hdrContrast.store(static_cast<int>(ps2post::HdrContrast::High));
+                ps2post::hdrLights.store(static_cast<int>(ps2post::HdrLights::High));
+                ps2post::hdrDynamic.store(true);
+
+                const uint32_t w = 32u, h = 24u;
+                std::vector<uint8_t> darkScene(size_t(w) * h * 4u, 16u);
+                std::vector<uint8_t> flashScene(size_t(w) * h * 4u, 255u);
+                for (size_t i = 0u; i < size_t(w) * h; ++i)
+                {
+                    darkScene[i * 4u + 3u] = 255u;
+                    flashScene[i * 4u + 3u] = 255u;
+                }
+                FramePacket pkt{};
+                pkt.nativeWidth = w;
+                pkt.nativeHeight = h;
+                pkt.scale = 1u;
+                pkt.drawTagMask = kDrawTagSceneMask;
+                pkt.hdrLights.push_back({0.0f, 0.0f, 1.0f, 1.0f});
+
+                std::vector<uint8_t> dummy8;
+                std::vector<float> outDark, outSub1, outSub4;
+                VkFormat outFmt = VK_FORMAT_UNDEFINED;
+                uint32_t ow = 0u, oh = 0u;
+                bool proc = false;
+
+                t.IsTrue(vk.runPass(w, h, w, h, darkScene, pkt, true, dummy8, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, &outDark, &outFmt) && proc,
+                         "initial fresh=true HDR frame seeds dynamic adaptation");
+
+                t.IsTrue(vk.runPass(w, h, w, h, flashScene, pkt, false, dummy8, ow, oh, proc,
+                                    nullptr, 0u, 0u, 0u, 0u, &outSub1, &outFmt) && proc,
+                         "first fresh=false HDR subframe runs");
+                for (int sub = 0; sub < 3; ++sub)
+                {
+                    t.IsTrue(vk.runPass(w, h, w, h, flashScene, pkt, false, dummy8, ow, oh, proc,
+                                        nullptr, 0u, 0u, 0u, 0u, &outSub4, &outFmt) && proc,
+                             "repeated fresh=false HDR subframe runs");
+                }
+                const size_t cIdx = (size_t(h / 2u) * w + (w / 2u)) * 4u;
+                t.IsTrue(std::fabs(outSub1[cIdx] - outSub4[cIdx]) < 1e-4f,
+                         "fresh=false subframes must not advance dynamic HDR exposure adaptation");
+            }
+        });
     });
 }

@@ -176,7 +176,7 @@ public:
         Img img;
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkImageLayout curLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        bool made = false, ready = false;
+        bool made = false, ready = false, failed = false;
     };
     Slot colors[kTotalTargets], depths[kTotalZTargets];
     VkFramebuffer fbs[kTotalTargets][kTotalZTargets]{}; // made on the first batch of the pair
@@ -359,14 +359,18 @@ public:
         for (Slot &t : depths)
             imgs.push_back(&t.img);
         for (Img *i : imgs)
-        {
-            if (i->view)
-                vkDestroyImageView(dev, i->view, nullptr);
-            if (i->image)
-                vkDestroyImage(dev, i->image, nullptr);
-            if (i->memory)
-                vkFreeMemory(dev, i->memory, nullptr);
-        }
+            destroyImage(*i);
+    }
+
+    void destroyImage(Img &i)
+    {
+        if (i.view)
+            vkDestroyImageView(dev, i.view, nullptr);
+        if (i.image)
+            vkDestroyImage(dev, i.image, nullptr);
+        if (i.memory)
+            vkFreeMemory(dev, i.memory, nullptr);
+        i = {};
     }
 
     bool imageEx(Img &out,
@@ -379,6 +383,7 @@ public:
                  VkImageUsageFlags usage,
                  VkImageAspectFlags aspect)
     {
+        destroyImage(out);
         VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         ci.imageType = VK_IMAGE_TYPE_2D;
         ci.format = fmt;
@@ -390,7 +395,10 @@ public:
         ci.usage = usage;
         ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (vkCreateImage(dev, &ci, nullptr, &out.image) != VK_SUCCESS)
+        {
+            destroyImage(out);
             return false;
+        }
         VkMemoryRequirements req;
         vkGetImageMemoryRequirements(dev, out.image, &req);
         uint32_t type = UINT32_MAX;
@@ -402,13 +410,21 @@ public:
         ai.memoryTypeIndex = type;
         if (type == UINT32_MAX || vkAllocateMemory(dev, &ai, nullptr, &out.memory) != VK_SUCCESS ||
             vkBindImageMemory(dev, out.image, out.memory, 0) != VK_SUCCESS)
+        {
+            destroyImage(out);
             return false;
+        }
         VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         vi.image = out.image;
         vi.viewType = viewType;
         vi.format = fmt;
         vi.subresourceRange = {aspect, 0, mips, 0, layers};
-        return vkCreateImageView(dev, &vi, nullptr, &out.view) == VK_SUCCESS;
+        if (vkCreateImageView(dev, &vi, nullptr, &out.view) != VK_SUCCESS)
+        {
+            destroyImage(out);
+            return false;
+        }
+        return true;
     }
 
     bool image(Img &out, uint32_t w, uint32_t h, VkFormat fmt, VkImageUsageFlags usage, VkImageAspectFlags aspect)
@@ -1156,7 +1172,7 @@ public:
         Slot &t = z ? depths[i] : colors[i];
         if (t.made)
             return true;
-        if (t.img.image) // shortcut: a slot that failed once stays unmade (no retry per batch)
+        if (t.failed) // shortcut: a slot that failed once stays unmade (no retry per batch)
             return false;
         const VkImageUsageFlags uiColorTransfer = (i >= kUiColorSlot) ? (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u;
         const VkImageUsageFlags uiDepthTransfer = (i >= kUiDepthSlot) ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u;
@@ -1166,13 +1182,21 @@ public:
                 : image(t.img, W, H, VK_FORMAT_R8G8B8A8_UNORM,
                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | uiColorTransfer,
                         VK_IMAGE_ASPECT_COLOR_BIT)))
+        {
+            t.failed = true;
             return false;
+        }
         VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         ai.descriptorPool = pool;
         ai.descriptorSetCount = 1;
         ai.pSetLayouts = &dslTarget;
         if (vkAllocateDescriptorSets(dev, &ai, &t.set) != VK_SUCCESS)
+        {
+            destroyImage(t.img);
+            t.set = VK_NULL_HANDLE;
+            t.failed = true;
             return false;
+        }
         const VkDescriptorImageInfo ii{sampler, t.img.view,
                                        z ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
         VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, t.set, 0, 0, 1,
@@ -1182,7 +1206,21 @@ public:
         // Its framebuffers now: record() must not fail after the backend counted a batch as drawn in the image.
         for (int j = 0; j < (z ? kTotalTargets : kTotalZTargets); ++j)
             if ((z ? colors[j] : depths[j]).made && !(z ? framebuffer(j, i) : framebuffer(i, j)))
+            {
+                for (int k = 0; k < j; ++k)
+                {
+                    VkFramebuffer &fb = z ? fbs[k][i] : fbs[i][k];
+                    if (fb)
+                    {
+                        vkDestroyFramebuffer(dev, fb, nullptr);
+                        fb = VK_NULL_HANDLE;
+                    }
+                }
+                destroyImage(t.img);
+                t.set = VK_NULL_HANDLE;
+                t.failed = true;
                 return false;
+            }
         t.made = true;
         return true;
     }
@@ -1376,12 +1414,7 @@ public:
                 }
             }
         }
-        if (p.img.view)
-            vkDestroyImageView(dev, p.img.view, nullptr);
-        if (p.img.image)
-            vkDestroyImage(dev, p.img.image, nullptr);
-        if (p.img.memory)
-            vkFreeMemory(dev, p.img.memory, nullptr);
+        destroyImage(p.img);
         p = HdPool{};
         return allocHdPool(p, isBc7, maxDim);
     }

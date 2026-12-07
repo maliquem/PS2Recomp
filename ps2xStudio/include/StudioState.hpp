@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -16,6 +17,7 @@
 #include "ps2recomp/config_manager.h"
 #include "ps2recomp/ps2_recompiler.h"
 #include "ps2recomp/types.h"
+#include <toml.hpp>
 
 #include "../../ps2xTest/include/MiniTest.h"
 extern void register_code_generator_tests();
@@ -123,6 +125,7 @@ public:
             if (!std::filesystem::exists("output")) {
                 std::filesystem::create_directory("output");
             }
+            std::lock_guard<std::mutex> lock(stateMutex);
             data.outputPath = std::filesystem::absolute("output").string();
         } catch(...) {}
 
@@ -134,6 +137,9 @@ public:
     }
 
     ~StudioState() {
+        if (workerThread.valid()) {
+            workerThread.wait();
+        }
         std::cout.rdbuf(oldCout);
         std::cerr.rdbuf(oldCerr);
         SaveSettings();
@@ -141,14 +147,12 @@ public:
 
     void Log(const std::string& msg) {
         std::lock_guard<std::mutex> lock(stateMutex);
-        logs.push_back("[Studio] " + msg);
-        logVersion.fetch_add(1);
+        appendLogLocked("[Studio] " + msg);
     }
 
     void LogRaw(const std::string& msg) {
         std::lock_guard<std::mutex> lock(stateMutex);
-        logs.push_back(msg);
-        logVersion.fetch_add(1);
+        appendLogLocked(msg);
     }
 
     void ScanFonts() {
@@ -231,85 +235,114 @@ public:
     }
 
     void LoadELF(const std::string& path) {
-        data.elfPath = path;
-        data.isAnalysisComplete = false;
-        data.analyzer.reset();
-        data.funcOverrides.clear();
-
+        std::vector<uint8_t> loadedBytes;
         try {
             std::ifstream file(path, std::ios::binary);
             if (file) {
-                data.rawElfData.assign((std::istreambuf_iterator<char>(file)), 
-                                      (std::istreambuf_iterator<char>()));
-            } else { 
-                data.rawElfData.clear(); 
+                loadedBytes.assign((std::istreambuf_iterator<char>(file)),
+                                   (std::istreambuf_iterator<char>()));
             }
-        } catch (...) { 
-            data.rawElfData.clear(); 
+        } catch (...) {
+            loadedBytes.clear();
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            data.elfPath = path;
+            data.isAnalysisComplete = false;
+            data.analyzer.reset();
+            data.funcOverrides.clear();
+            data.rawElfData = std::move(loadedBytes);
+            selectedFuncIndex = -1;
+            appendLogLocked("[Studio] File loaded: " + path);
         }
 
         std::string filename = std::filesystem::path(path).filename().string();
         SetStatus("Loaded: " + filename);
-        Log("File loaded: " + path);
     }
 
     void ImportGhidraCSV(const std::string& csvPath) {
-        if (!data.analyzer) {
+        std::shared_ptr<ps2recomp::ElfAnalyzer> analyzerSnapshot;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            analyzerSnapshot = data.analyzer;
+        }
+
+        if (!analyzerSnapshot) {
             Log("Error: Analyze ELF first before importing symbols.");
             return;
         }
 
-        data.ghidraCSVPath = csvPath;
-
+        std::string loadedCsv;
         try {
             std::ifstream file(csvPath);
             if (file) {
                 std::stringstream buffer;
                 buffer << file.rdbuf();
-                data.ghidraCSVContent = buffer.str();
+                loadedCsv = buffer.str();
             }
         } catch(...) {}
 
-        data.analyzer->importGhidraMap(csvPath);
-        Log("Ghidra symbols imported successfully from: " + csvPath);
+        analyzerSnapshot->importGhidraMap(csvPath);
+
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            data.ghidraCSVPath = csvPath;
+            data.ghidraCSVContent = std::move(loadedCsv);
+            appendLogLocked("[Studio] Ghidra symbols imported successfully from: " + csvPath);
+        }
     }
 
     void SetOutputDir(const std::string& path) {
         if (path.empty()) return;
 
         try {
-            data.customOutputPath = std::filesystem::absolute(path).string();
-            if (!std::filesystem::exists(data.customOutputPath)) {
-                std::filesystem::create_directories(data.customOutputPath);
+            std::string resolved = std::filesystem::absolute(path).string();
+            if (!std::filesystem::exists(resolved)) {
+                std::filesystem::create_directories(resolved);
             }
-            Log("Custom output directory set to: " + data.customOutputPath);
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                data.customOutputPath = resolved;
+                appendLogLocked("[Studio] Custom output directory set to: " + resolved);
+            }
         } catch (const std::exception& e) {
-            Log(std::string("Error setting output dir: ") + e.what());
-            data.customOutputPath = std::filesystem::absolute("output").string();
+            std::string fallback = std::filesystem::absolute("output").string();
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                data.customOutputPath = fallback;
+                appendLogLocked(std::string("[Studio] Error setting output dir: ") + e.what());
+            }
         }
     }
 
     void StartAnalysis(std::string path = "") {
         if (isBusy) return;
-        if (!path.empty()) data.elfPath = path;
-        if (data.elfPath.empty()) { 
-            Log("Error: No file selected."); 
-            return; 
+        std::string currentPath;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            if (!path.empty()) data.elfPath = path;
+            currentPath = data.elfPath;
+        }
+        if (currentPath.empty()) {
+            Log("Error: No file selected.");
+            return;
         }
 
         isBusy = true;
         SetStatus("Analyzing...");
-        std::string currentPath = data.elfPath;
 
         workerThread = std::async(std::launch::async, [this, currentPath]() {
             try {
                 auto newAnalyzer = std::make_shared<ps2recomp::ElfAnalyzer>(currentPath);
                 if (newAnalyzer->analyze()) {
-                    std::lock_guard<std::mutex> lock(stateMutex);
-                    data.analyzer = newAnalyzer;
-                    data.isAnalysisComplete = true;
+                    {
+                        std::lock_guard<std::mutex> lock(stateMutex);
+                        data.analyzer = newAnalyzer;
+                        data.isAnalysisComplete = true;
+                        logVersion.fetch_add(1);
+                    }
                     SetStatus("Analysis Complete");
-                    logVersion.fetch_add(1);
                 } else {
                     SetStatus("Analysis Failed");
                     Log("Analysis failed for: " + currentPath);
@@ -323,13 +356,20 @@ public:
     }
 
     void MoveOutputFiles() {
-        if (data.customOutputPath.empty() || data.customOutputPath == data.outputPath) {
+        std::string srcPath;
+        std::string dstPath;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            srcPath = data.outputPath;
+            dstPath = data.customOutputPath;
+        }
+        if (dstPath.empty() || dstPath == srcPath) {
             return;
         }
 
         try {
-            std::filesystem::path srcDir = data.outputPath;
-            std::filesystem::path dstDir = data.customOutputPath;
+            std::filesystem::path srcDir = srcPath;
+            std::filesystem::path dstDir = dstPath;
 
             if (!std::filesystem::exists(dstDir)) {
                 std::filesystem::create_directories(dstDir);
@@ -344,21 +384,27 @@ public:
                 }
             }
 
-            Log("All output files moved to: " + data.customOutputPath);
+            Log("All output files moved to: " + dstPath);
         } catch (const std::exception& e) {
             Log(std::string("Error moving files: ") + e.what());
         }
     }
 
     void StartRecompilation() {
-        if (isBusy || !data.isAnalysisComplete) return;
-
-        // Set the effective output path BEFORE saving config
-        std::string effectiveOutputPath = data.customOutputPath.empty() 
-            ? data.outputPath : data.customOutputPath;
+        bool analysisReady = false;
+        std::string effectiveOutputPath;
+        std::string resolvedConfigPath;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            analysisReady = data.isAnalysisComplete;
+            effectiveOutputPath = data.customOutputPath.empty() ? data.outputPath : data.customOutputPath;
+            resolvedConfigPath = configTomlPath.empty() ? "config.toml" : configTomlPath;
+        }
+        if (isBusy || !analysisReady) return;
 
         if (effectiveOutputPath.empty()) {
             SetOutputDir("output");
+            std::lock_guard<std::mutex> lock(stateMutex);
             effectiveOutputPath = data.outputPath;
         }
 
@@ -373,11 +419,12 @@ public:
         }
 
         SaveConfigTOML();
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            resolvedConfigPath = configTomlPath.empty() ? "config.toml" : configTomlPath;
+        }
         isBusy = true;
         SetStatus("Recompiling...");
-
-        // Use the resolved config path
-        std::string resolvedConfigPath = configTomlPath.empty() ? "config.toml" : configTomlPath;
 
         workerThread = std::async(std::launch::async, [this, resolvedConfigPath]() {
             try {
@@ -429,17 +476,27 @@ public:
     void LoadConfigToml() {
         bool loaded = false;
 
+        std::string currentConfigPath;
+        std::string customOut;
+        std::string defaultOut;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            currentConfigPath = configTomlPath;
+            customOut = data.customOutputPath;
+            defaultOut = data.outputPath;
+        }
+
         // Build search paths - prioritize custom output path and previously resolved path
         std::vector<std::string> configPaths;
-        if (!configTomlPath.empty()) {
-            configPaths.push_back(configTomlPath); // previously resolved
+        if (!currentConfigPath.empty()) {
+            configPaths.push_back(currentConfigPath); // previously resolved
         }
         configPaths.push_back("config.toml");
-        if (!data.customOutputPath.empty()) {
-            configPaths.push_back(data.customOutputPath + "/config.toml");
+        if (!customOut.empty()) {
+            configPaths.push_back(customOut + "/config.toml");
         }
-        if (!data.outputPath.empty()) {
-            configPaths.push_back(data.outputPath + "/config.toml");
+        if (!defaultOut.empty()) {
+            configPaths.push_back(defaultOut + "/config.toml");
         }
         configPaths.push_back("../config.toml");
 
@@ -453,9 +510,13 @@ public:
                     buffer << file.rdbuf();
                     std::string content = buffer.str();
                     if (!content.empty()) {
-                        data.configTomlContent = content;
-                        configTomlPath = std::filesystem::absolute(path).string();
-                        Log("Config loaded from: " + configTomlPath);
+                        std::string absPath = std::filesystem::absolute(path).string();
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            data.configTomlContent = std::move(content);
+                            configTomlPath = absPath;
+                            appendLogLocked("[Studio] Config loaded from: " + absPath);
+                        }
                         loaded = true;
                         break;
                     }
@@ -466,45 +527,51 @@ public:
         }
 
         if (!loaded) {
-            // Create default config in CWD
-            configTomlPath = std::filesystem::absolute("config.toml").string();
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                configTomlPath = std::filesystem::absolute("config.toml").string();
+            }
             CreateDefaultConfig();
         }
     }
 
-    // NEW: Create default config if none exists
+    // Create default config in ConfigManager [general] schema if none exists
     void CreateDefaultConfig() {
         try {
             std::string defaultConfig = R"(# PS2Recomp Configuration File
 # Generated by PS2Recomp Studio
 
-[input]
-path = ""
-
-[output]
-path = "output"
-single_file = false
-
-[functions]
-stub = []
+[general]
+input = ""
+ghidra_output = ""
+output = "output"
+single_file_output = false
+patch_syscalls = false
+patch_cop0 = true
+patch_cache = true
+stubs = []
+entry_points = []
 skip = []
-force_recompile = []
-
-[settings]
-optimize = true
-debug_info = false
 )";
 
-            std::string savePath = configTomlPath.empty() ? "config.toml" : configTomlPath;
+            std::string savePath;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                savePath = configTomlPath.empty() ? "config.toml" : configTomlPath;
+            }
             std::ofstream file(savePath);
             if (file) {
                 file << defaultConfig;
                 file.flush();
-                data.configTomlContent = defaultConfig;
-                if (configTomlPath.empty()) {
-                    configTomlPath = std::filesystem::absolute(savePath).string();
+                std::string absPath = std::filesystem::absolute(savePath).string();
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    data.configTomlContent = defaultConfig;
+                    if (configTomlPath.empty()) {
+                        configTomlPath = absPath;
+                    }
+                    appendLogLocked("[Studio] Created default config at: " + configTomlPath);
                 }
-                Log("Created default config at: " + configTomlPath);
             }
         } catch (const std::exception& e) {
             Log(std::string("Error creating default config: ") + e.what());
@@ -512,27 +579,100 @@ debug_info = false
     }
 
     void SaveConfigTOML() {
-        if (!data.isAnalysisComplete) return;
+        bool analysisReady = false;
+        std::string elfPath;
+        std::string effectiveOutput;
+        std::string ghidraCSVPath;
+        std::map<std::string, OverrideStatus> overrides;
+        std::string savePath;
+        {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            analysisReady = data.isAnalysisComplete;
+            elfPath = data.elfPath;
+            effectiveOutput = data.customOutputPath.empty() ? data.outputPath : data.customOutputPath;
+            ghidraCSVPath = data.ghidraCSVPath;
+            overrides = data.funcOverrides;
+            savePath = configTomlPath.empty() ? "config.toml" : configTomlPath;
+        }
+        if (!analysisReady) return;
 
         try {
-            ps2recomp::RecompilerConfig config;
-            config.inputPath = data.elfPath;
-            // Use the effective output path (custom if set, default otherwise)
-            config.outputPath = data.customOutputPath.empty() 
-                ? data.outputPath : data.customOutputPath;
-            config.singleFileOutput = false;
-
-            for (const auto& [name, status] : data.funcOverrides) {
-                if (status == OverrideStatus::Stub) {
-                    config.stubImplementations.push_back(name);
-                } else if (status == OverrideStatus::Skip) {
-                    config.skipFunctions.push_back(name);
+            toml::value doc(toml::table{});
+            if (std::filesystem::exists(savePath)) {
+                try {
+                    toml::value parsed = toml::parse(savePath);
+                    if (parsed.is_table()) {
+                        doc = std::move(parsed);
+                    }
+                } catch (...) {
+                    doc = toml::value(toml::table{});
                 }
             }
 
-            std::string savePath = configTomlPath.empty() ? "config.toml" : configTomlPath;
-            ps2recomp::ConfigManager mgr(savePath);
-            mgr.saveConfig(config);
+            toml::table general = (doc.contains("general") && doc.at("general").is_table())
+                                      ? doc.at("general").as_table()
+                                      : toml::table{};
+
+            general["input"] = elfPath;
+            general["output"] = effectiveOutput;
+            if (!ghidraCSVPath.empty()) {
+                general["ghidra_output"] = ghidraCSVPath;
+            } else if (!general.contains("ghidra_output")) {
+                general["ghidra_output"] = "";
+            }
+            if (!general.contains("single_file_output")) general["single_file_output"] = false;
+            if (!general.contains("patch_syscalls")) general["patch_syscalls"] = false;
+            if (!general.contains("patch_cop0")) general["patch_cop0"] = true;
+            if (!general.contains("patch_cache")) general["patch_cache"] = true;
+            if (!general.contains("entry_points")) general["entry_points"] = toml::array{};
+
+            auto readStringArray = [&](const char* key) -> std::vector<std::string> {
+                std::vector<std::string> out;
+                auto it = general.find(key);
+                if (it != general.end() && it->second.is_array()) {
+                    for (const auto& elem : it->second.as_array()) {
+                        if (elem.is_string()) {
+                            out.push_back(elem.as_string());
+                        }
+                    }
+                }
+                return out;
+            };
+
+            std::vector<std::string> stubs = readStringArray("stubs");
+            std::vector<std::string> skips = readStringArray("skip");
+
+            auto matchesSelector = [](const std::string& entry, const std::string& name) -> bool {
+                if (entry == name) return true;
+                return entry.size() > name.size() &&
+                       entry.compare(0, name.size(), name) == 0 &&
+                       entry[name.size()] == '@';
+            };
+
+            for (const auto& [name, status] : overrides) {
+                stubs.erase(std::remove_if(stubs.begin(), stubs.end(),
+                                           [&](const std::string& entry) { return matchesSelector(entry, name); }),
+                            stubs.end());
+                skips.erase(std::remove_if(skips.begin(), skips.end(),
+                                           [&](const std::string& entry) { return matchesSelector(entry, name); }),
+                            skips.end());
+                if (status == OverrideStatus::Stub) {
+                    stubs.push_back(name);
+                } else if (status == OverrideStatus::Skip) {
+                    skips.push_back(name);
+                }
+            }
+
+            general["stubs"] = stubs;
+            general["skip"] = skips;
+            doc["general"] = std::move(general);
+
+            std::ofstream file(savePath);
+            if (!file) {
+                throw std::runtime_error("Failed to open file for writing: " + savePath);
+            }
+            file << doc;
+            file.flush();
             Log("Config saved to " + savePath);
 
             LoadConfigToml();
@@ -543,13 +683,20 @@ debug_info = false
 
     void SaveConfigTomlFromEditor(const std::string& newContent) {
         try {
-            std::string savePath = configTomlPath.empty() ? "config.toml" : configTomlPath;
+            std::string savePath;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                savePath = configTomlPath.empty() ? "config.toml" : configTomlPath;
+            }
             std::ofstream file(savePath);
             if (file) {
                 file << newContent;
                 file.flush();
-                data.configTomlContent = newContent;
-                Log("config.toml saved to: " + savePath);
+                {
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    data.configTomlContent = newContent;
+                    appendLogLocked("[Studio] config.toml saved to: " + savePath);
+                }
             } else {
                 Log("Error: Cannot open " + savePath + " for writing");
             }
@@ -559,12 +706,18 @@ debug_info = false
     }
 
     // Get the effective output directory
-    std::string GetEffectiveOutputPath() const {
+    std::string GetEffectiveOutputPath() {
+        std::lock_guard<std::mutex> lock(stateMutex);
         if (!data.customOutputPath.empty()) return data.customOutputPath;
         return data.outputPath;
     }
 
 private:
+    void appendLogLocked(const std::string& msg) {
+        logs.push_back(msg);
+        logVersion.fetch_add(1);
+    }
+
     mutable std::mutex statusMutex_;
     std::string statusMessage_ = "Ready";
 };

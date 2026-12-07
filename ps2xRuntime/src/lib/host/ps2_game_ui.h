@@ -278,6 +278,8 @@ namespace ps2gameui
         uint32_t rgba = 0xFFE6E6E6u;
         int alignX = 0;
         int alignY = 0;
+        int gridCol = 0;
+        int gridRow = 0;
     };
 
     struct GenericWindowHud
@@ -419,6 +421,30 @@ namespace ps2gameui
                      float vpW = 0.0f,
                      float vpH = 0.0f);
     ImDrawData *drawData();
+
+    // Custom Vulkan dynamic radial shader hook for Judgment Ring (registered by VkPresenter).
+    struct JudgmentRingShaderParams
+    {
+        float cx = 0.0f;
+        float cy = 0.0f;
+        float radius = 0.0f;
+        float pitchDeg = 46.0f;
+        float rotRad = -8.0f * (3.14159265f / 180.0f);
+        float pointerDeg = 0.0f;
+        float trailDeg = 28.0f;
+        float timeSec = 0.0f;
+        uint32_t flags = 0u; // bit0=rotating, bit1=hitFlash, bit2=missFlash, bit3=colorblind, bit4=highContrast
+        uint32_t numZones = 0u;
+        std::array<uint32_t, 10> packedZones{};
+        uint64_t dialTexId = 0u;
+        uint64_t hubTexId = 0u;
+    };
+    using JudgmentRingShaderDrawFn = void (*)(const JudgmentRingShaderParams &params,
+                                              const float clipRect[4],
+                                              float displayW,
+                                              float displayH,
+                                              void *userData);
+    void setJudgmentRingShaderDrawFn(JudgmentRingShaderDrawFn fn, void *userData = nullptr);
 
     // Testability helper: render an arbitrary snapshot directly into a standalone ImDrawData without an SDL window.
     bool renderSnapshotForTest(const HudSnapshot &snapshot,

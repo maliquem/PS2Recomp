@@ -20,6 +20,7 @@
 #include "ps2x/state_archive.h"
 #include "runtime/gs/gs_vulkan_backend.h"
 #include "../../ps2xRuntime/src/lib/host/ps2_smooth_motion.h"
+#include "../../ps2xRuntime/src/lib/host/ps2_vk_presenter.h"
 
 #include <atomic>
 #include <cstdint>
@@ -1983,6 +1984,379 @@ void register_ps2_runtime_expansion_tests()
 
             ps2post::resetDefaults();
             gs.setRasterBackend(nullptr);
+        });
+
+        tc.Run("smooth redraw regression guards retained overlays, multi-frame concatenation, epoch growth, and texture hazards", [](TestCase &t)
+        {
+            auto makeClearSprite = [](uint32_t fbpBlock) {
+                GSRedrawDraw d{};
+                d.isTriangle = false;
+                d.drawTag = GSDrawTag::Scene;
+                d.hwKey = (0xF << 2) | (1 << 6) | (1 << 8); // 0x17c: blend=0, rgba=F, ztst=ALWAYS, zwrt=1, no tex/ate/msk
+                d.fbp = fbpBlock;
+                d.fbw = 10u;
+                d.binX0 = 0;
+                d.binY0 = 0;
+                d.binX1 = 640;
+                d.binY1 = 224;
+                d.scissorX0 = 0;
+                d.scissorY0 = 0;
+                d.scissorX1 = 639;
+                d.scissorY1 = 223;
+                d.origX[0] = 0.0f;
+                d.origY[0] = 0.0f;
+                d.origX[1] = 640.0f;
+                d.origY[1] = 224.0f;
+                return d;
+            };
+
+            // 1. Self-contained check rejects empty, truncated, small overlay, blended pass, and invalidated VRAM textures.
+            {
+                GSRedrawSnapshot snap{};
+                snap.width = 640u;
+                snap.height = 224u;
+                t.IsFalse(VkPresenter::isRedrawSnapshotSelfContained(snap), "empty draws must be rejected");
+
+                GSRedrawDraw overlay = makeClearSprite(0u);
+                overlay.scissorX1 = 120;
+                overlay.scissorY1 = 80;
+                overlay.origX[1] = 120.0f;
+                overlay.origY[1] = 80.0f;
+                snap.draws.push_back(overlay);
+                t.IsFalse(VkPresenter::isRedrawSnapshotSelfContained(snap), "small UI/overlay pass must be rejected");
+
+                snap.draws.clear();
+                GSRedrawDraw blended = makeClearSprite(0u);
+                blended.hwKey |= 1; // alpha blended fade
+                snap.draws.push_back(blended);
+                t.IsFalse(VkPresenter::isRedrawSnapshotSelfContained(snap), "blended full-screen draw must be rejected");
+
+                snap.draws.clear();
+                GSRedrawDraw opaque = makeClearSprite(0u);
+                snap.draws.push_back(opaque);
+                t.IsTrue(VkPresenter::isRedrawSnapshotSelfContained(snap), "full opaque scene clear is self-contained");
+
+                snap.hasTruncatedDraws = true;
+                t.IsFalse(VkPresenter::isRedrawSnapshotSelfContained(snap), "truncated draw list must be rejected");
+                snap.hasTruncatedDraws = false;
+
+                GSRedrawDraw texDraw = makeClearSprite(0u);
+                texDraw.hwKey |= 0x400; // gshw::kKeyTex
+                texDraw.vramTexInvalidated = true;
+                texDraw.hdKey = 0u;
+                snap.draws.push_back(texDraw);
+                t.IsFalse(VkPresenter::isRedrawSnapshotSelfContained(snap), "invalidated non-HD VRAM texture must be rejected");
+            }
+
+            // 2. Per-FBP full clear prunes concatenated stale frames on that FBP while preserving partner buffers.
+            {
+                GSVulkanBackend vk;
+                auto makeSceneTri = [](uint32_t fbpBlock) {
+                    GSRedrawDraw tri{};
+                    tri.isTriangle = true;
+                    tri.drawTag = GSDrawTag::Scene;
+                    tri.hwKey = (0xF << 2) | (2 << 6) | 1;
+                    tri.fbp = fbpBlock;
+                    tri.fbw = 10u;
+                    return tri;
+                };
+                for (int i = 0; i < 4; ++i)
+                    vk.RecordRedrawDrawForTests(makeSceneTri(0u));
+                for (int i = 0; i < 3; ++i)
+                    vk.RecordRedrawDrawForTests(makeSceneTri(0x46u));
+                t.Equals(vk.RedrawDrawCountForTests(), size_t(7u), "draws on both buffers accumulate before clear");
+
+                vk.RecordRedrawDrawForTests(makeClearSprite(0u));
+                t.Equals(vk.RedrawDrawCountForTests(), size_t(4u),
+                         "full opaque clear on fbp=0 must prune stale fbp=0 draws while keeping partner fbp=0x46");
+            }
+
+            // 3. Epoch pruning drops abandoned offscreen FBP draws after >2 consume epochs.
+            {
+                GSVulkanBackend vk;
+                vk.RecordRedrawDrawForTests(makeClearSprite(0x1680u)); // offscreen 0x1680 block
+                t.Equals(vk.RedrawDrawCountForTests(), size_t(1u), "offscreen draw recorded");
+                for (int e = 0; e < 2; ++e)
+                    (void)vk.ConsumeRedrawSnapshotForTests(0u, 0u);
+                t.Equals(vk.RedrawDrawCountForTests(), size_t(1u), "offscreen draw kept within 2 consume epochs");
+                (void)vk.ConsumeRedrawSnapshotForTests(0u, 0u);
+                t.Equals(vk.RedrawDrawCountForTests(), size_t(0u), "abandoned offscreen draw pruned after >2 consume epochs");
+            }
+
+            // 4. Mid-frame host->VRAM texture overwrite and GPU offscreen batch write flag vramTexInvalidated.
+            {
+                ps2post::resetDefaults();
+                ps2post::smoothMotion.store(true, std::memory_order_relaxed);
+                GSVulkanBackend vk;
+                const uint32_t texBlock = 0x1544u;
+                const uint32_t texPage = texBlock >> 5u;
+                GSRedrawDraw texDraw = makeClearSprite(0u);
+                texDraw.hwKey |= 0x400; // kKeyTex
+                texDraw.usesVramTex = true;
+                texDraw.tbp0 = texBlock;
+                texDraw.texMeta = 1u | (static_cast<uint32_t>(GS_PSM_CT32) << 6u);
+                texDraw.texDim = 64u | (64u << 16u);
+                texDraw.texFirst = texPage;
+                texDraw.texLast = texPage;
+                vk.RecordRedrawDrawForTests(texDraw);
+                vk.NoteRedrawTransferForTests(texBlock, 1u, GS_PSM_CT32, 0u, 0u, 64u, 64u, 0u, 4096u, false);
+                auto snap = vk.ConsumeRedrawSnapshotForTests(0u, 0u);
+                t.Equals(snap->draws.size(), size_t(1u), "snapshot contains recorded draw");
+                t.IsTrue(snap->draws[0].vramTexInvalidated, "overwritten VRAM texture block must flag vramTexInvalidated");
+                t.IsFalse(VkPresenter::isRedrawSnapshotSelfContained(*snap), "snapshot with overwritten texture must be rejected");
+
+                GSVulkanBackend vkGpu;
+                const uint32_t offBlock = 0x1680u;
+                const uint32_t offPage = offBlock >> 5u;
+                GSRedrawDraw gpuTex = makeClearSprite(0u);
+                gpuTex.hwKey |= 0x400;
+                gpuTex.usesVramTex = true;
+                gpuTex.texFromGpuFb = false;
+                gpuTex.tbp0 = offBlock;
+                gpuTex.texMeta = 1u | (static_cast<uint32_t>(GS_PSM_CT32) << 6u);
+                gpuTex.texDim = 64u | (64u << 16u);
+                gpuTex.texFirst = offPage;
+                gpuTex.texLast = offPage;
+                vkGpu.NoteRedrawGpuBatchForTests(offPage);
+                vkGpu.RecordRedrawDrawForTests(gpuTex);
+                auto snapGpu = vkGpu.ConsumeRedrawSnapshotForTests(0u, 0u);
+                t.Equals(snapGpu->draws.size(), size_t(1u), "gpu hazard snapshot contains draw");
+                t.IsTrue(snapGpu->draws[0].vramTexInvalidated, "GPU-written block without texFromGpuFb must flag vramTexInvalidated");
+                ps2post::resetDefaults();
+            }
+        });
+
+        tc.Run("SmoothMotionMatcher::place culls out-of-scissor/zero-area draws and rejects partial w<=1e-5 clipping", [](TestCase &t)
+        {
+            GSRedrawSnapshot newer{};
+            newer.width = 640u;
+            newer.height = 448u;
+            newer.scale = 1u;
+
+            ps2host::SmoothMotionMatcher::FitResult fit{};
+            fit.ok = true;
+
+            // 1. BackgroundSprite shifted completely outside scissor -> culled from outDraws.
+            GSRedrawDraw bg{};
+            bg.isTriangle = false;
+            bg.drawTag = GSDrawTag::Background;
+            bg.scissorX0 = 0; bg.scissorY0 = 0;
+            bg.scissorX1 = 63; bg.scissorY1 = 63;
+            GpuSpriteDraw spr{};
+            spr.drawX0 = 0; spr.drawY0 = 0; spr.drawW = 32; spr.drawH = 32;
+            spr.unclippedX0 = 0; spr.unclippedY0 = 0;
+            std::memcpy(bg.gpuDraw, &spr, sizeof(spr));
+            newer.draws.push_back(bg);
+            ps2host::SmoothMotionMatcher::DrawPlan bgPlan{};
+            bgPlan.cls = ps2host::SmoothMotionMatcher::DrawClass::BackgroundSprite;
+            bgPlan.bgDx = -200.0f; // at phaseT=0.5 shifts +100px right, past scissorX1=63
+            fit.plans.push_back(bgPlan);
+
+            // 2. MatchedVertex triangle that collapses to zero area at phaseT=0.5 -> culled from outDraws.
+            GSRedrawDraw triCollapse{};
+            triCollapse.isTriangle = true;
+            triCollapse.drawTag = GSDrawTag::Scene;
+            triCollapse.scissorX0 = 0; triCollapse.scissorY0 = 0;
+            triCollapse.scissorX1 = 639; triCollapse.scissorY1 = 447;
+            triCollapse.origX[0] = 10.0f; triCollapse.origY[0] = 10.0f;
+            triCollapse.origX[1] = 20.0f; triCollapse.origY[1] = 20.0f;
+            triCollapse.origX[2] = 30.0f; triCollapse.origY[2] = 10.0f;
+            newer.draws.push_back(triCollapse);
+            ps2host::SmoothMotionMatcher::DrawPlan colPlan{};
+            colPlan.cls = ps2host::SmoothMotionMatcher::DrawClass::MatchedVertex;
+            colPlan.hasVertOlder[0] = true;
+            colPlan.hasVertOlder[1] = true;
+            colPlan.hasVertOlder[2] = true;
+            // Average of older and newer puts all 3 vertices on y=20 -> area == 0 at phaseT=0.5
+            colPlan.olderX[0] = 10.0f; colPlan.olderY[0] = 30.0f;
+            colPlan.olderX[1] = 20.0f; colPlan.olderY[1] = 20.0f;
+            colPlan.olderX[2] = 30.0f; colPlan.olderY[2] = 30.0f;
+            fit.plans.push_back(colPlan);
+
+            // 3. Path2Perspective triangle where 1 vertex lands behind camera (w <= 1e-5) -> keep original triangle intact.
+            GSRedrawDraw triPersp{};
+            triPersp.isTriangle = true;
+            triPersp.drawTag = GSDrawTag::Scene;
+            triPersp.scissorX0 = 0; triPersp.scissorY0 = 0;
+            triPersp.scissorX1 = 639; triPersp.scissorY1 = 447;
+            // Viewport [0,0,640,480]; z = +2 for v0,v1 and z = +0.5 for v2 while tInterp.z = -1.0 moves v2 behind w<=0.
+            triPersp.origX[0] = 320.0f; triPersp.origY[0] = 240.0f; triPersp.q[0] = 0.5f;
+            triPersp.origX[1] = 480.0f; triPersp.origY[1] = 240.0f; triPersp.q[1] = 0.5f;
+            triPersp.origX[2] = 320.0f; triPersp.origY[2] = 360.0f; triPersp.q[2] = 2.0f;
+            GpuTriangleDraw triP{};
+            triP.vx[0] = static_cast<int32_t>(triPersp.origX[0] * 16.0f);
+            triP.vy[0] = static_cast<int32_t>(triPersp.origY[0] * 16.0f);
+            triP.vx[1] = static_cast<int32_t>(triPersp.origX[1] * 16.0f);
+            triP.vy[1] = static_cast<int32_t>(triPersp.origY[1] * 16.0f);
+            triP.vx[2] = static_cast<int32_t>(triPersp.origX[2] * 16.0f);
+            triP.vy[2] = static_cast<int32_t>(triPersp.origY[2] * 16.0f);
+            std::memcpy(triPersp.gpuDraw, &triP, sizeof(triP));
+            newer.draws.push_back(triPersp);
+            ps2host::SmoothMotionMatcher::DrawPlan pPlan{};
+            pPlan.cls = ps2host::SmoothMotionMatcher::DrawClass::Path2Perspective;
+            fit.plans.push_back(pPlan);
+
+            fit.hasCameraFit = true;
+            fit.q[0] = 1.0;
+            fit.R[0][0] = fit.R[1][1] = fit.R[2][2] = 1.0;
+            fit.t[2] = 2.0; // invT.z = -2.0 -> at phaseT=0.5, tInterp.z = -1.0 (v2 z: 0.5 - 1.0 = -0.5 <= 1e-5)
+
+            GSCameraData cam{};
+            cam.valid = true;
+            cam.clipSpace = true;
+            cam.viewport[2] = 640.0f;
+            cam.viewport[3] = 480.0f;
+            // Simple invertible projection: x'=x, y'=y, z'=1, w'=z.
+            cam.proj[0] = 1.0f;
+            cam.proj[5] = 1.0f;
+            cam.proj[11] = 1.0f;
+            cam.proj[14] = 1.0f;
+
+            ps2host::SmoothMotionMatcher matcher;
+            std::vector<GSRedrawDraw> placed;
+            matcher.place(newer, cam, cam, fit, 0.5, placed);
+
+            t.Equals(placed.size(), size_t{1u},
+                     "culled out-of-scissor sprite and zero-area triangle must be removed, leaving only unclipped triangle");
+            if (placed.size() == 1u)
+            {
+                GpuTriangleDraw outTri{};
+                std::memcpy(&outTri, placed[0].gpuDraw, sizeof(outTri));
+                t.Equals(outTri.vx[0], triP.vx[0], "partially clipped Path2Perspective rejects reprojection for all vertices");
+                t.Equals(outTri.vx[1], triP.vx[1], "front vertices must not tear away from behind-camera vertex");
+                t.Equals(outTri.vy[2], triP.vy[2], "clipped vertex remains intact");
+            }
+        });
+
+        tc.Run("GSVulkanBackend BeginTransfer dir=2 non-overlapping and mid-frame LoadClut track SmoothMotion hazards", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk)
+                return;
+
+            ps2post::resetDefaults();
+            ps2post::smoothMotion.store(true, std::memory_order_relaxed);
+            GSVulkanBackend *rawVk = static_cast<GSVulkanBackend *>(vk.get());
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            rawVk->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+
+            auto submitTexSprite = [&](uint32_t tbp0, uint8_t psm, uint8_t cpsm, uint8_t csa) {
+                GSPrimitiveBatch spr{};
+                spr.vertexCount = 2u;
+                spr.state.prim.type = GS_PRIM_SPRITE;
+                spr.state.prim.tme = true;
+                spr.state.prim.fst = true;
+                spr.state.context.frame.fbp = 0u;
+                spr.state.context.frame.fbw = 10u;
+                spr.state.context.frame.psm = GS_PSM_CT32;
+                spr.state.context.tex0.tbp0 = tbp0;
+                spr.state.context.tex0.tbw = 1u;
+                spr.state.context.tex0.psm = psm;
+                spr.state.context.tex0.tw = 6u;
+                spr.state.context.tex0.th = 6u;
+                spr.state.context.tex0.cpsm = cpsm;
+                spr.state.context.tex0.csa = csa;
+                spr.state.context.zbuf.psm = GS_PSM_Z24;
+                spr.state.context.zbuf.zmask = true;
+                spr.state.textureWidth = 64u;
+                spr.state.textureHeight = 64u;
+                spr.state.context.scissor = {0, 639, 0, 447};
+                spr.state.drawTag = GSDrawTag::Background;
+                spr.state.drawTagExplicit = true;
+                spr.vertices[0] = {0.0f, 0.0f, 1.0, 128u, 128u, 128u, 128u, 1.0f, 0.0f, 0.0f, 0u, 0u, 0u};
+                spr.vertices[1] = {64.0f, 64.0f, 1.0, 128u, 128u, 128u, 128u, 1.0f, 0.0f, 0.0f,
+                                   static_cast<uint16_t>(63u << 4u), static_cast<uint16_t>(63u << 4u), 0u};
+                rawVk->Submit(spr);
+            };
+
+            const uint32_t srcBlock = 0x1000u; // page 128
+            const uint32_t dstBlock = 0x2000u; // page 256 (disjoint from srcBlock)
+            GSTransferCommand trLocal{};
+            trLocal.bitbltbuf.sbp = srcBlock;
+            trLocal.bitbltbuf.sbw = 1u;
+            trLocal.bitbltbuf.spsm = GS_PSM_CT32;
+            trLocal.bitbltbuf.dbp = dstBlock;
+            trLocal.bitbltbuf.dbw = 1u;
+            trLocal.bitbltbuf.dpsm = GS_PSM_CT32;
+            trLocal.trxreg.rrw = 64u;
+            trLocal.trxreg.rrh = 64u;
+            trLocal.direction = 2u;
+
+            // 1a. Mid-frame non-overlapping dir=2 overwrite invalidates earlier sprite sampling dstBlock.
+            submitTexSprite(dstBlock, GS_PSM_CT32, GS_PSM_CT16, 0u);
+            rawVk->BeginTransfer(trLocal);
+            auto snap1 = rawVk->ConsumeRedrawSnapshotForTests(0u, 0u);
+            t.Equals(snap1->draws.size(), size_t{1u}, "dir=2 mid-frame snapshot has sprite");
+            t.IsTrue(snap1->draws[0].vramTexInvalidated,
+                     "non-overlapping dir=2 copy must invalidate earlier draw sampling destination");
+
+            // 1b. Non-overlapping dir=2 from CPU-uploaded srcBlock keeps post-copy sprite valid (not poisoned as GPU FB).
+            GSTransferCommand trHost{};
+            trHost.bitbltbuf.dbp = srcBlock;
+            trHost.bitbltbuf.dbw = 1u;
+            trHost.bitbltbuf.dpsm = GS_PSM_CT32;
+            trHost.trxreg.rrw = 64u;
+            trHost.trxreg.rrh = 64u;
+            trHost.direction = 0u;
+            std::vector<uint8_t> zeros(64u * 64u * 4u, 0u);
+            rawVk->BeginTransfer(trHost);
+            rawVk->UploadImage(zeros.data(), static_cast<uint32_t>(zeros.size()));
+            rawVk->BeginTransfer(trLocal);
+            submitTexSprite(dstBlock, GS_PSM_CT32, GS_PSM_CT16, 0u);
+            auto snap2 = rawVk->ConsumeRedrawSnapshotForTests(0u, 0u);
+            t.Equals(snap2->draws.size(), size_t{1u}, "dir=2 cpu-source snapshot has sprite");
+            t.IsFalse(snap2->draws[0].vramTexInvalidated,
+                      "non-overlapping dir=2 from CPU-uploaded source must stay valid for post-copy draws");
+
+            // 1c. Non-overlapping dir=2 from GPU-written srcBlock propagates GPU-written hazard to dstBlock.
+            rawVk->NoteRedrawGpuBatchForTests(srcBlock >> 5u);
+            rawVk->BeginTransfer(trLocal);
+            submitTexSprite(dstBlock, GS_PSM_CT32, GS_PSM_CT16, 0u);
+            auto snap3 = rawVk->ConsumeRedrawSnapshotForTests(0u, 0u);
+            t.Equals(snap3->draws.size(), size_t{1u}, "dir=2 gpu-source snapshot has sprite");
+            t.IsTrue(snap3->draws[0].vramTexInvalidated,
+                     "non-overlapping dir=2 from GPU-written source must mark destination invalidated");
+
+            // 2. Mid-frame LoadClut invalidates earlier indexed draw on same csa while sparing disjoint csa & post-load draws.
+            const uint32_t idxBlock = 0x3000u;
+            trHost.bitbltbuf.dbp = idxBlock;
+            trHost.bitbltbuf.dpsm = GS_PSM_T4;
+            trHost.trxreg.rrw = 64u;
+            trHost.trxreg.rrh = 64u;
+            std::vector<uint8_t> zeros4(64u * 64u / 2u, 0u);
+            rawVk->BeginTransfer(trHost);
+            rawVk->UploadImage(zeros4.data(), static_cast<uint32_t>(zeros4.size()));
+
+            GSTex0Reg clutTex{};
+            clutTex.psm = GS_PSM_T4;
+            clutTex.cbp = 0x3400u;
+            clutTex.cpsm = GS_PSM_CT16;
+            clutTex.csm = 0u;
+            clutTex.csa = 0u;
+            clutTex.cld = 1u;
+            rawVk->LoadClut(clutTex, GSTexClutReg{});
+
+            submitTexSprite(idxBlock, GS_PSM_T4, GS_PSM_CT16, 0u); // [0] csa=0 before overwrite
+            submitTexSprite(idxBlock, GS_PSM_T4, GS_PSM_CT16, 1u); // [1] csa=1 disjoint
+
+            clutTex.cbp = 0x3500u;
+            rawVk->LoadClut(clutTex, GSTexClutReg{});               // mid-frame overwrite of csa=0
+            submitTexSprite(idxBlock, GS_PSM_T4, GS_PSM_CT16, 0u); // [2] csa=0 after overwrite
+
+            auto snapClut = rawVk->ConsumeRedrawSnapshotForTests(0u, 0u);
+            t.Equals(snapClut->draws.size(), size_t{3u}, "LoadClut test recorded all 3 indexed sprites");
+            if (snapClut->draws.size() == 3u)
+            {
+                t.IsTrue(snapClut->draws[0].vramTexInvalidated,
+                         "earlier draw using overwritten csa=0 CLUT must be invalidated");
+                t.IsFalse(snapClut->draws[1].vramTexInvalidated,
+                          "disjoint csa=1 draw must stay valid across csa=0 LoadClut");
+                t.IsFalse(snapClut->draws[2].vramTexInvalidated,
+                          "post-LoadClut csa=0 draw must stay valid");
+            }
+
+            rawVk->Flush();
+            ps2post::resetDefaults();
         });
     });
 }

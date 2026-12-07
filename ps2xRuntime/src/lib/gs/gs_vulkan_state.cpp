@@ -101,6 +101,7 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_prevFrameBgSetKey.store(0u, std::memory_order_relaxed);
         m_redrawDraws.clear();
         m_redrawUnsupported = false;
+        m_redrawClutGen.fill(0u);
         m_drawTagHashCache.clear();
         m_drawTagGpuWrittenPages.fill(0ull);
         m_gpuVramDirtyForCpu = false;
@@ -123,6 +124,7 @@ void GSVulkanBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, u
     m_clutCbp = {cbp0, cbp1};
     std::memcpy(m_cur.uploadStaging.mapped, clut, kClutBytes);
     submitBufferCopyUnlocked(m_cur.uploadStaging.buffer, m_clutGpu.buffer, kClutBytes);
+    redrawNoteClutWriteUnlocked(0xFFFFFFFFu);
     hwTexFlushUnlocked();
     hdSyncShadowStateOnLoadUnlocked(clut);
 }

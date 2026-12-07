@@ -36,7 +36,7 @@ namespace ps2_stubs
     void fstat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t statAddr = getRegU32(ctx, 5);
-        if (uint8_t *statBuf = getMemPtr(rdram, statAddr))
+        if (uint8_t *statBuf = getMemRange(rdram, statAddr, 128u))
         {
             std::memset(statBuf, 0, 128);
             setReturnS32(ctx, 0);
@@ -84,7 +84,7 @@ namespace ps2_stubs
         // away from 1 once host-side I/O is no longer busy.
         if (cmd == 1 && argAddr != 0u)
         {
-            uint8_t *argPtr = getMemPtr(rdram, argAddr);
+            uint8_t *argPtr = getMemRange(rdram, argAddr, sizeof(uint32_t));
             if (!argPtr)
             {
                 setReturnS32(ctx, -1);
@@ -121,7 +121,7 @@ namespace ps2_stubs
     void stat(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t statAddr = getRegU32(ctx, 5);
-        uint8_t *statBuf = getMemPtr(rdram, statAddr);
+        uint8_t *statBuf = getMemRange(rdram, statAddr, 128u);
         if (!statBuf)
         {
             setReturnS32(ctx, -1);

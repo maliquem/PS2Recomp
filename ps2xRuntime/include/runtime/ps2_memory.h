@@ -118,6 +118,87 @@ inline uint32_t ps2ScratchpadOffset(uint32_t addr)
     return lower - PS2_SCRATCHPAD_BASE;
 }
 
+inline bool ps2ResolveGuestRange(uint32_t addr, size_t size, uint32_t &offset, bool &scratch)
+{
+    scratch = ps2IsScratchpadAddress(addr);
+    if (scratch)
+    {
+        offset = ps2ScratchpadOffset(addr);
+        return offset < PS2_SCRATCHPAD_SIZE && size <= PS2_SCRATCHPAD_SIZE - offset;
+    }
+
+    if (addr < PS2_RAM_SIZE)
+    {
+        offset = addr;
+    }
+    else if ((addr >= 0x20000000u && addr < 0x40000000u) ||
+             (addr >= 0x80000000u && addr < 0xC0000000u))
+    {
+        offset = addr & 0x1FFFFFFFu;
+    }
+    else
+    {
+        return false;
+    }
+
+    return offset < PS2_RAM_SIZE && size <= PS2_RAM_SIZE - offset;
+}
+
+inline size_t ps2GuestContiguousBytes(uint32_t addr)
+{
+    uint32_t offset = 0;
+    bool scratch = false;
+    if (!ps2ResolveGuestRange(addr, 1u, offset, scratch))
+    {
+        return 0u;
+    }
+    return (scratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE) - offset;
+}
+
+inline uint8_t *getMemRange(uint8_t *rdram, uint32_t addr, size_t size)
+{
+    if (rdram == nullptr)
+    {
+        return nullptr;
+    }
+
+    uint32_t offset = 0;
+    bool scratch = false;
+    if (!ps2ResolveGuestRange(addr, size, offset, scratch))
+    {
+        return nullptr;
+    }
+
+    if (scratch)
+    {
+        uint8_t *scratchpad = ps2GetScratchpadHostPtr();
+        return scratchpad ? (scratchpad + offset) : nullptr;
+    }
+    return rdram + offset;
+}
+
+inline const uint8_t *getConstMemRange(const uint8_t *rdram, uint32_t addr, size_t size)
+{
+    if (rdram == nullptr)
+    {
+        return nullptr;
+    }
+
+    uint32_t offset = 0;
+    bool scratch = false;
+    if (!ps2ResolveGuestRange(addr, size, offset, scratch))
+    {
+        return nullptr;
+    }
+
+    if (scratch)
+    {
+        const uint8_t *scratchpad = ps2GetScratchpadHostPtr();
+        return scratchpad ? (scratchpad + offset) : nullptr;
+    }
+    return rdram + offset;
+}
+
 inline bool ps2ResolveGuestPointer(uint32_t addr, uint32_t &offset, bool &scratch)
 {
     if (ps2IsScratchpadAddress(addr))

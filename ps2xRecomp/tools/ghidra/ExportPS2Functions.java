@@ -3,6 +3,8 @@
 
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.Address;
+import ghidra.program.model.address.AddressRange;
+import ghidra.program.model.address.AddressRangeIterator;
 import ghidra.program.model.address.AddressSet;
 import ghidra.program.model.address.AddressSetView;
 import ghidra.program.model.listing.Instruction;
@@ -1031,6 +1033,8 @@ public class ExportPS2Functions extends GhidraScript {
         FunctionIterator it = fm.getFunctions(true);
 
         List<FunctionRecord> functionRecords = new ArrayList<>();
+        List<FunctionRecord> discontiguousChunkRecords = new ArrayList<>();
+        Set<Long> seenDiscontiguousStarts = new HashSet<>();
         Set<String> stubSelectors = new LinkedHashSet<>();
         Set<String> untrackedStubSelectors = new LinkedHashSet<>();
         int uncategorizedCount = 0;
@@ -1043,12 +1047,49 @@ public class ExportPS2Functions extends GhidraScript {
                 continue;
             }
 
+            Address entryAddr = func.getEntryPoint();
+            long entryOffset = entryAddr.getOffset();
+
+            AddressRange primaryRange = body.getRangeContaining(entryAddr);
+            if (primaryRange == null) {
+                AddressRangeIterator fallbackRanges = body.getAddressRanges();
+                if (!fallbackRanges.hasNext()) {
+                    continue;
+                }
+                primaryRange = fallbackRanges.next();
+            }
+
             FunctionRecord record = new FunctionRecord();
             record.name = func.getName();
-            record.start = func.getEntryPoint().getOffset();
-            record.endExclusive = body.getMaxAddress().getOffset() + 1L;
-            record.size = body.getNumAddresses();
+            record.start = entryOffset;
+            long primaryEndExclusive = primaryRange.getMaxAddress().getOffset() + 1L;
+            record.endExclusive = Math.max(record.start + 1L, primaryEndExclusive);
+            record.size = record.endExclusive - record.start;
             functionRecords.add(record);
+            seenDiscontiguousStarts.add(record.start);
+
+            AddressRangeIterator ranges = body.getAddressRanges();
+            while (ranges.hasNext()) {
+                AddressRange range = ranges.next();
+                if (range == null || range.equals(primaryRange) || range.contains(entryAddr)) {
+                    continue;
+                }
+                long chunkStart = range.getMinAddress().getOffset();
+                long chunkEndExclusive = range.getMaxAddress().getOffset() + 1L;
+                if (chunkEndExclusive <= chunkStart || !seenDiscontiguousStarts.add(chunkStart)) {
+                    continue;
+                }
+                if (fm.getFunctionAt(range.getMinAddress()) != null) {
+                    continue;
+                }
+                FunctionRecord chunkRecord = new FunctionRecord();
+                chunkRecord.name = makeAnonymousEntryName(chunkStart);
+                chunkRecord.start = chunkStart;
+                chunkRecord.endExclusive = chunkEndExclusive;
+                chunkRecord.size = chunkEndExclusive - chunkStart;
+                chunkRecord.syntheticEntry = true;
+                discontiguousChunkRecords.add(chunkRecord);
+            }
 
             ClassificationResult classification = classifyFunction(func);
             if (classification.kind == ClassificationKind.STUB) {
@@ -1061,6 +1102,11 @@ public class ExportPS2Functions extends GhidraScript {
         }
 
         final int functionCount = functionRecords.size();
+        for (FunctionRecord chunk : discontiguousChunkRecords) {
+            if (fm.getFunctionAt(addressFromOffset(chunk.start)) == null) {
+                functionRecords.add(chunk);
+            }
+        }
         List<FunctionRecord> labelRecords = collectExecutableLabelRecords(functionRecords);
         List<FunctionRecord> exportRecords = new ArrayList<>(functionRecords);
         exportRecords.addAll(labelRecords);

@@ -894,7 +894,7 @@ void register_code_generator_tests()
         t.IsTrue(generated.find("goto label_") == std::string::npos, "external branch should not use goto");
     });
 
-    tc.Run("jumps to known symbols call by name", [](TestCase &t) {
+    tc.Run("jumps to known symbols route through runtime dispatcher", [](TestCase &t) {
         Function func;
         func.name = "call_symbol";
         func.start = 0x4000;
@@ -920,10 +920,12 @@ void register_code_generator_tests()
 
         CodeGenerator gen({targetSym}, {});
         std::string generated = gen.generateFunction(func, instructions, false);
-        printGeneratedCode("jumps to known symbols call by name", generated);
+        printGeneratedCode("jumps to known symbols route through runtime dispatcher", generated);
 
-        t.IsTrue(generated.find("target_func(rdram, ctx, runtime); return;") != std::string::npos,
-                 "jump to known function should emit direct call");
+        t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx, 0x5000u, 0x4000u, 0x0u, PS2Runtime::GuestBranchKind::DirectJump, \"J\")") != std::string::npos,
+                 "OPCODE_J should dispatch through runtime instead of direct C++ tail recursion");
+        t.IsTrue(generated.find("target_func(rdram, ctx, runtime);") == std::string::npos,
+                 "OPCODE_J must not emit unbounded direct C++ tail calls");
     });
 
     tc.Run("jump to unknown target sets pc", [](TestCase &t) {
@@ -978,7 +980,7 @@ void register_code_generator_tests()
                  "jump table should use renamed function name");
         });
 
-        tc.Run("reserved identifiers are sanitized and used in calls", [](TestCase &t) {
+        tc.Run("reserved identifiers are sanitized and used in registration", [](TestCase &t) {
             Function func;
             func.name = "__is_pointer";
             func.start = 0x9000;
@@ -1005,12 +1007,15 @@ void register_code_generator_tests()
             gen.setRenamedFunctions({{targetSym.address, "ps2___is_pointer"}});
 
             std::string generated = gen.generateFunction(func, instructions, false);
-            printGeneratedCode("reserved identifiers are sanitized and used in calls", generated);
+            std::string tableCode = gen.generateFunctionRegistration({func}, {});
+            printGeneratedCode("reserved identifiers are sanitized and used in registration", generated);
 
             t.IsTrue(generated.find("void ps2___is_pointer(") != std::string::npos,
                      "definition should use sanitized name");
-            t.IsTrue(generated.find("ps2___is_pointer(rdram, ctx, runtime); return;") != std::string::npos,
-                "call should use sanitized name but got: " + generated);
+            t.Equals(gen.getFunctionName(targetSym.address), std::string("ps2___is_pointer"),
+                     "getFunctionName should return sanitized name");
+            t.IsTrue(tableCode.find("= ps2___is_pointer;") != std::string::npos,
+                     "function registration should use sanitized name");
         });
 
         tc.Run("COP0 MFC0/MTC0 translate to COP0 register access", [](TestCase &t) {
@@ -2106,6 +2111,258 @@ void register_code_generator_tests()
                      "_GetThreadId should resolve via GetThreadId syscall alias");
             t.Equals(PS2Recompiler::resolveStubTarget("_DefinitelyNotARealCall"), StubTarget::Unknown,
                      "unknown names must still stay unknown");
+        });
+
+        tc.Run("A42 MMI 32-bit multiply, PMTHI/PMTLO and PMFHL preserve 128-bit lanes", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            auto makeMmi2 = [](uint8_t sub, uint8_t rd, uint8_t rs, uint8_t rt) {
+                Instruction i{}; i.isMMI = true; i.opcode = OPCODE_MMI; i.function = MMI_MMI2; i.sa = sub; i.rd = rd; i.rs = rs; i.rt = rt; return i;
+            };
+            auto makeMmi3 = [](uint8_t sub, uint8_t rd, uint8_t rs, uint8_t rt) {
+                Instruction i{}; i.isMMI = true; i.opcode = OPCODE_MMI; i.function = MMI_MMI3; i.sa = sub; i.rd = rd; i.rs = rs; i.rt = rt; return i;
+            };
+            auto makeMmiDirect = [](uint8_t fn, uint8_t rd, uint8_t rs, uint8_t rt, uint8_t sa = 0) {
+                Instruction i{}; i.isMMI = true; i.opcode = OPCODE_MMI; i.function = fn; i.sa = sa; i.rd = rd; i.rs = rs; i.rt = rt; return i;
+            };
+
+            const std::string pmultw = gen.translateInstruction(makeMmi2(MMI2_PMULTW, 3, 4, 5));
+            t.IsTrue(pmultw.find("Ps2SignExt32ToU64") != std::string::npos, "PMULTW must sign-extend 32-bit halves into HI/LO");
+            t.IsTrue(pmultw.find("ctx->lo1") != std::string::npos && pmultw.find("ctx->hi1") != std::string::npos,
+                     "PMULTW must update second accumulator pair (lo1/hi1)");
+            t.IsTrue(pmultw.find("_mm_set_epi64x(static_cast<int64_t>(r1), static_cast<int64_t>(r0))") != std::string::npos,
+                     "PMULTW must write full 128-bit products into rd");
+
+            const std::string pmultuw = gen.translateInstruction(makeMmi3(MMI3_PMULTUW, 3, 4, 5));
+            t.IsTrue(pmultuw.find("uint64_t") != std::string::npos && pmultuw.find("ctx->lo1") != std::string::npos,
+                     "PMULTUW must compute unsigned 64-bit products into both accumulator pairs");
+
+            const std::string pmaddw = gen.translateInstruction(makeMmi2(MMI2_PMADDW, 3, 4, 5));
+            t.IsTrue(pmaddw.find("Ps2HiLoToU64(ctx->hi, ctx->lo)") != std::string::npos &&
+                     pmaddw.find("Ps2HiLoToU64(ctx->hi1, ctx->lo1)") != std::string::npos,
+                     "PMADDW must accumulate each 64-bit accumulator independently");
+
+            const std::string pmthi = gen.translateInstruction(makeMmi3(MMI3_PMTHI, 0, 6, 0));
+            const std::string pmtlo = gen.translateInstruction(makeMmi3(MMI3_PMTLO, 0, 6, 0));
+            t.IsTrue(pmthi.find("PS2_EXTRACT_EPI64_1(val)") != std::string::npos && pmthi.find("ctx->hi1") != std::string::npos,
+                     "PMTHI must copy full 128 bits into hi/hi1");
+            t.IsTrue(pmtlo.find("PS2_EXTRACT_EPI64_1(val)") != std::string::npos && pmtlo.find("ctx->lo1") != std::string::npos,
+                     "PMTLO must copy full 128 bits into lo/lo1");
+
+            const std::string pmfhlLw = gen.translateInstruction(makeMmiDirect(MMI_PMFHL, 3, 0, 0, PMFHL_LW));
+            t.IsTrue(pmfhlLw.find("ctx->hi1") != std::string::npos && pmfhlLw.find("ctx->lo1") != std::string::npos &&
+                     pmfhlLw.find("_mm_set_epi32") != std::string::npos,
+                     "PMFHL.LW must pack all 4 low words from lo, hi, lo1, hi1");
+        });
+
+        tc.Run("A43 A44 MMI halfword multiply/horizontal/shuffle/saturation/division semantics", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+            auto mmi1 = [&](uint8_t sub, uint8_t rd, uint8_t rs, uint8_t rt) {
+                Instruction i{}; i.isMMI = true; i.opcode = OPCODE_MMI; i.function = MMI_MMI1; i.sa = sub; i.rd = rd; i.rs = rs; i.rt = rt; return i;
+            };
+            auto mmi2 = [&](uint8_t sub, uint8_t rd, uint8_t rs, uint8_t rt) {
+                Instruction i{}; i.isMMI = true; i.opcode = OPCODE_MMI; i.function = MMI_MMI2; i.sa = sub; i.rd = rd; i.rs = rs; i.rt = rt; return i;
+            };
+            auto mmi3 = [&](uint8_t sub, uint8_t rd, uint8_t rs, uint8_t rt) {
+                Instruction i{}; i.isMMI = true; i.opcode = OPCODE_MMI; i.function = MMI_MMI3; i.sa = sub; i.rd = rd; i.rs = rs; i.rt = rt; return i;
+            };
+
+            const std::string pmaddh = gen.translateInstruction(mmi2(MMI2_PMADDH, 3, 4, 5));
+            t.IsTrue(pmaddh.find("_mm_mullo_epi16") != std::string::npos && pmaddh.find("_mm_mulhi_epi16") != std::string::npos,
+                     "PMADDH must compute full 16x16->32 halfword products");
+            t.IsTrue(pmaddh.find("_MM_SHUFFLE(2, 0, 2, 0)") != std::string::npos && pmaddh.find("ctx->hi1") != std::string::npos,
+                     "PMADDH must write 4 even 32-bit lanes to rd and all 8 products to lo/hi/lo1/hi1");
+
+            const std::string phmsbh = gen.translateInstruction(mmi2(MMI2_PHMSBH, 3, 4, 5));
+            t.IsTrue(phmsbh.find("_mm_sub_epi32(odd, even)") != std::string::npos,
+                     "PHMSBH must subtract even pair products from odd pair products");
+            t.IsTrue(phmsbh.find("~static_cast<uint32_t>(oddProd)") != std::string::npos,
+                     "PHMSBH must bitwise-invert upper odd products in HI/LO and pass oddProd cleanly");
+
+            const std::string padduh = gen.translateInstruction(mmi1(MMI1_PADDUH, 3, 4, 5));
+            const std::string psubuh = gen.translateInstruction(mmi1(MMI1_PSUBUH, 3, 4, 5));
+            t.IsTrue(padduh.find("_mm_adds_epu16") != std::string::npos, "PADDUH must saturate unsigned 16-bit additions");
+            t.IsTrue(psubuh.find("_mm_subs_epu16") != std::string::npos, "PSUBUH must saturate unsigned 16-bit subtractions");
+
+            const std::string pexeh = gen.translateInstruction(mmi2(MMI2_PEXEH, 3, 0, 5));
+            const std::string pexch = gen.translateInstruction(mmi3(MMI3_PEXCH, 3, 0, 5));
+            t.IsTrue(pexeh.find("_MM_SHUFFLE(3,0,1,2)") != std::string::npos, "PEXEH must swap halfwords 0<->2 and 4<->6");
+            t.IsTrue(pexch.find("_MM_SHUFFLE(3,1,2,0)") != std::string::npos, "PEXCH must swap center halfwords 1<->2 and 5<->6");
+
+            const std::string pdivw = gen.translateInstruction(mmi2(MMI2_PDIVW, 0, 4, 5));
+            const std::string pdivbw = gen.translateInstruction(mmi2(MMI2_PDIVBW, 0, 4, 5));
+            t.IsTrue(pdivw.find("ctx->lo1") != std::string::npos && pdivw.find("PS2_EXTRACT_EPI32_2") != std::string::npos,
+                     "PDIVW must also divide word lane 2 into lo1/hi1");
+            t.IsTrue(pdivbw.find("INT32_MIN") != std::string::npos && pdivbw.find("static_cast<int16_t>") != std::string::npos,
+                     "PDIVBW must sign-extend 16-bit divisor and guard INT32_MIN / -1");
+        });
+
+        tc.Run("A45 A46 VU0 constant VF00/VI00 guards, VI masking, VRSQRT and VRNEXT", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            // VADD with dest VF00 ignored
+            Instruction vadd0{};
+            vadd0.opcode = OPCODE_COP2;
+            vadd0.rs = COP2_CO | 0xF;
+            vadd0.rt = 2;
+            vadd0.rd = 3;
+            vadd0.sa = 0;
+            vadd0.function = VU0_S1_VADD;
+            vadd0.vectorInfo.vectorField = 0xF;
+            t.IsTrue(gen.translateInstruction(vadd0).find("ctx->vu0_vf[0]") == std::string::npos,
+                     "VADD to VF00 must not modify ctx->vu0_vf[0]");
+
+            // QMTC2 to VF00 ignored
+            Instruction qmtc0{};
+            qmtc0.opcode = OPCODE_COP2;
+            qmtc0.rs = COP2_QMTC2;
+            qmtc0.rt = 4;
+            qmtc0.rd = 0;
+            t.IsTrue(gen.translateInstruction(qmtc0).find("ctx->vu0_vf[0]") == std::string::npos,
+                     "QMTC2 to VF00 must not modify ctx->vu0_vf[0]");
+
+            // LDC2 to VF00 must still perform read without storing to VF00
+            Instruction ldc0 = makeIType(0x2000, OPCODE_LDC2, 4, 0, 0x10);
+            const std::string ldc0Code = gen.translateInstruction(ldc0);
+            t.IsTrue(ldc0Code.find("ctx->vu0_vf[0]") == std::string::npos, "LDC2 to VF00 must not write VF00");
+
+            // VIADD to VI16 wraps to VI00 (no-op) and masks 5-bit rs/rt (& 0xF)
+            Instruction viaddWrap{};
+            viaddWrap.opcode = OPCODE_COP2;
+            viaddWrap.rs = COP2_CO;
+            viaddWrap.sa = 16; // wraps to 0
+            viaddWrap.rd = 21; // wraps to 5
+            viaddWrap.rt = 22; // wraps to 6
+            viaddWrap.function = VU0_S1_VIADD;
+            t.IsTrue(gen.translateInstruction(viaddWrap).find("ctx->vi[16]") == std::string::npos,
+                     "VIADD destination 16 must mask to VI00 and be ignored");
+
+            Instruction viaddMasked = viaddWrap;
+            viaddMasked.sa = 17; // wraps to 1
+            const std::string viaddCode = gen.translateInstruction(viaddMasked);
+            t.IsTrue(viaddCode.find("ctx->vi[1]") != std::string::npos &&
+                     viaddCode.find("ctx->vi[5]") != std::string::npos &&
+                     viaddCode.find("ctx->vi[6]") != std::string::npos,
+                     "VIADD must mask all 5-bit indices into ctx->vi[0..15]: " + viaddCode);
+
+            // VLQI with vis == 0 must not update ctx->vi[0]
+            Instruction vlqiVis0{};
+            vlqiVis0.opcode = OPCODE_COP2;
+            vlqiVis0.rs = COP2_CO | 0xF;
+            vlqiVis0.rd = 16; // vis = 16 -> masks to 0
+            vlqiVis0.rt = 7;
+            vlqiVis0.function = 0x3C;
+            vlqiVis0.vectorInfo.vectorField = 0xF;
+            vlqiVis0.raw = (((VU0_S2_VLQI >> 2) & 0x1F) << 6) | (VU0_S2_VLQI & 0x3);
+            const std::string vlqiCode = gen.translateInstruction(vlqiVis0);
+            t.IsTrue(vlqiCode.find("ctx->vi[16]") == std::string::npos &&
+                     vlqiCode.find("ctx->vi[0] =") == std::string::npos &&
+                     vlqiCode.find("ctx->vu0_vf[7]") != std::string::npos,
+                     "VLQI with VI0/VI16 base must not modify VI0");
+
+            // VRSQRT must use fs[fsf] and ft[ftf] with FPU_RSQRT_S
+            Instruction vrsqrt{};
+            vrsqrt.opcode = OPCODE_COP2;
+            vrsqrt.rs = COP2_CO;
+            vrsqrt.rd = 8;
+            vrsqrt.rt = 9;
+            vrsqrt.vectorInfo.fsf = 2;
+            vrsqrt.vectorInfo.ftf = 3;
+            const std::string vrsqrtCode = gen.translateVU_VRSQRT(vrsqrt);
+            t.IsTrue(vrsqrtCode.find("ctx->vu0_vf[8]") != std::string::npos &&
+                     vrsqrtCode.find("_MM_SHUFFLE(0,0,0,2)") != std::string::npos &&
+                     vrsqrtCode.find("FPU_RSQRT_S(fs, ft)") != std::string::npos,
+                     "VRSQRT must read fs[fsf] and ft[ftf] via FPU_RSQRT_S: " + vrsqrtCode);
+
+            // VRNEXT writes vu0_r to vu0_vf[rt] when rt != 0
+            Instruction vrnext{};
+            vrnext.rt = 6;
+            vrnext.vectorInfo.vectorField = 0xE;
+            const std::string vrnextCode = gen.translateVU_VRNEXT(vrnext);
+            t.IsTrue(vrnextCode.find("ctx->vu0_vf[6] = _mm_blendv_ps(ctx->vu0_vf[6], ctx->vu0_r") != std::string::npos,
+                     "VRNEXT must store updated R lanes into ctx->vu0_vf[rt]");
+        });
+
+        tc.Run("A47 MAX.S/MIN.S use bit-ordered NaN-free compare and 64-bit overflow ops avoid signed UB", [](TestCase &t) {
+            CodeGenerator gen({}, {});
+
+            Instruction fmax{};
+            fmax.opcode = OPCODE_COP1;
+            fmax.rs = COP1_S;
+            fmax.rt = 2;
+            fmax.rd = 4;
+            fmax.sa = 6;
+            fmax.function = COP1_S_MAX;
+            const std::string fmaxCode = gen.translateInstruction(fmax);
+            t.IsTrue(fmaxCode.find("std::max") == std::string::npos &&
+                     fmaxCode.find("std::memcpy") != std::string::npos &&
+                     fmaxCode.find("int32_t") != std::string::npos,
+                     "MAX.S must use bit-level sign-magnitude comparison without std::max");
+
+            Instruction fmin = fmax;
+            fmin.function = COP1_S_MIN;
+            const std::string fminCode = gen.translateInstruction(fmin);
+            t.IsTrue(fminCode.find("std::min") == std::string::npos &&
+                     fminCode.find("std::memcpy") != std::string::npos,
+                     "MIN.S must use bit-level sign-magnitude comparison without std::min");
+
+            Instruction daddi = makeIType(0x1000, OPCODE_DADDI, 4, 5, 0xFFFF);
+            const std::string daddiCode = gen.translateInstruction(daddi);
+            t.IsTrue(daddiCode.find("uint64_t res = src + imm;") != std::string::npos &&
+                     daddiCode.find(">> 63") != std::string::npos,
+                     "DADDI must compute unsigned sum before signed-overflow bit check");
+
+            Instruction dsub{};
+            dsub.opcode = OPCODE_SPECIAL;
+            dsub.function = SPECIAL_DSUB;
+            dsub.rs = 4;
+            dsub.rt = 5;
+            dsub.rd = 6;
+            const std::string dsubCode = gen.translateInstruction(dsub);
+            t.IsTrue(dsubCode.find("uint64_t r = a - b;") != std::string::npos &&
+                     dsubCode.find(">> 63") != std::string::npos,
+                     "DSUB must compute unsigned difference before signed-overflow bit check");
+        });
+
+        tc.Run("A49 external BLTZAL registers resume entry at PC+8 and uses DirectCall", [](TestCase &t) {
+            Function func;
+            func.name = "bltzal_ext";
+            func.start = 0x3000;
+            func.end = 0x3010;
+            func.isRecompiled = true;
+
+            Instruction bltzal = makeIType(0x3000, OPCODE_REGIMM, 4, REGIMM_BLTZAL, 0x100);
+            bltzal.isBranch = true;
+            bltzal.hasDelaySlot = true;
+
+            std::vector<Instruction> instructions{bltzal, makeNop(0x3004), makeNop(0x3008)};
+            std::vector<Section> sections{{".text", 0x3000u, 0x1000u, 0u, true, false, false, true, nullptr}};
+
+            CodeGenerator gen({}, sections);
+            const CodeGenerator::AnalysisResult analysis =
+                gen.collectInternalBranchTargets(func, instructions);
+            t.IsTrue(analysis.resumeEntryPoints.contains(0x3008u),
+                     "external BLTZAL must promote PC+8 as a resumable entry");
+
+            const std::string generated = gen.generateFunction(func, instructions, false);
+            t.IsTrue(generated.find("DirectCall") != std::string::npos &&
+                     generated.find("0x3008u") != std::string::npos,
+                     "external BLTZAL must dispatch via DirectCall with PC+8 return address");
+        });
+
+        tc.Run("A49 external conditional branch routes through dispatchGuestBranch", [](TestCase &t) {
+            Function func;
+            func.name = "cond_ext";
+            func.start = 0x3000;
+            func.end = 0x3010;
+            func.isRecompiled = true;
+
+            Instruction br = makeBranch(0x3000, 0x100);
+            std::vector<Instruction> instructions{br, makeNop(0x3004), makeNop(0x3008)};
+            CodeGenerator gen({}, {});
+            const std::string generated = gen.generateFunction(func, instructions, false);
+            t.IsTrue(generated.find("runtime->dispatchGuestBranch(rdram, ctx,") != std::string::npos &&
+                     generated.find("GuestBranchKind::DirectJump") != std::string::npos,
+                     "external conditional branch must check dispatcher/checkpoint via DirectJump");
         });
     
     });

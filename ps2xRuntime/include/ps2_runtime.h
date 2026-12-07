@@ -540,6 +540,15 @@ private:
     friend class PS2IopTransport;
     friend class EeScheduler;
 
+public:
+    static constexpr uint32_t kRdramKernelPoolBase = 0x01F00000u;
+    static constexpr uint32_t kRdramTlsPoolBase = 0x01F30000u;
+    static constexpr uint32_t kRdramTlsPoolBytes = 0x00010000u;
+    static constexpr uint32_t kRdramCallbackStackFloor = 0x01F40000u;
+    static constexpr uint32_t kRdramCallbackStackTop = 0x01FA0000u;
+    static constexpr uint32_t kRdramMainStackFloor = 0x01FA0000u;
+    static constexpr uint32_t kRdramMainStackTop = PS2_RAM_SIZE;
+
 private:
     PS2Memory m_memory;
     GifArbiter m_gifArbiter;
@@ -568,8 +577,8 @@ private:
     uint32_t m_guestHeapLimit = PS2_RAM_SIZE;
     uint32_t m_guestHeapSuggestedBase = 0x00100000u;
     bool m_guestHeapConfigured = false;
-    uint32_t m_asyncCallbackStackFloor = 0x01F00000u;
-    uint32_t m_asyncCallbackStackTop = PS2_RAM_SIZE;
+    uint32_t m_asyncCallbackStackFloor = kRdramCallbackStackFloor;
+    uint32_t m_asyncCallbackStackTop = kRdramCallbackStackTop;
 
     std::atomic<uint32_t> m_missingFunctionPolicy{static_cast<uint32_t>(MissingFunctionPolicy::ContinueToTarget)};
     std::atomic<bool> m_missingFunctionReported{false};

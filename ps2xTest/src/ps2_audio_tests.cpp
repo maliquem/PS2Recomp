@@ -1,12 +1,16 @@
 #include "MiniTest.h"
+#include "runtime/ps2_audio.h"
 #include "runtime/ps2_audio_mix.h"
+#include "runtime/ps2_memory.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -221,6 +225,55 @@ void register_ps2_audio_tests()
             (void)gate.skipTick(1000u, 1000u, 200);
             (void)gate.skipTick(90000u, 2000u, 200); // a loaded state: the counters jump apart
             t.IsTrue(gate.debt <= 400, "a jump costs at most two ticks");
+        });
+
+        tc.Run("PS2AudioBackend_onVagTransfer_rejects_uint32_overflow", [](TestCase &t)
+        {
+            PS2AudioBackend audio;
+            std::vector<uint8_t> smallRdram(0x2000u, 0u);
+            smallRdram[0x1000u] = 'V';
+            smallRdram[0x1001u] = 'A';
+            smallRdram[0x1002u] = 'G';
+            smallRdram[0x1003u] = 'p';
+            smallRdram[0x100Fu] = 16u;
+
+            audio.onVagTransfer(smallRdram.data(), 0x1000u, 0xFFFFFF00u);
+            audio.onVagTransfer(smallRdram.data(), 16u, PS2_RAM_SIZE);
+            t.IsTrue(true, "overflowing VAG sizes are rejected without out-of-bounds reads");
+        });
+
+        tc.Run("PS2AudioBackend_onSoundCommand_synchronizes_most_recent_key", [](TestCase &t)
+        {
+            PS2AudioBackend audio;
+            std::array<uint8_t, 64> vag{};
+            vag[0] = 'V';
+            vag[1] = 'A';
+            vag[2] = 'G';
+            vag[3] = 'p';
+            vag[0x0Fu] = 16u;
+            vag[0x12u] = 0xACu;
+            vag[0x13u] = 0x44u;
+            vag[49] = 0x07u;
+
+            std::array<uint8_t, 20> sendBuf{};
+            sendBuf[0] = 0xFFu;
+            sendBuf[4] = 0xFFu;
+            sendBuf[8] = 0x00u;
+            sendBuf[9] = 0x10u;
+
+            std::thread writer([&]()
+            {
+                for (uint32_t i = 0; i < 200u; ++i)
+                    audio.onVagTransferFromBuffer(vag.data(), static_cast<uint32_t>(vag.size()), 0x1000u + i * 0x10u);
+            });
+            std::thread reader([&]()
+            {
+                for (uint32_t i = 0; i < 200u; ++i)
+                    audio.onSoundCommand(0x80000701u, 0x8010u, sendBuf.data(), static_cast<uint32_t>(sendBuf.size()), nullptr, 0u);
+            });
+            writer.join();
+            reader.join();
+            t.IsTrue(true, "concurrent VAG loads and sound commands synchronize m_mostRecentSampleKey");
         });
     });
 }

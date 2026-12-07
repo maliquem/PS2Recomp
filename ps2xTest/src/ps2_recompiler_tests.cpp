@@ -1905,5 +1905,169 @@ void register_ps2_recompiler_tests()
             t.IsTrue(PS2Recompiler::ClampFilenameLength("ReallyLongFunctionNameReallyLongFunctionNameReallyLongFunctionName_0x12345678", ".cpp", 50).rfind("0x12345678") != std::string::npos, "Function name must mantain the function address at the end, if present");
             
         });
+
+        tc.Run("A48 A53 stripped ELF synthesizes missing configured stubs and uses PS2_FUNCTION_LOG_TRACKER", [](TestCase &t) {
+            const std::string uniqueSuffix =
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::filesystem::path tempRoot =
+                std::filesystem::temp_directory_path() / ("ps2recomp-synth-stubs-" + uniqueSuffix);
+            const std::filesystem::path elfPath = tempRoot / "stripped.elf";
+            const std::filesystem::path configPath = tempRoot / "stripped.toml";
+            const std::filesystem::path outputPath = tempRoot / "output";
+            std::filesystem::create_directories(tempRoot);
+
+            ELFIO::elfio writer;
+            writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
+            writer.set_type(ELFIO::ET_EXEC);
+            writer.set_machine(ELFIO::EM_MIPS);
+            writer.set_entry(0x00100000u);
+
+            ELFIO::section *text = writer.sections.add(".text");
+            text->set_type(ELFIO::SHT_PROGBITS);
+            text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+            text->set_addr_align(4);
+            text->set_address(0x00100000u);
+            const char textBytes[] = {0x08, 0x00, static_cast<char>(0xE0), 0x03, 0x00, 0x00, 0x00, 0x00};
+            text->set_data(textBytes, sizeof(textBytes));
+
+            ELFIO::section *strtab = writer.sections.add(".strtab");
+            strtab->set_type(ELFIO::SHT_STRTAB);
+            strtab->set_addr_align(1);
+            ELFIO::section *symtab = writer.sections.add(".symtab");
+            symtab->set_type(ELFIO::SHT_SYMTAB);
+            symtab->set_info(1);
+            symtab->set_link(strtab->get_index());
+            symtab->set_addr_align(4);
+            symtab->set_entry_size(writer.get_default_entry_size(ELFIO::SHT_SYMTAB));
+            ELFIO::symbol_section_accessor symbols(writer, symtab);
+            ELFIO::string_section_accessor strings(strtab);
+            symbols.add_symbol(strings, "", 0, 0, ELFIO::STB_LOCAL, ELFIO::STT_NOTYPE, 0, ELFIO::SHN_UNDEF);
+            symbols.add_symbol(strings, "entry_main", 0x00100000u, 8u, ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, text->get_index());
+            writer.save(elfPath.string());
+
+            {
+                std::ofstream tomlOut(configPath);
+                tomlOut << "[general]\n";
+                tomlOut << "input = \"" << elfPath.generic_string() << "\"\n";
+                tomlOut << "output = \"" << outputPath.generic_string() << "\"\n";
+                tomlOut << "single_file_output = true\n";
+                tomlOut << "stubs = [\"memclr@0x00100020\", \"WaitSema@0x00100040\"]\n";
+            }
+
+            PS2Recompiler recompiler(configPath.string());
+            t.IsTrue(recompiler.initialize(), "recompiler should initialize");
+            t.IsTrue(recompiler.recompile(), "recompiler should synthesize configured stubs outside m_functions");
+            t.Equals(recompiler.reportCounters().functionsStubbed, static_cast<size_t>(2u),
+                     "both missing stub addresses should be synthesized and stubbed");
+
+            recompiler.generateOutput();
+
+            std::ifstream regFile(outputPath / "register_functions.cpp");
+            const std::string regText((std::istreambuf_iterator<char>(regFile)), std::istreambuf_iterator<char>());
+            t.IsTrue(regText.find("0x100020") != std::string::npos && regText.find("0x100040") != std::string::npos,
+                     "synthesized stubs must be registered in g_ps2RecompiledFunctionTable");
+
+            std::ifstream combinedFile(outputPath / "ps2_recompiled_functions.cpp");
+            const std::string combinedText((std::istreambuf_iterator<char>(combinedFile)), std::istreambuf_iterator<char>());
+            t.IsTrue(combinedText.find("#ifdef PS2_FUNCTION_LOG_TRACKER") != std::string::npos,
+                     "combined preamble and stubs must guard ps2_log.h with PS2_FUNCTION_LOG_TRACKER");
+            t.IsTrue(combinedText.find("#ifdef _DEBUG\n#include \"ps2_log.h\"") == std::string::npos,
+                     "combined output must not guard ps2_log.h with _DEBUG");
+
+            std::error_code removeError;
+            std::filesystem::remove_all(tempRoot, removeError);
+        });
+
+        tc.Run("A50 A56 ElfParser filters non-SHF_ALLOC sections, adds ET_REL base and exposes sections ref", [](TestCase &t) {
+            const std::string uniqueSuffix =
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::filesystem::path tempRoot =
+                std::filesystem::temp_directory_path() / ("ps2parser-alloc-rel-" + uniqueSuffix);
+            std::filesystem::create_directories(tempRoot);
+            const std::filesystem::path elfPath = tempRoot / "relocatable.elf";
+
+            ELFIO::elfio writer;
+            writer.create(ELFIO::ELFCLASS32, ELFIO::ELFDATA2LSB);
+            writer.set_type(ELFIO::ET_REL);
+            writer.set_machine(ELFIO::EM_MIPS);
+
+            ELFIO::section *text = writer.sections.add(".text");
+            text->set_type(ELFIO::SHT_PROGBITS);
+            text->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_EXECINSTR);
+            text->set_addr_align(4);
+            text->set_address(0x00100000u);
+            const char textBytes[8] = {};
+            text->set_data(textBytes, sizeof(textBytes));
+
+            ELFIO::section *data = writer.sections.add(".data");
+            data->set_type(ELFIO::SHT_PROGBITS);
+            data->set_flags(ELFIO::SHF_ALLOC | ELFIO::SHF_WRITE);
+            data->set_addr_align(4);
+            data->set_address(0x00200000u);
+            const char dataBytes[8] = {};
+            data->set_data(dataBytes, sizeof(dataBytes));
+
+            ELFIO::section *comment = writer.sections.add(".comment");
+            comment->set_type(ELFIO::SHT_PROGBITS);
+            comment->set_flags(0); // non-SHF_ALLOC at vaddr 0
+            comment->set_address(0u);
+            const char commentBytes[16] = "compiler info";
+            comment->set_data(commentBytes, sizeof(commentBytes));
+
+            ELFIO::section *strtab = writer.sections.add(".strtab");
+            strtab->set_type(ELFIO::SHT_STRTAB);
+            strtab->set_addr_align(1);
+            ELFIO::section *symtab = writer.sections.add(".symtab");
+            symtab->set_type(ELFIO::SHT_SYMTAB);
+            symtab->set_info(1);
+            symtab->set_link(strtab->get_index());
+            symtab->set_addr_align(4);
+            symtab->set_entry_size(writer.get_default_entry_size(ELFIO::SHT_SYMTAB));
+            ELFIO::symbol_section_accessor symbols(writer, symtab);
+            ELFIO::string_section_accessor strings(strtab);
+            symbols.add_symbol(strings, "", 0, 0, ELFIO::STB_LOCAL, ELFIO::STT_NOTYPE, 0, ELFIO::SHN_UNDEF);
+            ELFIO::Elf_Word targetSym = symbols.add_symbol(
+                strings, "ext_fn", 0, 0, ELFIO::STB_GLOBAL, ELFIO::STT_FUNC, 0, ELFIO::SHN_UNDEF);
+
+            ELFIO::section *relText = writer.sections.add(".rel.text");
+            relText->set_type(ELFIO::SHT_REL);
+            relText->set_info(text->get_index());
+            relText->set_link(symtab->get_index());
+            relText->set_addr_align(4);
+            relText->set_entry_size(writer.get_default_entry_size(ELFIO::SHT_REL));
+            ELFIO::relocation_section_accessor relTextAcc(writer, relText);
+            relTextAcc.add_entry(0x04u, targetSym, 2u);
+
+            ELFIO::section *relData = writer.sections.add(".rel.data");
+            relData->set_type(ELFIO::SHT_REL);
+            relData->set_info(data->get_index());
+            relData->set_link(symtab->get_index());
+            relData->set_addr_align(4);
+            relData->set_entry_size(writer.get_default_entry_size(ELFIO::SHT_REL));
+            ELFIO::relocation_section_accessor relDataAcc(writer, relData);
+            relDataAcc.add_entry(0x04u, targetSym, 2u);
+
+            writer.save(elfPath.string());
+
+            ElfParser parser(elfPath.string());
+            t.IsTrue(parser.parse(), "ET_REL parser should succeed");
+            t.IsFalse(parser.isValidAddress(0x0u), "non-SHF_ALLOC sections at 0x0 must not pollute isValidAddress");
+            t.IsTrue(&parser.getSectionsRef() == &parser.getSectionsRef(),
+                     "getSectionsRef should return stable reference without copying");
+
+            const std::vector<Relocation> relocs = parser.getRelocations();
+            bool foundTextReloc = false;
+            bool foundDataReloc = false;
+            for (const auto &rel : relocs)
+            {
+                if (rel.offset == 0x00100004u) foundTextReloc = true;
+                if (rel.offset == 0x00200004u) foundDataReloc = true;
+            }
+            t.IsTrue(foundTextReloc && foundDataReloc,
+                     "ET_REL relocations must add target section base addresses");
+
+            std::error_code removeError;
+            std::filesystem::remove_all(tempRoot, removeError);
+        });
     });
 }

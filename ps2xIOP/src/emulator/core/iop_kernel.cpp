@@ -70,7 +70,9 @@ namespace ps2x::iop::detail
         {
             const int id = static_cast<int>(cpu.gpr[4]);
             const auto it = m_threads.find(id);
-            if (it == m_threads.end())
+            if (it == m_threads.end() ||
+                &it->second == m_currentThread ||
+                it->second.state != IopThreadState::Dormant)
             {
                 setV0(-1);
                 return true;

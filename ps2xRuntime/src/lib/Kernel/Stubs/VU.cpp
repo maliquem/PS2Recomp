@@ -8,7 +8,7 @@ namespace ps2_stubs
     {
         bool readVuVec4f(uint8_t *rdram, uint32_t addr, float (&out)[4])
         {
-            const uint8_t *ptr = getConstMemPtr(rdram, addr);
+            const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(out));
             if (!ptr)
             {
                 return false;
@@ -19,7 +19,7 @@ namespace ps2_stubs
 
         bool writeVuVec4f(uint8_t *rdram, uint32_t addr, const float (&in)[4])
         {
-            uint8_t *ptr = getMemPtr(rdram, addr);
+            uint8_t *ptr = getMemRange(rdram, addr, sizeof(in));
             if (!ptr)
             {
                 return false;
@@ -30,7 +30,7 @@ namespace ps2_stubs
 
         bool readVuVec4i(uint8_t *rdram, uint32_t addr, int32_t (&out)[4])
         {
-            const uint8_t *ptr = getConstMemPtr(rdram, addr);
+            const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(out));
             if (!ptr)
             {
                 return false;
@@ -41,7 +41,7 @@ namespace ps2_stubs
 
         bool writeVuVec4i(uint8_t *rdram, uint32_t addr, const int32_t (&in)[4])
         {
-            uint8_t *ptr = getMemPtr(rdram, addr);
+            uint8_t *ptr = getMemRange(rdram, addr, sizeof(in));
             if (!ptr)
             {
                 return false;
@@ -52,7 +52,7 @@ namespace ps2_stubs
 
         bool readVuMatrix4f(uint8_t *rdram, uint32_t addr, float (&out)[16])
         {
-            const uint8_t *ptr = getConstMemPtr(rdram, addr);
+            const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(out));
             if (!ptr)
             {
                 return false;
@@ -63,7 +63,7 @@ namespace ps2_stubs
 
         bool writeVuMatrix4f(uint8_t *rdram, uint32_t addr, const float (&in)[16])
         {
-            uint8_t *ptr = getMemPtr(rdram, addr);
+            uint8_t *ptr = getMemRange(rdram, addr, sizeof(in));
             if (!ptr)
             {
                 return false;
@@ -372,8 +372,8 @@ namespace ps2_stubs
     {
         const uint32_t dstAddr = getRegU32(ctx, 4);
         const uint32_t srcAddr = getRegU32(ctx, 5);
-        uint8_t *dst = getMemPtr(rdram, dstAddr);
-        const uint8_t *src = getConstMemPtr(rdram, srcAddr);
+        uint8_t *dst = getMemRange(rdram, dstAddr, sizeof(float) * 16u);
+        const uint8_t *src = getConstMemRange(rdram, srcAddr, sizeof(float) * 16u);
         if (dst && src)
         {
             std::memcpy(dst, src, sizeof(float) * 16u);
@@ -385,8 +385,8 @@ namespace ps2_stubs
     {
         const uint32_t dstAddr = getRegU32(ctx, 4);
         const uint32_t srcAddr = getRegU32(ctx, 5);
-        uint8_t *dst = getMemPtr(rdram, dstAddr);
-        const uint8_t *src = getConstMemPtr(rdram, srcAddr);
+        uint8_t *dst = getMemRange(rdram, dstAddr, sizeof(float) * 4u);
+        const uint8_t *src = getConstMemRange(rdram, srcAddr, sizeof(float) * 4u);
         if (dst && src)
         {
             std::memcpy(dst, src, sizeof(float) * 4u);
@@ -398,8 +398,8 @@ namespace ps2_stubs
     {
         const uint32_t dstAddr = getRegU32(ctx, 4);
         const uint32_t srcAddr = getRegU32(ctx, 5);
-        uint8_t *dst = getMemPtr(rdram, dstAddr);
-        const uint8_t *src = getConstMemPtr(rdram, srcAddr);
+        uint8_t *dst = getMemRange(rdram, dstAddr, sizeof(float) * 3u);
+        const uint8_t *src = getConstMemRange(rdram, srcAddr, sizeof(float) * 3u);
         if (dst && src)
         {
             std::memcpy(dst, src, sizeof(float) * 3u);
@@ -1073,7 +1073,7 @@ namespace ps2_stubs
         const float p6 = ctx ? ctx->f[18] : 0.0f;
         const float p7 = ctx ? ctx->f[19] : 0.0f;
         float p8 = 0.0f;
-        if (const uint8_t *sp = getConstMemPtr(rdram, getRegU32(ctx, 29)))
+        if (const uint8_t *sp = getConstMemRange(rdram, getRegU32(ctx, 29), sizeof(p8)))
         {
             std::memcpy(&p8, sp, sizeof(p8));
         }

@@ -396,7 +396,7 @@ namespace
     void VisitDieTreeAndCollectFunctions(
         Dwarf_Debug dbg,
         Dwarf_Die rootDie,
-        ps2recomp::ElfParser *parser,
+        const std::vector<ps2recomp::Section> &sections,
         std::vector<ps2recomp::Function> &outFunctions)
     {
         Dwarf_Error error = nullptr;
@@ -414,7 +414,7 @@ namespace
 
                     if (TryReadDieRange(dbg, current, lowPc, highPc, &error))
                     {
-                        if (FindCodeSectionByAddress(parser->getSections(), lowPc))
+                        if (FindCodeSectionByAddress(sections, lowPc))
                         {
                             ps2recomp::Function func{};
                             func.name = ReadDieName(dbg, current, &error);
@@ -439,7 +439,7 @@ namespace
             Dwarf_Die child = nullptr;
             if (dwarf_child(current, &child, &error) == DW_DLV_OK)
             {
-                VisitDieTreeAndCollectFunctions(dbg, child, parser, outFunctions);
+                VisitDieTreeAndCollectFunctions(dbg, child, sections, outFunctions);
             }
 
             // Next sibling
@@ -2439,6 +2439,10 @@ namespace ps2recomp
         for (ELFIO::Elf_Half i = 0; i < sec_num; ++i)
         {
             ELFIO::section *psec = m_elf->sections[i];
+            if ((psec->get_flags() & ELFIO::SHF_ALLOC) == 0)
+            {
+                continue;
+            }
 
             Section section;
             section.name = psec->get_name();
@@ -2573,6 +2577,21 @@ namespace ps2recomp
 
                 ELFIO::string_section_accessor strings(strSec);
 
+                uint32_t sectionBase = 0u;
+                if (m_elf->get_type() == ELFIO::ET_REL)
+                {
+                    const ELFIO::Elf_Word targetSectionIndex = psec->get_info();
+                    if (targetSectionIndex >= m_elf->sections.size())
+                    {
+                        if (m_reporter)
+                        {
+                            m_reporter->warning("elf", "Relocation target section out of bounds: " + std::to_string(targetSectionIndex));
+                        }
+                        continue;
+                    }
+                    sectionBase = static_cast<uint32_t>(m_elf->sections[targetSectionIndex]->get_address());
+                }
+
                 for (ELFIO::Elf_Xword j = 0; j < relocs.get_entries_num(); ++j)
                 {
                     ELFIO::Elf64_Addr offset;
@@ -2594,7 +2613,7 @@ namespace ps2recomp
                     }
 
                     Relocation reloc;
-                    reloc.offset = static_cast<uint32_t>(offset);
+                    reloc.offset = sectionBase + static_cast<uint32_t>(offset);
                     reloc.info = (symbol << 8) | (type & 0xFF);
                     reloc.symbol = symbol;
                     reloc.symbolName.clear();
@@ -2681,7 +2700,7 @@ namespace ps2recomp
 
                         if (cuDie != nullptr)
                         {
-                            VisitDieTreeAndCollectFunctions(dbg, cuDie, this, m_extraFunctions);
+                            VisitDieTreeAndCollectFunctions(dbg, cuDie, m_sections, m_extraFunctions);
                         }
                     }
 

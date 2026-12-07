@@ -74,6 +74,7 @@ public:
     // Re-renders the scene at intermediate phase t in (0, 1) using the last two real snapshots.
     bool presentInterpolated(double phaseT, ImDrawData *imgui, double *outRedrawCostS = nullptr, ImDrawData *gameHud = nullptr);
     bool canInterpolate(uint64_t &outVsyncTick, uint64_t &outDrawSequence) const;
+    static bool isRedrawSnapshotSelfContained(const GSRedrawSnapshot &snap);
     void resetSmoothMotion();
     void requestResize() { m_resizePending = true; }
     void setVsync(bool vsync);

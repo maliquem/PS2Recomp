@@ -3,11 +3,11 @@
 #include "../core/iop_cpu.h"
 #include "../core/iop_memory.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <optional>
 #include <string>
-#include <vector>
 
 namespace ps2x::iop::detail
 {
@@ -43,18 +43,30 @@ namespace ps2x::iop::detail
         };
         const auto appendString = [&](uint32_t destination, uint32_t source, std::optional<uint32_t> maxAppend = std::nullopt)
         {
-            uint32_t destinationOffset = 0;
-            while (m_memory.read8(destination + destinationOffset) != 0u && destinationOffset < (1u << 20))
-                ++destinationOffset;
+            const uint32_t dstPhys = IopMemory::physicalAddress(destination);
+            const uint32_t srcPhys = IopMemory::physicalAddress(source);
+            if (dstPhys >= IopMemory::RamSize || srcPhys >= IopMemory::RamSize)
+                return;
 
-            uint32_t sourceOffset = 0;
-            while (sourceOffset < (1u << 20) && (!maxAppend || sourceOffset < *maxAppend))
+            const uint32_t maxDstBytes = IopMemory::RamSize - dstPhys;
+            uint32_t destinationOffset = 0u;
+            while (destinationOffset < maxDstBytes && m_memory.read8(destination + destinationOffset) != 0u)
+                ++destinationOffset;
+            if (destinationOffset >= maxDstBytes)
+                return;
+
+            const uint32_t availAppend = maxDstBytes - destinationOffset;
+            const uint32_t srcLimit = IopMemory::RamSize - srcPhys;
+            const uint32_t maxCopy = maxAppend ? std::min(*maxAppend, availAppend - 1u) : (availAppend - 1u);
+            const uint32_t limit = std::min(maxCopy, srcLimit);
+            uint32_t sourceOffset = 0u;
+            while (sourceOffset < limit)
             {
                 const uint8_t character = m_memory.read8(source + sourceOffset);
+                if (character == 0u)
+                    break;
                 m_memory.write8(destination + destinationOffset + sourceOffset, character);
                 ++sourceOffset;
-                if (character == 0u)
-                    return;
             }
             m_memory.write8(destination + destinationOffset + sourceOffset, 0u);
         };
@@ -97,10 +109,21 @@ namespace ps2x::iop::detail
             return true;
         case 13:
         {
-            std::vector<uint8_t> temporary(a2);
-            for (uint32_t i = 0; i < a2; ++i)
-                temporary[i] = m_memory.read8(a1 + i);
-            (void)m_memory.writeRam(a0, temporary.data(), temporary.size());
+            const uint32_t dstPhys = IopMemory::physicalAddress(a0);
+            const uint32_t srcPhys = IopMemory::physicalAddress(a1);
+            if (a2 != 0u && dstPhys < IopMemory::RamSize && srcPhys < IopMemory::RamSize)
+            {
+                const uint32_t count = std::min(a2, std::min(IopMemory::RamSize - dstPhys, IopMemory::RamSize - srcPhys));
+                if (dstPhys > srcPhys && dstPhys < srcPhys + count)
+                {
+                    for (uint32_t i = count; i > 0u; --i)
+                        m_memory.write8(a0 + (i - 1u), m_memory.read8(a1 + (i - 1u)));
+                }
+                else if (dstPhys != srcPhys)
+                {
+                    copy(a0, a1, count);
+                }
+            }
             setV0(a0);
             return true;
         }

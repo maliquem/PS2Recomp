@@ -29,19 +29,8 @@ namespace ps2_stubs
         const uint32_t size = readStackU32(rdram, ctx, 20);
         if (size != 0u && srcAddr != 0u && dstAddr != 0u)
         {
-            std::vector<uint8_t> payload(size);
-            bool valid = runtime != nullptr;
-            for (uint32_t i = 0; i < size; ++i)
-            {
-                const uint8_t *src = getConstMemPtr(rdram, srcAddr + i);
-                if (!src)
-                {
-                    valid = false;
-                    break;
-                }
-                payload[i] = *src;
-            }
-            if (!valid || !runtime->writeIopMemory(dstAddr, payload.data(), payload.size()))
+            const uint8_t *src = getConstMemRange(rdram, srcAddr, size);
+            if (!runtime || !src || !runtime->writeIopMemory(dstAddr, src, size))
             {
                 setReturnS32(ctx, 0);
                 return;
@@ -180,7 +169,7 @@ namespace ps2_stubs
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
                 const uint32_t byteAddress = address + i;
-                if (!isCopyableGuestAddress(byteAddress) || getConstMemPtr(rdram, byteAddress) == nullptr)
+                if (!isCopyableGuestAddress(byteAddress) || getConstMemRange(rdram, byteAddress, 1u) == nullptr)
                 {
                     return false;
                 }
@@ -195,7 +184,7 @@ namespace ps2_stubs
             auto *bytes = static_cast<uint8_t *>(destination);
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
-                const uint8_t *source = getConstMemPtr(rdram, address + i);
+                const uint8_t *source = getConstMemRange(rdram, address + i, 1u);
                 if (!source)
                     return false;
                 bytes[i] = *source;
@@ -211,7 +200,7 @@ namespace ps2_stubs
             const auto *bytes = static_cast<const uint8_t *>(source);
             for (uint32_t i = 0u; i < sizeBytes; ++i)
             {
-                uint8_t *destination = getMemPtr(rdram, address + i);
+                uint8_t *destination = getMemRange(rdram, address + i, 1u);
                 if (!destination)
                     return false;
                 *destination = bytes[i];
@@ -251,9 +240,8 @@ namespace ps2_stubs
         if (packetAddress == 0u)
             return false;
 
-        uint8_t *const first = getMemPtr(rdram, packetAddress);
-        uint8_t *const last = getMemPtr(rdram, packetAddress + static_cast<uint32_t>(packetSize - 1u));
-        if (!first || !last || last < first || static_cast<size_t>(last - first) != packetSize - 1u)
+        uint8_t *const first = getMemRange(rdram, packetAddress, packetSize);
+        if (!first)
         {
             runtime->guestFree(packetAddress);
             return false;
@@ -276,6 +264,10 @@ namespace ps2_stubs
             SET_GPR_U32(&invocation.context, 29, 0u);
             SET_GPR_U32(&invocation.context, 31, 0u);
             invocation.onComplete = [runtime, packetAddress](const R5900Context &, R5900Context &)
+            {
+                runtime->guestFree(packetAddress);
+            };
+            invocation.onCancel = [runtime, packetAddress]()
             {
                 runtime->guestFree(packetAddress);
             };
@@ -440,7 +432,7 @@ namespace ps2_stubs
         }
 
         // SifRpcReceiveData_t keeps src/dest/size at offsets 0x10/0x14/0x18.
-        if (uint8_t *rd = getMemPtr(rdram, rdAddr))
+        if (uint8_t *rd = getMemRange(rdram, rdAddr, 0x1Cu))
         {
             std::memcpy(rd + 0x10u, &srcAddr, sizeof(srcAddr));
             std::memcpy(rd + 0x14u, &dstAddr, sizeof(dstAddr));
@@ -670,7 +662,7 @@ namespace ps2_stubs
         for (uint32_t i = 0; i < count; ++i)
         {
             const uint32_t entryAddr = dmatAddr + (i * static_cast<uint32_t>(sizeof(Ps2SifDmaTransfer)));
-            const uint8_t *entry = getConstMemPtr(rdram, entryAddr);
+            const uint8_t *entry = getConstMemRange(rdram, entryAddr, sizeof(Ps2SifDmaTransfer));
             if (!entry)
             {
                 ok = false;

@@ -211,21 +211,28 @@ namespace ps2recomp
                 inst.rt,
                 genWrite(32, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), "bits"));
         case OPCODE_LDC2:
-            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate)));
+        {
+            std::string readExpr = genRead(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate));
+            if (inst.rt == 0)
+            {
+                return fmt::format("(void)({}); // LDC2 write to VF00 ignored", readExpr);
+            }
+            return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps({});", inst.rt, readExpr);
+        }
         case OPCODE_SDC2:
             return genWrite(128, fmt::format("ADD32(GPR_U32(ctx, {}), {})", inst.rs, inst.simmediate), fmt::format("_mm_castps_si128(ctx->vu0_vf[{}])", inst.rt)) + ";";
         case OPCODE_DADDI:
             return fmt::format(
-                "{{ int64_t src = (int64_t)GPR_S64(ctx, {}); "
-                "int64_t imm = (int64_t)(int32_t){}; "
-                "int64_t res = src + imm; "
-                "if (((src ^ imm) >= 0) && ((src ^ res) < 0)) "
+                "{{ uint64_t src = GPR_U64(ctx, {}); "
+                "uint64_t imm = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>({}))); "
+                "uint64_t res = src + imm; "
+                "if (((~(src ^ imm) & (src ^ res)) >> 63) != 0) "
                 "    runtime->SignalException(ctx, EXCEPTION_INTEGER_OVERFLOW); "
-                "else SET_GPR_S64(ctx, {}, res); }}",
+                "else SET_GPR_S64(ctx, {}, static_cast<int64_t>(res)); }}",
                 inst.rs, inst.simmediate, inst.rt);
         case OPCODE_DADDIU:
             return fmt::format(
-                "SET_GPR_S64(ctx, {}, (int64_t)GPR_S64(ctx, {}) + (int64_t)(int32_t){});",
+                "SET_GPR_U64(ctx, {}, GPR_U64(ctx, {}) + static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>({}))));",
                 inst.rt, inst.rs, inst.simmediate);
         case OPCODE_J:
             return fmt::format("// J 0x{:X} - Handled by branch logic", buildAbsoluteJumpTarget(inst.address, inst.target));

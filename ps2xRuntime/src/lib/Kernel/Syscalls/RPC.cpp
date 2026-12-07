@@ -37,15 +37,16 @@ namespace ps2_syscalls
             }
 
             const uint32_t count = std::min<uint32_t>(size, static_cast<uint32_t>(kSifRpcDebugPreviewBytes));
-            for (uint32_t i = 0; i < count; ++i)
+            const size_t contiguous = ps2GuestContiguousBytes(addr);
+            const uint32_t copyCount = static_cast<uint32_t>(std::min<size_t>(count, contiguous));
+            if (copyCount == 0u)
             {
-                const uint8_t *ptr = getConstMemPtr(rdram, addr + i);
-                if (!ptr)
-                {
-                    break;
-                }
-                preview[i] = *ptr;
-                ++previewSize;
+                return;
+            }
+            if (const uint8_t *ptr = getConstMemRange(rdram, addr, copyCount))
+            {
+                std::memcpy(preview, ptr, copyCount);
+                previewSize = copyCount;
             }
         }
 
@@ -148,6 +149,16 @@ namespace ps2_syscalls
             return runtime->eeScheduler().signalSemaphore(static_cast<int>(semaId), true) >= 0;
         }
 
+        void clearRpcClientBusy(uint32_t clientPtr)
+        {
+            std::lock_guard<std::mutex> lock(g_rpc_mutex);
+            auto it = g_rpc_clients.find(clientPtr);
+            if (it != g_rpc_clients.end())
+            {
+                it->second.busy = false;
+            }
+        }
+
     } // namespace
 
     void SifStopModule(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
@@ -163,7 +174,7 @@ namespace ps2_syscalls
 
         if (resultAddr != 0)
         {
-            int32_t *hostResult = reinterpret_cast<int32_t *>(getMemPtr(rdram, resultAddr));
+            int32_t *hostResult = reinterpret_cast<int32_t *>(getMemRange(rdram, resultAddr, sizeof(int32_t)));
             if (hostResult)
             {
                 *hostResult = stoppedByEmulator ? moduleResult : (knownModule ? 0 : -1);
@@ -257,7 +268,7 @@ namespace ps2_syscalls
         uint32_t rpcId = getRegU32(ctx, 5);
         uint32_t mode = getRegU32(ctx, 6);
 
-        t_SifRpcClientData *client = reinterpret_cast<t_SifRpcClientData *>(getMemPtr(rdram, clientPtr));
+        t_SifRpcClientData *client = reinterpret_cast<t_SifRpcClientData *>(getMemRange(rdram, clientPtr, sizeof(t_SifRpcClientData)));
 
         if (!client)
         {
@@ -304,7 +315,7 @@ namespace ps2_syscalls
             serverPtr = rpcAllocServerAddr(rdram);
             if (serverPtr)
             {
-                t_SifRpcServerData *dummy = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, serverPtr));
+                t_SifRpcServerData *dummy = reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, serverPtr, sizeof(t_SifRpcServerData)));
                 if (dummy)
                 {
                     std::memset(dummy, 0, sizeof(*dummy));
@@ -317,7 +328,7 @@ namespace ps2_syscalls
 
         if (serverPtr)
         {
-            t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, serverPtr));
+            t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, serverPtr, sizeof(t_SifRpcServerData)));
             client->server = serverPtr;
             client->buf = sd ? sd->buf : 0;
             client->cbuf = sd ? sd->cbuf : 0;
@@ -457,7 +468,7 @@ namespace ps2_syscalls
         const uint32_t endFunction = useRegisterConvention ? endFunctionRegisters : endFunctionStack;
         const uint32_t endParameter = useRegisterConvention ? endParameterRegisters : endParameterStack;
 
-        auto *client = reinterpret_cast<t_SifRpcClientData *>(getMemPtr(rdram, clientPtr));
+        auto *client = reinterpret_cast<t_SifRpcClientData *>(getMemRange(rdram, clientPtr, sizeof(t_SifRpcClientData)));
         if (!client)
         {
             SifRpcDebugEvent event = makeRpcDebugEvent("CallRpc", ctx, runtime);
@@ -503,7 +514,7 @@ namespace ps2_syscalls
 
         const uint32_t serverPtr = client->server;
         auto *server = serverPtr
-                           ? reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, serverPtr))
+                           ? reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, serverPtr, sizeof(t_SifRpcServerData)))
                            : nullptr;
         if (server)
         {
@@ -678,6 +689,10 @@ namespace ps2_syscalls
             {
                 completeClient(base, true);
             };
+            callback.onCancel = [clientPtr]()
+            {
+                clearRpcClientBusy(clientPtr);
+            };
             runtime->eeScheduler().invokeCurrent(std::move(callback));
         };
 
@@ -696,6 +711,10 @@ namespace ps2_syscalls
             invocation.onComplete = [finishCall](const R5900Context &completed, R5900Context &parent)
             {
                 finishCall(&completed, parent);
+            };
+            invocation.onCancel = [clientPtr]()
+            {
+                clearRpcClientBusy(clientPtr);
             };
             runtime->eeScheduler().invokeCurrent(std::move(invocation));
         }
@@ -717,7 +736,7 @@ namespace ps2_syscalls
         readStackU32(rdram, sp, 0x14, cbuf);
         readStackU32(rdram, sp, 0x18, qd);
 
-        t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
+        t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, sdPtr, sizeof(t_SifRpcServerData)));
         if (!sd)
         {
             SifRpcDebugEvent event = makeRpcDebugEvent("RegisterRpc", ctx, runtime);
@@ -757,7 +776,7 @@ namespace ps2_syscalls
 
             if (qd)
             {
-                t_SifRpcDataQueue *queue = reinterpret_cast<t_SifRpcDataQueue *>(getMemPtr(rdram, qd));
+                t_SifRpcDataQueue *queue = reinterpret_cast<t_SifRpcDataQueue *>(getMemRange(rdram, qd, sizeof(t_SifRpcDataQueue)));
                 if (queue)
                 {
                     if (!queue->link)
@@ -769,7 +788,7 @@ namespace ps2_syscalls
                         uint32_t curPtr = queue->link;
                         for (int guard = 0; guard < 1024 && curPtr; ++guard)
                         {
-                            t_SifRpcServerData *cur = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, curPtr));
+                            t_SifRpcServerData *cur = reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, curPtr, sizeof(t_SifRpcServerData)));
                             if (!cur)
                                 break;
                             if (!cur->link)
@@ -790,7 +809,7 @@ namespace ps2_syscalls
             {
                 if (entry.second.sid == sid)
                 {
-                    t_SifRpcClientData *cd = reinterpret_cast<t_SifRpcClientData *>(getMemPtr(rdram, entry.first));
+                    t_SifRpcClientData *cd = reinterpret_cast<t_SifRpcClientData *>(getMemRange(rdram, entry.first, sizeof(t_SifRpcClientData)));
                     if (cd)
                     {
                         cd->server = sdPtr;
@@ -832,7 +851,7 @@ namespace ps2_syscalls
         uint32_t qdPtr = getRegU32(ctx, 4);
         int threadId = static_cast<int>(getRegU32(ctx, 5));
 
-        t_SifRpcDataQueue *qd = reinterpret_cast<t_SifRpcDataQueue *>(getMemPtr(rdram, qdPtr));
+        t_SifRpcDataQueue *qd = reinterpret_cast<t_SifRpcDataQueue *>(getMemRange(rdram, qdPtr, sizeof(t_SifRpcDataQueue)));
         if (!qd)
         {
             setReturnS32(ctx, -1);
@@ -859,7 +878,7 @@ namespace ps2_syscalls
                 {
                     if (curPtr == qdPtr)
                         break;
-                    t_SifRpcDataQueue *cur = reinterpret_cast<t_SifRpcDataQueue *>(getMemPtr(rdram, curPtr));
+                    t_SifRpcDataQueue *cur = reinterpret_cast<t_SifRpcDataQueue *>(getMemRange(rdram, curPtr, sizeof(t_SifRpcDataQueue)));
                     if (!cur)
                         break;
                     if (!cur->next)
@@ -893,7 +912,7 @@ namespace ps2_syscalls
 
         if (g_rpc_active_queue == qdPtr)
         {
-            t_SifRpcDataQueue *qd = reinterpret_cast<t_SifRpcDataQueue *>(getMemPtr(rdram, qdPtr));
+            t_SifRpcDataQueue *qd = reinterpret_cast<t_SifRpcDataQueue *>(getMemRange(rdram, qdPtr, sizeof(t_SifRpcDataQueue)));
             g_rpc_active_queue = qd ? qd->next : 0;
             setReturnU32(ctx, qdPtr);
             return;
@@ -902,12 +921,12 @@ namespace ps2_syscalls
         uint32_t curPtr = g_rpc_active_queue;
         for (int guard = 0; guard < 1024 && curPtr; ++guard)
         {
-            t_SifRpcDataQueue *cur = reinterpret_cast<t_SifRpcDataQueue *>(getMemPtr(rdram, curPtr));
+            t_SifRpcDataQueue *cur = reinterpret_cast<t_SifRpcDataQueue *>(getMemRange(rdram, curPtr, sizeof(t_SifRpcDataQueue)));
             if (!cur)
                 break;
             if (cur->next == qdPtr)
             {
-                t_SifRpcDataQueue *rem = reinterpret_cast<t_SifRpcDataQueue *>(getMemPtr(rdram, qdPtr));
+                t_SifRpcDataQueue *rem = reinterpret_cast<t_SifRpcDataQueue *>(getMemRange(rdram, qdPtr, sizeof(t_SifRpcDataQueue)));
                 cur->next = rem ? rem->next : 0;
                 setReturnU32(ctx, qdPtr);
                 return;
@@ -923,7 +942,7 @@ namespace ps2_syscalls
         uint32_t sdPtr = getRegU32(ctx, 4);
         uint32_t qdPtr = getRegU32(ctx, 5);
 
-        t_SifRpcDataQueue *qd = reinterpret_cast<t_SifRpcDataQueue *>(getMemPtr(rdram, qdPtr));
+        t_SifRpcDataQueue *qd = reinterpret_cast<t_SifRpcDataQueue *>(getMemRange(rdram, qdPtr, sizeof(t_SifRpcDataQueue)));
         if (!qd || !sdPtr)
         {
             setReturnU32(ctx, 0);
@@ -934,7 +953,7 @@ namespace ps2_syscalls
 
         if (qd->link == sdPtr)
         {
-            t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
+            t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, sdPtr, sizeof(t_SifRpcServerData)));
             qd->link = sd ? sd->link : 0;
             if (sd)
                 sd->link = 0;
@@ -945,12 +964,12 @@ namespace ps2_syscalls
         uint32_t curPtr = qd->link;
         for (int guard = 0; guard < 1024 && curPtr; ++guard)
         {
-            t_SifRpcServerData *cur = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, curPtr));
+            t_SifRpcServerData *cur = reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, curPtr, sizeof(t_SifRpcServerData)));
             if (!cur)
                 break;
             if (cur->link == sdPtr)
             {
-                t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemPtr(rdram, sdPtr));
+                t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(getMemRange(rdram, sdPtr, sizeof(t_SifRpcServerData)));
                 cur->link = sd ? sd->link : 0;
                 if (sd)
                     sd->link = 0;

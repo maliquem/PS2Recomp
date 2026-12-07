@@ -22,7 +22,7 @@ namespace
     {
         value = 0;
 
-        const uint8_t *ptr = getConstMemPtr(rdram, guestAddr);
+        const uint8_t *ptr = getConstMemRange(rdram, guestAddr, sizeof(value));
         if (!ptr)
         {
             return false;

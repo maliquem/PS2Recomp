@@ -80,7 +80,8 @@ namespace ps2recomp
         };
 
         auto collectFunctionSelectors =
-            [&](const std::unordered_set<std::string> &nameSet) -> std::vector<std::string>
+            [&](const std::unordered_set<uint32_t> &startSet,
+                const std::map<uint32_t, std::string> &fallbackNamesByStart) -> std::vector<std::string>
         {
             std::vector<const Function *> orderedFunctions;
             orderedFunctions.reserve(input.context.functions.size());
@@ -95,16 +96,16 @@ namespace ps2recomp
 
             std::vector<std::string> entries;
             std::unordered_set<std::string> seenEntries;
-            std::unordered_set<std::string> coveredNames;
+            std::unordered_set<uint32_t> coveredStarts;
 
             for (const Function *func : orderedFunctions)
             {
-                if (!nameSet.contains(func->name))
+                if (!startSet.contains(func->start))
                 {
                     continue;
                 }
 
-                coveredNames.insert(func->name);
+                coveredStarts.insert(func->start);
                 const std::string entry = makeSelector(func->name, func->start);
                 if (seenEntries.insert(entry).second)
                 {
@@ -112,23 +113,27 @@ namespace ps2recomp
                 }
             }
 
-            std::vector<std::string> leftovers;
-            leftovers.reserve(nameSet.size());
-            for (const auto &name : nameSet)
+            for (const auto &[start, name] : fallbackNamesByStart)
             {
-                if (!coveredNames.contains(name) && seenEntries.insert(name).second)
+                if (!startSet.contains(start) || coveredStarts.contains(start) || name.empty())
                 {
-                    leftovers.push_back(name);
+                    continue;
+                }
+
+                const std::string entry = makeSelector(name, start);
+                if (seenEntries.insert(entry).second)
+                {
+                    entries.push_back(entry);
                 }
             }
-            std::sort(leftovers.begin(), leftovers.end());
-            entries.insert(entries.end(), leftovers.begin(), leftovers.end());
 
             return entries;
         };
 
-        const std::vector<std::string> stubEntries = collectFunctionSelectors(input.libFunctions);
-        const std::vector<std::string> untrackedStubEntries = collectFunctionSelectors(input.untrackedStubFunctions);
+        const std::vector<std::string> stubEntries =
+            collectFunctionSelectors(input.libFunctionStarts, input.libSymbolNamesByStart);
+        const std::vector<std::string> untrackedStubEntries =
+            collectFunctionSelectors(input.untrackedStubFunctionStarts, input.untrackedStubSymbolNamesByStart);
 
         file << "# Functions to stub (only names with runtime syscall/stub handlers)\n";
         file << "stubs = [\n";

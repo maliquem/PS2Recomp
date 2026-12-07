@@ -2,11 +2,19 @@
 #include "host/ps2_game_ui.h"
 #include "host/ps2_input.h"
 #include "ps2_postprocess.h"
+#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/gs_vulkan_shaders.h"
+#include "runtime/ps2_memory.h"
 
 #include <RmlUi/Core.h>
+#include <imgui.h>
+#include <vulkan/vulkan.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -601,10 +609,555 @@ void register_ps2_game_ui_tests()
             ps2input::clearUiPulses();
             ps2post::uiHighContrast.store(false);
 
+            // HD art-direction pipeline: prompt medallion compositing, torn portrait masking,
+            // textured slash bars / malice talisman / 9-slice gothic panels / winframe, and shader hook lifecycle.
+            {
+                const std::string png48 = makeTornTestPng(48u, 48u);
+                const std::string png72 = makeTornTestPng(72u, 48u);
+                const std::string png64 = makeTornTestPng(64u, 64u);
+                for (const char *vp : {
+                         "mem://sh_prompt_bezel.png",
+                         "mem://sh_status_seal.png",
+                         "mem://sh_ring_dial.png",
+                         "mem://sh_ring_hub.png",
+                         "mem://sh_malice_talisman.png",
+                         "mem://sh_gothic_panel.png",
+                         "mem://sh_slash_fill.png",
+                         "mem://sh_slash_track.png",
+                         "mem://sh_cursor_gold.png",
+                         "mem://sh_keywait_gold.png",
+                         "mem://sh_pager_prev.png",
+                         "mem://sh_pager_next.png",
+                         "mem://sh_field_mark.png",
+                         "mem://sh_title_flourish.png",
+                         "mem://sh_wash_grain.png",
+                         "mem://sh_winframe_hd.png",
+                         "mem://sh_portrait_mask.png",
+                     })
+                {
+                    ps2gameui::registerVirtualFile(vp, png64);
+                }
+                ps2gameui::registerVirtualFile("mem://sh_prompt_bezel.png", png48);
+                ps2gameui::registerVirtualFile("mem://sh_prompt_pill.png", png72);
+                ps2gameui::registerVirtualFile("mem://sh_face_yuri.tga", makeSolid1x1Tga(204, 168, 128, 255));
+
+                const auto xbA = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::Xbox, nullptr, false, false);
+                const auto l1Btn = ps2gameui::resolvePromptGlyph(5, ps2input::PromptDevice::PlayStation, nullptr, false, false);
+                const auto hcA = ps2gameui::resolvePromptGlyph(1, ps2input::PromptDevice::Xbox, nullptr, true, false);
+                ps2gameui::registerVirtualFile("mem://sh_prompt_xbox_a.svg", xbA.svgMarkup);
+                ps2gameui::registerVirtualFile("mem://sh_prompt_l1.svg", l1Btn.svgMarkup);
+                ps2gameui::registerVirtualFile("mem://sh_prompt_xbox_a_hc.svg", hcA.svgMarkup);
+
+                Rml::Vector2i mdDims(0, 0), pillDims(0, 0), hcDims(0, 0), faceDims(0, 0);
+                const auto tMed = ri->LoadTexture(mdDims, "mem://sh_prompt_xbox_a.svg");
+                const auto tPill = ri->LoadTexture(pillDims, "mem://sh_prompt_l1.svg");
+                const auto tHc = ri->LoadTexture(hcDims, "mem://sh_prompt_xbox_a_hc.svg");
+                const auto tFace = ri->LoadTexture(faceDims, "mem://sh_face_yuri.tga");
+                c.IsTrue(tMed != 0 && mdDims.x == 48 && mdDims.y == 48,
+                         "Prompt SVG composites onto mem://sh_prompt_bezel.png dimensions");
+                c.IsTrue(tPill != 0 && pillDims.x == 72 && pillDims.y == 48,
+                         "Wide prompt SVG composites onto mem://sh_prompt_pill.png dimensions");
+                c.IsTrue(tHc != 0 && hcDims.x == 24 && hcDims.y == 24,
+                         "High-Contrast prompt stays un-composited vector crisp");
+                c.IsTrue(tFace != 0 && faceDims.x == 1 && faceDims.y == 1,
+                         "mem://sh_face_*.tga decodes cleanly with sh_portrait_mask.png active");
+                if (tMed) ri->ReleaseTexture(tMed);
+                if (tPill) ri->ReleaseTexture(tPill);
+                if (tHc) ri->ReleaseTexture(tHc);
+                if (tFace) ri->ReleaseTexture(tFace);
+
+                // Textured Field HUD, Title Press Start + Menu, and Battle + Judgment Ring render cleanly
+                size_t texFldV = 0, texTtlV = 0, texBtlV = 0, texEndV = 0;
+                c.IsTrue(ps2gameui::renderSnapshotForTest(fldSnap, 1280.0f, 720.0f, &texFldV),
+                         "Textured Field HUD + WinFrameHD render cleanly");
+                c.IsTrue(texFldV > 60u, "Textured Field HUD emits expected vertices");
+
+                ttlSnap.title.menuOpen = false;
+                ttlSnap.title.pressStart = true;
+                c.IsTrue(ps2gameui::renderSnapshotForTest(ttlSnap, 1280.0f, 720.0f, &texTtlV),
+                         "Textured Title Press Start ribbon renders cleanly");
+                c.IsTrue(texTtlV > 30u, "Textured Title Press Start emits vertices");
+
+                struct CapturedRingCall
+                {
+                    size_t count = 0;
+                    ps2gameui::JudgmentRingShaderParams params{};
+                } capturedRing;
+                ps2gameui::init(nullptr);
+                ps2gameui::setJudgmentRingShaderDrawFn(
+                    [](const ps2gameui::JudgmentRingShaderParams &p, const float[4], float, float, void *ud) {
+                        auto *cap = static_cast<CapturedRingCall *>(ud);
+                        ++cap->count;
+                        cap->params = p;
+                    },
+                    &capturedRing);
+                btlSnap.battleEnd.active = false;
+                btlSnap.battleSubmenuOpen = false;
+                btlSnap.battleMenuDimmed = false;
+                btlSnap.judgmentRing.rotating = true;
+                c.IsTrue(ps2gameui::renderSnapshotForTest(btlSnap, 1280.0f, 720.0f, &texBtlV),
+                         "Textured Battle HUD + Judgment Ring shader path renders cleanly");
+                c.IsTrue(texBtlV > 80u, "Textured Battle HUD + Ring emits vertices");
+                c.Equals(capturedRing.count, size_t{0},
+                         "Shader draw callback defers cleanly to ImDrawData backend execution");
+                // Simulate pause menu retargeting before VkPresenter executes HUD UserCallbacks (guards UAF).
+                ImDrawData *dd = ps2gameui::drawData();
+                c.IsTrue(dd != nullptr, "HUD ImDrawData remains populated for deferred callback execution");
+                if (dd)
+                {
+                    ImDrawList dummyMenuDl(nullptr);
+                    ps2gameui::setRenderTargetDrawList(&dummyMenuDl, 1280.0f, 720.0f);
+                    for (int li = 0; li < dd->CmdListsCount; ++li)
+                    {
+                        const ImDrawList *dl = dd->CmdLists[li];
+                        for (const ImDrawCmd &cmd : dl->CmdBuffer)
+                        {
+                            if (cmd.UserCallback && cmd.UserCallback != ImDrawCallback_ResetRenderState)
+                                cmd.UserCallback(dl, &cmd);
+                        }
+                    }
+                    ps2gameui::setRenderTargetDrawList(nullptr, 0.0f, 0.0f);
+                }
+                c.Equals(capturedRing.count, size_t{1},
+                         "Deferred Judgment Ring callback executes safely after setRenderTargetDrawList");
+                c.IsTrue(capturedRing.params.numZones == 4u && (capturedRing.params.flags & 1u) != 0u,
+                         "Executed Judgment Ring callback preserves ring zone and rotation state");
+                ps2gameui::setJudgmentRingShaderDrawFn(nullptr, nullptr);
+                ps2gameui::shutdown();
+
+                btlSnap.battleEnd.active = true;
+                c.IsTrue(ps2gameui::renderSnapshotForTest(btlSnap, 1280.0f, 720.0f, &texEndV),
+                         "Textured Post-Battle CBtlEnd screen with EXP canvas renders cleanly");
+                c.IsTrue(texEndV > 100u, "Textured Post-Battle screen emits vertices");
+            }
+
             ps2gameui::clearVirtualFiles();
             ps2gameui::releaseRmlHost();
             ps2gameui::freeTextures();
             ps2post::resetDefaults();
+        });
+
+        t.Run("Vulkan ui_ring_radial AA and hdr_present pipelines build cleanly before render pass", [](TestCase &c) {
+            auto backend = GSVulkanBackend::CreateIfAvailable();
+            if (!backend)
+                return;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            backend->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            const GSHostGpuContext *ctx = backend->HostGpuContext();
+            if (!ctx || !ctx->instance || !ctx->physicalDevice || !ctx->device || !ctx->queue || !ctx->getInstanceProcAddr)
+                return;
+
+            auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(ctx->getInstanceProcAddr);
+            auto inst = static_cast<VkInstance>(ctx->instance);
+            auto phys = static_cast<VkPhysicalDevice>(ctx->physicalDevice);
+            auto dev = static_cast<VkDevice>(ctx->device);
+            auto queue = static_cast<VkQueue>(ctx->queue);
+
+            auto getQProps = reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
+                gipa(inst, "vkGetPhysicalDeviceQueueFamilyProperties"));
+            auto getMemProps = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+                gipa(inst, "vkGetPhysicalDeviceMemoryProperties"));
+            auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(inst, "vkGetDeviceProcAddr"));
+            if (!getQProps || !getMemProps || !gdpa)
+                return;
+
+            uint32_t qCount = 0u;
+            getQProps(phys, &qCount, nullptr);
+            std::vector<VkQueueFamilyProperties> qProps(qCount);
+            getQProps(phys, &qCount, qProps.data());
+            if (ctx->queueFamily >= qCount || (qProps[ctx->queueFamily].queueFlags & VK_QUEUE_GRAPHICS_BIT) == 0u)
+                return;
+
+#define LOAD_VK(fn) auto fn##_ = reinterpret_cast<PFN_##fn>(gdpa(dev, #fn)); if (!fn##_) return
+            LOAD_VK(vkCreateRenderPass);
+            LOAD_VK(vkDestroyRenderPass);
+            LOAD_VK(vkCreateShaderModule);
+            LOAD_VK(vkDestroyShaderModule);
+            LOAD_VK(vkCreateDescriptorSetLayout);
+            LOAD_VK(vkDestroyDescriptorSetLayout);
+            LOAD_VK(vkCreatePipelineLayout);
+            LOAD_VK(vkDestroyPipelineLayout);
+            LOAD_VK(vkCreateGraphicsPipelines);
+            LOAD_VK(vkDestroyPipeline);
+            LOAD_VK(vkCreateSampler);
+            LOAD_VK(vkDestroySampler);
+            LOAD_VK(vkCreateDescriptorPool);
+            LOAD_VK(vkDestroyDescriptorPool);
+            LOAD_VK(vkAllocateDescriptorSets);
+            LOAD_VK(vkUpdateDescriptorSets);
+            LOAD_VK(vkCreateImage);
+            LOAD_VK(vkDestroyImage);
+            LOAD_VK(vkGetImageMemoryRequirements);
+            LOAD_VK(vkAllocateMemory);
+            LOAD_VK(vkFreeMemory);
+            LOAD_VK(vkBindImageMemory);
+            LOAD_VK(vkCreateImageView);
+            LOAD_VK(vkDestroyImageView);
+            LOAD_VK(vkCreateFramebuffer);
+            LOAD_VK(vkDestroyFramebuffer);
+            LOAD_VK(vkCreateBuffer);
+            LOAD_VK(vkDestroyBuffer);
+            LOAD_VK(vkGetBufferMemoryRequirements);
+            LOAD_VK(vkBindBufferMemory);
+            LOAD_VK(vkMapMemory);
+            LOAD_VK(vkCreateCommandPool);
+            LOAD_VK(vkDestroyCommandPool);
+            LOAD_VK(vkAllocateCommandBuffers);
+            LOAD_VK(vkBeginCommandBuffer);
+            LOAD_VK(vkEndCommandBuffer);
+            LOAD_VK(vkCreateFence);
+            LOAD_VK(vkDestroyFence);
+            LOAD_VK(vkWaitForFences);
+            LOAD_VK(vkQueueSubmit);
+            LOAD_VK(vkCmdPipelineBarrier);
+            LOAD_VK(vkCmdCopyBufferToImage);
+            LOAD_VK(vkCmdCopyImageToBuffer);
+            LOAD_VK(vkCmdBeginRenderPass);
+            LOAD_VK(vkCmdEndRenderPass);
+            LOAD_VK(vkCmdSetViewport);
+            LOAD_VK(vkCmdSetScissor);
+            LOAD_VK(vkCmdBindPipeline);
+            LOAD_VK(vkCmdBindDescriptorSets);
+            LOAD_VK(vkCmdPushConstants);
+            LOAD_VK(vkCmdDraw);
+#undef LOAD_VK
+
+            auto findMem = [&](uint32_t bits, VkMemoryPropertyFlags want) -> uint32_t {
+                VkPhysicalDeviceMemoryProperties props{};
+                getMemProps(phys, &props);
+                for (uint32_t i = 0; i < props.memoryTypeCount; ++i)
+                    if ((bits & (1u << i)) && (props.memoryTypes[i].propertyFlags & want) == want)
+                        return i;
+                for (uint32_t i = 0; i < props.memoryTypeCount; ++i)
+                    if (bits & (1u << i))
+                        return i;
+                return UINT32_MAX;
+            };
+
+            // Create shared RGBA8 render pass (simulating pre-pass compilation outside vkCmdBeginRenderPass).
+            VkAttachmentDescription att{};
+            att.format = VK_FORMAT_R8G8B8A8_UNORM;
+            att.samples = VK_SAMPLE_COUNT_1_BIT;
+            att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            VkAttachmentReference cref{0u, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+            VkSubpassDescription sub{};
+            sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+            sub.colorAttachmentCount = 1u;
+            sub.pColorAttachments = &cref;
+            VkRenderPassCreateInfo rpi{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+            rpi.attachmentCount = 1u;
+            rpi.pAttachments = &att;
+            rpi.subpassCount = 1u;
+            rpi.pSubpasses = &sub;
+
+            VkRenderPass rp = VK_NULL_HANDLE;
+            VkDescriptorSetLayout hdrSetLayout = VK_NULL_HANDLE, ringSetLayout = VK_NULL_HANDLE;
+            VkPipelineLayout hdrPipeLayout = VK_NULL_HANDLE, ringPipeLayout = VK_NULL_HANDLE;
+            VkPipeline hdrPipe = VK_NULL_HANDLE, ringPipe = VK_NULL_HANDLE;
+            VkSampler sampler = VK_NULL_HANDLE;
+            VkDescriptorPool pool = VK_NULL_HANDLE;
+            VkImage dialImg = VK_NULL_HANDLE, hubImg = VK_NULL_HANDLE, rtImg = VK_NULL_HANDLE;
+            VkDeviceMemory dialMem = VK_NULL_HANDLE, hubMem = VK_NULL_HANDLE, rtMem = VK_NULL_HANDLE;
+            VkImageView dialView = VK_NULL_HANDLE, hubView = VK_NULL_HANDLE, rtView = VK_NULL_HANDLE;
+            VkFramebuffer fb = VK_NULL_HANDLE;
+            VkBuffer stg = VK_NULL_HANDLE;
+            VkDeviceMemory stgMem = VK_NULL_HANDLE;
+            VkCommandPool cmdPool = VK_NULL_HANDLE;
+            VkCommandBuffer cmd = VK_NULL_HANDLE;
+            VkFence fence = VK_NULL_HANDLE;
+
+            auto cleanup = [&]() {
+                if (fence) vkDestroyFence_(dev, fence, nullptr);
+                if (cmdPool) vkDestroyCommandPool_(dev, cmdPool, nullptr);
+                if (stg) vkDestroyBuffer_(dev, stg, nullptr);
+                if (stgMem) vkFreeMemory_(dev, stgMem, nullptr);
+                if (fb) vkDestroyFramebuffer_(dev, fb, nullptr);
+                if (rtView) vkDestroyImageView_(dev, rtView, nullptr);
+                if (rtImg) vkDestroyImage_(dev, rtImg, nullptr);
+                if (rtMem) vkFreeMemory_(dev, rtMem, nullptr);
+                if (hubView) vkDestroyImageView_(dev, hubView, nullptr);
+                if (hubImg) vkDestroyImage_(dev, hubImg, nullptr);
+                if (hubMem) vkFreeMemory_(dev, hubMem, nullptr);
+                if (dialView) vkDestroyImageView_(dev, dialView, nullptr);
+                if (dialImg) vkDestroyImage_(dev, dialImg, nullptr);
+                if (dialMem) vkFreeMemory_(dev, dialMem, nullptr);
+                if (pool) vkDestroyDescriptorPool_(dev, pool, nullptr);
+                if (sampler) vkDestroySampler_(dev, sampler, nullptr);
+                if (ringPipe) vkDestroyPipeline_(dev, ringPipe, nullptr);
+                if (hdrPipe) vkDestroyPipeline_(dev, hdrPipe, nullptr);
+                if (ringPipeLayout) vkDestroyPipelineLayout_(dev, ringPipeLayout, nullptr);
+                if (hdrPipeLayout) vkDestroyPipelineLayout_(dev, hdrPipeLayout, nullptr);
+                if (ringSetLayout) vkDestroyDescriptorSetLayout_(dev, ringSetLayout, nullptr);
+                if (hdrSetLayout) vkDestroyDescriptorSetLayout_(dev, hdrSetLayout, nullptr);
+                if (rp) vkDestroyRenderPass_(dev, rp, nullptr);
+            };
+
+            c.IsTrue(vkCreateRenderPass_(dev, &rpi, nullptr, &rp) == VK_SUCCESS, "Vulkan render pass created");
+
+            auto buildGfxPipe = [&](const uint32_t *vsCode, size_t vsSize, const uint32_t *fsCode, size_t fsSize,
+                                    VkPipelineLayout layout, bool blendAlpha, VkPipeline &outPipe) -> bool {
+                VkShaderModuleCreateInfo vmi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0u, vsSize, vsCode};
+                VkShaderModuleCreateInfo fmi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, nullptr, 0u, fsSize, fsCode};
+                VkShaderModule vm = VK_NULL_HANDLE, fm = VK_NULL_HANDLE;
+                if (vkCreateShaderModule_(dev, &vmi, nullptr, &vm) != VK_SUCCESS ||
+                    vkCreateShaderModule_(dev, &fmi, nullptr, &fm) != VK_SUCCESS)
+                {
+                    if (vm) vkDestroyShaderModule_(dev, vm, nullptr);
+                    if (fm) vkDestroyShaderModule_(dev, fm, nullptr);
+                    return false;
+                }
+                VkPipelineShaderStageCreateInfo stages[2]{};
+                stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u, VK_SHADER_STAGE_VERTEX_BIT, vm, "main", nullptr};
+                stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0u, VK_SHADER_STAGE_FRAGMENT_BIT, fm, "main", nullptr};
+                VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+                VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+                ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                VkPipelineViewportStateCreateInfo vp{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+                vp.viewportCount = 1u; vp.scissorCount = 1u;
+                VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+                rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.lineWidth = 1.0f;
+                VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+                ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+                VkPipelineColorBlendAttachmentState cbAtt{};
+                cbAtt.blendEnable = blendAlpha ? VK_TRUE : VK_FALSE;
+                cbAtt.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+                cbAtt.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cbAtt.colorBlendOp = VK_BLEND_OP_ADD;
+                cbAtt.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+                cbAtt.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+                cbAtt.alphaBlendOp = VK_BLEND_OP_ADD;
+                cbAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+                VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+                cb.attachmentCount = 1u; cb.pAttachments = &cbAtt;
+                const VkDynamicState dynStates[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+                VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+                dyn.dynamicStateCount = 2u; dyn.pDynamicStates = dynStates;
+                VkGraphicsPipelineCreateInfo gi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+                gi.stageCount = 2u; gi.pStages = stages; gi.pVertexInputState = &vi; gi.pInputAssemblyState = &ia;
+                gi.pViewportState = &vp; gi.pRasterizationState = &rs; gi.pMultisampleState = &ms;
+                gi.pColorBlendState = &cb; gi.pDynamicState = &dyn; gi.layout = layout; gi.renderPass = rp;
+                const VkResult res = vkCreateGraphicsPipelines_(dev, VK_NULL_HANDLE, 1u, &gi, nullptr, &outPipe);
+                vkDestroyShaderModule_(dev, vm, nullptr);
+                vkDestroyShaderModule_(dev, fm, nullptr);
+                return res == VK_SUCCESS;
+            };
+
+            // 1. Verify hdr_present SPIR-V graphics pipeline compiles cleanly.
+            {
+                const VkDescriptorSetLayoutBinding hb[2] = {
+                    {0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                    {1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+                };
+                VkDescriptorSetLayoutCreateInfo hli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0u, 2u, hb};
+                const VkPushConstantRange hr{VK_SHADER_STAGE_FRAGMENT_BIT, 0u, 48u};
+                c.IsTrue(vkCreateDescriptorSetLayout_(dev, &hli, nullptr, &hdrSetLayout) == VK_SUCCESS, "hdr_present set layout");
+                VkPipelineLayoutCreateInfo hpli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                hpli.setLayoutCount = 1u;
+                hpli.pSetLayouts = &hdrSetLayout;
+                hpli.pushConstantRangeCount = 1u;
+                hpli.pPushConstantRanges = &hr;
+                c.IsTrue(vkCreatePipelineLayout_(dev, &hpli, nullptr, &hdrPipeLayout) == VK_SUCCESS, "hdr_present pipe layout");
+                c.IsTrue(buildGfxPipe(ps2vk_shaders::kHdrPresentVertSpv, sizeof(ps2vk_shaders::kHdrPresentVertSpv),
+                                      ps2vk_shaders::kHdrPresentFragSpv, sizeof(ps2vk_shaders::kHdrPresentFragSpv),
+                                      hdrPipeLayout, false, hdrPipe),
+                         "hdr_present graphics pipeline builds cleanly");
+            }
+
+            // 2. Compile ui_ring_radial pipeline and render a 256x256 Judgment Ring to verify symmetric zStart AA.
+            {
+                const VkDescriptorSetLayoutBinding rb{0u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+                VkDescriptorSetLayoutCreateInfo rli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0u, 1u, &rb};
+                c.IsTrue(vkCreateDescriptorSetLayout_(dev, &rli, nullptr, &ringSetLayout) == VK_SUCCESS, "ui_ring set layout");
+                const VkDescriptorSetLayout rLayouts[2] = {ringSetLayout, ringSetLayout};
+                const VkPushConstantRange rr{VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, 112u};
+                VkPipelineLayoutCreateInfo rpli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+                rpli.setLayoutCount = 2u; rpli.pSetLayouts = rLayouts; rpli.pushConstantRangeCount = 1u; rpli.pPushConstantRanges = &rr;
+                c.IsTrue(vkCreatePipelineLayout_(dev, &rpli, nullptr, &ringPipeLayout) == VK_SUCCESS, "ui_ring pipe layout");
+                c.IsTrue(buildGfxPipe(ps2vk_shaders::kUiRingRadialVertSpv, sizeof(ps2vk_shaders::kUiRingRadialVertSpv),
+                                      ps2vk_shaders::kUiRingRadialFragSpv, sizeof(ps2vk_shaders::kUiRingRadialFragSpv),
+                                      ringPipeLayout, true, ringPipe),
+                         "ui_ring_radial graphics pipeline pre-compiles cleanly");
+
+                auto makeTex = [&](uint32_t w, uint32_t h, VkImageUsageFlags usage,
+                                   VkImage &img, VkDeviceMemory &mem, VkImageView &view) -> bool {
+                    VkImageCreateInfo ii{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+                    ii.imageType = VK_IMAGE_TYPE_2D; ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    ii.extent = {w, h, 1u}; ii.mipLevels = 1u; ii.arrayLayers = 1u;
+                    ii.samples = VK_SAMPLE_COUNT_1_BIT; ii.tiling = VK_IMAGE_TILING_OPTIMAL; ii.usage = usage;
+                    if (vkCreateImage_(dev, &ii, nullptr, &img) != VK_SUCCESS) return false;
+                    VkMemoryRequirements req{}; vkGetImageMemoryRequirements_(dev, img, &req);
+                    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, req.size,
+                                            findMem(req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
+                    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory_(dev, &ai, nullptr, &mem) != VK_SUCCESS) return false;
+                    vkBindImageMemory_(dev, img, mem, 0u);
+                    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+                    vi.image = img; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+                    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                    return vkCreateImageView_(dev, &vi, nullptr, &view) == VK_SUCCESS;
+                };
+
+                constexpr uint32_t kDim = 256u;
+                const VkDeviceSize readBytes = VkDeviceSize(kDim) * kDim * 4u;
+                VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bi.size = readBytes + 16u;
+                bi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                void *mapped = nullptr;
+                VkSamplerCreateInfo sci{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+                sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+                sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                const VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u};
+                VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0u, 2u, 1u, &ps};
+
+                bool okSetup = makeTex(1u, 1u, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, dialImg, dialMem, dialView) &&
+                               makeTex(1u, 1u, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, hubImg, hubMem, hubView) &&
+                               makeTex(kDim, kDim, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, rtImg, rtMem, rtView) &&
+                               vkCreateSampler_(dev, &sci, nullptr, &sampler) == VK_SUCCESS &&
+                               vkCreateDescriptorPool_(dev, &dpi, nullptr, &pool) == VK_SUCCESS &&
+                               vkCreateBuffer_(dev, &bi, nullptr, &stg) == VK_SUCCESS;
+                if (okSetup)
+                {
+                    VkMemoryRequirements breq{}; vkGetBufferMemoryRequirements_(dev, stg, &breq);
+                    VkMemoryAllocateInfo bai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, breq.size,
+                                             findMem(breq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+                    okSetup = bai.memoryTypeIndex != UINT32_MAX &&
+                              vkAllocateMemory_(dev, &bai, nullptr, &stgMem) == VK_SUCCESS &&
+                              vkBindBufferMemory_(dev, stg, stgMem, 0u) == VK_SUCCESS &&
+                              vkMapMemory_(dev, stgMem, 0u, VK_WHOLE_SIZE, 0u, &mapped) == VK_SUCCESS && mapped != nullptr;
+                }
+                if (okSetup)
+                {
+                    VkFramebufferCreateInfo fbi{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+                    fbi.renderPass = rp; fbi.attachmentCount = 1u; fbi.pAttachments = &rtView;
+                    fbi.width = kDim; fbi.height = kDim; fbi.layers = 1u;
+                    VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr,
+                                                VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, ctx->queueFamily};
+                    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                    okSetup = vkCreateFramebuffer_(dev, &fbi, nullptr, &fb) == VK_SUCCESS &&
+                              vkCreateCommandPool_(dev, &cpi, nullptr, &cmdPool) == VK_SUCCESS &&
+                              vkCreateFence_(dev, &fci, nullptr, &fence) == VK_SUCCESS;
+                    if (okSetup)
+                    {
+                        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, cmdPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1u};
+                        okSetup = vkAllocateCommandBuffers_(dev, &cai, &cmd) == VK_SUCCESS;
+                    }
+                }
+                c.IsTrue(okSetup, "ui_ring_radial offscreen Vulkan resources allocated");
+
+                if (okSetup)
+                {
+                    auto *u32 = static_cast<uint32_t *>(mapped);
+                    u32[0] = 0xFFFFFFFFu; // solid white dial
+                    u32[1] = 0x00000000u; // transparent hub
+
+                    VkDescriptorSet sets[2]{};
+                    VkDescriptorSetAllocateInfo dsai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, pool, 2u, rLayouts};
+                    c.IsTrue(vkAllocateDescriptorSets_(dev, &dsai, sets) == VK_SUCCESS, "ui_ring descriptor sets allocated");
+                    const VkDescriptorImageInfo dii[2] = {
+                        {sampler, dialView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                        {sampler, hubView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                    };
+                    VkWriteDescriptorSet wr[2]{};
+                    for (int i = 0; i < 2; ++i)
+                    {
+                        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        wr[i].dstSet = sets[i];
+                        wr[i].descriptorCount = 1u;
+                        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        wr[i].pImageInfo = &dii[i];
+                    }
+                    vkUpdateDescriptorSets_(dev, 2u, wr, 0u, nullptr);
+
+                    VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                    cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    vkBeginCommandBuffer_(cmd, &cbi);
+
+                    auto prepTex = [&](VkImage img, VkDeviceSize off) {
+                        VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+                        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                        b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+                        b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                        b.image = img;
+                        b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+                        vkCmdPipelineBarrier_(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b);
+                        VkBufferImageCopy cp{};
+                        cp.bufferOffset = off; cp.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u}; cp.imageExtent = {1u, 1u, 1u};
+                        vkCmdCopyBufferToImage_(cmd, stg, img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &cp);
+                        b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                        b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL; b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                        vkCmdPipelineBarrier_(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0u, 0u, nullptr, 0u, nullptr, 1u, &b);
+                    };
+                    prepTex(dialImg, 0u);
+                    prepTex(hubImg, 4u);
+
+                    const VkClearValue clr{{{0.0f, 0.0f, 0.0f, 0.0f}}};
+                    VkRenderPassBeginInfo rbi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+                    rbi.renderPass = rp; rbi.framebuffer = fb; rbi.renderArea.extent = {kDim, kDim};
+                    rbi.clearValueCount = 1u; rbi.pClearValues = &clr;
+                    vkCmdBeginRenderPass_(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+
+                    const VkViewport vp{0.0f, 0.0f, static_cast<float>(kDim), static_cast<float>(kDim), 0.0f, 1.0f};
+                    const VkRect2D sc{{0, 0}, {kDim, kDim}};
+                    vkCmdSetViewport_(cmd, 0u, 1u, &vp);
+                    vkCmdSetScissor_(cmd, 0u, 1u, &sc);
+                    vkCmdBindPipeline_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ringPipe);
+                    vkCmdBindDescriptorSets_(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, ringPipeLayout, 0u, 2u, sets, 0u, nullptr);
+
+                    struct RingPushTest
+                    {
+                        float rectNdc[4];
+                        float centerRad[4];
+                        float anim[4];
+                        uint32_t flagsMisc[4];
+                        uint32_t zones0[4];
+                        uint32_t zones1[4];
+                        uint32_t zones2[2];
+                        uint32_t pad[2];
+                    } push{};
+                    push.rectNdc[0] = -1.0f; push.rectNdc[1] = -1.0f; push.rectNdc[2] = 1.0f; push.rectNdc[3] = 1.0f;
+                    push.centerRad[0] = 128.0f; push.centerRad[1] = 128.0f; push.centerRad[2] = 108.0f; push.centerRad[3] = 0.0f;
+                    push.flagsMisc[1] = 1u; // 1 zone: zStart=89.75 deg, zSweep=90.5 deg -> [89.75, 180.25] Hit arc
+                    push.zones0[0] = (static_cast<uint32_t>(89.75f * 32.0f) << 17u) | (static_cast<uint32_t>(90.5f * 32.0f) << 1u);
+                    vkCmdPushConstants_(cmd, ringPipeLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0u, sizeof(push), &push);
+                    vkCmdDraw_(cmd, 6u, 1u, 0u, 0u);
+                    vkCmdEndRenderPass_(cmd);
+
+                    VkBufferImageCopy rb{};
+                    rb.bufferOffset = 16u; rb.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u}; rb.imageExtent = {kDim, kDim, 1u};
+                    vkCmdCopyImageToBuffer_(cmd, rtImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, stg, 1u, &rb);
+                    VkMemoryBarrier hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT};
+                    vkCmdPipelineBarrier_(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0u, 1u, &hb, 0u, nullptr, 0u, nullptr);
+                    vkEndCommandBuffer_(cmd);
+
+                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    si.commandBufferCount = 1u; si.pCommandBuffers = &cmd;
+                    c.IsTrue(vkQueueSubmit_(queue, 1u, &si, fence) == VK_SUCCESS &&
+                             vkWaitForFences_(dev, 1u, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS,
+                             "ui_ring_radial Vulkan render completed");
+
+                    const auto *px = static_cast<const uint8_t *>(mapped) + 16u;
+                    auto at = [&](uint32_t x, uint32_t y) -> const uint8_t * {
+                        return px + (size_t(y) * kDim + x) * 4u;
+                    };
+                    // At kDim=256 and r~=0.604: (193,127) is ~89.56 deg and (127,193) is ~180.44 deg (equidistant -0.19 deg
+                    // outside [89.75, 180.25]), (193,110) is ~74 deg (white dial), and (174,174) is ~135 deg (amber Hit arc).
+                    const uint8_t *pOut = at(193u, 110u);
+                    const uint8_t *pStartFringe = at(193u, 127u);
+                    const uint8_t *pEndFringe = at(127u, 193u);
+                    const uint8_t *pInside = at(174u, 174u);
+                    c.IsTrue(pInside[0] > pInside[2] + 40u, "Judgment Ring Hit arc renders warm amber inside arc");
+                    c.IsTrue(pStartFringe[0] + 25u < pOut[0] && pEndFringe[0] + 25u < pOut[0] &&
+                                 std::abs(static_cast<int>(pStartFringe[0]) - static_cast<int>(pEndFringe[0])) <= 4,
+                             "ui_ring_radial applies symmetric AA and dark engraved rim across zStart and zEnd boundaries (A26)");
+                }
+            }
+
+            cleanup();
         });
     });
 }

@@ -921,7 +921,7 @@ namespace ps2recomp
                     break;
                 case VU0_S2_VRNEXT:
                     inst.modificationInfo.modifiesControl = true; /* Modifies R */
-                    inst.modificationInfo.modifiesVFR = false;
+                    inst.modificationInfo.modifiesVFR = (inst.rt != 0);
                     break;
                 case VU0_S2_VABS:
                 case VU0_S2_VMOVE:

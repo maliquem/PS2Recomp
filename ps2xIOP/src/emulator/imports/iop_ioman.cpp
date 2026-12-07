@@ -77,11 +77,12 @@ namespace ps2x::iop::detail
                 return true;
             }
 
-            const uint32_t operations = m_memory.read32(device->address + 16u);
+            const Device removed = *device;
+            m_devices.erase(device);
+            const uint32_t operations = m_memory.read32(removed.address + 16u);
             const uint32_t deinit = operations != 0u ? m_memory.read32(operations + 4u) : 0u;
             if (deinit != 0u)
-                (void)executor.executeGuestFunction(deinit, device->address, 0u, 0u, 0u, device->gp);
-            m_devices.erase(device);
+                (void)executor.executeGuestFunction(deinit, removed.address, 0u, 0u, 0u, removed.gp);
             setV0(0u);
             return true;
         }

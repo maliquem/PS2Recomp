@@ -76,8 +76,10 @@ namespace ps2recomp
         }
 
         m_context.clear();
-        m_libFunctions.clear();
-        m_untrackedStubFunctions.clear();
+        m_libFunctionStarts.clear();
+        m_untrackedStubFunctionStarts.clear();
+        m_libSymbolNamesByStart.clear();
+        m_untrackedStubSymbolNamesByStart.clear();
         m_forceRecompileStarts.clear();
         m_sceSdkFunctionNames.clear();
         m_functionDataUsage.clear();
@@ -109,8 +111,10 @@ namespace ps2recomp
         const TomlGeneratorInput input{
             m_elfPath,
             m_context,
-            m_libFunctions,
-            m_untrackedStubFunctions,
+            m_libFunctionStarts,
+            m_untrackedStubFunctionStarts,
+            m_libSymbolNamesByStart,
+            m_untrackedStubSymbolNamesByStart,
             m_mmioByInstructionAddress,
             m_jumpTables,
             m_patches,
@@ -175,6 +179,14 @@ namespace ps2recomp
             m_context.symbols.push_back(std::move(symbol));
 
             const uint32_t discoveredEnd = match.address + match.size;
+            for (auto &existingFunc : m_context.functions)
+            {
+                if (existingFunc.start < match.address && existingFunc.end > match.address)
+                {
+                    existingFunc.end = match.address;
+                }
+            }
+
             if (Function *func = m_context.findFunction(match.address))
             {
                 if (func->name != match.name)
@@ -297,7 +309,7 @@ namespace ps2recomp
     {
         for (const auto &symbol : m_context.symbols)
         {
-            if (symbol.isFunction)
+            if (symbol.isFunction && !symbol.isImported)
             {
                 if (!FunctionClassifier::isReliableSymbolName(symbol.name))
                 {
@@ -310,11 +322,13 @@ namespace ps2recomp
                     {
                         if (FunctionClassifier::hasRuntimeHandler(symbol.name))
                         {
-                            m_libFunctions.insert(symbol.name);
+                            m_libFunctionStarts.insert(symbol.address);
+                            m_libSymbolNamesByStart[symbol.address] = symbol.name;
                         }
                         else
                         {
-                            m_untrackedStubFunctions.insert(symbol.name);
+                            m_untrackedStubFunctionStarts.insert(symbol.address);
+                            m_untrackedStubSymbolNamesByStart[symbol.address] = symbol.name;
                         }
                     }
                 }
@@ -334,11 +348,13 @@ namespace ps2recomp
                 {
                     if (FunctionClassifier::hasRuntimeHandler(func.name))
                     {
-                        m_libFunctions.insert(func.name);
+                        m_libFunctionStarts.insert(func.start);
+                        m_libSymbolNamesByStart.try_emplace(func.start, func.name);
                     }
                     else
                     {
-                        m_untrackedStubFunctions.insert(func.name);
+                        m_untrackedStubFunctionStarts.insert(func.start);
+                        m_untrackedStubSymbolNamesByStart.try_emplace(func.start, func.name);
                     }
                 }
             }
@@ -351,9 +367,80 @@ namespace ps2recomp
 
         std::map<uint32_t, std::set<std::string>> memoryAccessMap;
 
+        uint32_t gpValue = 0;
+        for (const auto &symbol : m_context.symbols)
+        {
+            if (symbol.name == "_gp" && symbol.address != 0)
+            {
+                gpValue = symbol.address;
+                break;
+            }
+        }
+        if (gpValue == 0)
+        {
+            for (const auto &section : m_context.sections)
+            {
+                if (section.name == ".got" || section.name == ".sdata" ||
+                    section.name == ".sbss" || section.name == ".data")
+                {
+                    gpValue = section.address;
+                    break;
+                }
+            }
+        }
+
+        auto isLoadOpcode = [](uint32_t opcode) -> bool
+        {
+            switch (opcode)
+            {
+            case OPCODE_LB:
+            case OPCODE_LH:
+            case OPCODE_LWL:
+            case OPCODE_LW:
+            case OPCODE_LBU:
+            case OPCODE_LHU:
+            case OPCODE_LWR:
+            case OPCODE_LWU:
+            case OPCODE_LDL:
+            case OPCODE_LDR:
+            case OPCODE_LQ:
+            case OPCODE_LL:
+            case OPCODE_LLD:
+            case OPCODE_LD:
+            case OPCODE_LWC1:
+            case OPCODE_LDC2:
+                return true;
+            default:
+                return false;
+            }
+        };
+
+        auto isStoreOpcode = [](uint32_t opcode) -> bool
+        {
+            switch (opcode)
+            {
+            case OPCODE_SB:
+            case OPCODE_SH:
+            case OPCODE_SWL:
+            case OPCODE_SW:
+            case OPCODE_SWR:
+            case OPCODE_SDL:
+            case OPCODE_SDR:
+            case OPCODE_SQ:
+            case OPCODE_SC:
+            case OPCODE_SCD:
+            case OPCODE_SD:
+            case OPCODE_SWC1:
+            case OPCODE_SDC2:
+                return true;
+            default:
+                return false;
+            }
+        };
+
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -364,28 +451,14 @@ namespace ps2recomp
             for (const auto &inst : instructions)
             {
                 const MemoryAccessHint directAddress = resolveMemoryAccessHint(inst, constantRegisters);
-                if (inst.opcode == OPCODE_LW || inst.opcode == OPCODE_SW ||
-                    inst.opcode == OPCODE_LB || inst.opcode == OPCODE_SB ||
-                    inst.opcode == OPCODE_LH || inst.opcode == OPCODE_SH ||
-                    inst.opcode == OPCODE_LBU || inst.opcode == OPCODE_LHU ||
-                    inst.opcode == OPCODE_LQ || inst.opcode == OPCODE_SQ)
+                const bool isLoad = isLoadOpcode(inst.opcode);
+                const bool isStore = isStoreOpcode(inst.opcode);
+                if (isLoad || isStore)
                 {
                     // Check if the memory address involves $gp (global pointer)
                     if (inst.rs == 28) // $gp is typically register 28
                     {
                         int16_t offset = static_cast<int16_t>(inst.immediate);
-                        uint32_t gpValue = 0;
-
-                        // Try to find GP value in ELF sections
-                        for (const auto &section : m_context.sections)
-                        {
-                            if (section.name == ".got" || section.name == ".data" ||
-                                section.name == ".sdata" || section.name == ".sbss")
-                            {
-                                gpValue = section.address;
-                                break;
-                            }
-                        }
 
                         if (gpValue != 0)
                         {
@@ -423,8 +496,8 @@ namespace ps2recomp
                             }
                         }
                     }
-                   
-                    else if ((inst.opcode == OPCODE_LW || inst.opcode == OPCODE_SW) && directAddress.hasAddress)
+
+                    else if (directAddress.hasAddress)
                     {
                         const uint32_t targetAddr = directAddress.address;
 
@@ -432,7 +505,7 @@ namespace ps2recomp
                         if (
                             (targetAddr >= 0x10000000 && targetAddr < 0x14000000) || // I/O
                             (targetAddr >= 0x70000000 && targetAddr < 0x70004000) // Scratchpad
-                        )   
+                        )
                         {
                             m_mmioByInstructionAddress[inst.address] = targetAddr;
                             std::cout << "Detected MMIO access at " << std::hex << inst.address << " -> " << targetAddr << std::dec << std::endl;
@@ -450,7 +523,7 @@ namespace ps2recomp
                                 if (symIt != m_context.symbols.end())
                                 {
                                     std::cout << "Function " << func.name << " directly accesses "
-                                              << (inst.opcode == OPCODE_LW ? "reads from" : "writes to")
+                                              << (isLoad ? "reads from" : "writes to")
                                               << " data symbol " << symIt->name
                                               << " at 0x" << std::hex << targetAddr << std::dec << std::endl;
 
@@ -491,7 +564,7 @@ namespace ps2recomp
 
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -671,7 +744,7 @@ namespace ps2recomp
 
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -729,7 +802,7 @@ namespace ps2recomp
 
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -765,7 +838,7 @@ namespace ps2recomp
 
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -833,25 +906,25 @@ namespace ps2recomp
         std::cout << "Identifying recursive functions..." << std::endl;
 
         // Library stubs are runtime-owned and do not need analyzer graph work.
-        std::unordered_set<std::string> eligible;
-        eligible.reserve(m_context.functions.size());
+        std::unordered_set<uint32_t> eligibleStarts;
+        eligibleStarts.reserve(m_context.functions.size());
 
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
 
-            eligible.insert(func.name);
+            eligibleStarts.insert(func.start);
         }
 
         std::unordered_map<std::string, std::vector<std::string>> callGraph;
-        callGraph.reserve(eligible.size());
+        callGraph.reserve(eligibleStarts.size());
 
         for (const auto &func : m_context.functions)
         {
-            if (!eligible.contains(func.name))
+            if (!eligibleStarts.contains(func.start))
             {
                 continue;
             }
@@ -867,8 +940,8 @@ namespace ps2recomp
 
             for (const auto &call : itCalls->second)
             {
-                // non-eligible nodes to graph.
-                if (!eligible.contains(call.calleeName))
+                // Skip non-eligible nodes (stubbed targets).
+                if (!eligibleStarts.contains(call.calleeAddress))
                 {
                     continue;
                 }
@@ -899,7 +972,7 @@ namespace ps2recomp
 
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -997,7 +1070,7 @@ namespace ps2recomp
 
         for (const auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -1292,8 +1365,17 @@ namespace ps2recomp
 
     CFG ElfAnalyzer::buildCFG(const Function &function) const
     {
+        return buildCFGFromInstructions(function, getDecodedInstructions(function));
+    }
+
+    CFG ElfAnalyzer::buildCFGForHeuristics(const Function &function, const std::vector<Instruction> &instructions)
+    {
+        return buildCFGFromInstructions(function, instructions);
+    }
+
+    CFG ElfAnalyzer::buildCFGFromInstructions(const Function &function, const std::vector<Instruction> &instructions)
+    {
         CFG cfg;
-        const auto &instructions = getDecodedInstructions(function);
         std::map<uint32_t, size_t> addrToIndex;
 
         for (size_t i = 0; i < instructions.size(); i++)
@@ -1394,27 +1476,20 @@ namespace ps2recomp
                     cfg[targetAddr].predecessors.push_back(addr);
                 }
 
-                bool likelyBranch = (terminator->opcode == OPCODE_BEQL ||
-                                     terminator->opcode == OPCODE_BNEL ||
-                                     terminator->opcode == OPCODE_BLEZL ||
-                                     terminator->opcode == OPCODE_BGTZL);
-
-                if (!likelyBranch)
+                // Conditional branches (including branch-likely variants) fall through to PC+step when not taken.
+                const uint32_t step = terminator->hasDelaySlot ? 8 : 4;
+                if (terminator->address + step <= function.end)
                 {
-                    const uint32_t step = terminator->hasDelaySlot ? 8 : 4;
-                    if (terminator->address + step <= function.end)
-                    {
-                        uint32_t nextAddr = terminator->address + step;
+                    uint32_t nextAddr = terminator->address + step;
 
-                        for (const auto &[blockAddr, blockNode] : cfg)
+                    for (const auto &[blockAddr, blockNode] : cfg)
+                    {
+                        if (blockAddr == nextAddr ||
+                            (nextAddr > blockAddr && nextAddr <= blockNode.endAddress))
                         {
-                            if (blockAddr == nextAddr ||
-                                (nextAddr > blockAddr && nextAddr <= blockNode.endAddress))
-                            {
-                                node.successors.push_back(blockAddr);
-                                cfg[blockAddr].predecessors.push_back(addr);
-                                break;
-                            }
+                            node.successors.push_back(blockAddr);
+                            cfg[blockAddr].predecessors.push_back(addr);
+                            break;
                         }
                     }
                 }
@@ -1505,7 +1580,7 @@ namespace ps2recomp
         m_context.instructionCache.clear();
         for (auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name) ||
+            if (m_libFunctionStarts.contains(func.start) ||
                 func.start >= func.end)
             {
                 continue;
@@ -1522,7 +1597,7 @@ namespace ps2recomp
     {
         for (auto &func : m_context.functions)
         {
-            if (m_libFunctions.contains(func.name))
+            if (m_libFunctionStarts.contains(func.start))
             {
                 continue;
             }
@@ -1564,8 +1639,8 @@ namespace ps2recomp
     void ElfAnalyzer::printAnalysisSummary() const
     {
         std::cout << "Analysis completed" << std::endl;
-        std::cout << "- " << m_libFunctions.size() << " library functions to stub" << std::endl;
-        std::cout << "- " << m_untrackedStubFunctions.size() << " detected library functions without runtime handlers" << std::endl;
+        std::cout << "- " << m_libFunctionStarts.size() << " library functions to stub" << std::endl;
+        std::cout << "- " << m_untrackedStubFunctionStarts.size() << " detected library functions without runtime handlers" << std::endl;
         std::cout << "- skip output retained for compatibility; analyzer does not auto-skip functions" << std::endl;
         std::cout << "- " << m_patches.size() << " potential patches identified" << std::endl;
         std::cout << "- " << m_jumpTables.size() << " jump tables detected" << std::endl;
@@ -1849,6 +1924,7 @@ namespace ps2recomp
                       return a.start < b.start;
                   });
         buildFunctionIndex();
+        decodeAllFunctionsOnce();
 
         std::cout << "Imported " << importedCount << " functions from Ghidra CSV: " << csvPath << std::endl;
         return true;

@@ -29,10 +29,14 @@ static void rpcCopyToRdram(uint8_t *rdram, uint32_t dst, uint32_t src, size_t si
 
     for (size_t i = 0; i < clampedSize; ++i)
     {
+        if (i > std::numeric_limits<uint32_t>::max() - dst || i > std::numeric_limits<uint32_t>::max() - src)
+        {
+            break;
+        }
         const uint32_t dstAddr = dst + static_cast<uint32_t>(i);
         const uint32_t srcAddr = src + static_cast<uint32_t>(i);
-        uint8_t *dstPtr = getMemPtr(rdram, dstAddr);
-        const uint8_t *srcPtr = getConstMemPtr(rdram, srcAddr);
+        uint8_t *dstPtr = getMemRange(rdram, dstAddr, 1u);
+        const uint8_t *srcPtr = getConstMemRange(rdram, srcAddr, 1u);
         if (!dstPtr || !srcPtr)
         {
             break;
@@ -64,8 +68,12 @@ static void rpcZeroRdram(uint8_t *rdram, uint32_t dst, size_t size)
 
     for (size_t i = 0; i < clampedSize; ++i)
     {
+        if (i > std::numeric_limits<uint32_t>::max() - dst)
+        {
+            break;
+        }
         const uint32_t dstAddr = dst + static_cast<uint32_t>(i);
-        uint8_t *dstPtr = getMemPtr(rdram, dstAddr);
+        uint8_t *dstPtr = getMemRange(rdram, dstAddr, 1u);
         if (!dstPtr)
         {
             break;
@@ -76,10 +84,12 @@ static void rpcZeroRdram(uint8_t *rdram, uint32_t dst, size_t size)
 
 static bool readStackU32(uint8_t *rdram, uint32_t sp, uint32_t offset, uint32_t &out)
 {
-    uint8_t *ptr = getMemPtr(rdram, sp + offset);
+    if (offset > std::numeric_limits<uint32_t>::max() - sp)
+        return false;
+    const uint8_t *ptr = getConstMemRange(rdram, sp + offset, sizeof(uint32_t));
     if (!ptr)
         return false;
-    out = *reinterpret_cast<uint32_t *>(ptr);
+    std::memcpy(&out, ptr, sizeof(out));
     return true;
 }
 
@@ -331,10 +341,44 @@ static uint32_t allocTlsAddr(uint8_t *rdram)
         return 0;
 
     std::lock_guard<std::mutex> lock(g_tls_mutex);
-    uint32_t slot = g_tls_index++ % kTlsPoolCount;
-    uint32_t addr = kTlsPoolBase + (slot * kTlsBlockSize);
-    rpcZeroRdram(rdram, addr, kTlsBlockSize);
-    return addr;
+    const uint32_t start = g_tls_index % kTlsPoolCount;
+    for (uint32_t offset = 0; offset < kTlsPoolCount; ++offset)
+    {
+        const uint32_t slot = (start + offset) % kTlsPoolCount;
+        if (g_tls_slots_used[slot] != 0u)
+            continue;
+
+        g_tls_slots_used[slot] = 1u;
+        g_tls_index = (slot + 1u) % kTlsPoolCount;
+        const uint32_t addr = kTlsPoolBase + (slot * kTlsBlockSize);
+        rpcZeroRdram(rdram, addr, kTlsBlockSize);
+        return addr;
+    }
+    return 0;
+}
+
+static void freeTlsAddr(uint32_t addr)
+{
+    if (addr < kTlsPoolBase || addr >= kTlsPoolBase + kTlsPoolBytes)
+        return;
+
+    const uint32_t rel = addr - kTlsPoolBase;
+    if ((rel % kTlsBlockSize) != 0u)
+        return;
+
+    const uint32_t slot = rel / kTlsBlockSize;
+    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    if (slot < kTlsPoolCount)
+    {
+        g_tls_slots_used[slot] = 0u;
+    }
+}
+
+static void resetTlsPool()
+{
+    std::lock_guard<std::mutex> lock(g_tls_mutex);
+    g_tls_slots_used.fill(0u);
+    g_tls_index = 0u;
 }
 
 static uint32_t allocBootModeAddr(uint8_t *rdram, size_t bytes)
@@ -364,7 +408,7 @@ static uint32_t createBootModeEntry(uint8_t *rdram, uint8_t id, uint16_t value, 
                       (static_cast<uint32_t>(id) << 16) |
                       (static_cast<uint32_t>(value) & 0xFFFFu);
 
-    uint32_t *dst = reinterpret_cast<uint32_t *>(getMemPtr(rdram, addr));
+    uint32_t *dst = reinterpret_cast<uint32_t *>(getMemRange(rdram, addr, bytes));
     if (!dst)
         return 0;
 

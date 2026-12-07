@@ -18,13 +18,31 @@ namespace ps2_syscalls
     static std::mutex g_vagAccumMutex;
     static constexpr size_t kVagAccumMaxBytes = 16 * 1024 * 1024;
 
+    static bool resolveFioGuestPath(const uint8_t *rdram, uint32_t pathAddr, std::string &out)
+    {
+        out.clear();
+        if (!rdram || pathAddr == 0u)
+            return false;
+
+        const size_t maxBytes = ps2GuestContiguousBytes(pathAddr);
+        const char *ptr = reinterpret_cast<const char *>(getConstMemRange(rdram, pathAddr, 1u));
+        if (!ptr || maxBytes == 0u)
+            return false;
+
+        const size_t len = ::strnlen(ptr, maxBytes);
+        if (len == maxBytes)
+            return false;
+        out.assign(ptr, len);
+        return true;
+    }
+
     void fioOpen(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t pathAddr = getRegU32(ctx, 4); // $a0
         int flags = (int)getRegU32(ctx, 5);    // $a1 (PS2 FIO flags)
 
-        const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
-        if (!ps2Path)
+        std::string ps2Path;
+        if (!resolveFioGuestPath(rdram, pathAddr, ps2Path))
         {
             std::cerr << "fioOpen error: Invalid path address" << std::endl;
             setReturnS32(ctx, -1);
@@ -37,7 +55,7 @@ namespace ps2_syscalls
             return;
         }
 
-        const int32_t descriptor = runtime->vfs().open(ps2Path, static_cast<uint32_t>(flags), currentVfsMounts(), runtime->romDevice());
+        const int32_t descriptor = runtime->vfs().open(ps2Path.c_str(), static_cast<uint32_t>(flags), currentVfsMounts(), runtime->romDevice());
         setReturnS32(ctx, descriptor);
     }
 
@@ -95,7 +113,7 @@ namespace ps2_syscalls
         uint32_t bufAddr = getRegU32(ctx, 5); // $a1
         size_t size = getRegU32(ctx, 6);      // $a2
 
-        uint8_t *hostBuf = getMemPtr(rdram, bufAddr);
+        uint8_t *hostBuf = getMemRange(rdram, bufAddr, size);
         if (!hostBuf)
         {
             std::cerr << "fioRead error: Invalid buffer address for fd " << ps2Fd << std::endl;
@@ -164,7 +182,7 @@ namespace ps2_syscalls
         uint32_t bufAddr = getRegU32(ctx, 5); // $a1
         size_t size = getRegU32(ctx, 6);      // $a2
 
-        const uint8_t *hostBuf = getConstMemPtr(rdram, bufAddr);
+        const uint8_t *hostBuf = getConstMemRange(rdram, bufAddr, size);
         if (!hostBuf)
         {
             setReturnS32(ctx, -1);
@@ -249,15 +267,15 @@ namespace ps2_syscalls
         uint32_t pathAddr = getRegU32(ctx, 4); // $a0
         // int mode = (int)getRegU32(ctx, 5);  // $a1 - ignored on host
 
-        const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
-        if (!ps2Path)
+        std::string ps2Path;
+        if (!resolveFioGuestPath(rdram, pathAddr, ps2Path))
         {
             std::cerr << "fioMkdir error: Invalid path address" << std::endl;
             setReturnS32(ctx, -1); // -EFAULT
             return;
         }
         std::filesystem::path hostPath;
-        if (!runtime || !runtime->vfs().resolveHostPath(ps2Path, currentVfsMounts(), hostPath))
+        if (!runtime || !runtime->vfs().resolveHostPath(ps2Path.c_str(), currentVfsMounts(), hostPath))
         {
             std::cerr << "fioMkdir error: Failed to translate path '" << ps2Path << "'" << std::endl;
             setReturnS32(ctx, -1);
@@ -282,8 +300,8 @@ namespace ps2_syscalls
     void fioChdir(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t pathAddr = getRegU32(ctx, 4); // $a0
-        const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
-        if (!ps2Path)
+        std::string ps2Path;
+        if (!resolveFioGuestPath(rdram, pathAddr, ps2Path))
         {
             std::cerr << "fioChdir error: Invalid path address" << std::endl;
             setReturnS32(ctx, -1);
@@ -291,7 +309,7 @@ namespace ps2_syscalls
         }
 
         PS2VfsStat status;
-        if (!runtime || !runtime->vfs().stat(ps2Path, currentVfsMounts(), runtime->romDevice(), status) || !status.directory)
+        if (!runtime || !runtime->vfs().stat(ps2Path.c_str(), currentVfsMounts(), runtime->romDevice(), status) || !status.directory)
         {
             setReturnS32(ctx, -1);
         }
@@ -304,15 +322,15 @@ namespace ps2_syscalls
     void fioRmdir(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t pathAddr = getRegU32(ctx, 4); // $a0
-        const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
-        if (!ps2Path)
+        std::string ps2Path;
+        if (!resolveFioGuestPath(rdram, pathAddr, ps2Path))
         {
             std::cerr << "fioRmdir error: Invalid path address" << std::endl;
             setReturnS32(ctx, -1);
             return;
         }
         std::filesystem::path hostPath;
-        if (!runtime || !runtime->vfs().resolveHostPath(ps2Path, currentVfsMounts(), hostPath))
+        if (!runtime || !runtime->vfs().resolveHostPath(ps2Path.c_str(), currentVfsMounts(), hostPath))
         {
             std::cerr << "fioRmdir error: Failed to translate path '" << ps2Path << "'" << std::endl;
             setReturnS32(ctx, -1);
@@ -339,10 +357,11 @@ namespace ps2_syscalls
         uint32_t pathAddr = getRegU32(ctx, 4);    // $a0
         uint32_t statBufAddr = getRegU32(ctx, 5); // $a1
 
-        const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
-        uint8_t *ps2StatBuf = getMemPtr(rdram, statBufAddr);
+        std::string ps2Path;
+        const bool hasPath = resolveFioGuestPath(rdram, pathAddr, ps2Path);
+        uint8_t *ps2StatBuf = getMemRange(rdram, statBufAddr, sizeof(io_stat_t));
 
-        if (!ps2Path)
+        if (!hasPath)
         {
             std::cerr << "fioGetstat error: Invalid path addr" << std::endl;
             setReturnS32(ctx, -1);
@@ -362,7 +381,7 @@ namespace ps2_syscalls
         }
 
         PS2VfsStat status;
-        if (!runtime->vfs().stat(ps2Path, currentVfsMounts(), runtime->romDevice(), status))
+        if (!runtime->vfs().stat(ps2Path.c_str(), currentVfsMounts(), runtime->romDevice(), status))
         {
             setReturnS32(ctx, -1);
             return;
@@ -383,8 +402,8 @@ namespace ps2_syscalls
     void fioRemove(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t pathAddr = getRegU32(ctx, 4); // $a0
-        const char *ps2Path = reinterpret_cast<const char *>(getConstMemPtr(rdram, pathAddr));
-        if (!ps2Path)
+        std::string ps2Path;
+        if (!resolveFioGuestPath(rdram, pathAddr, ps2Path))
         {
             std::cerr << "fioRemove error: Invalid path" << std::endl;
             setReturnS32(ctx, -1);
@@ -392,7 +411,7 @@ namespace ps2_syscalls
         }
 
         std::filesystem::path hostPath;
-        if (!runtime || !runtime->vfs().resolveHostPath(ps2Path, currentVfsMounts(), hostPath))
+        if (!runtime || !runtime->vfs().resolveHostPath(ps2Path.c_str(), currentVfsMounts(), hostPath))
         {
             std::cerr << "fioRemove error: Path translate fail" << std::endl;
             setReturnS32(ctx, -1);

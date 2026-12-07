@@ -284,12 +284,16 @@ namespace ps2x::iop::detail
         RpcServer &server = serverIt->second;
         if (request.send.size != 0u && server.buffer != 0u)
         {
-            const uint32_t copySize = std::min<uint32_t>(request.send.size, IopMemory::RamSize - std::min(server.buffer, IopMemory::RamSize));
-            if (copySize != 0u)
+            const uint32_t bufferPhysical = IopMemory::physicalAddress(server.buffer);
+            if (bufferPhysical < IopMemory::RamSize)
             {
-                std::vector<uint8_t> payload(copySize);
-                if (m_host.readGuest(request.send.address, payload.data(), payload.size()))
-                    (void)m_memory.writeRam(server.buffer, payload.data(), payload.size());
+                const uint32_t copySize = std::min<uint32_t>(request.send.size, IopMemory::RamSize - bufferPhysical);
+                if (copySize != 0u)
+                {
+                    std::vector<uint8_t> payload(copySize);
+                    if (m_host.readGuest(request.send.address, payload.data(), payload.size()))
+                        (void)m_memory.writeRam(server.buffer, payload.data(), payload.size());
+                }
             }
         }
 

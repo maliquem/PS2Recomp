@@ -1,5 +1,6 @@
 #include "runtime/ee_scheduler.h"
 
+#include "Syscalls/System.h"
 #include "ps2_log.h"
 #include "ps2_runtime_macros.h"
 #include "ps2x/state_archive.h"
@@ -59,8 +60,12 @@ namespace
 
     bool isInsideInterruptInvocation(const GuestThread *t) noexcept
     {
-        return t != nullptr && !t->invocations.empty() &&
-               t->invocations.back().kind == GuestInvocationKind::Interrupt;
+        if (t == nullptr || t->invocations.empty())
+            return false;
+        const GuestInvocationKind kind = t->invocations.back().kind;
+        return kind == GuestInvocationKind::Interrupt ||
+               kind == GuestInvocationKind::Alarm ||
+               kind == GuestInvocationKind::GsCallback;
     }
 
     template <typename Map>
@@ -95,6 +100,7 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
 {
     m_executorThread = std::this_thread::get_id();
     m_rdram = rdram;
+    ps2_syscalls::resetThreadTlsPool();
     m_readyQueues = {};
     m_threads.clear();
     m_semaphores.clear();
@@ -339,20 +345,25 @@ void EeScheduler::run()
         const GsDrawTagScope gsDrawTagScope{activeDrawTag};
         try
         {
-            m_insideInterrupt = !running->invocations.empty() && running->invocations.back().kind == GuestInvocationKind::Interrupt;
+            m_insideInterrupt = isInsideInterruptInvocation(running);
+            m_runtime.m_guestUnwinding = false;
             m_guestExecuting.store(true, std::memory_order_release);
             function(m_rdram, &context, &m_runtime);
             m_guestExecuting.store(false, std::memory_order_release);
+            m_runtime.m_guestUnwinding = false;
             m_insideInterrupt = false;
         }
         catch (const EeDispatcherTransfer &)
         {
             m_guestExecuting.store(false, std::memory_order_release);
+            m_runtime.m_guestUnwinding = false;
             m_insideInterrupt = false;
         }
         catch (...)
         {
             m_guestExecuting.store(false, std::memory_order_release);
+            m_runtime.m_guestUnwinding = false;
+            m_insideInterrupt = false;
             m_running.store(false, std::memory_order_release);
             publishSnapshot();
             throw;
@@ -706,6 +717,11 @@ int EeScheduler::deleteThread(int id, uint32_t &ownedStack)
     {
         ownedStack = it->second.stack;
     }
+    if (it->second.tlsBase != 0u)
+    {
+        ps2_syscalls::freeThreadTlsAddr(it->second.tlsBase);
+        it->second.tlsBase = 0u;
+    }
     m_threads.erase(it);
     publishSnapshot();
     return KE_OK;
@@ -785,6 +801,7 @@ int EeScheduler::terminateThread(int id, uint32_t &ownedStack, bool interruptSaf
     {
         ownedStack = target->stack;
         target->ownsStack = false;
+        target->stack = 0u;
     }
     makeDormant(*target);
     (void)interruptSafe;
@@ -1898,11 +1915,25 @@ void EeScheduler::makeDormant(GuestThread &item)
     item.suspendCount = 0;
     item.wakeupCount = 0;
     item.drawTagStack.clear();
+    if (item.tlsBase != 0u)
+    {
+        ps2_syscalls::freeThreadTlsAddr(item.tlsBase);
+        item.tlsBase = 0u;
+    }
     int lostGsCb = 0;
-    for (const GuestInvocation &inv : item.invocations)
+    std::vector<std::function<void()>> cancels;
+    for (GuestInvocation &inv : item.invocations)
+    {
         if (inv.kind == GuestInvocationKind::GsCallback)
             ++lostGsCb;
+        if (inv.onCancel)
+            cancels.push_back(std::move(inv.onCancel));
+    }
     item.invocations.clear();
+    for (const auto &cancel : cancels)
+    {
+        cancel();
+    }
     finishGsVSyncCallbacks(lostGsCb);
 }
 
@@ -2453,14 +2484,22 @@ namespace ps2x::state
     {
         ar(v.kind, v.sequence, v.tag, v.context);
         if (ar.loading())
+        {
             v.onComplete = {};
+            v.onCancel = {};
+        }
+    }
+
+    static void io(Archive &ar, GuestThread::DrawTagFrame &v)
+    {
+        ar(v.entryPc, v.returnPc, v.stackPointer, v.invocationDepth, v.prevTag, v.prevExplicit, v.tag);
     }
 
     static void io(Archive &ar, GuestThread &v)
     {
         ar(v.id, v.context, v.entry, v.stack, v.stackSize, v.gp, v.attr, v.option, v.arg,
            v.initialPriority, v.currentPriority, v.status, v.suspendCount, v.wakeupCount, v.ownsStack,
-           v.tlsBase, v.wait.reason, v.wait.payload, v.invocations);
+           v.tlsBase, v.wait.reason, v.wait.payload, v.invocations, v.drawTagStack);
         if (ar.loading())
         {
             // The ready queues are indexed by priority: a damaged file must not index past them.
@@ -2491,14 +2530,14 @@ bool EeScheduler::stateQuiescent() const
             return false;
         for (const GuestInvocation &invocation : thread.invocations)
         {
-            if (invocation.onComplete)
+            if (invocation.onComplete || invocation.onCancel)
                 return false;
         }
     }
     std::lock_guard lock(m_eventMutex);
     for (const GuestInvocation &invocation : m_pendingInvocations)
     {
-        if (invocation.onComplete)
+        if (invocation.onComplete || invocation.onCancel)
             return false;
     }
     return true;

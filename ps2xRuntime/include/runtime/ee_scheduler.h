@@ -107,6 +107,7 @@ struct GuestInvocation
     uint64_t tag = 0;
     R5900Context context{};
     std::function<void(const R5900Context &, R5900Context &)> onComplete;
+    std::function<void()> onCancel;
 };
 
 struct GuestThread

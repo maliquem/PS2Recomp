@@ -108,7 +108,7 @@ namespace ps2recomp
             output << "#include <ps2_recompiled_stubs.h>\n";
             output << "#include \"ps2_syscalls.h\"\n";
             output << "#include \"ps2_stubs.h\"\n";
-            output << "#ifdef _DEBUG\n";
+            output << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
             output << "#include \"ps2_log.h\"\n";
             output << "#endif\n";
             output << "\n";
@@ -1049,6 +1049,75 @@ namespace ps2recomp
             size_t failedCount = 0;
             size_t correctnessCriticalFailureCount = 0;
 
+            {
+                std::unordered_set<uint32_t> knownFunctionStarts;
+                knownFunctionStarts.reserve(m_functions.size());
+                for (const auto &function : m_functions)
+                {
+                    knownFunctionStarts.insert(function.start);
+                }
+
+                std::vector<uint32_t> stubCandidateStarts;
+                stubCandidateStarts.reserve(m_stubFunctionStarts.size() + m_stubHandlerBindingsByStart.size());
+                stubCandidateStarts.insert(stubCandidateStarts.end(), m_stubFunctionStarts.begin(), m_stubFunctionStarts.end());
+                for (const auto &[start, binding] : m_stubHandlerBindingsByStart)
+                {
+                    (void)binding;
+                    stubCandidateStarts.push_back(start);
+                }
+                std::sort(stubCandidateStarts.begin(), stubCandidateStarts.end());
+                stubCandidateStarts.erase(std::unique(stubCandidateStarts.begin(), stubCandidateStarts.end()), stubCandidateStarts.end());
+
+                bool synthesizedStubs = false;
+                for (uint32_t stubStart : stubCandidateStarts)
+                {
+                    if (knownFunctionStarts.contains(stubStart))
+                    {
+                        continue;
+                    }
+
+                    std::string bindingName;
+                    if (const auto bindingIt = m_stubHandlerBindingsByStart.find(stubStart);
+                        bindingIt != m_stubHandlerBindingsByStart.end() && !bindingIt->second.empty())
+                    {
+                        bindingName = bindingIt->second;
+                    }
+                    else
+                    {
+                        for (const auto &symbol : m_symbols)
+                        {
+                            if (symbol.isFunction && symbol.address == stubStart &&
+                                resolveStubTarget(symbol.name) != StubTarget::Unknown)
+                            {
+                                bindingName = symbol.name;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (bindingName.empty() || resolveStubTarget(bindingName) == StubTarget::Unknown)
+                    {
+                        continue;
+                    }
+
+                    Function stubFunction{};
+                    stubFunction.name = bindingName;
+                    stubFunction.start = stubStart;
+                    stubFunction.end = stubStart + 4u;
+                    m_functions.push_back(std::move(stubFunction));
+                    knownFunctionStarts.insert(stubStart);
+                    synthesizedStubs = true;
+                    m_reporter.info("stub", "Synthesized stub entry for configured handler '" + bindingName + "'");
+                }
+
+                if (synthesizedStubs)
+                {
+                    std::sort(m_functions.begin(), m_functions.end(),
+                              [](const Function &a, const Function &b)
+                              { return a.start < b.start; });
+                }
+            }
+
             for (uint32_t initializerStart : m_correctnessCriticalFunctionStarts)
             {
                 const auto functionIt = std::find_if(
@@ -1260,7 +1329,7 @@ namespace ps2recomp
                     std::stringstream stub;
                     stub << "void " << generatedName
                          << "(uint8_t* rdram, R5900Context* ctx, PS2Runtime *runtime) {\n";
-                    stub << "#ifdef _DEBUG\n";
+                    stub << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
                     stub << "    PS_LOG_ENTRY(\"" << generatedName << "\");\n";
                     stub << "#endif\n";
                     stub << "    ctx->pc = getRegU32(ctx, 31);\n"
@@ -1350,7 +1419,7 @@ namespace ps2recomp
                         stubFile << "#include \"ps2_runtime.h\"\n";
                         stubFile << "#include \"ps2_syscalls.h\"\n";
                         stubFile << "#include \"ps2_stubs.h\"\n";
-                        stubFile << "#ifdef _DEBUG\n";
+                        stubFile << "#ifdef PS2_FUNCTION_LOG_TRACKER\n";
                         stubFile << "#include \"ps2_log.h\"\n";
                         stubFile << "#endif\n";
                         stubFile << "\n";

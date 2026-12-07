@@ -906,12 +906,11 @@ uint64_t PS2Memory::read64(uint32_t address)
         return loadScalar<uint64_t>(vuMem, vuOffset, vuLimit, "read64 vu", address);
     }
 
-    // 64-bit IO read: compose from the two adjacent 32-bit IO register slots
-    // to avoid any side-effects from read32 handlers.
-    if (isIoRegister(address))
+    // 64-bit IO read: compose from the two adjacent 32-bit IO register slots.
+    if (isIoRegister(physAddr))
     {
-        uint32_t lo = m_ioRegisters.count(address) ? m_ioRegisters[address] : 0u;
-        uint32_t hi = m_ioRegisters.count(address + 4) ? m_ioRegisters[address + 4] : 0u;
+        const uint32_t lo = readIORegister(physAddr);
+        const uint32_t hi = readIORegister(physAddr + 4u);
         return static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
     }
     return (uint64_t)read32(address) | ((uint64_t)read32(address + 4) << 32);
@@ -984,7 +983,7 @@ void PS2Memory::write8(uint32_t address, uint8_t value)
         uint32_t regAddr = physAddr & ~0x3;
         uint32_t shift = (physAddr & 3) * 8;
         uint32_t mask = ~(0xFF << shift);
-        uint32_t newValue = (m_ioRegisters[regAddr] & mask) | ((uint32_t)value << shift);
+        uint32_t newValue = (readIORegister(regAddr) & mask) | ((uint32_t)value << shift);
         writeIORegister(regAddr, newValue);
     }
 }
@@ -1026,7 +1025,7 @@ void PS2Memory::write16(uint32_t address, uint16_t value)
         uint32_t regAddr = physAddr & ~0x3;
         uint32_t shift = (physAddr & 2) * 8;
         uint32_t mask = ~(0xFFFF << shift);
-        uint32_t newValue = (m_ioRegisters[regAddr] & mask) | ((uint32_t)value << shift);
+        uint32_t newValue = (readIORegister(regAddr) & mask) | ((uint32_t)value << shift);
         writeIORegister(regAddr, newValue);
     }
 }
@@ -2497,7 +2496,7 @@ uint32_t PS2Memory::readIORegister(uint32_t address)
 
     if (address >= 0x10000000 && address < 0x10010000)
     {
-        if (address >= 0x10008000 && address < 0x1000F000)
+        if (address >= 0x10008000 && address < 0x1000E000)
         {
             if ((address & 0xFF) == 0x00)
             {

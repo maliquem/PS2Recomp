@@ -38,27 +38,7 @@ std::string translatePs2Path(const char *ps2Path);
 
 inline bool resolveEeGuestRange(uint32_t address, size_t size, uint32_t &offset, bool &scratch)
 {
-    scratch = ps2IsScratchpadAddress(address);
-    if (scratch)
-    {
-        offset = ps2ScratchpadOffset(address);
-        return size <= PS2_SCRATCHPAD_SIZE && offset <= PS2_SCRATCHPAD_SIZE - size;
-    }
-
-    if (address < PS2_RAM_SIZE)
-    {
-        offset = address;
-    }
-    else if ((address >= 0x20000000u && address < 0x40000000u) ||
-             (address >= 0x80000000u && address < 0xC0000000u))
-    {
-        offset = address & 0x1FFFFFFFu;
-    }
-    else
-    {
-        return false;
-    }
-    return size <= PS2_RAM_SIZE && offset <= PS2_RAM_SIZE - size;
+    return ps2ResolveGuestRange(address, size, offset, scratch);
 }
 
 template <typename T>

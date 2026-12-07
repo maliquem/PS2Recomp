@@ -12,61 +12,8 @@ namespace ps2host
 namespace
 {
 
-struct GpuSpriteDrawMirror
-{
-    int32_t drawX0, drawY0, drawW, drawH;
-    int32_t unclippedX0, unclippedY0, uBaseFixed, uStepFixed;
-    float v0f, v1f, invH;
-    uint32_t zVal;
-    uint32_t rgba;
-    uint32_t fogAndColor;
-    uint32_t frameInfo;
-    uint32_t fbmsk;
-    uint32_t depthInfo;
-    uint32_t testLo;
-    uint32_t alphaLo;
-    uint32_t alphaFix;
-    uint32_t tbp0;
-    uint32_t texMeta;
-    uint32_t texDim;
-    uint32_t clampLo;
-    uint32_t clampHi;
-    uint32_t texaPacked;
-    uint32_t stagingTexOff;
-    uint32_t stagingTexRect;
-};
-
-struct alignas(16) GpuTriangleDrawMirror
-{
-    int32_t bounds[4];
-    int32_t vx[4];
-    int32_t vy[4];
-    float s[4];
-    float t[4];
-    float q[4];
-    float uv01[4];
-    float uv2_pad[4];
-    double z0, z1, z2, invArea;
-    uint32_t rgba[4];
-    uint32_t fogColor;
-    uint32_t frameInfo;
-    uint32_t fbmsk;
-    uint32_t depthInfo;
-    uint32_t testLo;
-    uint32_t alphaLo;
-    uint32_t alphaFix;
-    uint32_t tbp0;
-    uint32_t texMeta;
-    uint32_t texDim;
-    uint32_t clampLo;
-    uint32_t clampHi;
-    uint32_t texaPacked;
-    uint32_t pad0, pad1, hdSubRect;
-    double invAreaSample;
-};
-
-static_assert(sizeof(GpuSpriteDrawMirror) <= 256u, "GpuSpriteDrawMirror exceeds GSRedrawDraw::gpuDraw");
-static_assert(sizeof(GpuTriangleDrawMirror) <= 256u, "GpuTriangleDrawMirror exceeds GSRedrawDraw::gpuDraw");
+static_assert(sizeof(GpuSpriteDraw) <= 256u, "GpuSpriteDraw exceeds GSRedrawDraw::gpuDraw");
+static_assert(sizeof(GpuTriangleDraw) <= 256u, "GpuTriangleDraw exceeds GSRedrawDraw::gpuDraw");
 
 constexpr double kBudgetRatio = 0.85;
 constexpr uint64_t kColdFrames = 6u;
@@ -566,7 +513,13 @@ SmoothMotionMatcher::FitResult SmoothMotionMatcher::fit(const GSRedrawSnapshot &
     res.plans.resize(newer.draws.size());
     if (older.draws.empty() || newer.draws.empty())
         return res;
-    if (older.displayFbp != newer.displayFbp || older.width != newer.width || older.height != newer.height)
+    if (older.width != newer.width || older.height != newer.height)
+        return res;
+    if (older.psm != newer.psm)
+        return res;
+    const size_t minDraws = std::min(older.draws.size(), newer.draws.size());
+    const size_t maxDraws = std::max(older.draws.size(), newer.draws.size());
+    if (maxDraws > minDraws * 2u + 32u)
         return res;
 
     // 1. Index older VU1 vertices by vertexId
@@ -591,7 +544,7 @@ SmoothMotionMatcher::FitResult SmoothMotionMatcher::fit(const GSRedrawSnapshot &
             e.q = d.q[i];
             if (d.isTriangle)
             {
-                GpuTriangleDrawMirror tri{};
+                GpuTriangleDraw tri{};
                 std::memcpy(&tri, d.gpuDraw, sizeof(tri));
                 e.z = static_cast<float>(i == 0 ? tri.z0 : (i == 1 ? tri.z1 : tri.z2));
             }
@@ -746,7 +699,7 @@ SmoothMotionMatcher::FitResult SmoothMotionMatcher::fit(const GSRedrawSnapshot &
         const GSRedrawDraw &d = older.draws[oi];
         if (d.isTriangle || d.drawTag != GSDrawTag::Background)
             continue;
-        GpuSpriteDrawMirror spr{};
+        GpuSpriteDraw spr{};
         std::memcpy(&spr, d.gpuDraw, sizeof(spr));
         olderBg.push_back({oi, spr.drawX0, spr.drawY0, spr.drawW, spr.drawH, d.tbp0, d.texDim, d.texMeta, d.hdKey, false});
     }
@@ -755,7 +708,7 @@ SmoothMotionMatcher::FitResult SmoothMotionMatcher::fit(const GSRedrawSnapshot &
         const GSRedrawDraw &d = newer.draws[di];
         if (d.isTriangle || d.drawTag != GSDrawTag::Background)
             continue;
-        GpuSpriteDrawMirror spr{};
+        GpuSpriteDraw spr{};
         std::memcpy(&spr, d.gpuDraw, sizeof(spr));
         int bestIdx = -1;
         int bestDist2 = 32 * 32 + 1;
@@ -828,11 +781,16 @@ SmoothMotionMatcher::FitResult SmoothMotionMatcher::fit(const GSRedrawSnapshot &
 void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraData &olderCam, const GSCameraData &newerCam,
                                 const FitResult &fitResult, double phaseT, std::vector<GSRedrawDraw> &outDraws) const
 {
-    outDraws = newer.draws;
-    if (!fitResult.ok || fitResult.plans.size() != outDraws.size())
+    if (!fitResult.ok || fitResult.plans.size() != newer.draws.size())
+    {
+        outDraws = newer.draws;
         return;
+    }
 
-    const float t = static_cast<float>(std::clamp(phaseT, 0.0, 1.0));
+    outDraws.clear();
+    outDraws.reserve(newer.draws.size());
+    const double td = std::clamp(phaseT, 0.0, 1.0);
+    const float t = static_cast<float>(td);
     double qIdent[4]{1.0, 0.0, 0.0, 0.0};
     double qInterp[4]{};
     double rInterp[3][3]{};
@@ -841,30 +799,41 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
     {
         // pNew = R * pOld + t  ==>  pOld = R^T * (pNew - t) = R^T * pNew - R^T * t
         const double qInv[4]{fitResult.q[0], -fitResult.q[1], -fitResult.q[2], -fitResult.q[3]};
-        slerpQuat(qIdent, qInv, 1.0 - phaseT, qInterp);
+        slerpQuat(qIdent, qInv, 1.0 - td, qInterp);
         quatToMat(qInterp, rInterp);
         const Vec3 invT = applyMatT(fitResult.R, Vec3{-fitResult.t[0], -fitResult.t[1], -fitResult.t[2]});
-        tInterp = (1.0 - phaseT) * invT;
+        tInterp = (1.0 - td) * invT;
     }
 
     double invNewerProj[16]{};
     const bool hasInvNewerProj = fitResult.hasCameraFit && newerCam.valid && newerCam.clipSpace &&
                                  invert4x4(newerCam.proj, invNewerProj);
 
-    for (size_t di = 0; di < outDraws.size(); ++di)
+    auto toFixed124 = [](float px) -> int32_t {
+        const double scaled = std::clamp(static_cast<double>(px) * 16.0, -16777216.0, 16777216.0);
+        return static_cast<int32_t>(std::lround(scaled));
+    };
+
+    for (size_t di = 0; di < newer.draws.size(); ++di)
     {
-        GSRedrawDraw &d = outDraws[di];
+        GSRedrawDraw d = newer.draws[di];
         const DrawPlan &plan = fitResult.plans[di];
         if (plan.cls == DrawClass::Unchanged)
+        {
+            outDraws.push_back(std::move(d));
             continue;
+        }
 
         if (!d.isTriangle && plan.cls == DrawClass::BackgroundSprite)
         {
-            const int32_t shiftX = static_cast<int32_t>(std::lround((1.0 - phaseT) * (-plan.bgDx)));
-            const int32_t shiftY = static_cast<int32_t>(std::lround((1.0 - phaseT) * (-plan.bgDy)));
+            const int32_t shiftX = static_cast<int32_t>(std::lround((1.0 - td) * (-plan.bgDx)));
+            const int32_t shiftY = static_cast<int32_t>(std::lround((1.0 - td) * (-plan.bgDy)));
             if (shiftX == 0 && shiftY == 0)
+            {
+                outDraws.push_back(std::move(d));
                 continue;
-            GpuSpriteDrawMirror spr{};
+            }
+            GpuSpriteDraw spr{};
             std::memcpy(&spr, d.gpuDraw, sizeof(spr));
             const int32_t newUnclipX = spr.unclippedX0 + shiftX;
             const int32_t newUnclipY = spr.unclippedY0 + shiftY;
@@ -885,13 +854,17 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
             d.binX1 = newX1;
             d.binY1 = newY1;
             std::memcpy(d.gpuDraw, &spr, sizeof(spr));
+            outDraws.push_back(std::move(d));
             continue;
         }
 
         if (!d.isTriangle)
+        {
+            outDraws.push_back(std::move(d));
             continue;
+        }
 
-        GpuTriangleDrawMirror tri{};
+        GpuTriangleDraw tri{};
         std::memcpy(&tri, d.gpuDraw, sizeof(tri));
         float newX[3]{d.origX[0], d.origX[1], d.origX[2]};
         float newY[3]{d.origY[0], d.origY[1], d.origY[2]};
@@ -906,7 +879,7 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
                     continue;
                 newX[i] = plan.olderX[i] + t * (d.origX[i] - plan.olderX[i]);
                 newY[i] = plan.olderY[i] + t * (d.origY[i] - plan.olderY[i]);
-                newZ[i] = plan.olderZ[i] + phaseT * (newZ[i] - plan.olderZ[i]);
+                newZ[i] = plan.olderZ[i] + td * (newZ[i] - plan.olderZ[i]);
                 tri.s[i] = plan.olderS[i] + t * (d.s[i] - plan.olderS[i]);
                 tri.t[i] = plan.olderT[i] + t * (d.t[i] - plan.olderT[i]);
                 tri.q[i] = plan.olderQ[i] + t * (d.q[i] - plan.olderQ[i]);
@@ -915,19 +888,34 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
         }
         else if (plan.cls == DrawClass::CameraRigid && fitResult.hasCameraFit && newerCam.valid)
         {
+            float candX[3]{newX[0], newX[1], newX[2]};
+            float candY[3]{newY[0], newY[1], newY[2]};
+            bool allOk = true;
+            bool anyWorld = false;
             for (int i = 0; i < 3; ++i)
             {
                 if (d.sources[i].kind != GSVertexSourceKind::Vu1World)
                     continue;
+                anyWorld = true;
                 const Vec3 pNew{d.sources[i].pos[0], d.sources[i].pos[1], d.sources[i].pos[2]};
                 const Vec3 pOldEst = applyMatT(fitResult.R, pNew - Vec3{fitResult.t[0], fitResult.t[1], fitResult.t[2]});
                 float ox = 0.0f, oy = 0.0f, oq = 1.0f;
-                if (projectWorld(olderCam, pOldEst, ox, oy, oq))
+                if (!projectWorld(olderCam, pOldEst, ox, oy, oq))
                 {
-                    newX[i] = ox + t * (d.origX[i] - ox);
-                    newY[i] = oy + t * (d.origY[i] - oy);
-                    changed = true;
+                    allOk = false;
+                    break;
                 }
+                candX[i] = ox + t * (d.origX[i] - ox);
+                candY[i] = oy + t * (d.origY[i] - oy);
+            }
+            if (anyWorld && allOk)
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    newX[i] = candX[i];
+                    newY[i] = candY[i];
+                }
+                changed = true;
             }
         }
         else if (plan.cls == DrawClass::Path2Perspective && hasInvNewerProj && std::abs(newerCam.viewport[2]) >= 1.0f &&
@@ -937,6 +925,9 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
             const double vpSy = static_cast<double>(newerCam.viewport[3]) * 0.5;
             const double vpCx = static_cast<double>(newerCam.viewport[0]) + vpSx;
             const double vpCy = static_cast<double>(newerCam.viewport[1]) + vpSy;
+            float candX[3]{};
+            float candY[3]{};
+            bool allOk = true;
             for (int i = 0; i < 3; ++i)
             {
                 const double w = 1.0 / std::max(static_cast<double>(d.q[i]), 1e-5);
@@ -949,25 +940,46 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
                 double viewNew[4]{vShift.x, vShift.y, vShift.z, 1.0};
                 double clipNew[4]{};
                 mulMat4Vec4(newerCam.proj, viewNew, clipNew);
-                if (clipNew[3] > 1e-5)
+                if (clipNew[3] <= 1e-5)
                 {
-                    const double invW = 1.0 / clipNew[3];
-                    newX[i] = static_cast<float>(clipNew[0] * invW * vpSx + vpCx);
-                    newY[i] = static_cast<float>(clipNew[1] * invW * vpSy + vpCy);
-                    changed = true;
+                    allOk = false;
+                    break;
                 }
+                const double invW = 1.0 / clipNew[3];
+                candX[i] = static_cast<float>(clipNew[0] * invW * vpSx + vpCx);
+                candY[i] = static_cast<float>(clipNew[1] * invW * vpSy + vpCy);
+                if (!std::isfinite(candX[i]) || !std::isfinite(candY[i]))
+                {
+                    allOk = false;
+                    break;
+                }
+            }
+            if (allOk)
+            {
+                for (int i = 0; i < 3; ++i)
+                {
+                    newX[i] = candX[i];
+                    newY[i] = candY[i];
+                }
+                changed = true;
             }
         }
 
-        if (!changed)
+        if (!changed ||
+            !std::isfinite(newX[0]) || !std::isfinite(newY[0]) || !std::isfinite(newZ[0]) ||
+            !std::isfinite(newX[1]) || !std::isfinite(newY[1]) || !std::isfinite(newZ[1]) ||
+            !std::isfinite(newX[2]) || !std::isfinite(newY[2]) || !std::isfinite(newZ[2]))
+        {
+            outDraws.push_back(std::move(d));
             continue;
+        }
 
-        const int32_t x0 = static_cast<int32_t>(std::lround(newX[0] * 16.0f));
-        const int32_t y0 = static_cast<int32_t>(std::lround(newY[0] * 16.0f));
-        const int32_t x1 = static_cast<int32_t>(std::lround(newX[1] * 16.0f));
-        const int32_t y1 = static_cast<int32_t>(std::lround(newY[1] * 16.0f));
-        const int32_t x2 = static_cast<int32_t>(std::lround(newX[2] * 16.0f));
-        const int32_t y2 = static_cast<int32_t>(std::lround(newY[2] * 16.0f));
+        const int32_t x0 = toFixed124(newX[0]);
+        const int32_t y0 = toFixed124(newY[0]);
+        const int32_t x1 = toFixed124(newX[1]);
+        const int32_t y1 = toFixed124(newY[1]);
+        const int32_t x2 = toFixed124(newX[2]);
+        const int32_t y2 = toFixed124(newY[2]);
 
         const int64_t area = static_cast<int64_t>(x1 - x0) * (y2 - y0) - static_cast<int64_t>(y1 - y0) * (x2 - x0);
         if (area == 0)
@@ -1003,6 +1015,7 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
         d.binX1 = maxX;
         d.binY1 = maxY;
         std::memcpy(d.gpuDraw, &tri, sizeof(tri));
+        outDraws.push_back(std::move(d));
     }
 }
 

@@ -2339,5 +2339,54 @@ void register_ps2_memory_tests()
             t.IsTrue(threwRead32, "unaligned read32 should throw");
             t.IsTrue(threwWrite64, "unaligned write64 should throw");
         });
+
+        tc.Run("getMemRange and getConstMemRange enforce contiguous bounds", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+            uint8_t *rdram = mem.getRDRAM();
+
+            t.IsTrue(getMemRange(rdram, 0u, PS2_RAM_SIZE) != nullptr, "full RDRAM range should resolve");
+            t.IsTrue(getMemRange(rdram, PS2_RAM_SIZE - 4u, 4u) != nullptr, "final 4 RDRAM bytes should resolve");
+            t.IsTrue(getMemRange(rdram, PS2_RAM_SIZE - 4u, 8u) == nullptr, "RDRAM tail overrun must be rejected");
+            t.IsTrue(getConstMemRange(rdram, 0x80000000u + PS2_RAM_SIZE - 4u, 8u) == nullptr,
+                     "KSEG0 tail overrun must be rejected");
+            t.IsTrue(getMemRange(rdram, 0x40000000u, 4u) == nullptr, "unmapped segment must be rejected");
+            t.IsTrue(getMemRange(rdram, PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE - 4u, 4u) != nullptr,
+                     "final 4 scratchpad bytes should resolve");
+            t.IsTrue(getMemRange(rdram, PS2_SCRATCHPAD_BASE + PS2_SCRATCHPAD_SIZE - 4u, 8u) == nullptr,
+                     "scratchpad tail overrun must be rejected");
+            t.IsTrue(getConstMemRange(rdram, 0xFFFFFFFFu, 4u) == nullptr, "address wraparound must be rejected");
+        });
+
+        tc.Run("read64 write8 write16 route IO through readIORegister and preserve D_CTRL bit 8", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory initialize should succeed");
+
+            constexpr uint32_t kTimer0Count = 0x10000000u;
+            constexpr uint32_t kTimer0Mode = 0x10000010u;
+            constexpr uint32_t kTimer0Compare = 0x10000020u;
+            mem.writeIORegister(kTimer0Count, 0u);
+            mem.writeIORegister(kTimer0Compare, 0xFFFFu);
+            mem.writeIORegister(kTimer0Mode, 0x82u);
+            mem.advanceEeTimers(8u * 512u);
+
+            t.Equals(static_cast<uint32_t>(mem.read64(kTimer0Count)), 8u,
+                     "read64 on timer COUNT should read live value via readIORegister");
+            t.Equals(static_cast<uint32_t>(mem.read64(0xB0000000u)), 8u,
+                     "read64 on KSEG1 IO alias should normalize address and call readIORegister");
+
+            mem.write8(kTimer0Mode + 1u, 0x01u);
+            t.Equals(mem.readIORegister(kTimer0Mode), 0x182u,
+                     "write8 RMW on IO register must preserve existing bits from readIORegister");
+            mem.write16(kTimer0Mode + 2u, 0u);
+            t.Equals(mem.readIORegister(kTimer0Mode), 0x182u,
+                     "write16 RMW on IO register must preserve low halfword from readIORegister");
+
+            mem.writeIORegister(0x1000E000u, 0x101u);
+            t.Equals(mem.readIORegister(0x1000E000u), 0x101u, "D_CTRL must preserve bit 8 on first read");
+            t.Equals(mem.readIORegister(0x1000E000u), 0x101u, "D_CTRL must keep bit 8 across repeated reads");
+        });
     });
 }

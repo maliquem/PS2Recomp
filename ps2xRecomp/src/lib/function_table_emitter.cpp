@@ -21,8 +21,6 @@ namespace ps2recomp
 
     std::string FunctionTableEmitter::emit(const std::vector<Function> &functions, const std::map<uint32_t, std::string> &stubs)
     {
-        (void)stubs;
-
         CodeGenerator &cg = m_codeGenerator;
         std::vector<std::pair<uint32_t, std::string>> entries;
         std::unordered_set<uint32_t> registeredAddresses;
@@ -70,8 +68,12 @@ namespace ps2recomp
             }
             else if (function.isStub)
             {
+                const auto stubBodyIt = stubs.find(function.start);
+                const bool generatedSyscall =
+                    stubBodyIt != stubs.end() &&
+                    stubBodyIt->second.find("ps2_syscalls::") != std::string::npos;
                 const auto target = PS2Recompiler::resolveStubTarget(function.name);
-                if (target == StubTarget::Syscall)
+                if (generatedSyscall || target == StubTarget::Syscall)
                 {
                     systemCallFunctions.emplace_back(function.start, generatedName);
                 }

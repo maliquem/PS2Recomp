@@ -129,6 +129,16 @@ public:
     };
     // Two outlines share an inner point (touching does not count): a two-pass raster run splits there.
     static bool hwShapesOverlap(const HwShape &a, const HwShape &b);
+    void RecordRedrawDrawForTests(const GSRedrawDraw &rd) { pushRedrawDrawUnlocked(rd); }
+    size_t RedrawDrawCountForTests() const { return m_redrawDraws.size(); }
+    const std::vector<GSRedrawDraw> &RedrawDrawsForTests() const { return m_redrawDraws; }
+    bool RedrawOverflowForTests() const { return m_redrawOverflow; }
+    uint32_t RedrawEpochForTests() const { return m_redrawEpoch; }
+    void NoteRedrawTransferForTests(uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+                                    uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                    uint32_t startPixel, uint32_t pixelCount, bool markGpuWritten);
+    void NoteRedrawGpuBatchForTests(uint32_t page, uint32_t blockMask = 0xFFFFFFFFu);
+    std::shared_ptr<GSRedrawSnapshot> ConsumeRedrawSnapshotForTests(uint32_t displayFbp, uint32_t sourceFbp);
     friend void gshw::clearRedrawSubRect(bool isTriangle, void *gpuDraw);
 
 private:
@@ -150,58 +160,8 @@ private:
         uint32_t ssay, csm, csa, texclutPacked;
     };
 
-    struct GpuSpriteDraw
-    {
-        int32_t drawX0, drawY0, drawW, drawH;
-        int32_t unclippedX0, unclippedY0, uBaseFixed, uStepFixed;
-        float v0f, v1f, invH;
-        uint32_t zVal;
-        uint32_t rgba;
-        uint32_t fogAndColor;
-        uint32_t frameInfo;
-        uint32_t fbmsk;
-        uint32_t depthInfo;
-        uint32_t testLo;
-        uint32_t alphaLo;
-        uint32_t alphaFix;
-        uint32_t tbp0;
-        uint32_t texMeta;
-        uint32_t texDim;
-        uint32_t clampLo;
-        uint32_t clampHi;
-        uint32_t texaPacked;
-        uint32_t stagingTexOff;
-        uint32_t stagingTexRect;
-    };
-
-    struct alignas(16) GpuTriangleDraw
-    {
-        int32_t bounds[4];
-        int32_t vx[4];
-        int32_t vy[4];
-        float s[4];
-        float t[4];
-        float q[4];
-        float uv01[4];
-        float uv2_pad[4];
-        double z0, z1, z2, invArea;
-        uint32_t rgba[4];
-        uint32_t fogColor;
-        uint32_t frameInfo;
-        uint32_t fbmsk;
-        uint32_t depthInfo;
-        uint32_t testLo;
-        uint32_t alphaLo;
-        uint32_t alphaFix;
-        uint32_t tbp0;
-        uint32_t texMeta;
-        uint32_t texDim;
-        uint32_t clampLo;
-        uint32_t clampHi;
-        uint32_t texaPacked;
-        uint32_t pad0, pad1, hdSubRect;
-        double invAreaSample; // mode B: invArea / S^2 for subsamples k > 0 (edge values grow by S^2)
-    };
+    using GpuSpriteDraw = ::GpuSpriteDraw;
+    using GpuTriangleDraw = ::GpuTriangleDraw;
 
     struct GpuTileHeader
     {
@@ -382,6 +342,8 @@ private:
         uint32_t height = 0u;
         int slot = 0;
     };
+    void clearCurCountersUnlocked() const;
+    void resetPendingSubmissionUnlocked() const;
     void submitPendingUnlocked(bool copyVramToReadback, bool waitForCompletion) const;
     bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height, uint32_t scale,
                                bool also1x, bool readbackScaled, bool countFrame = true,
@@ -553,6 +515,9 @@ private:
     void hdRefreshShadowClutHashUnlocked(uint32_t groupMask) const;
     uint64_t hdShadowClutHashUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csm, uint32_t csa) const;
 
+    bool hasBatchHazardUnlocked(uint32_t frameKey, bool texHazard,
+                                uint32_t fbFirst, uint32_t fbLast,
+                                uint32_t zFirst, uint32_t zLast, bool zmask) const;
     void recordSpriteUnlocked(const GSPrimitiveBatch &batch);
     void recordTriangleUnlocked(const GSPrimitiveBatch &batch);
     void recordLineUnlocked(const GSPrimitiveBatch &batch);
@@ -1003,15 +968,38 @@ public:
     }
 
     // Etapa I.2: Smooth Motion redraw draw-list & VRAM/CLUT snapshot.
-    GpuBuffer m_redrawVram[2]{};
-    GpuBuffer m_redrawClut[2]{};
+    static constexpr uint32_t kRedrawBufCount = 4u;
+    GpuBuffer m_redrawVram[kRedrawBufCount]{};
+    GpuBuffer m_redrawClut[kRedrawBufCount]{};
+    mutable std::shared_ptr<std::atomic<uint32_t>> m_redrawSlotLeases[kRedrawBufCount]{};
     mutable uint32_t m_redrawBufIdx = 0u;
     mutable std::vector<GSRedrawDraw> m_redrawDraws;
     mutable uint64_t m_redrawSeq = 0u;
+    mutable uint32_t m_redrawEpoch = 0u;
     mutable bool m_redrawUnsupported = false;
+    mutable bool m_redrawOverflow = false;
     mutable uint64_t m_redrawLastHdKey = 0u;
     mutable uint32_t m_redrawLastHdOrigW = 0u;
     mutable uint32_t m_redrawLastHdOrigH = 0u;
+    mutable BlockMask m_redrawGpuWrittenBlocks{};
+    mutable std::vector<uint32_t> m_redrawBlockGen;
+    mutable std::array<uint32_t, 32> m_redrawClutGen{};
+    void redrawNoteTransferWriteUnlocked(uint8_t dpsm, uint32_t dbp, uint32_t dbw,
+                                         uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                         uint32_t startPixel, uint32_t pixelCount,
+                                         bool markGpuWritten) const;
+    void redrawNoteClutWriteUnlocked(uint32_t groupMask) const;
+    uint64_t scanRedrawClutGenUnlocked(uint32_t texMeta) const;
+    void scanRedrawTexBlocksUnlocked(const GSRedrawDraw &rd, uint32_t &outGen, bool &outGpuWritten) const;
+    void redrawNoteGpuBatchUnlocked(const PageMask &pages, const BlockMask *blocks) const;
+    void captureRedrawTexStateUnlocked(GSRedrawDraw &rd) const;
+    void pushRedrawDrawUnlocked(GSRedrawDraw rd) const;
+    void redrawRefreshDrawHazardsUnlocked(GSRedrawSnapshot &snap) const;
+    std::shared_ptr<GSRedrawSnapshot> consumeRedrawSnapUnlocked(
+        uint32_t displayFbp, uint32_t sourceFbp, uint32_t fbw, uint32_t width, uint32_t height,
+        uint32_t psm, uint32_t originX, uint32_t originY, uint32_t scale,
+        const std::vector<uint32_t> &candBlocks, std::vector<GSRedrawDraw> *heldCandOut,
+        uint32_t &outRedrawEpoch, bool attachGpuBuffers) const;
 
     // Etapa N: Additive scene light bounding boxes (1x GS coordinates) collected for HDR highlight boost.
     struct PendingHdrLight

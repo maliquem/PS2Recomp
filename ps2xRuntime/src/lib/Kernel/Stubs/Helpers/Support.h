@@ -14,6 +14,7 @@ namespace
         uint32_t sectors = 0;
     };
 
+    std::mutex g_cdStateMutex;
     std::unordered_map<std::string, CdFileEntry> g_cdFilesByKey;
     std::unordered_map<std::string, std::filesystem::path> g_cdLeafIndex;
     std::unordered_map<std::string, std::filesystem::path> g_cdLoosePathIndex;
@@ -520,7 +521,7 @@ namespace
     bool writeCdSearchResult(uint8_t *rdram, uint32_t fileAddr, const std::string &ps2Path, const CdFileEntry &entry)
     {
         // sceCdlFILE layout: u32 lsn, u32 size, char name[16], u8 date[8]
-        uint8_t *fileStruct = getMemPtr(rdram, fileAddr);
+        uint8_t *fileStruct = getMemRange(rdram, fileAddr, 32u);
         if (!fileStruct)
         {
             return false;
@@ -578,33 +579,9 @@ namespace
 
 namespace
 {
-    // convert a host pointer within rdram back to a PS2 address
-    uint32_t hostPtrToPs2Addr(uint8_t *rdram, const void *hostPtr)
-    {
-        if (!hostPtr)
-            return 0; // Handle NULL pointer case
-
-        const uint8_t *ptr_u8 = static_cast<const uint8_t *>(hostPtr);
-        std::ptrdiff_t offset = ptr_u8 - rdram;
-
-        // Check if is in rdram range
-        if (offset >= 0 && static_cast<size_t>(offset) < PS2_RAM_SIZE)
-        {
-            return PS2_RAM_BASE + static_cast<uint32_t>(offset);
-        }
-        else
-        {
-            std::cerr << "Warning: hostPtrToPs2Addr failed - host pointer " << hostPtr << " is outside rdram range [" << static_cast<void *>(rdram) << ", " << static_cast<void *>(rdram + PS2_RAM_SIZE) << ")" << std::endl;
-            return 0;
-        }
-    }
-}
-
-namespace
-{
     bool tryReadWordFromRdram(uint8_t *rdram, uint32_t addr, uint32_t &outWord)
     {
-        const uint8_t *ptr = getConstMemPtr(rdram, addr);
+        const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(outWord));
         if (!ptr)
         {
             return false;
@@ -641,7 +618,7 @@ namespace
 
     bool tryReadByteFromGuest(uint8_t *rdram, PS2Runtime *runtime, uint32_t addr, uint8_t &outByte)
     {
-        const uint8_t *chPtr = getConstMemPtr(rdram, addr);
+        const uint8_t *chPtr = getConstMemRange(rdram, addr, 1u);
         if (chPtr)
         {
             outByte = *chPtr;
@@ -670,6 +647,12 @@ namespace
             return true;
         }
 
+        if (uint8_t *dst = getMemRange(rdram, addr, len))
+        {
+            std::memcpy(dst, src, len);
+            return true;
+        }
+
         bool allViaPtrs = true;
         for (size_t i = 0; i < len; ++i)
         {
@@ -678,7 +661,7 @@ namespace
             {
                 return false;
             }
-            uint8_t *dst = getMemPtr(rdram, static_cast<uint32_t>(guestAddr));
+            uint8_t *dst = getMemRange(rdram, static_cast<uint32_t>(guestAddr), 1u);
             if (!dst)
             {
                 allViaPtrs = false;
@@ -1280,7 +1263,7 @@ namespace
             return out;
         }
 
-        const uint8_t *ptr = getConstMemPtr(rdram, guestAddr);
+        const uint8_t *ptr = getConstMemRange(rdram, guestAddr, sizeof(uint64_t));
         if (!ptr)
         {
             return out;
@@ -1407,7 +1390,7 @@ namespace
 
                 if (!preferNormalCount && (channelBase == 0x10009000u || channelBase == 0x1000A000u))
                 {
-                    if (const uint8_t *tagPtr = getConstMemPtr(rdram, tadr))
+                    if (const uint8_t *tagPtr = getConstMemRange(rdram, tadr, 16u))
                     {
                         uint64_t tagLo = 0u;
                         std::memcpy(&tagLo, tagPtr, sizeof(tagLo));
@@ -1682,7 +1665,7 @@ namespace
     static uint32_t readStackU32(uint8_t *rdram, R5900Context *ctx, uint32_t offset)
     {
         uint32_t sp = getRegU32(ctx, 29);
-        const uint8_t *ptr = getConstMemPtr(rdram, sp + offset);
+        const uint8_t *ptr = getConstMemRange(rdram, sp + offset, sizeof(uint32_t));
         if (!ptr)
             return 0;
         uint32_t value = 0;
@@ -1789,7 +1772,7 @@ namespace
 
     static bool readGsImage(uint8_t *rdram, uint32_t addr, GsImageMem &out)
     {
-        const uint8_t *ptr = getConstMemPtr(rdram, addr);
+        const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(out));
         if (!ptr)
             return false;
         std::memcpy(&out, ptr, sizeof(out));
@@ -1798,7 +1781,7 @@ namespace
 
     static bool writeGsImage(uint8_t *rdram, uint32_t addr, const GsImageMem &img)
     {
-        uint8_t *ptr = getMemPtr(rdram, addr);
+        uint8_t *ptr = getMemRange(rdram, addr, sizeof(img));
         if (!ptr)
             return false;
         std::memcpy(ptr, &img, sizeof(img));
@@ -1807,10 +1790,10 @@ namespace
 
     static bool writeGsDispEnv(uint8_t *rdram, uint32_t addr, uint64_t display, uint64_t dispfb)
     {
-        uint8_t *ptr = getMemPtr(rdram, addr);
+        GsDispEnvMem env{};
+        uint8_t *ptr = getMemRange(rdram, addr, sizeof(env));
         if (!ptr)
             return false;
-        GsDispEnvMem env{};
         env.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0xFFu);
         env.smode2 = (static_cast<uint64_t>(g_gparam.interlace & 0x1u) << 0) |
                      (static_cast<uint64_t>(g_gparam.ffmode & 0x1u) << 1);
@@ -1823,7 +1806,7 @@ namespace
 
     static bool readGsDispEnv(uint8_t *rdram, uint32_t addr, GsDispEnvMem &out)
     {
-        const uint8_t *ptr = getConstMemPtr(rdram, addr);
+        const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(out));
         if (!ptr)
             return false;
         std::memcpy(&out, ptr, sizeof(out));
@@ -1832,7 +1815,7 @@ namespace
 
     static bool readGsDBuffDc(uint8_t *rdram, uint32_t addr, GsDBuffDcMem &out)
     {
-        const uint8_t *ptr = getConstMemPtr(rdram, addr);
+        const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(out));
         if (!ptr)
             return false;
         std::memcpy(&out, ptr, sizeof(out));
@@ -1841,7 +1824,7 @@ namespace
 
     static bool readGsDBuff(uint8_t *rdram, uint32_t addr, GsDBuffMem &out)
     {
-        const uint8_t *ptr = getConstMemPtr(rdram, addr);
+        const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(out));
         if (!ptr)
             return false;
         std::memcpy(&out, ptr, sizeof(out));
@@ -1850,7 +1833,7 @@ namespace
 
     static bool writeGsDBuffDc(uint8_t *rdram, uint32_t addr, const GsDBuffDcMem &db)
     {
-        uint8_t *ptr = getMemPtr(rdram, addr);
+        uint8_t *ptr = getMemRange(rdram, addr, sizeof(db));
         if (!ptr)
             return false;
         std::memcpy(ptr, &db, sizeof(db));
@@ -1859,7 +1842,7 @@ namespace
 
     static bool writeGsDBuff(uint8_t *rdram, uint32_t addr, const GsDBuffMem &db)
     {
-        uint8_t *ptr = getMemPtr(rdram, addr);
+        uint8_t *ptr = getMemRange(rdram, addr, sizeof(db));
         if (!ptr)
             return false;
         std::memcpy(ptr, &db, sizeof(db));
@@ -1868,12 +1851,13 @@ namespace
 
     static bool readGsRegPairs(uint8_t *rdram, uint32_t addr, GsRegPairMem *pairs, size_t pairCount)
     {
-        if (!pairs || pairCount == 0u)
+        if (!pairs || pairCount == 0u || pairCount > (std::numeric_limits<size_t>::max)() / sizeof(GsRegPairMem))
             return false;
-        const uint8_t *ptr = getConstMemPtr(rdram, addr);
+        const size_t byteCount = pairCount * sizeof(GsRegPairMem);
+        const uint8_t *ptr = getConstMemRange(rdram, addr, byteCount);
         if (!ptr)
             return false;
-        std::memcpy(pairs, ptr, pairCount * sizeof(GsRegPairMem));
+        std::memcpy(pairs, ptr, byteCount);
         return true;
     }
 

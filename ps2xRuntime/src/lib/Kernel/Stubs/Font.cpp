@@ -6,7 +6,7 @@ namespace ps2_stubs
     static void writeU32AtGp(uint8_t *rdram, uint32_t gp, int32_t offset, uint32_t value)
     {
         const uint32_t addr = gp + static_cast<uint32_t>(offset);
-        if (uint8_t *p = getMemPtr(rdram, addr))
+        if (uint8_t *p = getMemRange(rdram, addr, sizeof(uint32_t)))
             *reinterpret_cast<uint32_t *>(p) = value;
     }
 
@@ -44,7 +44,7 @@ namespace ps2_stubs
                 uint32_t pktAddr = runtime->guestMalloc(kTotalQwc * 16u, 16u);
                 if (pktAddr != 0u)
                 {
-                    uint8_t *pkt = getMemPtr(rdram, pktAddr);
+                    uint8_t *pkt = getMemRange(rdram, pktAddr, kTotalQwc * 16u);
                     if (pkt)
                     {
                         uint64_t *q = reinterpret_cast<uint64_t *>(pkt);
@@ -92,7 +92,7 @@ namespace ps2_stubs
             return;
         }
 
-        const uint8_t *fontPtr = getConstMemPtr(rdram, fontDataAddr);
+        const uint8_t *fontPtr = getConstMemRange(rdram, fontDataAddr, 0x10u);
         if (!fontPtr)
         {
             setReturnS32(ctx, tbp0);
@@ -109,12 +109,12 @@ namespace ps2_stubs
         if (raw8 & 0x40000000u)
         {
             pointsize = raw8 - 0x40000000u;
-            if (uint8_t *p = getMemPtr(rdram, kFontBase + fontOff + 0x20u))
+            if (uint8_t *p = getMemRange(rdram, kFontBase + fontOff + 0x20u, sizeof(uint32_t)))
                 *reinterpret_cast<uint32_t *>(p) = 1u;
         }
         else
         {
-            if (uint8_t *p = getMemPtr(rdram, kFontBase + fontOff + 0x20u))
+            if (uint8_t *p = getMemRange(rdram, kFontBase + fontOff + 0x20u, sizeof(uint32_t)))
                 *reinterpret_cast<uint32_t *>(p) = 0u;
         }
 
@@ -123,30 +123,33 @@ namespace ps2_stubs
 
         uint32_t glyphSrc = fontDataAddr + static_cast<uint32_t>(fontDataSz) + 0x10u;
         uint32_t glyphAlloc = runtime->guestMalloc(0x2010u, 0x40u);
-        if (uint8_t *p = getMemPtr(rdram, kFontBase + fontOff))
+        if (uint8_t *p = getMemRange(rdram, kFontBase + fontOff, sizeof(uint32_t)))
             *reinterpret_cast<uint32_t *>(p) = glyphAlloc;
 
         if (glyphAlloc != 0u)
         {
-            uint8_t *dst = getMemPtr(rdram, glyphAlloc);
-            const uint8_t *src = getConstMemPtr(rdram, glyphSrc);
+            uint8_t *dst = getMemRange(rdram, glyphAlloc, 0x2010u);
+            const uint8_t *src = getConstMemRange(rdram, glyphSrc, 0x2010u);
             if (dst && src)
                 std::memcpy(dst, src, 0x2010u);
         }
 
         uint32_t isDoubleByte = 0;
-        if (const uint8_t *p = getConstMemPtr(rdram, kFontBase + fontOff + 0x20u))
+        if (const uint8_t *p = getConstMemRange(rdram, kFontBase + fontOff + 0x20u, sizeof(uint32_t)))
             isDoubleByte = *reinterpret_cast<const uint32_t *>(p);
         if (isDoubleByte == 0u)
         {
             uint32_t kernSrc = glyphSrc + 0x2010u;
             uint32_t kernAlloc = runtime->guestMalloc(0xc400u, 0x40u);
             if (glyphAlloc != 0u)
-                *reinterpret_cast<uint32_t *>(getMemPtr(rdram, glyphAlloc + 0x2000u)) = kernAlloc;
+            {
+                if (uint8_t *kp = getMemRange(rdram, glyphAlloc + 0x2000u, sizeof(uint32_t)))
+                    *reinterpret_cast<uint32_t *>(kp) = kernAlloc;
+            }
             if (kernAlloc != 0u)
             {
-                uint8_t *dst = getMemPtr(rdram, kernAlloc);
-                const uint8_t *src = getConstMemPtr(rdram, kernSrc);
+                uint8_t *dst = getMemRange(rdram, kernAlloc, 0xc400u);
+                const uint8_t *src = getConstMemRange(rdram, kernSrc, 0xc400u);
                 if (dst && src)
                     std::memcpy(dst, src, 0xc400u);
             }
@@ -154,7 +157,7 @@ namespace ps2_stubs
 
         auto writeFontField = [&](uint32_t off, uint32_t val)
         {
-            if (uint8_t *p = getMemPtr(rdram, kFontBase + fontOff + off))
+            if (uint8_t *p = getMemRange(rdram, kFontBase + fontOff + off, sizeof(uint32_t)))
                 *reinterpret_cast<uint32_t *>(p) = val;
         };
         writeFontField(0x18u, pointsize);
@@ -173,7 +176,7 @@ namespace ps2_stubs
         writeFontField(0x04u, 0u);
         writeFontField(0x1cu, getRegU32(ctx, 6));
 
-        if (qwc > 0)
+        if (qwc > 0 && static_cast<uint64_t>(qwc) * 16ull <= PS2_RAM_SIZE - (12ull * 16ull))
         {
             const uint32_t imageBytes = static_cast<uint32_t>(qwc) * 16u;
             const uint8_t psm = 20u;
@@ -183,8 +186,8 @@ namespace ps2_stubs
             uint32_t pktAddr = runtime->guestMalloc(totalQwc * 16u, 16u);
             if (pktAddr != 0u)
             {
-                uint8_t *pkt = getMemPtr(rdram, pktAddr);
-                const uint8_t *imgSrc = getConstMemPtr(rdram, fontDataAddr + 0x10u);
+                uint8_t *pkt = getMemRange(rdram, pktAddr, static_cast<size_t>(totalQwc) * 16u);
+                const uint8_t *imgSrc = getConstMemRange(rdram, fontDataAddr + 0x10u, imageBytes);
                 if (pkt && imgSrc)
                 {
                     uint64_t *q = reinterpret_cast<uint64_t *>(pkt);
@@ -326,10 +329,10 @@ namespace ps2_stubs
         uint32_t uVar20 = 0;
 
         size_t sLen = 0;
+        if (const size_t maxBytes = ps2GuestContiguousBytes(strAddr); maxBytes > 0u)
         {
-            const char *hostStr = reinterpret_cast<const char *>(getConstMemPtr(rdram, strAddr));
-            if (hostStr)
-                sLen = ::strlen(hostStr);
+            if (const char *hostStr = reinterpret_cast<const char *>(getConstMemRange(rdram, strAddr, maxBytes)))
+                sLen = ::strnlen(hostStr, maxBytes);
         }
 
         while (uVar20 < sLen)
@@ -511,8 +514,8 @@ namespace ps2_stubs
         const uint32_t paramY = getRegU32(ctx, 6);
         const uint32_t fmtAddr = getRegU32(ctx, 7);
 
-        const uint8_t *callerVa = getConstMemPtr(rdram, oldSp + 16u);
-        uint8_t *frameVa = getMemPtr(rdram, frame + 0x8f8u);
+        const uint8_t *callerVa = getConstMemRange(rdram, oldSp + 16u, 64u);
+        uint8_t *frameVa = getMemRange(rdram, frame + 0x8f8u, 64u);
         if (callerVa && frameVa)
             std::memcpy(frameVa, callerVa, 64u);
 
@@ -613,20 +616,20 @@ namespace ps2_stubs
         const int fontId = static_cast<int>(getRegU32(ctx, 4));
         const uint32_t fontOff = static_cast<uint32_t>(fontId * static_cast<int>(kFontEntrySz));
         uint32_t glyphPtr = 0;
-        if (const uint8_t *p = getConstMemPtr(rdram, kFontBase + fontOff))
+        if (const uint8_t *p = getConstMemRange(rdram, kFontBase + fontOff, sizeof(uint32_t)))
             glyphPtr = *reinterpret_cast<const uint32_t *>(p);
         if (glyphPtr != 0u)
         {
             if (runtime)
             {
                 uint32_t kernPtr = 0;
-                if (const uint8_t *kp = getConstMemPtr(rdram, glyphPtr + 0x2000u))
+                if (const uint8_t *kp = getConstMemRange(rdram, glyphPtr + 0x2000u, sizeof(uint32_t)))
                     kernPtr = *reinterpret_cast<const uint32_t *>(kp);
                 if (kernPtr != 0u)
                     runtime->guestFree(kernPtr);
                 runtime->guestFree(glyphPtr);
             }
-            if (uint8_t *p = getMemPtr(rdram, kFontBase + fontOff))
+            if (uint8_t *p = getMemRange(rdram, kFontBase + fontOff, sizeof(uint32_t)))
                 *reinterpret_cast<uint32_t *>(p) = 0u;
             setReturnS32(ctx, 0);
         }

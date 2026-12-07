@@ -50,7 +50,10 @@ namespace ps2recomp
     bool ControlFlowEmitter::isCallLikeEdge() const
     {
         return (m_branchInst.opcode == OPCODE_JAL) ||
-               (m_branchInst.opcode == OPCODE_SPECIAL && m_branchInst.function == SPECIAL_JALR);
+               (m_branchInst.opcode == OPCODE_SPECIAL && m_branchInst.function == SPECIAL_JALR) ||
+               (m_branchInst.opcode == OPCODE_REGIMM &&
+                (m_branchInst.rt == REGIMM_BLTZAL || m_branchInst.rt == REGIMM_BGEZAL ||
+                 m_branchInst.rt == REGIMM_BLTZALL || m_branchInst.rt == REGIMM_BGEZALL));
     }
 
     bool ControlFlowEmitter::isInternalTarget(uint32_t target) const
@@ -207,31 +210,15 @@ namespace ps2recomp
         m_ss << fmt::format("{}}}\n", indent);
     }
 
-    bool ControlFlowEmitter::emitDirectFunctionJumpIfAvailable(uint32_t target, StaticBranchKind kind, std::string_view indent)
-    {
-        if (kind != StaticBranchKind::Jump)
-        {
-            return false;
-        }
-
-        const std::string functionName = m_gen.getFunctionName(target);
-        if (functionName.empty())
-        {
-            return false;
-        }
-
-        m_ss << indent << functionName << "(rdram, ctx, runtime); return;\n";
-        return true;
-    }
-
-    void ControlFlowEmitter::emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent)
+    void ControlFlowEmitter::emitExternalJumpDispatch(uint32_t target, StaticBranchKind kind, std::string_view indent, std::string_view debugName)
     {
         const bool isCall = kind == StaticBranchKind::Call;
+        const std::string_view label = debugName.empty() ? (isCall ? "JAL" : "J") : debugName;
         emitRuntimeBranchDispatch(fmt::format("0x{:X}u", target),
                                   branchPc(),
                                   isCall ? fallthroughPc() : 0u,
                                   isCall ? "DirectCall" : "DirectJump",
-                                  isCall ? "JAL" : "J",
+                                  label,
                                   indent,
                                   true);
     }
@@ -339,11 +326,6 @@ namespace ps2recomp
         m_ss << fmt::format("    ctx->pc = 0x{:X}u;\n", target);
 
         if (kind == StaticBranchKind::Call && emitRelocationCallIfAvailable(kind, "    "))
-        {
-            return;
-        }
-
-        if (emitDirectFunctionJumpIfAvailable(target, kind, "    "))
         {
             return;
         }
@@ -502,8 +484,10 @@ namespace ps2recomp
             }
             else
             {
+                const StaticBranchKind extKind = isCallLikeEdge() ? StaticBranchKind::Call : StaticBranchKind::Jump;
+                const char *debugName = (extKind == StaticBranchKind::Call) ? "BRANCH_AL" : "BRANCH";
                 m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                emitExternalJumpDispatch(target, extKind, "            ", debugName);
             }
             m_ss << "        }\n";
         }
@@ -523,8 +507,10 @@ namespace ps2recomp
             }
             else
             {
+                const StaticBranchKind extKind = isCallLikeEdge() ? StaticBranchKind::Call : StaticBranchKind::Jump;
+                const char *debugName = (extKind == StaticBranchKind::Call) ? "BRANCH_AL" : "BRANCH";
                 m_ss << fmt::format("            ctx->pc = 0x{:X}u;\n", target);
-                m_ss << "            return;\n";
+                emitExternalJumpDispatch(target, extKind, "            ", debugName);
             }
             m_ss << "        }\n";
         }

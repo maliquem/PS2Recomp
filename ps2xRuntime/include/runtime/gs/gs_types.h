@@ -380,6 +380,62 @@ struct GSCameraData
     float farZ = 0.0f;  // optional positive eye-space far distance (> nearZ)
 };
 
+struct GpuSpriteDraw
+{
+    int32_t drawX0, drawY0, drawW, drawH;
+    int32_t unclippedX0, unclippedY0, uBaseFixed, uStepFixed;
+    float v0f, v1f, invH;
+    uint32_t zVal;
+    uint32_t rgba;
+    uint32_t fogAndColor;
+    uint32_t frameInfo;
+    uint32_t fbmsk;
+    uint32_t depthInfo;
+    uint32_t testLo;
+    uint32_t alphaLo;
+    uint32_t alphaFix;
+    uint32_t tbp0;
+    uint32_t texMeta;
+    uint32_t texDim;
+    uint32_t clampLo;
+    uint32_t clampHi;
+    uint32_t texaPacked;
+    uint32_t stagingTexOff;
+    uint32_t stagingTexRect;
+};
+
+struct alignas(16) GpuTriangleDraw
+{
+    int32_t bounds[4];
+    int32_t vx[4];
+    int32_t vy[4];
+    float s[4];
+    float t[4];
+    float q[4];
+    float uv01[4];
+    float uv2_pad[4];
+    double z0, z1, z2, invArea;
+    uint32_t rgba[4];
+    uint32_t fogColor;
+    uint32_t frameInfo;
+    uint32_t fbmsk;
+    uint32_t depthInfo;
+    uint32_t testLo;
+    uint32_t alphaLo;
+    uint32_t alphaFix;
+    uint32_t tbp0;
+    uint32_t texMeta;
+    uint32_t texDim;
+    uint32_t clampLo;
+    uint32_t clampHi;
+    uint32_t texaPacked;
+    uint32_t pad0, pad1, hdSubRect;
+    double invAreaSample; // mode B: invArea / S^2 for subsamples k > 0 (edge values grow by S^2)
+};
+
+static_assert(sizeof(GpuSpriteDraw) == 112u);
+static_assert(sizeof(GpuTriangleDraw) == 256u);
+
 struct GSRedrawDraw
 {
     bool isTriangle = false;
@@ -387,6 +443,8 @@ struct GSRedrawDraw
     uint8_t gsPath = 0u;
     bool isTexFb = false;
     bool fst = false;
+    bool texFromGpuFb = false;
+    bool vramTexInvalidated = false;
     int hwKey = -1;
     uint32_t fbp = 0u;
     uint32_t fbw = 1u;
@@ -412,6 +470,9 @@ struct GSRedrawDraw
     uint32_t tbp0 = 0u;
     uint32_t texFirst = 0u;
     uint32_t texLast = 0u;
+    uint32_t frameEpoch = 0u;
+    uint32_t texWriteGen = 0u;
+    uint64_t clutWriteGen = 0u;
     bool usesVramTex = false;
     std::array<GSVertexSource, 3> sources{};
     float origX[3]{};
@@ -435,8 +496,10 @@ struct GSRedrawSnapshot
     uint32_t scale = 1u;
     uint64_t drawSequence = 0u;
     bool hasUnsupportedDraws = false;
+    bool hasTruncatedDraws = false;
     uint64_t vramBuffer = 0u;
     uint64_t clutBuffer = 0u;
+    std::shared_ptr<const void> memoryLease;
     std::string hdPackDir;
     std::string hdGameId;
     std::vector<GSRedrawDraw> draws;

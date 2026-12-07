@@ -198,7 +198,7 @@ void PS2AudioBackend::onVagTransfer(const uint8_t *rdram, uint32_t srcAddr, uint
         return;
 
     const uint32_t physAddr = srcAddr & PS2_RAM_MASK;
-    if (physAddr + sizeBytes > PS2_RAM_SIZE)
+    if (sizeBytes > PS2_RAM_SIZE - physAddr)
         return;
 
     std::vector<int16_t> pcm;
@@ -281,7 +281,10 @@ void PS2AudioBackend::onSoundCommand(uint32_t sid, uint32_t rpcNum,
             }
         }
         if (sampleAddr == 0)
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
             sampleAddr = m_mostRecentSampleKey;
+        }
 
         float pitch = 1.0f;
         if (sendSize >= 12)

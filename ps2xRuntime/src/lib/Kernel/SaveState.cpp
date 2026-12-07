@@ -202,7 +202,7 @@ namespace
         }
         {
             std::lock_guard<std::mutex> lock(g_tls_mutex);
-            ar(g_tls_index);
+            ar(g_tls_index, g_tls_slots_used);
         }
         {
             std::lock_guard<std::mutex> lock(g_osd_mutex);
@@ -260,7 +260,7 @@ void PS2Runtime::stateIo(Archive &ar)
     section(ar, "VU  ", 1);
     m_vu0.stateIo(ar);
     m_vu1.stateIo(ar);
-    section(ar, "EE  ", 1);
+    section(ar, "EE  ", 2);
     ar(m_cpuContext);
     m_eeScheduler->stateIo(ar);
     {

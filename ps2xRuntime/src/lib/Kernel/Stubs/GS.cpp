@@ -610,7 +610,13 @@ namespace ps2_stubs
         }
 
         uint32_t fbw = img.vram_width ? img.vram_width : std::max<uint32_t>(1, (img.width + 63) / 64);
-        const uint32_t totalImageBytes = rowBytes * static_cast<uint32_t>(img.height);
+        const uint64_t totalImageBytes64 = static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(img.height);
+        if (totalImageBytes64 == 0ull || totalImageBytes64 > PS2_RAM_SIZE)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        const uint32_t totalImageBytes = static_cast<uint32_t>(totalImageBytes64);
         const uint32_t headerQwc = 6u;
         const uint32_t imageQwc = (totalImageBytes + 15u) / 16u;
         const uint32_t totalQwc = headerQwc + imageQwc;
@@ -622,8 +628,8 @@ namespace ps2_stubs
             return;
         }
 
-        uint8_t *pkt = getMemPtr(rdram, pktAddr);
-        const uint8_t *src = getConstMemPtr(rdram, srcAddr);
+        uint8_t *pkt = getMemRange(rdram, pktAddr, static_cast<size_t>(totalQwc) * 16u);
+        const uint8_t *src = getConstMemRange(rdram, srcAddr, totalImageBytes);
         if (!pkt || !src)
         {
             runtime->guestFree(pktAddr);
@@ -688,9 +694,15 @@ namespace ps2_stubs
         }
 
         uint32_t fbw = img.vram_width ? img.vram_width : std::max<uint32_t>(1, (img.width + 63) / 64);
-        const uint32_t totalImageBytes = rowBytes * static_cast<uint32_t>(img.height);
+        const uint64_t totalImageBytes64 = static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(img.height);
+        if (totalImageBytes64 == 0ull || totalImageBytes64 > PS2_RAM_SIZE)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+        const uint32_t totalImageBytes = static_cast<uint32_t>(totalImageBytes64);
 
-        uint8_t *dst = getMemPtr(rdram, dstAddr);
+        uint8_t *dst = getMemRange(rdram, dstAddr, totalImageBytes);
         if (!dst)
         {
             setReturnS32(ctx, -1);
@@ -717,7 +729,7 @@ namespace ps2_stubs
             return;
         }
 
-        uint8_t *pkt = getMemPtr(rdram, pktAddr);
+        uint8_t *pkt = getMemRange(rdram, pktAddr, 80u);
         if (!pkt)
         {
             runtime->guestFree(pktAddr);
@@ -814,7 +826,7 @@ namespace ps2_stubs
                 uint32_t pktAddr = runtime->guestMalloc(128u, 16u);
                 if (pktAddr != 0u)
                 {
-                    uint8_t *pkt = getMemPtr(rdram, pktAddr);
+                    uint8_t *pkt = getMemRange(rdram, pktAddr, 128u);
                     if (pkt)
                     {
                         uint64_t *q = reinterpret_cast<uint64_t *>(pkt);
@@ -1052,7 +1064,7 @@ namespace ps2_stubs
                        param_5 & 0x3u,
                        (param_2 & 2u) != 0u);
 
-        uint8_t *const ptr = getMemPtr(rdram, envAddr);
+        uint8_t *const ptr = getMemRange(rdram, envAddr, sizeof(env));
         if (!ptr)
         {
             setReturnS32(ctx, 8);
@@ -1095,7 +1107,7 @@ namespace ps2_stubs
                        param_5 & 0x3u,
                        (param_2 & 2u) != 0u);
 
-        uint8_t *const ptr = getMemPtr(rdram, envAddr);
+        uint8_t *const ptr = getMemRange(rdram, envAddr, sizeof(env));
         if (!ptr)
         {
             setReturnS32(ctx, 8);

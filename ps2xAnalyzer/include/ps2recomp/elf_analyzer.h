@@ -60,6 +60,7 @@ namespace ps2recomp
     public:
         static std::vector<JumpTable> detectJumpTablesForHeuristics(const std::vector<Instruction> &instructions, const std::vector<Section> &sections, const std::function<bool(uint32_t, uint32_t &)> &readWord);
         static std::unordered_set<std::string> findRecursiveFunctionsForHeuristics(const std::unordered_map<std::string, std::vector<std::string>> &callGraph);
+        static CFG buildCFGForHeuristics(const Function &function, const std::vector<Instruction> &instructions);
 
     private:
         std::string m_elfPath;
@@ -68,8 +69,10 @@ namespace ps2recomp
 
         ElfAnalysisContext m_context;
 
-        std::unordered_set<std::string> m_libFunctions;
-        std::unordered_set<std::string> m_untrackedStubFunctions;
+        std::unordered_set<uint32_t> m_libFunctionStarts;
+        std::unordered_set<uint32_t> m_untrackedStubFunctionStarts;
+        std::map<uint32_t, std::string> m_libSymbolNamesByStart;
+        std::map<uint32_t, std::string> m_untrackedStubSymbolNamesByStart;
         std::unordered_set<uint32_t> m_forceRecompileStarts;
         std::unordered_set<std::string> m_sceSdkFunctionNames;
 
@@ -140,6 +143,7 @@ namespace ps2recomp
         const std::vector<Instruction> &getDecodedInstructions(const Function &function) const;
         std::vector<Instruction> decodeFunction(const Function &function) const;
         CFG buildCFG(const Function &function) const;
+        static CFG buildCFGFromInstructions(const Function &function, const std::vector<Instruction> &instructions);
         std::string formatAddress(uint32_t address) const;
         bool hasMMIInstructions(const Function &function) const;
         bool hasVUInstructions(const Function &function) const;

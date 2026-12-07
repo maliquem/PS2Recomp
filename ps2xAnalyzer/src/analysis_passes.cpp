@@ -16,7 +16,7 @@ namespace ps2recomp
             {
                 const uint32_t upperAddr = inst.immediate << 16;
                 if ((upperAddr >= 0x10000000 && upperAddr < 0x14000000) || // I/O area
-                    (upperAddr >= 0x1F800000 && upperAddr < 0x1F900000))   // Scratchpad RAM
+                    (upperAddr >= 0x70000000 && upperAddr < 0x70004000))   // PS2 Scratchpad RAM
                 {
                     return true;
                 }
@@ -238,18 +238,30 @@ namespace ps2recomp
         {
             const auto &inst = instructions[i];
 
-            if (inst.opcode != OPCODE_SLTIU || i + 2 >= instructions.size())
+            if ((inst.opcode != OPCODE_SLTIU && inst.opcode != OPCODE_SLTI) || i + 2 >= instructions.size())
             {
                 continue;
             }
 
-            const auto &nextInst = instructions[i + 1];
-            if (nextInst.opcode != OPCODE_BNE && nextInst.opcode != OPCODE_BEQ)
+            size_t branchIdx = i + 1;
+            const auto isBoundsBranch = [](uint32_t op) -> bool
             {
-                continue;
+                return op == OPCODE_BNE || op == OPCODE_BEQ ||
+                       op == OPCODE_BNEL || op == OPCODE_BEQL;
+            };
+            if (!isBoundsBranch(instructions[branchIdx].opcode))
+            {
+                if (i + 3 < instructions.size() && isBoundsBranch(instructions[i + 2].opcode))
+                {
+                    branchIdx = i + 2;
+                }
+                else
+                {
+                    continue;
+                }
             }
 
-            for (size_t j = i + 2; j < std::min(i + 10, instructions.size()); j++)
+            for (size_t j = branchIdx + 1; j < std::min(branchIdx + 10, instructions.size()); j++)
             {
                 const auto &loadInst = instructions[j];
                 const bool isLoadWord = (loadInst.opcode == OPCODE_LW);
@@ -275,6 +287,28 @@ namespace ps2recomp
                 }
 
                 uint32_t baseAddr = 0;
+                uint32_t targetBaseReg = loadInst.rs;
+                for (int m = static_cast<int>(j) - 1; m > static_cast<int>(i); m--)
+                {
+                    const auto &adduInst = instructions[static_cast<size_t>(m)];
+                    if (adduInst.opcode == OPCODE_SPECIAL &&
+                        (adduInst.function == SPECIAL_ADDU || adduInst.function == SPECIAL_DADDU) &&
+                        adduInst.rd == loadInst.rs)
+                    {
+                        for (int n = m - 1; n >= static_cast<int>(i); n--)
+                        {
+                            const auto &srcInst = instructions[static_cast<size_t>(n)];
+                            if ((srcInst.opcode == OPCODE_ADDIU || srcInst.opcode == OPCODE_ORI || srcInst.opcode == OPCODE_LUI) &&
+                                (srcInst.rt == adduInst.rs || srcInst.rt == adduInst.rt))
+                            {
+                                targetBaseReg = srcInst.rt;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+
                 for (int k = static_cast<int>(j) - 1; k >= static_cast<int>(i); k--)
                 {
                     const auto &addrInst = instructions[static_cast<size_t>(k)];
@@ -284,29 +318,29 @@ namespace ps2recomp
                     }
 
                     const uint32_t hiPart = (addrInst.immediate << 16);
+                    bool resolvedBase = false;
 
-                    if (static_cast<size_t>(k + 1) < instructions.size())
+                    for (size_t offIdx = static_cast<size_t>(k + 1); offIdx < j; offIdx++)
                     {
-                        const auto &offsetInst = instructions[static_cast<size_t>(k + 1)];
-                        const bool isAddiuOrOri = (offsetInst.opcode == OPCODE_ADDIU || offsetInst.opcode == OPCODE_ORI);
-
-                        if (isAddiuOrOri &&
+                        const auto &offsetInst = instructions[offIdx];
+                        if ((offsetInst.opcode == OPCODE_ADDIU || offsetInst.opcode == OPCODE_ORI) &&
                             offsetInst.rs == addrInst.rt &&
-                            offsetInst.rt == loadInst.rs)
+                            (offsetInst.rt == targetBaseReg || offsetInst.rt == loadInst.rs))
                         {
-                            if (offsetInst.opcode == OPCODE_ADDIU)
-                            {
-                                baseAddr = addSignedImm16(hiPart, offsetInst.immediate);
-                            }
-                            else
-                            {
-                                baseAddr = orUnsignedImm16(hiPart, offsetInst.immediate);
-                            }
+                            baseAddr = (offsetInst.opcode == OPCODE_ADDIU)
+                                           ? addSignedImm16(hiPart, offsetInst.immediate)
+                                           : orUnsignedImm16(hiPart, offsetInst.immediate);
+                            resolvedBase = true;
                             break;
                         }
                     }
 
-                    if (addrInst.rt == loadInst.rs)
+                    if (resolvedBase)
+                    {
+                        break;
+                    }
+
+                    if (addrInst.rt == targetBaseReg || addrInst.rt == loadInst.rs)
                     {
                         baseAddr = addSignedImm16(hiPart, loadInst.immediate);
                         break;

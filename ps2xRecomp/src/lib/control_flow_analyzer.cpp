@@ -149,6 +149,10 @@ namespace ps2recomp
                 const int32_t offsetBytes = (static_cast<int32_t>(static_cast<int16_t>(inst.simmediate)) << 2);
                 const uint32_t target = static_cast<uint32_t>(
                     static_cast<int64_t>(inst.address + 4u) + static_cast<int64_t>(offsetBytes));
+                const bool isLinkBranch =
+                    inst.opcode == OPCODE_REGIMM &&
+                    (inst.rt == REGIMM_BLTZAL || inst.rt == REGIMM_BGEZAL ||
+                     inst.rt == REGIMM_BLTZALL || inst.rt == REGIMM_BGEZALL);
 
                 if (target >= function.start && target < function.end &&
                     instructionAddresses.contains(target))
@@ -159,6 +163,11 @@ namespace ps2recomp
                 else
                 {
                     queueExternalEntryTarget(target);
+                }
+
+                if (isLinkBranch)
+                {
+                    queueResumeEntryTarget(inst.address + 8u);
                 }
             }
             else if (isStaticJump)

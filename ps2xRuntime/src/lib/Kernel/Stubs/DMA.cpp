@@ -59,7 +59,7 @@ namespace ps2_stubs
     void sceDmaGetEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t envAddr = getRegU32(ctx, 4);
-        if (uint8_t *dst = getMemPtr(rdram, envAddr))
+        if (uint8_t *dst = getMemRange(rdram, envAddr, sizeof(g_dmaCurrentEnv)))
         {
             std::lock_guard<std::mutex> lock(g_dmaEnvMutex);
             std::memcpy(dst, &g_dmaCurrentEnv, sizeof(g_dmaCurrentEnv));
@@ -80,7 +80,7 @@ namespace ps2_stubs
     void sceDmaPutEnv(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const uint32_t envAddr = getRegU32(ctx, 4);
-        const uint8_t *src = getConstMemPtr(rdram, envAddr);
+        const uint8_t *src = getConstMemRange(rdram, envAddr, sizeof(SceDmaEnv));
         if (!src || !runtime)
         {
             setReturnS32(ctx, -1);

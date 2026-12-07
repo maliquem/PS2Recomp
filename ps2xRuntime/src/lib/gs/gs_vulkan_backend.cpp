@@ -2007,10 +2007,11 @@ void GSVulkanBackend::destroyVulkan()
         m_zOwners.clear();
         m_zSnapCmds.clear();
         m_presentSnapBufBits.store(0u, std::memory_order_relaxed);
-        for (uint32_t i = 0u; i < 2u; ++i)
+        for (uint32_t i = 0u; i < kRedrawBufCount; ++i)
         {
             destroyBuffer(m_redrawClut[i]);
             destroyBuffer(m_redrawVram[i]);
+            m_redrawSlotLeases[i].reset();
         }
         for (FrameSlot *slot : slots)
         {
@@ -2274,33 +2275,54 @@ void GSVulkanBackend::submitBufferCopyUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuf
     submitBufferCopyRegionsUnlocked(src, dst, &copy, 1u);
 }
 
-void GSVulkanBackend::submitBufferCopyRegionsUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst,
-                                                      const ps2vk::VkBufferCopy *regions, uint32_t regionCount) const
+void GSVulkanBackend::clearCurCountersUnlocked() const
 {
-    if (!regions || regionCount == 0u)
-        return;
-    waitPresentHoldUnlocked();
-    if (!beginCmdUnlocked(m_cur.cmdBuf))
-        return;
-    m_vk.vkCmdCopyBuffer(m_cur.cmdBuf, src, dst, regionCount, regions);
-    if (m_vk.vkEndCommandBuffer(m_cur.cmdBuf) != ps2vk::VK_SUCCESS)
-        return;
-    ps2vk::VkSubmitInfo submitInfo{};
-    submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1u;
-    submitInfo.pCommandBuffers = &m_cur.cmdBuf;
-    if (m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence) == ps2vk::VK_SUCCESS)
-    {
-        // Synchronous: m_cur must be free again before the caller records into it.
-        if (StatWait w{2}; m_vk.vkWaitForFences(m_device, 1u, &m_cur.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
-            m_vk.vkResetFences(m_device, 1u, &m_cur.fence);
-    }
     m_stagingOffset = 0u;
     m_spriteCount = 0u;
     m_triangleCount = 0u;
     m_tileHeaderCount = 0u;
     m_tileIndexCount = 0u;
     hwClearSubmissionUnlocked();
+}
+
+void GSVulkanBackend::resetPendingSubmissionUnlocked() const
+{
+    for (const DepthSnapCmd &sc : m_zSnapCmds)
+        m_zSnapSlots[sc.slotIdx].pendingSubmit = false;
+    m_zSnapCmds.clear();
+    m_cmds.clear();
+    m_reduceCopies.clear();
+    m_cmdWritePages.fill(0ull);
+    m_gpuWritePages.fill(0ull);
+    m_gpuReadPages.fill(0ull);
+    m_gpuClutDirty = false;
+    clearCurCountersUnlocked();
+}
+
+void GSVulkanBackend::submitBufferCopyRegionsUnlocked(ps2vk::VkBuffer src, ps2vk::VkBuffer dst,
+                                                      const ps2vk::VkBufferCopy *regions, uint32_t regionCount) const
+{
+    if (!regions || regionCount == 0u)
+        return;
+    waitPresentHoldUnlocked();
+    if (beginCmdUnlocked(m_cur.cmdBuf))
+    {
+        m_vk.vkCmdCopyBuffer(m_cur.cmdBuf, src, dst, regionCount, regions);
+        if (m_vk.vkEndCommandBuffer(m_cur.cmdBuf) == ps2vk::VK_SUCCESS)
+        {
+            ps2vk::VkSubmitInfo submitInfo{};
+            submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            submitInfo.commandBufferCount = 1u;
+            submitInfo.pCommandBuffers = &m_cur.cmdBuf;
+            if (m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence) == ps2vk::VK_SUCCESS)
+            {
+                // Synchronous: m_cur must be free again before the caller records into it.
+                if (StatWait w{2}; m_vk.vkWaitForFences(m_device, 1u, &m_cur.fence, ps2vk::VK_TRUE, UINT64_MAX) == ps2vk::VK_SUCCESS)
+                    m_vk.vkResetFences(m_device, 1u, &m_cur.fence);
+            }
+        }
+    }
+    clearCurCountersUnlocked();
 }
 
 void GSVulkanBackend::uploadCpuVramPagesUnlocked(const PageMask &pages) const
@@ -2664,6 +2686,9 @@ void GSVulkanBackend::flushPartialContiguousTransferUnlocked() const
     trackHostUploadRectsUnlocked(m_transfer.bitbltbuf.dpsm, m_transfer.bitbltbuf.dbp,
                                  std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
                                  dsax, dsay, rrw, rrh, 0u, m_transferState.copiedPixels);
+    redrawNoteTransferWriteUnlocked(m_transfer.bitbltbuf.dpsm, m_transfer.bitbltbuf.dbp,
+                                    std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
+                                    dsax, dsay, rrw, rrh, 0u, m_transferState.copiedPixels, false);
     materializeDeferredUploadsUnlocked(firstPage, lastPage, false);
     TransferPush tr{};
     tr.mode = 0u;
@@ -2941,6 +2966,7 @@ void GSVulkanBackend::closeTileBatchUnlocked() const
     }
     if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty() || m_uiFallbackHeuristic)
         hwPagesWrittenUnlocked(m_batchWritePages, 1u, m_batchWriteBlocksUsed ? &m_batchWriteBlocks : nullptr);
+    redrawNoteGpuBatchUnlocked(m_batchWritePages, m_batchWriteBlocksUsed ? &m_batchWriteBlocks : nullptr);
     mergeMasks(m_gpuReadPages, m_batchReadPages);
 
     m_batchDraws.clear();
@@ -3202,7 +3228,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     if (uiCopy && uiCopy->raster && uiCopy->buffer)
         uiCopy->raster->copyColorToBuffer(m_presentCmdBuf, uiCopy->slot, reinterpret_cast<uint64_t>(uiCopy->buffer),
                                           uiCopy->srcX, uiCopy->srcY, uiCopy->width, uiCopy->height);
-    const uint32_t rIdx = m_redrawBufIdx & 1u;
+    const uint32_t rIdx = m_redrawBufIdx % kRedrawBufCount;
     if (captureRedraw && m_redrawVram[rIdx].buffer && m_redrawClut[rIdx].buffer &&
         ps2post::smoothMotion.load(std::memory_order_relaxed) && countFrame)
     {
@@ -3259,7 +3285,10 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
 
     const ps2vk::VkCommandBuffer cb = m_cur.cmdBuf;
     if (!beginCmdUnlocked(cb))
+    {
+        resetPendingSubmissionUnlocked();
         return;
+    }
     ++g_stats.submits;
     if (m_tsPool)
     {
@@ -3635,8 +3664,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     if (m_uiRaster)
         m_uiRaster->settle(cb);
 
-    if (!m_cmds.empty())
-        m_gpuVramDirtyForCpu = true;
+    const bool hadCmds = !m_cmds.empty();
 
     if (copyVramToReadback)
     {
@@ -3677,27 +3705,25 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
     if (m_tsPool)
         m_vk.vkCmdWriteTimestamp(cb, ps2vk::VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_tsPool, m_cur.tsQuery + 1u);
     if (m_vk.vkEndCommandBuffer(cb) != ps2vk::VK_SUCCESS)
+    {
+        resetPendingSubmissionUnlocked();
         return;
+    }
 
     ps2vk::VkSubmitInfo submitInfo{};
     submitInfo.sType = ps2vk::VK_STRUCTURE_TYPE_SUBMIT_INFO;
     submitInfo.commandBufferCount = 1u;
     submitInfo.pCommandBuffers = &m_cur.cmdBuf;
     const ps2vk::VkResult submitRes = m_vk.vkQueueSubmit(m_queue, 1u, &submitInfo, m_cur.fence);
-    ++m_submitSerial;
-    for (const DepthSnapCmd &sc : m_zSnapCmds)
+    if (submitRes == ps2vk::VK_SUCCESS)
     {
-        DepthSnapSlot &slot = m_zSnapSlots[sc.slotIdx];
-        slot.pendingSubmit = false;
-        slot.lastSubmitSerial = m_submitSerial;
+        if (hadCmds)
+            m_gpuVramDirtyForCpu = true;
+        ++m_submitSerial;
+        for (const DepthSnapCmd &sc : m_zSnapCmds)
+            m_zSnapSlots[sc.slotIdx].lastSubmitSerial = m_submitSerial;
     }
-    m_zSnapCmds.clear();
-    m_cmds.clear();
-    m_reduceCopies.clear();
-    m_cmdWritePages.fill(0ull);
-    m_gpuWritePages.fill(0ull);
-    m_gpuReadPages.fill(0ull);
-    m_gpuClutDirty = false;
+    resetPendingSubmissionUnlocked();
     if (submitRes == ps2vk::VK_SUCCESS)
     {
         m_cur.tsPending = m_tsPool != nullptr;
@@ -3717,12 +3743,6 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
             m_scaleGarbage.clear();
         }
     }
-    m_stagingOffset = 0u;
-    m_spriteCount = 0u;
-    m_triangleCount = 0u;
-    m_tileHeaderCount = 0u;
-    m_tileIndexCount = 0u;
-    hwClearSubmissionUnlocked();
 #if PS2X_GS_HW
     if (scaled && m_hwRaster && m_hdMgr && (m_hdTouchedBc7Mask | m_hdTouchedRgbaMask) != 0u)
     {
@@ -5906,6 +5926,11 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
     m_sceneZTarget = {};
     m_redrawDraws.clear();
     m_redrawUnsupported = false;
+    m_redrawOverflow = false;
+    m_redrawGpuWrittenBlocks.fill(0u);
+    if (!m_redrawBlockGen.empty())
+        std::fill(m_redrawBlockGen.begin(), m_redrawBlockGen.end(), 0u);
+    m_redrawClutGen.fill(0u);
     hdClearAllGpuWrittenUnlocked();
     m_drawTagHashCache.clear();
     m_drawTagGpuWrittenPages.fill(0ull);
@@ -5953,6 +5978,11 @@ void GSVulkanBackend::Reset()
     m_hdUploadRects.clear();
     m_redrawDraws.clear();
     m_redrawUnsupported = false;
+    m_redrawOverflow = false;
+    m_redrawGpuWrittenBlocks.fill(0u);
+    if (!m_redrawBlockGen.empty())
+        std::fill(m_redrawBlockGen.begin(), m_redrawBlockGen.end(), 0u);
+    m_redrawClutGen.fill(0u);
     hdClearAllGpuWrittenUnlocked();
     m_drawTagHashCache.clear();
     m_drawTagGpuWrittenPages.fill(0ull);
@@ -6121,6 +6151,7 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
     m_cmds.push_back(cmd);
     setPageRange(m_gpuReadPages, clutFirst, clutLast);
     m_gpuClutDirty = true;
+    redrawNoteClutWriteUnlocked(clutWritten);
     if (!m_drawTagHashes.empty() && shadowMirrorActiveUnlocked() && maskOverlapsRange(m_drawTagGpuWrittenPages, clutFirst, clutLast) && m_vram)
     {
         syncGpuToCpuUnlocked();
@@ -6328,6 +6359,29 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         }
         if (m_cpuVramDirtyForGpu)
             syncCpuToGpuUnlocked();
+        auto noteLocalCopyHazard = [&]() {
+            if (!ps2post::smoothMotion.load(std::memory_order_relaxed))
+                return;
+            bool srcFromGpu = false;
+            if (command.trxpos.ssax + rrw <= 2048u && command.trxpos.ssay + rrh <= 2048u)
+            {
+                BlockMask sBlk{};
+                stampBlockRect(command.bitbltbuf.spsm, command.bitbltbuf.sbp, sbw,
+                               static_cast<int32_t>(command.trxpos.ssax), static_cast<int32_t>(command.trxpos.ssay),
+                               static_cast<int32_t>(command.trxpos.ssax + rrw - 1u),
+                               static_cast<int32_t>(command.trxpos.ssay + rrh - 1u), &sBlk);
+                for (uint32_t p = srcFirst; p <= srcLast && p < 512u && !srcFromGpu; ++p)
+                    srcFromGpu = (m_redrawGpuWrittenBlocks[p] & sBlk[p]) != 0u;
+            }
+            else
+            {
+                for (uint32_t p = srcFirst; p <= srcLast && p < 512u && !srcFromGpu; ++p)
+                    srcFromGpu = m_redrawGpuWrittenBlocks[p] != 0u;
+            }
+            redrawNoteTransferWriteUnlocked(command.bitbltbuf.dpsm, command.bitbltbuf.dbp, dbw,
+                                            command.trxpos.dsax, command.trxpos.dsay, rrw, rrh, 0u,
+                                            rrw * rrh, srcFromGpu);
+        };
         if (overlaps)
         {
             PageMask dst{};
@@ -6349,6 +6403,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
             }
             if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
                 hwPagesWrittenUnlocked(dst, 2u);
+            noteLocalCopyHazard();
             trackLocalCopyUploadRectsUnlocked(command);
             if (shadowMirrorActiveUnlocked())
             {
@@ -6468,6 +6523,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         invalidateScaledPagesUnlocked(dst);
         if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
             hwPagesWrittenUnlocked(dst, 2u);
+        noteLocalCopyHazard();
         trackLocalCopyUploadRectsUnlocked(command);
         hdMirrorLocalCopyUnlocked(command);
 
@@ -6601,6 +6657,7 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
             hdMirrorHostUploadUnlocked(dpsm, dbp, dbw, dsax, dsay, rrw, rrh, 0u, totalPixels,
                                        static_cast<const uint8_t *>(m_cur.uploadStaging.mapped) + m_activeTransferStagingOff);
             trackHostUploadRectsUnlocked(dpsm, dbp, dbw, dsax, dsay, rrw, rrh, 0u, totalPixels);
+            redrawNoteTransferWriteUnlocked(dpsm, dbp, dbw, dsax, dsay, rrw, rrh, 0u, totalPixels, false);
             uint32_t firstPage = 0u, lastPage = 0u;
             computePsmPageRange(dpsm, dbp, dbw, dsax, dsay, dsax + rrw - 1u, dsay + rrh - 1u, firstPage, lastPage);
 
@@ -6725,6 +6782,9 @@ void GSVulkanBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
         trackHostUploadRectsUnlocked(dpsm, m_transfer.bitbltbuf.dbp,
                                      std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
                                      dsax, dsay, rrw, rrh, startPixel, pixelsInChunk);
+        redrawNoteTransferWriteUnlocked(dpsm, m_transfer.bitbltbuf.dbp,
+                                        std::max<uint32_t>(m_transfer.bitbltbuf.dbw, 1u),
+                                        dsax, dsay, rrw, rrh, startPixel, pixelsInChunk, false);
     }
 
     m_transferState.copiedPixels = copied;
@@ -8795,6 +8855,299 @@ void GSVulkanBackend::hwResetTargetsUnlocked() const
     m_hwShelf = {};
 }
 
+void GSVulkanBackend::scanRedrawTexBlocksUnlocked(const GSRedrawDraw &rd, uint32_t &outGen, bool &outGpuWritten) const
+{
+    outGen = 0u;
+    outGpuWritten = false;
+    const uint32_t tbw = std::max<uint32_t>(rd.texMeta & 0x3Fu, 1u);
+    const uint32_t tpsm = (rd.texMeta >> 6u) & 0x3Fu;
+    const int32_t tw = std::max<int32_t>(1, static_cast<int32_t>(rd.texDim & 0xFFFFu));
+    const int32_t th = std::max<int32_t>(1, static_cast<int32_t>(rd.texDim >> 16u));
+    if (tw <= 2048 && th <= 2048)
+    {
+        BlockMask texBlk{};
+        stampBlockRect(tpsm, rd.tbp0, tbw, 0, 0, tw - 1, th - 1, &texBlk);
+        for (uint32_t p = 0u; p < 512u; ++p)
+        {
+            uint32_t bm = texBlk[p];
+            if (bm == 0u)
+                continue;
+            if ((m_redrawGpuWrittenBlocks[p] & bm) != 0u)
+                outGpuWritten = true;
+            if (!m_redrawBlockGen.empty())
+            {
+                const uint32_t base = p * 32u;
+                for (; bm; bm &= bm - 1u)
+                    outGen = std::max(outGen, m_redrawBlockGen[base + static_cast<uint32_t>(std::countr_zero(bm))]);
+            }
+        }
+        return;
+    }
+    for (uint32_t p = rd.texFirst; p <= rd.texLast && p < 512u; ++p)
+    {
+        if (m_redrawGpuWrittenBlocks[p] != 0u)
+            outGpuWritten = true;
+        if (!m_redrawBlockGen.empty())
+        {
+            const uint32_t base = p * 32u;
+            for (uint32_t k = 0u; k < 32u; ++k)
+                outGen = std::max(outGen, m_redrawBlockGen[base + k]);
+        }
+    }
+}
+
+void GSVulkanBackend::redrawNoteTransferWriteUnlocked(uint8_t dpsm, uint32_t dbp, uint32_t dbw,
+                                                      uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                                      uint32_t startPixel, uint32_t pixelCount, bool markGpuWritten) const
+{
+    if (!ps2post::smoothMotion.load(std::memory_order_relaxed) || rrw == 0u || rrh == 0u || pixelCount == 0u)
+        return;
+    if (m_redrawBlockGen.empty())
+        m_redrawBlockGen.assign(16384u, 0u);
+    const uint32_t strideBw = std::max(dbw, 1u);
+    const uint32_t yStart = dsay + (startPixel / rrw);
+    const uint32_t yEnd = dsay + ((startPixel + pixelCount - 1u) / rrw);
+    if (dsax < 2048u && yStart < 2048u && dsax + rrw <= 2048u && yEnd < 2048u)
+    {
+        BlockMask blk{};
+        stampBlockRect(dpsm, dbp, strideBw, static_cast<int32_t>(dsax), static_cast<int32_t>(yStart),
+                       static_cast<int32_t>(dsax + rrw - 1u), static_cast<int32_t>(yEnd), &blk);
+        for (uint32_t p = 0u; p < 512u; ++p)
+        {
+            uint32_t bm = blk[p];
+            if (bm == 0u)
+                continue;
+            if (markGpuWritten)
+                m_redrawGpuWrittenBlocks[p] |= bm;
+            else
+                m_redrawGpuWrittenBlocks[p] &= ~bm;
+            const uint32_t base = p * 32u;
+            for (; bm; bm &= bm - 1u)
+                ++m_redrawBlockGen[base + static_cast<uint32_t>(std::countr_zero(bm))];
+        }
+        return;
+    }
+    uint32_t firstPage = 0u, lastPage = 0u;
+    computePsmPageRange(dpsm, dbp, strideBw, dsax, yStart, dsax + rrw - 1u, yEnd, firstPage, lastPage);
+    for (uint32_t p = firstPage; p <= lastPage && p < 512u; ++p)
+    {
+        m_redrawGpuWrittenBlocks[p] = markGpuWritten ? 0xFFFFFFFFu : 0u;
+        const uint32_t base = p * 32u;
+        for (uint32_t k = 0u; k < 32u; ++k)
+            ++m_redrawBlockGen[base + k];
+    }
+}
+
+void GSVulkanBackend::redrawNoteGpuBatchUnlocked(const PageMask &pages, const BlockMask *blocks) const
+{
+    if (!ps2post::smoothMotion.load(std::memory_order_relaxed))
+        return;
+    if (m_redrawBlockGen.empty())
+        m_redrawBlockGen.assign(16384u, 0u);
+    for (uint32_t w = 0u; w < pages.size(); ++w)
+    {
+        for (uint64_t bits = pages[w]; bits; bits &= bits - 1ull)
+        {
+            const uint32_t p = w * 64u + static_cast<uint32_t>(std::countr_zero(bits));
+            if (p >= 512u)
+                continue;
+            uint32_t bm = blocks ? (*blocks)[p] : 0xFFFFFFFFu;
+            if (bm == 0u)
+                continue;
+            m_redrawGpuWrittenBlocks[p] |= bm;
+            const uint32_t base = p * 32u;
+            for (; bm; bm &= bm - 1u)
+                ++m_redrawBlockGen[base + static_cast<uint32_t>(std::countr_zero(bm))];
+        }
+    }
+}
+
+void GSVulkanBackend::pushRedrawDrawUnlocked(GSRedrawDraw rd) const
+{
+    const int blend = rd.hwKey & 3;
+    const int rgbMask = (rd.hwKey >> 2) & 7;
+    const bool msk = (rd.hwKey & gshw::kKeyMsk) != 0;
+    const bool hasTex = (rd.hwKey & gshw::kKeyTex) != 0;
+    const bool alphaTest = ((rd.hwKey >> 9) & 1) != 0;
+    const int ztst = (rd.hwKey >> 6) & 3;
+    const bool zwrt = ((rd.hwKey >> 8) & 1) != 0;
+    const bool isOpaqueFullClear =
+        !rd.isTriangle && blend == 0 && rgbMask == 7 && !msk && !hasTex && !alphaTest && ztst == 1 && zwrt &&
+        rd.scissorX0 <= 0 && rd.scissorY0 <= 0 &&
+        rd.scissorX1 + 1 >= std::min<int32_t>(int32_t(std::max<uint32_t>(rd.fbw, 1u) * 64u), 512) &&
+        rd.scissorY1 + 1 >= 200 &&
+        rd.binX0 <= rd.scissorX0 && rd.binY0 <= rd.scissorY0 &&
+        rd.binX1 >= rd.scissorX1 && rd.binY1 >= rd.scissorY1;
+    if (isOpaqueFullClear && !m_redrawDraws.empty())
+    {
+        // Prune stale unconsumed frames targeting this same FBP once an unconditional full clear overwrites it.
+        m_redrawDraws.erase(
+            std::remove_if(m_redrawDraws.begin(), m_redrawDraws.end(),
+                           [&](const GSRedrawDraw &prev) { return prev.fbp == rd.fbp; }),
+            m_redrawDraws.end());
+        if (m_redrawDraws.empty())
+            m_redrawOverflow = false;
+    }
+    if (m_redrawDraws.size() >= 65536u)
+    {
+        if (rd.drawTag == GSDrawTag::Scene)
+            m_redrawOverflow = true;
+        return;
+    }
+    captureRedrawTexStateUnlocked(rd);
+    m_redrawDraws.push_back(std::move(rd));
+}
+
+std::shared_ptr<GSRedrawSnapshot> GSVulkanBackend::consumeRedrawSnapUnlocked(
+    uint32_t displayFbp, uint32_t sourceFbp, uint32_t fbw, uint32_t width, uint32_t height,
+    uint32_t psm, uint32_t originX, uint32_t originY, uint32_t scale,
+    const std::vector<uint32_t> &candBlocks, std::vector<GSRedrawDraw> *heldCandOut,
+    uint32_t &outRedrawEpoch, bool attachGpuBuffers) const
+{
+    auto snap = std::make_shared<GSRedrawSnapshot>();
+    snap->displayFbp = displayFbp;
+    snap->sourceFbp = sourceFbp;
+    snap->fbw = fbw;
+    snap->psm = psm;
+    snap->width = width;
+    snap->height = height;
+    snap->originX = originX;
+    snap->originY = originY;
+    snap->scale = scale;
+    snap->drawSequence = ++m_redrawSeq;
+    snap->hasUnsupportedDraws = m_redrawUnsupported;
+    snap->hasTruncatedDraws = m_redrawOverflow;
+    m_redrawOverflow = false;
+    outRedrawEpoch = ++m_redrawEpoch;
+    const uint32_t rIdx = m_redrawBufIdx % kRedrawBufCount;
+    if (attachGpuBuffers)
+    {
+        snap->vramBuffer = handleBits(m_redrawVram[rIdx].buffer);
+        snap->clutBuffer = handleBits(m_redrawClut[rIdx].buffer);
+        if (const std::shared_ptr<std::atomic<uint32_t>> &lease = m_redrawSlotLeases[rIdx])
+        {
+            lease->fetch_add(1u, std::memory_order_acq_rel);
+            snap->memoryLease = std::shared_ptr<const void>(
+                lease.get(), [lease](const void *) { lease->fetch_sub(1u, std::memory_order_release); });
+        }
+    }
+    snap->hdPackDir = m_hdPackDir;
+    snap->hdGameId = m_hdGameId;
+    const uint32_t srcBlock = GSInternal::framePageBaseToBlock(sourceFbp);
+    const uint32_t dispBlock = GSInternal::framePageBaseToBlock(displayFbp);
+    snap->draws.reserve(m_redrawDraws.size());
+    size_t keep = 0u;
+    for (size_t i = 0u; i < m_redrawDraws.size(); ++i)
+    {
+        const GSRedrawDraw &rd = m_redrawDraws[i];
+        const bool isCand = !candBlocks.empty() &&
+                            std::find(candBlocks.begin(), candBlocks.end(), rd.fbp) != candBlocks.end();
+        if (isCand && heldCandOut)
+            heldCandOut->push_back(rd);
+        if (rd.fbp == srcBlock || rd.fbp == dispBlock)
+            snap->draws.push_back(rd);
+        else if (!isCand && (outRedrawEpoch - rd.frameEpoch) <= 2u)
+        {
+            if (keep != i)
+                m_redrawDraws[keep] = rd;
+            ++keep;
+        }
+    }
+    m_redrawDraws.resize(keep);
+    redrawRefreshDrawHazardsUnlocked(*snap);
+    m_redrawUnsupported = false;
+    return snap;
+}
+
+std::shared_ptr<GSRedrawSnapshot> GSVulkanBackend::ConsumeRedrawSnapshotForTests(uint32_t displayFbp, uint32_t sourceFbp)
+{
+    uint32_t epoch = 0u;
+    return consumeRedrawSnapUnlocked(displayFbp, sourceFbp, 10u, 640u, 224u, 0u, 0u, 0u, 1u, {}, nullptr, epoch, false);
+}
+
+void GSVulkanBackend::NoteRedrawTransferForTests(uint32_t dbp, uint32_t dbw, uint32_t dpsm,
+                                                 uint32_t dsax, uint32_t dsay, uint32_t rrw, uint32_t rrh,
+                                                 uint32_t startPixel, uint32_t pixelCount, bool markGpuWritten)
+{
+    redrawNoteTransferWriteUnlocked(static_cast<uint8_t>(dpsm), dbp, dbw,
+                                    dsax, dsay, rrw, rrh, startPixel, pixelCount, markGpuWritten);
+}
+
+void GSVulkanBackend::NoteRedrawGpuBatchForTests(uint32_t page, uint32_t blockMask)
+{
+    if (page >= 512u)
+        return;
+    PageMask pages{};
+    pages[page >> 6u] = 1ull << (page & 63u);
+    BlockMask blocks{};
+    blocks[page] = blockMask;
+    redrawNoteGpuBatchUnlocked(pages, &blocks);
+}
+
+void GSVulkanBackend::redrawNoteClutWriteUnlocked(uint32_t groupMask) const
+{
+    if (!ps2post::smoothMotion.load(std::memory_order_relaxed))
+        return;
+    for (uint32_t m = groupMask; m; m &= m - 1u)
+        ++m_redrawClutGen[static_cast<uint32_t>(std::countr_zero(m))];
+}
+
+uint64_t GSVulkanBackend::scanRedrawClutGenUnlocked(uint32_t texMeta) const
+{
+    const uint32_t tpsm = (texMeta >> 6u) & 0x3Fu;
+    const uint32_t csa = (texMeta >> 16u) & 0x1Fu;
+    const uint32_t cpsm = (texMeta >> 21u) & 0x3Fu;
+    uint32_t mask = hwClutGroupMask(tpsm, cpsm, csa);
+    uint64_t sum = 0u;
+    for (; mask; mask &= mask - 1u)
+        sum += m_redrawClutGen[static_cast<uint32_t>(std::countr_zero(mask))];
+    return sum;
+}
+
+void GSVulkanBackend::captureRedrawTexStateUnlocked(GSRedrawDraw &rd) const
+{
+    rd.frameEpoch = m_redrawEpoch;
+    rd.texWriteGen = 0u;
+    rd.clutWriteGen = 0u;
+    rd.texFromGpuFb = false;
+    rd.vramTexInvalidated = false;
+    if (!rd.usesVramTex)
+        return;
+    scanRedrawTexBlocksUnlocked(rd, rd.texWriteGen, rd.texFromGpuFb);
+    rd.clutWriteGen = scanRedrawClutGenUnlocked(rd.texMeta);
+}
+
+void GSVulkanBackend::redrawRefreshDrawHazardsUnlocked(GSRedrawSnapshot &snap) const
+{
+    uint32_t prevTbp = UINT32_MAX, prevMeta = 0u, prevDim = 0u, prevFirst = 0u, prevLast = 0u;
+    uint32_t curGen = 0u;
+    uint64_t curClutGen = 0u;
+    bool curGpu = false;
+    for (GSRedrawDraw &rd : snap.draws)
+    {
+        if (!rd.usesVramTex)
+            continue;
+        if (rd.texFromGpuFb)
+        {
+            rd.vramTexInvalidated = true;
+            continue;
+        }
+        if (rd.tbp0 != prevTbp || rd.texMeta != prevMeta || rd.texDim != prevDim ||
+            rd.texFirst != prevFirst || rd.texLast != prevLast)
+        {
+            prevTbp = rd.tbp0;
+            prevMeta = rd.texMeta;
+            prevDim = rd.texDim;
+            prevFirst = rd.texFirst;
+            prevLast = rd.texLast;
+            scanRedrawTexBlocksUnlocked(rd, curGen, curGpu);
+            curClutGen = scanRedrawClutGenUnlocked(rd.texMeta);
+        }
+        if (curGpu || curGen != rd.texWriteGen || curClutGen != rd.clutWriteGen)
+            rd.vramTexInvalidated = true;
+    }
+}
+
 void GSVulkanBackend::hwPagesWrittenUnlocked(const PageMask &pages, uint8_t why, const BlockMask *blocks) const
 {
     ++m_hwGenTick; // shortcut: wraps after 2^32 writes, a stale hit then needs an entry that old; reset it when it matters
@@ -8919,6 +9272,19 @@ void GSVulkanBackend::recordLineUnlocked(const GSPrimitiveBatch &batch)
         return;
     }
     GSInternal::lineRuns(batch, emit);
+}
+
+bool GSVulkanBackend::hasBatchHazardUnlocked(uint32_t frameKey, bool texHazard,
+                                             uint32_t fbFirst, uint32_t fbLast,
+                                             uint32_t zFirst, uint32_t zLast, bool zmask) const
+{
+    return (!m_batchDraws.empty() || m_hwSplit) &&
+           (texHazard ||
+            (m_batchFrameKey != frameKey &&
+             (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
+              maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
+              maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
+              (!zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
 }
 
 void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
@@ -9170,13 +9536,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                                              std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, texHazard);
         }
         const bool batchHazard =
-            (!m_batchDraws.empty() || m_hwSplit) &&
-            (texHazard ||
-             (m_batchFrameKey != frameKey &&
-              (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
-               maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
-               maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
-               (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast)))));
+            hasBatchHazardUnlocked(frameKey, texHazard, fbFirst, fbLast, zFirst, zLast, ctx.zbuf.zmask);
         if (batchHazard)
         {
             statClose(texHazard ? kCloseTex : kCloseFrame);
@@ -9355,7 +9715,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t idx = m_spriteCount++;
     static_cast<GpuSpriteDraw *>(m_cur.spriteBuf.mapped)[idx] = d;
-    if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) && m_redrawDraws.size() < 65536u)
+    if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) &&
+        (m_redrawDraws.size() < 65536u || (!state.prim.tme && !state.prim.abe)))
     {
         static_assert(sizeof(GpuSpriteDraw) <= sizeof(GSRedrawDraw::gpuDraw), "GpuSpriteDraw fits in GSRedrawDraw");
         int rKey = hwKey;
@@ -9419,12 +9780,16 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             rd.s[0] = u0f; rd.t[0] = v0f;
             rd.s[1] = u1f; rd.t[1] = v1f;
             std::memcpy(rd.gpuDraw, &d, sizeof(d));
-            m_redrawDraws.push_back(rd);
+            pushRedrawDrawUnlocked(std::move(rd));
         }
         else if (state.drawTag == GSDrawTag::Scene)
         {
             m_redrawUnsupported = true;
         }
+    }
+    else if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) && state.drawTag == GSDrawTag::Scene)
+    {
+        m_redrawOverflow = true;
     }
     if (m_keepRecords)
     {
@@ -9706,12 +10071,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                                              std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, texHazard);
         }
         const bool batchHazard =
-            ((!m_batchDraws.empty() || (noPass1x && m_hwSplit)) && texHazard) ||
-            (!m_batchDraws.empty() && m_batchFrameKey != frameKey &&
-             (maskOverlapsRange(m_batchWritePages, fbFirst, fbLast) ||
-              maskOverlapsRange(m_batchWritePages, zFirst, zLast) ||
-              maskOverlapsRange(m_batchReadPages, fbFirst, fbLast) ||
-              (!ctx.zbuf.zmask && maskOverlapsRange(m_batchReadPages, zFirst, zLast))));
+            hasBatchHazardUnlocked(frameKey, texHazard, fbFirst, fbLast, zFirst, zLast, ctx.zbuf.zmask);
         if (batchHazard)
         {
             statClose(texHazard ? kCloseTex : kCloseFrame);
@@ -9826,7 +10186,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
 
     const uint32_t idx = m_triangleCount++;
     static_cast<GpuTriangleDraw *>(m_cur.triangleBuf.mapped)[idx] = d;
-    if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) && m_redrawDraws.size() < 65536u)
+    if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) &&
+        (m_redrawDraws.size() < 65536u || (!state.prim.tme && !state.prim.abe)))
     {
         static_assert(sizeof(GpuTriangleDraw) <= sizeof(GSRedrawDraw::gpuDraw), "GpuTriangleDraw fits in GSRedrawDraw");
         int rKey = hwKey;
@@ -9895,12 +10256,16 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                 rd.q[vi] = batch.vertices[vi].q;
             }
             std::memcpy(rd.gpuDraw, &d, sizeof(d));
-            m_redrawDraws.push_back(rd);
+            pushRedrawDrawUnlocked(std::move(rd));
         }
         else if (state.drawTag == GSDrawTag::Scene)
         {
             m_redrawUnsupported = true;
         }
+    }
+    else if (!routedUi && ps2post::smoothMotion.load(std::memory_order_relaxed) && state.drawTag == GSDrawTag::Scene)
+    {
+        m_redrawOverflow = true;
     }
     if (m_keepRecords)
     {
@@ -10855,18 +11220,33 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                                           [](const GSRedrawDraw &d) { return d.isTexFb; });
         if (anyTexFb && noPass1xUnlocked() && !m_dirty1x.empty())
             reduceUnlocked(m_dirty1x, kRTex);
-        m_redrawBufIdx ^= 1u;
-        const uint32_t rIdx = m_redrawBufIdx & 1u;
-        wantRedrawSnap = ensureHostBuffer(m_redrawVram[rIdx], kVramBytes,
-                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                              ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                          false) &&
-                         ensureHostBuffer(m_redrawClut[rIdx], kClutBytes,
-                                          ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                                              ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                          false);
+        uint32_t rIdx = kRedrawBufCount;
+        for (uint32_t step = 0u; step < kRedrawBufCount; ++step)
+        {
+            const uint32_t cand = (m_redrawBufIdx + 1u + step) % kRedrawBufCount;
+            if (!m_redrawSlotLeases[cand])
+                m_redrawSlotLeases[cand] = std::make_shared<std::atomic<uint32_t>>(0u);
+            if (m_redrawSlotLeases[cand]->load(std::memory_order_acquire) == 0u)
+            {
+                rIdx = cand;
+                break;
+            }
+        }
+        wantRedrawSnap = (rIdx < kRedrawBufCount);
+        if (wantRedrawSnap)
+        {
+            m_redrawBufIdx = rIdx;
+            wantRedrawSnap = ensureHostBuffer(m_redrawVram[rIdx], kVramBytes,
+                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                  ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                  ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                              false) &&
+                             ensureHostBuffer(m_redrawClut[rIdx], kClutBytes,
+                                              ps2vk::VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                                                  ps2vk::VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                                                  ps2vk::VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                              false);
+        }
         // Materialize and submit any pending GS work once per present so m_redrawVram has it
         // without disabling stagingTexOff mid-frame.
         if (wantRedrawSnap && (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 ||
@@ -10996,28 +11376,29 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     };
     std::shared_ptr<GSRedrawSnapshot> frameRedrawSnap;
     std::vector<GSRedrawDraw> heldCandDraws;
+    uint32_t redrawEpochAtConsume = 0u;
+    auto restoreHeldCandUnlocked = [&](uint32_t skipBlock) {
+        if (heldCandDraws.empty())
+            return;
+        std::vector<GSRedrawDraw> restore;
+        restore.reserve(heldCandDraws.size());
+        for (const GSRedrawDraw &rd : heldCandDraws)
+        {
+            if (rd.fbp != skipBlock && (redrawEpochAtConsume - rd.frameEpoch) <= 2u)
+                restore.push_back(rd);
+        }
+        if (!restore.empty() && m_redrawDraws.size() < 65536u)
+        {
+            const size_t room = 65536u - m_redrawDraws.size();
+            if (restore.size() > room)
+                restore.resize(room);
+            m_redrawDraws.insert(m_redrawDraws.begin(), restore.begin(), restore.end());
+        }
+        heldCandDraws.clear();
+    };
     auto consumeRedrawSnap = [&]() {
         if (wantRedrawSnap)
         {
-            auto snap = std::make_shared<GSRedrawSnapshot>();
-            snap->displayFbp = displayFbp;
-            snap->sourceFbp = sourceFbp;
-            snap->fbw = push.crt1.pitch ? push.crt1.pitch : 10u;
-            snap->psm = push.crt1.psm;
-            snap->width = presentWidth;
-            snap->height = presentHeight;
-            snap->originX = push.crt1.originX;
-            snap->originY = push.crt1.originY;
-            snap->scale = scale;
-            snap->drawSequence = ++m_redrawSeq;
-            snap->hasUnsupportedDraws = m_redrawUnsupported;
-            const uint32_t rIdx = m_redrawBufIdx & 1u;
-            snap->vramBuffer = handleBits(m_redrawVram[rIdx].buffer);
-            snap->clutBuffer = handleBits(m_redrawClut[rIdx].buffer);
-            snap->hdPackDir = m_hdPackDir;
-            snap->hdGameId = m_hdGameId;
-            const uint32_t srcBlock = GSInternal::framePageBaseToBlock(sourceFbp);
-            const uint32_t dispBlock = GSInternal::framePageBaseToBlock(displayFbp);
             std::vector<uint32_t> candBlocks;
             if (gpuCandFallback)
             {
@@ -11030,32 +11411,17 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                         candBlocks.push_back(cb);
                 }
             }
-            snap->draws.reserve(m_redrawDraws.size());
-            size_t keep = 0u;
-            for (size_t i = 0u; i < m_redrawDraws.size(); ++i)
-            {
-                const GSRedrawDraw &rd = m_redrawDraws[i];
-                const bool isCand = !candBlocks.empty() &&
-                                    std::find(candBlocks.begin(), candBlocks.end(), rd.fbp) != candBlocks.end();
-                if (isCand)
-                    heldCandDraws.push_back(rd);
-                if (rd.fbp == srcBlock || rd.fbp == dispBlock)
-                    snap->draws.push_back(rd);
-                else if (!isCand)
-                {
-                    if (keep != i)
-                        m_redrawDraws[keep] = rd;
-                    ++keep;
-                }
-            }
-            m_redrawDraws.resize(keep);
-            m_redrawUnsupported = false;
-            frameRedrawSnap = std::move(snap);
+            const uint32_t fbw = push.crt1.pitch ? push.crt1.pitch : 10u;
+            frameRedrawSnap = consumeRedrawSnapUnlocked(
+                displayFbp, sourceFbp, fbw, presentWidth, presentHeight, push.crt1.psm,
+                push.crt1.originX, push.crt1.originY, scale,
+                candBlocks, &heldCandDraws, redrawEpochAtConsume, true);
         }
         else
         {
             m_redrawDraws.clear();
             m_redrawUnsupported = false;
+            m_redrawOverflow = false;
         }
     };
     if (hold || !mayFallback)
@@ -11170,6 +11536,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             // m_mutex was kept through the fence (no copy buffer, or the old path under test).
             if (!anyNonBlack)
             {
+                restoreHeldCandUnlocked(UINT32_MAX);
                 PresentationFrame fb = presentCpuFallbackUnlocked(request, gpuOut);
                 if (gpuOut)
                 {
@@ -11183,6 +11550,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         else if (anyNonBlack)
         {
             lock.lock();
+            restoreHeldCandUnlocked(UINT32_MAX);
             if (submitted)
             {
                 frameZ = resolvePresentedZ(true);
@@ -11305,6 +11673,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                                 candDraws.push_back(rd);
                         }
                         frameRedrawSnap->draws = std::move(candDraws);
+                        redrawRefreshDrawHazardsUnlocked(*frameRedrawSnap);
                     }
                     if (gpuOut && !request.movie && !m_hdrLights.empty())
                     {
@@ -11322,22 +11691,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
                     break;
                 }
             }
-            if (!heldCandDraws.empty())
-            {
-                std::vector<GSRedrawDraw> restore;
-                for (const GSRedrawDraw &rd : heldCandDraws)
-                {
-                    if (rd.fbp != consumedCandBlock)
-                        restore.push_back(rd);
-                }
-                if (!restore.empty() && m_redrawDraws.size() < 65536u)
-                {
-                    const size_t room = 65536u - m_redrawDraws.size();
-                    if (restore.size() > room)
-                        restore.resize(room);
-                    m_redrawDraws.insert(m_redrawDraws.begin(), restore.begin(), restore.end());
-                }
-            }
+            restoreHeldCandUnlocked(consumedCandBlock);
             m_presentHold = false;
             lock.unlock();
             m_presentHoldCv.notify_all();
@@ -11345,6 +11699,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         else
         {
             lock.lock();
+            restoreHeldCandUnlocked(UINT32_MAX);
             PresentationFrame fallback;
             if (presentHeldFallbackUnlocked(lock, request, gpuOut, scale, fallbackCheck != 0, fallback))
             {

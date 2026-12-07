@@ -3,6 +3,7 @@
 #include "ps2_runtime_macros.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "ps2x/state_archive.h"
 #include "runtime/ee_scheduler.h"
 
 #include <array>
@@ -1589,6 +1590,519 @@ void register_ps2_runtime_kernel_tests()
             t.Equals(static_cast<uint32_t>(getRegS32(env.ctx, 2)),
                      kExpectedHandler,
                      "GetEntryAddress should read and return the handler address from the table");
+        });
+
+        tc.Run("TerminateThread clears owned stack and StartThread reallocates safely (A27)", [](TestCase &t)
+        {
+            static constexpr uint32_t K_A27_MAIN = 0x310000u;
+            static constexpr uint32_t K_A27_WORKER = 0x310010u;
+            static int sStage = 0;
+            static int sWorkerId = 0;
+            static int sRuns = 0;
+            static uint32_t sStack1 = 0u;
+            static uint32_t sStackAfterTerm = 0u;
+            static uint32_t sStack2 = 0u;
+            static uint32_t sWorkerObservedSp = 0u;
+
+            sStage = 0;
+            sWorkerId = 0;
+            sRuns = 0;
+            sStack1 = 0u;
+            sStackAfterTerm = 0u;
+            sStack2 = 0u;
+            sWorkerObservedSp = 0u;
+
+            auto a27Worker = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                const int runIndex = ++sRuns;
+                if (runIndex == 1)
+                {
+                    SleepThread(rdram, ctx, runtime);
+                    return;
+                }
+                sWorkerObservedSp = ::getRegU32(ctx, 29);
+                ctx->pc = 0u;
+            };
+
+            auto a27Main = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                constexpr uint32_t kParamAddr = 0x00008000u;
+                constexpr uint32_t kStatusAddr = 0x00008100u;
+
+                if (sStage == 0)
+                {
+                    sStage = 1;
+                    setRegU32(*ctx, 4, 0u);
+                    setRegU32(*ctx, 5, 50u);
+                    ChangeThreadPriority(rdram, ctx, runtime);
+
+                    EeThreadCreateAbi param{};
+                    param.func = K_A27_WORKER;
+                    param.stack = 0u;
+                    param.stack_size = 0x1000;
+                    param.initial_priority = 20;
+                    param.current_priority = 20;
+                    std::memcpy(rdram + kParamAddr, &param, sizeof(param));
+                    setRegU32(*ctx, 4, kParamAddr);
+                    CreateThread(rdram, ctx, runtime);
+                    sWorkerId = getRegS32(*ctx, 2);
+
+                    setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                    setRegU32(*ctx, 5, 0u);
+                    StartThread(rdram, ctx, runtime);
+                    return;
+                }
+
+                if (sStage == 1)
+                {
+                    sStage = 2;
+                    setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                    setRegU32(*ctx, 5, kStatusAddr);
+                    ReferThreadStatus(rdram, ctx, runtime);
+                    EeThreadStatusAbi st1{};
+                    std::memcpy(&st1, rdram + kStatusAddr, sizeof(st1));
+                    sStack1 = st1.stack;
+
+                    setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                    TerminateThread(rdram, ctx, runtime);
+
+                    setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                    setRegU32(*ctx, 5, kStatusAddr);
+                    ReferThreadStatus(rdram, ctx, runtime);
+                    EeThreadStatusAbi stTerm{};
+                    std::memcpy(&stTerm, rdram + kStatusAddr, sizeof(stTerm));
+                    sStackAfterTerm = stTerm.stack;
+
+                    (void)runtime->guestMalloc(0x1000u, 16u);
+                    setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                    setRegU32(*ctx, 5, 0u);
+                    StartThread(rdram, ctx, runtime);
+                    return;
+                }
+
+                setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                setRegU32(*ctx, 5, kStatusAddr);
+                ReferThreadStatus(rdram, ctx, runtime);
+                EeThreadStatusAbi st2{};
+                std::memcpy(&st2, rdram + kStatusAddr, sizeof(st2));
+                sStack2 = st2.stack;
+
+                ctx->pc = 0u;
+                runtime->requestStop();
+            };
+
+            TestEnv env;
+            env.runtime.configureGuestHeap(0x00400000u, PS2Runtime::kRdramKernelPoolBase);
+            env.runtime.registerFunction(K_A27_MAIN, a27Main);
+            env.runtime.registerFunction(K_A27_WORKER, a27Worker);
+            R5900Context mainCtx{};
+            mainCtx.pc = K_A27_MAIN;
+            setRegU32(mainCtx, 29, 0x01FE0000u);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainCtx);
+            env.runtime.eeScheduler().run();
+
+            t.IsTrue(sStack1 != 0u, "initial StartThread should allocate an owned stack");
+            t.Equals(sStackAfterTerm, 0u, "TerminateThread must clear stack after freeing ownedStack");
+            t.IsTrue(sStack2 != 0u && sStack2 != sStack1,
+                     "restarting a terminated thread must allocate a fresh stack");
+            t.IsTrue(sWorkerObservedSp > sStack2 && sWorkerObservedSp <= sStack2 + 0x1000u,
+                     "restarted thread should run on the newly allocated stack");
+        });
+
+        tc.Run("RDRAM top partitions are disjoint and TLS slots recycle cleanly (A31)", [](TestCase &t)
+        {
+            t.Equals(PS2Runtime::kRdramKernelPoolBase, 0x01F00000u, "kernel pool base at 0x01F00000");
+            t.IsTrue(PS2Runtime::kRdramKernelPoolBase < PS2Runtime::kRdramTlsPoolBase,
+                     "TLS pool must sit above kernel RPC/BootMode pools");
+            t.IsTrue(PS2Runtime::kRdramTlsPoolBase + PS2Runtime::kRdramTlsPoolBytes <= PS2Runtime::kRdramCallbackStackFloor,
+                     "TLS pool must not overlap async callback stacks");
+            t.IsTrue(PS2Runtime::kRdramCallbackStackTop <= PS2Runtime::kRdramMainStackFloor,
+                     "callback stacks must not overlap main stack area");
+            t.Equals(PS2Runtime::kRdramMainStackTop, PS2_RAM_SIZE, "main stack ceiling ends at PS2_RAM_SIZE");
+
+            TestEnv env;
+            setRegU32(env.ctx, 29, PS2_RAM_SIZE - 0x10u);
+            setRegU32(env.ctx, 4, 0u);
+            setRegU32(env.ctx, 5, 0xFFFFFFFFu);
+            setRegU32(env.ctx, 6, 0x00200000u);
+            t.IsTrue(callSyscall(0x3Cu, env.rdram.data(), &env.ctx, &env.runtime), "SetupThread should dispatch");
+            const uint32_t clampedSp = ::getRegU32(&env.ctx, 2);
+            t.IsTrue(clampedSp >= PS2Runtime::kRdramMainStackFloor && clampedSp < PS2_RAM_SIZE,
+                     "oversized SetupThread stack must clamp inside main stack region");
+
+            uint32_t cbSp = 0u;
+            uint32_t cbCount = 0u;
+            while ((cbSp = env.runtime.reserveAsyncCallbackStack(0x10000u)) != 0u)
+            {
+                ++cbCount;
+                t.IsTrue(cbSp > PS2Runtime::kRdramCallbackStackFloor && cbSp < PS2Runtime::kRdramCallbackStackTop,
+                         "callback stack SP must stay inside callback stack pool");
+            }
+            t.Equals(cbCount, 6u, "384 KB callback stack pool holds six 64 KB stacks");
+
+            static constexpr uint32_t K_A31_MAIN = 0x310020u;
+            static constexpr uint32_t K_A31_HOLDER = 0x310030u;
+            static constexpr uint32_t K_A31_WORKER = 0x310040u;
+            static int sStage = 0;
+            static int sHolderId = 0;
+            static int sIter = 0;
+            static uint32_t sHolderTls = 0u;
+            static uint32_t sSuccessWorkers = 0u;
+            static bool sCollidedWithHolder = false;
+
+            sStage = 0;
+            sHolderId = 0;
+            sIter = 0;
+            sHolderTls = 0u;
+            sSuccessWorkers = 0u;
+            sCollidedWithHolder = false;
+
+            auto a31Holder = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                GetThreadTLS(rdram, ctx, runtime);
+                sHolderTls = ::getRegU32(ctx, 2);
+                SleepThread(rdram, ctx, runtime);
+            };
+            auto a31Worker = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                GetThreadTLS(rdram, ctx, runtime);
+                const uint32_t tls = ::getRegU32(ctx, 2);
+                if (tls != 0u &&
+                    tls >= PS2Runtime::kRdramTlsPoolBase &&
+                    tls < PS2Runtime::kRdramTlsPoolBase + PS2Runtime::kRdramTlsPoolBytes)
+                {
+                    ++sSuccessWorkers;
+                }
+                if (tls == sHolderTls)
+                {
+                    sCollidedWithHolder = true;
+                }
+                ExitDeleteThread(rdram, ctx, runtime);
+            };
+            auto a31Main = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                constexpr uint32_t kParamAddr = 0x00008200u;
+
+                if (sStage == 0)
+                {
+                    sStage = 1;
+                    setRegU32(*ctx, 4, 0u);
+                    setRegU32(*ctx, 5, 50u);
+                    ChangeThreadPriority(rdram, ctx, runtime);
+
+                    EeThreadCreateAbi param{};
+                    param.func = K_A31_HOLDER;
+                    param.stack = 0x00020000u;
+                    param.stack_size = 0x1000;
+                    param.initial_priority = 10;
+                    param.current_priority = 10;
+                    std::memcpy(rdram + kParamAddr, &param, sizeof(param));
+                    setRegU32(*ctx, 4, kParamAddr);
+                    CreateThread(rdram, ctx, runtime);
+                    sHolderId = getRegS32(*ctx, 2);
+                    setRegU32(*ctx, 4, static_cast<uint32_t>(sHolderId));
+                    setRegU32(*ctx, 5, 0u);
+                    StartThread(rdram, ctx, runtime);
+                    return;
+                }
+
+                if (sIter < 300)
+                {
+                    ++sIter;
+                    EeThreadCreateAbi param{};
+                    param.func = K_A31_WORKER;
+                    param.stack = 0x00022000u;
+                    param.stack_size = 0x1000;
+                    param.initial_priority = 10;
+                    param.current_priority = 10;
+                    std::memcpy(rdram + kParamAddr, &param, sizeof(param));
+                    setRegU32(*ctx, 4, kParamAddr);
+                    CreateThread(rdram, ctx, runtime);
+                    const int wid = getRegS32(*ctx, 2);
+                    setRegU32(*ctx, 4, static_cast<uint32_t>(wid));
+                    setRegU32(*ctx, 5, 0u);
+                    StartThread(rdram, ctx, runtime);
+                    return;
+                }
+
+                setRegU32(*ctx, 4, static_cast<uint32_t>(sHolderId));
+                TerminateThread(rdram, ctx, runtime);
+                setRegU32(*ctx, 4, static_cast<uint32_t>(sHolderId));
+                DeleteThread(rdram, ctx, runtime);
+
+                ctx->pc = 0u;
+                runtime->requestStop();
+            };
+
+            env.runtime.registerFunction(K_A31_MAIN, a31Main);
+            env.runtime.registerFunction(K_A31_HOLDER, a31Holder);
+            env.runtime.registerFunction(K_A31_WORKER, a31Worker);
+            R5900Context mainCtx{};
+            mainCtx.pc = K_A31_MAIN;
+            setRegU32(mainCtx, 29, 0x01FE0000u);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainCtx);
+            env.runtime.eeScheduler().run();
+
+            t.IsTrue(sHolderTls >= PS2Runtime::kRdramTlsPoolBase &&
+                         sHolderTls < PS2Runtime::kRdramTlsPoolBase + PS2Runtime::kRdramTlsPoolBytes,
+                     "holder thread TLS must reside in reserved TLS pool");
+            t.Equals(sSuccessWorkers, 300u, "exiting threads must free TLS slots for reuse past 256 lifecycles");
+            t.IsFalse(sCollidedWithHolder, "recycled TLS slots must never collide with a live thread slot");
+        });
+
+        tc.Run("drawTagStack survives savestate and m_guestUnwinding resets per dispatch (A36)", [](TestCase &t)
+        {
+            TestEnv srcEnv;
+            TestEnv dstEnv;
+            R5900Context initCtx{};
+            initCtx.pc = 0x310050u;
+            srcEnv.runtime.eeScheduler().reset(srcEnv.rdram.data(), initCtx);
+            dstEnv.runtime.eeScheduler().reset(dstEnv.rdram.data(), initCtx);
+
+            GuestThread *srcMain = srcEnv.runtime.eeScheduler().thread(EeScheduler::kMainThreadId);
+            t.IsTrue(srcMain != nullptr, "main thread exists after scheduler reset");
+            if (srcMain == nullptr)
+                return;
+            srcMain->drawTagStack.push_back(GuestThread::DrawTagFrame{0x1234u, 0x1250u, 0x01FE0000u, 0u, 2u, true, 9u});
+
+            std::vector<uint8_t> blob;
+            {
+                ps2x::state::Archive ar(blob);
+                srcEnv.runtime.eeScheduler().stateIo(ar);
+            }
+            {
+                ps2x::state::Archive ar(blob.data(), blob.size());
+                dstEnv.runtime.eeScheduler().stateIo(ar);
+            }
+            const GuestThread *dstMain = dstEnv.runtime.eeScheduler().thread(EeScheduler::kMainThreadId);
+            t.IsTrue(dstMain != nullptr && dstMain->drawTagStack.size() == 1u &&
+                         dstMain->drawTagStack[0].tag == 9u &&
+                         dstMain->drawTagStack[0].entryPc == 0x1234u,
+                     "EeScheduler::stateIo must preserve GuestThread::drawTagStack");
+
+            static constexpr uint32_t K_A36_STEP1 = 0x310054u;
+            static constexpr uint32_t K_A36_STEP2 = 0x310058u;
+            static constexpr uint32_t K_A36_RET = 0x31005Cu;
+            static bool sDrawTagEmptyAfterLeave = false;
+            sDrawTagEmptyAfterLeave = false;
+
+            auto a36Step1 = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                runtime->enterGuestDrawTag(K_A36_STEP1, K_A36_STEP1, K_A36_RET, ::getRegU32(ctx, 29), static_cast<GSDrawTag>(7u));
+                (void)runtime->dispatchGuestBranch(rdram, ctx, K_A36_STEP2, K_A36_STEP1, K_A36_RET,
+                                                   PS2Runtime::GuestBranchKind::DirectJump, "a36Jump");
+            };
+            auto a36Step2 = [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                runtime->leaveGuestDrawTag(K_A36_STEP1, K_A36_STEP2, ::getRegU32(ctx, 29), true);
+                const GuestThread *cur = runtime->eeScheduler().currentThread();
+                sDrawTagEmptyAfterLeave = (cur != nullptr && cur->drawTagStack.empty());
+                ctx->pc = 0u;
+                runtime->requestStop();
+            };
+
+            TestEnv runEnv;
+            runEnv.runtime.registerFunction(K_A36_STEP1, a36Step1);
+            runEnv.runtime.registerFunction(K_A36_STEP2, a36Step2);
+            R5900Context runCtx{};
+            runCtx.pc = K_A36_STEP1;
+            setRegU32(runCtx, 29, 0x01FE0000u);
+            runEnv.runtime.eeScheduler().reset(runEnv.rdram.data(), runCtx);
+            runEnv.runtime.eeScheduler().run();
+            t.IsTrue(sDrawTagEmptyAfterLeave,
+                     "EeScheduler::run must clear m_guestUnwinding before dispatching the next guest frame");
+        });
+
+        tc.Run("Alarm invocation is not preempted mid-handler (A37)", [](TestCase &t)
+        {
+            static constexpr uint32_t K_A37_MAIN = 0x310070u;
+            static constexpr uint32_t K_A37_AFTER_START = 0x310074u;
+            static constexpr uint32_t K_A37_SPIN = 0x310078u;
+            static constexpr uint32_t K_A37_HIGH = 0x310080u;
+            static constexpr uint32_t K_A37_ALARM = 0x310090u;
+            static int sHighId = 0;
+            static std::vector<int> sTrace;
+            sHighId = 0;
+            sTrace.clear();
+
+            auto a37High = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                static int stage = 0;
+                if (stage == 0)
+                {
+                    ++stage;
+                    SleepThread(rdram, ctx, runtime);
+                    return;
+                }
+                stage = 0;
+                sTrace.push_back(3);
+                ctx->pc = 0u;
+                runtime->requestStop();
+            };
+            auto a37Alarm = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                sTrace.push_back(1);
+                setRegU32(*ctx, 4, static_cast<uint32_t>(sHighId));
+                iWakeupThread(rdram, ctx, runtime);
+                (void)runtime->eeCheckpointDue(EeScheduler::kDefaultTimeSliceCycles + 1024u);
+                sTrace.push_back(2);
+                ctx->pc = 0u;
+            };
+            auto a37Spin = [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                if (runtime->eeCheckpointDue(4096u))
+                {
+                    return;
+                }
+                ctx->pc = K_A37_SPIN;
+            };
+            auto a37AfterStart = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                setRegU32(*ctx, 4, 1u);
+                setRegU32(*ctx, 5, K_A37_ALARM);
+                setRegU32(*ctx, 6, 0u);
+                SetAlarm(rdram, ctx, runtime);
+                ctx->pc = K_A37_SPIN;
+            };
+            auto a37Main = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                setRegU32(*ctx, 4, 0u);
+                setRegU32(*ctx, 5, 50u);
+                ChangeThreadPriority(rdram, ctx, runtime);
+
+                constexpr uint32_t kParamAddr = 0x00008300u;
+                EeThreadCreateAbi param{};
+                param.func = K_A37_HIGH;
+                param.stack = 0x00024000u;
+                param.stack_size = 0x1000;
+                param.initial_priority = 10;
+                param.current_priority = 10;
+                std::memcpy(rdram + kParamAddr, &param, sizeof(param));
+                setRegU32(*ctx, 4, kParamAddr);
+                CreateThread(rdram, ctx, runtime);
+                sHighId = getRegS32(*ctx, 2);
+
+                ctx->pc = K_A37_AFTER_START;
+                setRegU32(*ctx, 4, static_cast<uint32_t>(sHighId));
+                setRegU32(*ctx, 5, 0u);
+                StartThread(rdram, ctx, runtime);
+            };
+
+            TestEnv env;
+            env.runtime.registerFunction(K_A37_MAIN, a37Main);
+            env.runtime.registerFunction(K_A37_AFTER_START, a37AfterStart);
+            env.runtime.registerFunction(K_A37_SPIN, a37Spin);
+            env.runtime.registerFunction(K_A37_HIGH, a37High);
+            env.runtime.registerFunction(K_A37_ALARM, a37Alarm);
+            R5900Context mainCtx{};
+            mainCtx.pc = K_A37_MAIN;
+            setRegU32(mainCtx, 29, 0x01FE0000u);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainCtx);
+            env.runtime.eeScheduler().run();
+
+            const std::vector<int> expected{1, 2, 3};
+            t.IsTrue(sTrace == expected,
+                     "Alarm handler must complete before waking higher-priority thread preempts");
+        });
+
+        tc.Run("Terminating thread cancels pending SifCallRpc and clears busy flag (A39)", [](TestCase &t)
+        {
+            static constexpr uint32_t K_A39_MAIN = 0x310100u;
+            static constexpr uint32_t K_A39_MAIN_AFTER = 0x310104u;
+            static constexpr uint32_t K_A39_WORKER = 0x310110u;
+            static constexpr uint32_t K_A39_SERVER = 0x310120u;
+            static constexpr uint32_t K_A39_SD = 0x00008400u;
+            static constexpr uint32_t K_A39_CD = 0x00008500u;
+            static int sWorkerId = 0;
+            static int32_t sBusyBeforeTerminate = -1;
+            static int32_t sBusyAfterTerminate = -1;
+            sWorkerId = 0;
+            sBusyBeforeTerminate = -1;
+            sBusyAfterTerminate = -1;
+
+            auto a39Server = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                SleepThread(rdram, ctx, runtime);
+            };
+            auto a39Worker = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                setRegU32(*ctx, 4, K_A39_CD);
+                setRegU32(*ctx, 5, 1u);
+                setRegU32(*ctx, 6, 0u);
+                setRegU32(*ctx, 7, 0u);
+                setRegU32(*ctx, 8, 0u);
+                setRegU32(*ctx, 9, 0u);
+                setRegU32(*ctx, 10, 0u);
+                setRegU32(*ctx, 11, 0u);
+                SifCallRpc(rdram, ctx, runtime);
+            };
+            auto a39MainAfter = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                setRegU32(*ctx, 4, K_A39_CD);
+                SifCheckStatRpc(rdram, ctx, runtime);
+                sBusyBeforeTerminate = getRegS32(*ctx, 2);
+
+                setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                TerminateThread(rdram, ctx, runtime);
+
+                setRegU32(*ctx, 4, K_A39_CD);
+                SifCheckStatRpc(rdram, ctx, runtime);
+                sBusyAfterTerminate = getRegS32(*ctx, 2);
+
+                ctx->pc = 0u;
+                runtime->requestStop();
+            };
+            auto a39Main = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                setRegU32(*ctx, 4, 0u);
+                setRegU32(*ctx, 5, 50u);
+                ChangeThreadPriority(rdram, ctx, runtime);
+
+                SifInitRpc(rdram, ctx, runtime);
+                std::memset(rdram + 0x001DF000u, 0, 0x40u);
+                setRegU32(*ctx, 29, 0x001DF000u);
+                setRegU32(*ctx, 4, K_A39_SD);
+                setRegU32(*ctx, 5, 0x55550001u);
+                setRegU32(*ctx, 6, K_A39_SERVER);
+                setRegU32(*ctx, 7, 0u);
+                SifRegisterRpc(rdram, ctx, runtime);
+
+                setRegU32(*ctx, 4, K_A39_CD);
+                setRegU32(*ctx, 5, 0x55550001u);
+                setRegU32(*ctx, 6, 0u);
+                SifBindRpc(rdram, ctx, runtime);
+
+                constexpr uint32_t kParamAddr = 0x00008600u;
+                EeThreadCreateAbi param{};
+                param.func = K_A39_WORKER;
+                param.stack = 0x00026000u;
+                param.stack_size = 0x1000;
+                param.initial_priority = 10;
+                param.current_priority = 10;
+                std::memcpy(rdram + kParamAddr, &param, sizeof(param));
+                setRegU32(*ctx, 4, kParamAddr);
+                CreateThread(rdram, ctx, runtime);
+                sWorkerId = getRegS32(*ctx, 2);
+
+                ctx->pc = K_A39_MAIN_AFTER;
+                setRegU32(*ctx, 4, static_cast<uint32_t>(sWorkerId));
+                setRegU32(*ctx, 5, 0u);
+                StartThread(rdram, ctx, runtime);
+            };
+
+            TestEnv env;
+            env.runtime.registerFunction(K_A39_MAIN, a39Main);
+            env.runtime.registerFunction(K_A39_MAIN_AFTER, a39MainAfter);
+            env.runtime.registerFunction(K_A39_WORKER, a39Worker);
+            env.runtime.registerFunction(K_A39_SERVER, a39Server);
+            R5900Context mainCtx{};
+            mainCtx.pc = K_A39_MAIN;
+            setRegU32(mainCtx, 29, 0x01FE0000u);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainCtx);
+            env.runtime.eeScheduler().run();
+
+            t.Equals(sBusyBeforeTerminate, 1, "client must be busy while RPC server invocation is suspended");
+            t.Equals(sBusyAfterTerminate, 0, "TerminateThread cancellation must clear RPC client busy flag");
         });
     });
 }

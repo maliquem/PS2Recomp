@@ -64,6 +64,10 @@ namespace ps2recomp
             }
         }
         case COP2_QMTC2:
+            if (rd == 0)
+            {
+                return "// QMTC2 write to VF00 ignored";
+            }
             return fmt::format("ctx->vu0_vf[{}] = _mm_castsi128_ps(GPR_VEC(ctx, {}));", rd, rt);
         case COP2_CTC2:
         {
@@ -226,6 +230,10 @@ namespace ps2recomp
                     return m_codeGenerator.translateVU_VISWR(inst);
                 case VU0_S2_VABS:
                 {
+                    if (inst.rt == 0)
+                    {
+                        return "// VABS write to VF00 ignored";
+                    }
                     uint8_t dest_mask = inst.vectorInfo.vectorField;
                     return fmt::format("{{ __m128 res = _mm_and_ps(ctx->vu0_vf[{}], _mm_castsi128_ps(_mm_set1_epi32(0x7FFFFFFF))); "
                                        "__m128i mask = _mm_set_epi32({}, {}, {}, {}); "
@@ -237,6 +245,10 @@ namespace ps2recomp
                 }
                 case VU0_S2_VMOVE:
                 {
+                    if (inst.rt == 0)
+                    {
+                        return "// VMOVE write to VF00 ignored";
+                    }
                     uint8_t dest_mask = inst.vectorInfo.vectorField;
                     return fmt::format(
                         "{{ __m128i mask = _mm_set_epi32({}, {}, {}, {}); "
@@ -249,6 +261,10 @@ namespace ps2recomp
                 }
                 case VU0_S2_VMR32:
                 {
+                    if (inst.rt == 0)
+                    {
+                        return "// VMR32 write to VF00 ignored";
+                    }
                     uint8_t dest_mask = inst.vectorInfo.vectorField;
                     return fmt::format(
                         "{{ __m128 res = _mm_shuffle_ps(ctx->vu0_vf[{}], ctx->vu0_vf[{}], _MM_SHUFFLE(0,3,2,1)); "

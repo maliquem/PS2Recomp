@@ -275,7 +275,7 @@ namespace ps2_stubs
                 return;
             }
 
-            uint8_t *dst = getMemPtr(rdram, addr);
+            uint8_t *dst = getMemRange(rdram, addr, value.size() + 1u);
             if (!dst)
             {
                 return;
@@ -827,7 +827,7 @@ namespace ps2_stubs
                         {
                             result = static_cast<int32_t>(entryCount);
                         }
-                        else if (uint8_t *dst = getMemPtr(rdram, tableAddr))
+                        else if (uint8_t *dst = getMemRange(rdram, tableAddr, entryCount * sizeof(SceMcTblGetDir)))
                         {
                             std::memcpy(dst, entries.data(), entryCount * sizeof(SceMcTblGetDir));
                             result = static_cast<int32_t>(entryCount);
@@ -885,21 +885,21 @@ namespace ps2_stubs
 
         if (typePtr != 0u)
         {
-            if (uint8_t *out = getMemPtr(rdram, typePtr))
+            if (uint8_t *out = getMemRange(rdram, typePtr, sizeof(cardType)))
             {
                 std::memcpy(out, &cardType, sizeof(cardType));
             }
         }
         if (freePtr != 0u)
         {
-            if (uint8_t *out = getMemPtr(rdram, freePtr))
+            if (uint8_t *out = getMemRange(rdram, freePtr, sizeof(freeBlocks)))
             {
                 std::memcpy(out, &freeBlocks, sizeof(freeBlocks));
             }
         }
         if (formatPtr != 0u)
         {
-            if (uint8_t *out = getMemPtr(rdram, formatPtr))
+            if (uint8_t *out = getMemRange(rdram, formatPtr, sizeof(format)))
             {
                 std::memcpy(out, &format, sizeof(format));
             }
@@ -1048,7 +1048,7 @@ namespace ps2_stubs
         const int32_t fd = static_cast<int32_t>(getRegU32(ctx, 4));
         const uint32_t dstAddr = getRegU32(ctx, 5);
         const int32_t size = static_cast<int32_t>(getRegU32(ctx, 6));
-        uint8_t *dst = (size > 0) ? getMemPtr(rdram, dstAddr) : nullptr;
+        uint8_t *dst = (size > 0) ? getMemRange(rdram, dstAddr, static_cast<size_t>(size)) : nullptr;
 
         int32_t result = kMcResultNoEntry;
         {
@@ -1217,14 +1217,14 @@ namespace ps2_stubs
 
         if (cmdPtr != 0u)
         {
-            if (uint8_t *out = getMemPtr(rdram, cmdPtr))
+            if (uint8_t *out = getMemRange(rdram, cmdPtr, sizeof(cmd)))
             {
                 std::memcpy(out, &cmd, sizeof(cmd));
             }
         }
         if (resultPtr != 0u)
         {
-            if (uint8_t *out = getMemPtr(rdram, resultPtr))
+            if (uint8_t *out = getMemRange(rdram, resultPtr, sizeof(result)))
             {
                 std::memcpy(out, &result, sizeof(result));
             }
@@ -1269,7 +1269,7 @@ namespace ps2_stubs
         const int32_t fd = static_cast<int32_t>(getRegU32(ctx, 4));
         const uint32_t srcAddr = getRegU32(ctx, 5);
         const int32_t size = static_cast<int32_t>(getRegU32(ctx, 6));
-        const uint8_t *src = (size > 0) ? getConstMemPtr(rdram, srcAddr) : nullptr;
+        const uint8_t *src = (size > 0) ? getConstMemRange(rdram, srcAddr, static_cast<size_t>(size)) : nullptr;
 
         int32_t result = kMcResultNoEntry;
         {
@@ -1408,6 +1408,7 @@ namespace ps2_stubs
 
     void mcGetFileSelectWindowCursol(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
         setReturnS32(ctx, g_cvMcFileCursor);
     }
 
@@ -1446,6 +1447,7 @@ namespace ps2_stubs
     void mcMoveFileSelectWindowCursor(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         const int32_t delta = static_cast<int32_t>(getRegU32(ctx, 5));
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
         g_cvMcFileCursor += delta;
         g_cvMcFileCursor = std::clamp(g_cvMcFileCursor, -1, 15);
         setReturnS32(ctx, 0);
@@ -1483,6 +1485,7 @@ namespace ps2_stubs
 
     void mcSelectFileInfoInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
         g_cvMcFileCursor = 0;
         setReturnS32(ctx, 1);
     }
@@ -1494,6 +1497,7 @@ namespace ps2_stubs
 
     void mcSetFileSelectWindowCursol(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
         g_cvMcFileCursor = static_cast<int32_t>(getRegU32(ctx, 5));
         g_cvMcFileCursor = std::clamp(g_cvMcFileCursor, -1, 15);
         setReturnS32(ctx, 0);
@@ -1501,6 +1505,7 @@ namespace ps2_stubs
 
     void mcSetFileSelectWindowCursolInit(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        std::lock_guard<std::mutex> lock(g_mcStateMutex);
         g_cvMcFileCursor = 0;
         setReturnS32(ctx, 0);
     }
