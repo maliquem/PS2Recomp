@@ -1855,6 +1855,7 @@ namespace
             {
                 if (changed.count("kind"))
                 {
+                    m_lastMaliceOrbSig = 0u;
                     m_lastRingZonesSig = 0u;
                     m_lastRingOverlaySig = 0u;
                 }
@@ -2341,7 +2342,8 @@ namespace
             Rml::Texture talismanTex = (hasTexArt && m_maliceTexSource) ? m_maliceTexSource->GetTexture(rm) : Rml::Texture{};
             const bool useTex = static_cast<bool>(talismanTex);
 
-            if (m_dirty || m_lastSize != sz || m_lastMaliceTex != useTex)
+            const bool baseDirty = m_dirty || m_lastSize != sz || m_lastMaliceTex != useTex;
+            if (baseDirty)
             {
                 m_lastSize = sz;
                 m_lastMaliceTex = useTex;
@@ -2373,53 +2375,66 @@ namespace
             const float orbR = (useTex ? 0.278f : 0.25f) * sz.y;
             const float freq = fld.alarmVisible ? 6.5f : 2.5f;
             const float pulse = 0.88f + 0.12f * std::sin(g_renderTimeSec * freq);
-            const Rml::Colourb baseC(fld.maliceR, fld.maliceG, fld.maliceB, 255);
-            const Rml::Colourb hotC = lerpColourb(baseC, {255, 252, 236, 255}, 0.72f * pulse);
-            const Rml::Colourb midC = lerpColourb(baseC, {255, 244, 210, 255}, 0.24f);
-            const Rml::Colourb outerZ(fld.maliceR, fld.maliceG, fld.maliceB, 0);
+            uint64_t orbSig = hashCombine(1u, useTex ? 1u : 0u);
+            orbSig = hashCombine(orbSig, static_cast<uint64_t>(std::llround(sz.x * 16.0f)));
+            orbSig = hashCombine(orbSig, static_cast<uint64_t>(std::llround(sz.y * 16.0f)));
+            orbSig = hashCombine(orbSig, (static_cast<uint64_t>(fld.maliceR) << 16) |
+                                             (static_cast<uint64_t>(fld.maliceG) << 8) |
+                                             static_cast<uint64_t>(fld.maliceB));
+            orbSig = hashCombine(orbSig, static_cast<uint64_t>(std::llround(pulse * 1000.0f)));
 
-            Rml::Mesh orbMesh;
-            constexpr int kSegs = 28;
-            const float step = (2.0f * 3.14159265f) / kSegs;
-            orbMesh.vertices.push_back({{cx, cy}, hotC.ToPremultiplied(), {0.5f, 0.5f}});
-            for (int i = 0; i <= kSegs; ++i)
+            if (!m_geoOverlay || baseDirty || m_lastMaliceOrbSig != orbSig)
             {
-                const float ang = i * step;
-                const float ca = std::cos(ang);
-                const float sa = std::sin(ang);
-                orbMesh.vertices.push_back({{cx + ca * orbR * 0.52f, cy + sa * orbR * 0.52f}, midC.ToPremultiplied(), {0.5f, 0.5f}});
-                orbMesh.vertices.push_back({{cx + ca * orbR * 0.94f, cy + sa * orbR * 0.94f}, baseC.ToPremultiplied(), {0.5f, 0.5f}});
-                orbMesh.vertices.push_back({{cx + ca * orbR * 1.24f * pulse, cy + sa * orbR * 1.24f * pulse}, toStopPremul(outerZ, 1.0f), {0.5f, 0.5f}});
-            }
-            for (int i = 0; i < kSegs; ++i)
-            {
-                const int a0 = 1 + i * 3;
-                const int b0 = 1 + (i + 1) * 3;
-                orbMesh.indices.push_back(0);
-                orbMesh.indices.push_back(a0);
-                orbMesh.indices.push_back(b0);
+                m_lastMaliceOrbSig = orbSig;
+                const Rml::Colourb baseC(fld.maliceR, fld.maliceG, fld.maliceB, 255);
+                const Rml::Colourb hotC = lerpColourb(baseC, {255, 252, 236, 255}, 0.72f * pulse);
+                const Rml::Colourb midC = lerpColourb(baseC, {255, 244, 210, 255}, 0.24f);
+                const Rml::Colourb outerZ(fld.maliceR, fld.maliceG, fld.maliceB, 0);
 
-                orbMesh.indices.push_back(a0);
-                orbMesh.indices.push_back(a0 + 1);
-                orbMesh.indices.push_back(b0 + 1);
-                orbMesh.indices.push_back(a0);
-                orbMesh.indices.push_back(b0 + 1);
-                orbMesh.indices.push_back(b0);
+                Rml::Mesh orbMesh;
+                constexpr int kSegs = 28;
+                const float step = (2.0f * 3.14159265f) / kSegs;
+                orbMesh.vertices.push_back({{cx, cy}, hotC.ToPremultiplied(), {0.5f, 0.5f}});
+                for (int i = 0; i <= kSegs; ++i)
+                {
+                    const float ang = i * step;
+                    const float ca = std::cos(ang);
+                    const float sa = std::sin(ang);
+                    orbMesh.vertices.push_back({{cx + ca * orbR * 0.52f, cy + sa * orbR * 0.52f}, midC.ToPremultiplied(), {0.5f, 0.5f}});
+                    orbMesh.vertices.push_back({{cx + ca * orbR * 0.94f, cy + sa * orbR * 0.94f}, baseC.ToPremultiplied(), {0.5f, 0.5f}});
+                    orbMesh.vertices.push_back({{cx + ca * orbR * 1.24f * pulse, cy + sa * orbR * 1.24f * pulse}, toStopPremul(outerZ, 1.0f), {0.5f, 0.5f}});
+                }
+                for (int i = 0; i < kSegs; ++i)
+                {
+                    const int a0 = 1 + i * 3;
+                    const int b0 = 1 + (i + 1) * 3;
+                    orbMesh.indices.push_back(0);
+                    orbMesh.indices.push_back(a0);
+                    orbMesh.indices.push_back(b0);
 
-                orbMesh.indices.push_back(a0 + 1);
-                orbMesh.indices.push_back(a0 + 2);
-                orbMesh.indices.push_back(b0 + 2);
-                orbMesh.indices.push_back(a0 + 1);
-                orbMesh.indices.push_back(b0 + 2);
-                orbMesh.indices.push_back(b0 + 1);
+                    orbMesh.indices.push_back(a0);
+                    orbMesh.indices.push_back(a0 + 1);
+                    orbMesh.indices.push_back(b0 + 1);
+                    orbMesh.indices.push_back(a0);
+                    orbMesh.indices.push_back(b0 + 1);
+                    orbMesh.indices.push_back(b0);
+
+                    orbMesh.indices.push_back(a0 + 1);
+                    orbMesh.indices.push_back(a0 + 2);
+                    orbMesh.indices.push_back(b0 + 2);
+                    orbMesh.indices.push_back(a0 + 1);
+                    orbMesh.indices.push_back(b0 + 2);
+                    orbMesh.indices.push_back(b0 + 1);
+                }
+                m_geoOverlay = rm.MakeGeometry(std::move(orbMesh));
             }
-            auto orbGeo = rm.MakeGeometry(std::move(orbMesh));
 
             if (useTex)
             {
                 if (m_geoShadow)
                     m_geoShadow.Render(pos, talismanTex);
-                orbGeo.Render(pos);
+                if (m_geoOverlay)
+                    m_geoOverlay.Render(pos);
                 if (m_geoMain)
                     m_geoMain.Render(pos, talismanTex);
             }
@@ -2427,7 +2442,8 @@ namespace
             {
                 if (m_geoMain)
                     m_geoMain.Render(pos);
-                orbGeo.Render(pos);
+                if (m_geoOverlay)
+                    m_geoOverlay.Render(pos);
             }
         }
 
@@ -2790,6 +2806,7 @@ namespace
         int m_lastRow = -1;
         float m_lastPct = -1.0f;
         bool m_lastCb = false;
+        uint64_t m_lastMaliceOrbSig = 0u;
         uint64_t m_lastRingZonesSig = 0u;
         uint64_t m_lastRingOverlaySig = 0u;
         Rml::Geometry m_geoShadow;
@@ -5673,12 +5690,16 @@ namespace ps2gameui
         loadFont(kPs2xMenuFont, sizeof(kPs2xMenuFont), "Roboto",
                  Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Auto, true);
 
-        auto loadOsFontFile = [&](const char *path, const char *family,
+        auto loadOsFontFile = [&](const std::filesystem::path &path, const char *family,
                                   Rml::Style::FontStyle style, Rml::Style::FontWeight weight) -> bool {
             std::error_code ec;
             if (!std::filesystem::exists(path, ec))
                 return false;
-            std::FILE *fp = std::fopen(path, "rb");
+#if defined(_WIN32)
+            std::FILE *fp = ::_wfopen(path.c_str(), L"rb");
+#else
+            std::FILE *fp = std::fopen(path.string().c_str(), "rb");
+#endif
             if (!fp)
                 return false;
             std::fseek(fp, 0, SEEK_END);
@@ -5700,14 +5721,28 @@ namespace ps2gameui
             std::fclose(fp);
             return ok;
         };
-        if (!loadOsFontFile("C:\\Windows\\Fonts\\pala.ttf", "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal))
-            loadFont(kPs2xLatoRegular, kPs2xLatoRegularSize, "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal, false);
-        if (!loadOsFontFile("C:\\Windows\\Fonts\\palab.ttf", "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Bold))
-            loadFont(kPs2xLatoBold, kPs2xLatoBoldSize, "ShSerif", Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Bold, false);
-        if (!loadOsFontFile("C:\\Windows\\Fonts\\palai.ttf", "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Normal))
-            loadFont(kPs2xLatoItalic, kPs2xLatoItalicSize, "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Normal, false);
-        if (!loadOsFontFile("C:\\Windows\\Fonts\\palabi.ttf", "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Bold))
-            loadFont(kPs2xLatoBoldItalic, kPs2xLatoBoldItalicSize, "ShSerif", Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Bold, false);
+        const char *sysRootEnv = std::getenv("SystemRoot");
+        const std::filesystem::path winFontsDir =
+            std::filesystem::path((sysRootEnv && *sysRootEnv) ? sysRootEnv : "C:\\Windows") / "Fonts";
+        struct SerifFace
+        {
+            const char *file;
+            const unsigned char *bytes;
+            std::size_t size;
+            Rml::Style::FontStyle style;
+            Rml::Style::FontWeight weight;
+        };
+        const SerifFace kSerifFaces[] = {
+            {"pala.ttf", kPs2xLatoRegular, kPs2xLatoRegularSize, Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Normal},
+            {"palab.ttf", kPs2xLatoBold, kPs2xLatoBoldSize, Rml::Style::FontStyle::Normal, Rml::Style::FontWeight::Bold},
+            {"palai.ttf", kPs2xLatoItalic, kPs2xLatoItalicSize, Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Normal},
+            {"palabi.ttf", kPs2xLatoBoldItalic, kPs2xLatoBoldItalicSize, Rml::Style::FontStyle::Italic, Rml::Style::FontWeight::Bold},
+        };
+        for (const SerifFace &face : kSerifFaces)
+        {
+            if (!loadOsFontFile(winFontsDir / face.file, "ShSerif", face.style, face.weight))
+                loadFont(face.bytes, face.size, "ShSerif", face.style, face.weight, false);
+        }
         g_shFxDecoratorInstancer = std::make_unique<ShFxDecoratorInstancer>();
         g_shCanvasInstancer = std::make_unique<Rml::ElementInstancerGeneric<ShCanvasElement>>();
         Rml::Factory::RegisterDecoratorInstancer("sh-fx", g_shFxDecoratorInstancer.get());

@@ -161,6 +161,9 @@ void GUI::DrawStudio(StudioState& state) {
     std::string configTomlPathSnapshot;
     std::map<std::string, OverrideStatus> overridesSnapshot;
     std::vector<uint8_t> rawElfSnapshot;
+    int selectedFuncIndexSnapshot = -1;
+    std::vector<std::string> importedCSVFilesSnapshot;
+    int selectedCSVIndexSnapshot = -1;
     {
         std::lock_guard<std::mutex> lock(state.stateMutex);
         analyzerSnapshot = state.data.analyzer;
@@ -170,6 +173,9 @@ void GUI::DrawStudio(StudioState& state) {
         configTomlPathSnapshot = state.configTomlPath;
         overridesSnapshot = state.data.funcOverrides;
         rawElfSnapshot = state.data.rawElfData;
+        selectedFuncIndexSnapshot = state.selectedFuncIndex;
+        importedCSVFilesSnapshot = state.data.importedCSVFiles;
+        selectedCSVIndexSnapshot = state.data.selectedCSVIndex;
     }
 
     if (!editors_initialized) {
@@ -271,18 +277,20 @@ void GUI::DrawStudio(StudioState& state) {
         if (ImGuiFileDialog::Instance()->IsOk()) {
             std::string csvPath = ImGuiFileDialog::Instance()->GetFilePathName();
             state.ImportGhidraCSV(csvPath);
-            // Add to imported CSV list (avoid duplicates)
-            bool alreadyImported = false;
-            for (const auto& existing : state.data.importedCSVFiles) {
-                if (existing == csvPath) { alreadyImported = true; break; }
-            }
-            if (!alreadyImported) {
-                state.data.importedCSVFiles.push_back(csvPath);
-            }
-            state.data.selectedCSVIndex = static_cast<int>(state.data.importedCSVFiles.size()) - 1;
             std::string importedCsvText;
             {
                 std::lock_guard<std::mutex> lock(state.stateMutex);
+                // Add to imported CSV list (avoid duplicates)
+                bool alreadyImported = false;
+                for (const auto& existing : state.data.importedCSVFiles) {
+                    if (existing == csvPath) { alreadyImported = true; break; }
+                }
+                if (!alreadyImported) {
+                    state.data.importedCSVFiles.push_back(csvPath);
+                }
+                state.data.selectedCSVIndex = static_cast<int>(state.data.importedCSVFiles.size()) - 1;
+                importedCSVFilesSnapshot = state.data.importedCSVFiles;
+                selectedCSVIndexSnapshot = state.data.selectedCSVIndex;
                 importedCsvText = state.data.ghidraCSVContent;
             }
             ghidra_editor.SetText(importedCsvText);
@@ -435,9 +443,13 @@ void GUI::DrawStudio(StudioState& state) {
                 }
 
                 ImGui::PushStyleColor(ImGuiCol_Text, color);
-                bool isSelected = state.selectedFuncIndex == i;
+                bool isSelected = selectedFuncIndexSnapshot == i;
                 if (ImGui::Selectable(func.name.c_str(), isSelected)) {
-                    state.selectedFuncIndex = i;
+                    {
+                        std::lock_guard<std::mutex> lock(state.stateMutex);
+                        state.selectedFuncIndex = i;
+                    }
+                    selectedFuncIndexSnapshot = i;
                     std::stringstream codeSS;
                     codeSS << "// Function: " << func.name << "\n";
                     codeSS << "// Address:  " << FormatHex(func.start) << "\n";
@@ -489,10 +501,10 @@ void GUI::DrawStudio(StudioState& state) {
 
     // ---- Inspector Panel ----
     ImGui::Begin("Inspector");
-    if (analyzerSnapshot && state.selectedFuncIndex >= 0) {
+    if (analyzerSnapshot && selectedFuncIndexSnapshot >= 0) {
         const auto& funcs = analyzerSnapshot->getFunctions();
-        if (state.selectedFuncIndex < static_cast<int>(funcs.size())) {
-            const auto& func = funcs[state.selectedFuncIndex];
+        if (selectedFuncIndexSnapshot < static_cast<int>(funcs.size())) {
+            const auto& func = funcs[selectedFuncIndexSnapshot];
 
             if (ImGui::GetIO().Fonts->Fonts.Size > 0) {
                 ImGui::PushFont(ImGui::GetIO().Fonts->Fonts[0]);
@@ -548,7 +560,11 @@ void GUI::DrawStudio(StudioState& state) {
                 ImGui::EndTable();
             }
         } else {
-            state.selectedFuncIndex = -1;
+            {
+                std::lock_guard<std::mutex> lock(state.stateMutex);
+                state.selectedFuncIndex = -1;
+            }
+            selectedFuncIndexSnapshot = -1;
             ImGui::TextDisabled("Select a function to inspect");
         }
     } else {
@@ -581,10 +597,10 @@ void GUI::DrawStudio(StudioState& state) {
             } else {
                 // Setup hex highlights based on selected function
                 hex_highlight_ranges.clear();
-                if (analyzerSnapshot && state.selectedFuncIndex >= 0) {
+                if (analyzerSnapshot && selectedFuncIndexSnapshot >= 0) {
                     const auto& funcs = analyzerSnapshot->getFunctions();
-                    if (state.selectedFuncIndex < static_cast<int>(funcs.size())) {
-                        const auto& func = funcs[state.selectedFuncIndex];
+                    if (selectedFuncIndexSnapshot < static_cast<int>(funcs.size())) {
+                        const auto& func = funcs[selectedFuncIndexSnapshot];
                         if (func.start < rawElfSnapshot.size()) {
                             HexHighlightRange hl;
                             hl.start = func.start;
@@ -652,26 +668,30 @@ void GUI::DrawStudio(StudioState& state) {
                 ImGuiFileDialog::Instance()->OpenDialog("ImportGhidraKey", "Choose CSV", ".csv", config);
             }
 
-            if (state.data.importedCSVFiles.empty()) {
+            if (importedCSVFilesSnapshot.empty()) {
                 ImGui::SameLine();
                 ImGui::TextDisabled("No CSV files imported yet");
             } else {
                 ImGui::SameLine();
-                ImGui::TextDisabled("(%zu files)", state.data.importedCSVFiles.size());
+                ImGui::TextDisabled("(%zu files)", importedCSVFilesSnapshot.size());
             }
             ImGui::Separator();
 
             // File list
-            if (!state.data.importedCSVFiles.empty()) {
+            if (!importedCSVFilesSnapshot.empty()) {
                 ImGui::BeginChild("CSVList", ImVec2(0, 120), true);
-                for (size_t i = 0; i < state.data.importedCSVFiles.size(); i++) {
-                    const auto& csvPath = state.data.importedCSVFiles[i];
+                for (size_t i = 0; i < importedCSVFilesSnapshot.size(); i++) {
+                    const auto& csvPath = importedCSVFilesSnapshot[i];
                     std::string filename = std::filesystem::path(csvPath).filename().string();
 
                     ImGui::PushID(static_cast<int>(i));
-                    bool isSelected = state.data.selectedCSVIndex == static_cast<int>(i);
+                    bool isSelected = selectedCSVIndexSnapshot == static_cast<int>(i);
                     if (ImGui::Selectable(filename.c_str(), isSelected)) {
-                        state.data.selectedCSVIndex = static_cast<int>(i);
+                        {
+                            std::lock_guard<std::mutex> lock(state.stateMutex);
+                            state.data.selectedCSVIndex = static_cast<int>(i);
+                        }
+                        selectedCSVIndexSnapshot = static_cast<int>(i);
                         try {
                             std::ifstream file(csvPath);
                             if (file) {
@@ -679,8 +699,9 @@ void GUI::DrawStudio(StudioState& state) {
                                 buffer << file.rdbuf();
                                 std::string content = buffer.str();
                                 ghidra_editor.SetText(content);
+                                std::lock_guard<std::mutex> lock(state.stateMutex);
                                 state.data.ghidraCSVPath = csvPath;
-                                state.data.ghidraCSVContent = content;
+                                state.data.ghidraCSVContent = std::move(content);
                             }
                         } catch (...) {
                             state.Log("Error reading CSV: " + csvPath);
@@ -693,12 +714,23 @@ void GUI::DrawStudio(StudioState& state) {
 
                     ImGui::SameLine();
                     if (ImGui::SmallButton("X")) {
-                        state.data.importedCSVFiles.erase(state.data.importedCSVFiles.begin() + i);
-                        if (state.data.selectedCSVIndex == static_cast<int>(i)) {
-                            state.data.selectedCSVIndex = -1;
+                        bool clearedSelection = false;
+                        {
+                            std::lock_guard<std::mutex> lock(state.stateMutex);
+                            if (i < state.data.importedCSVFiles.size()) {
+                                state.data.importedCSVFiles.erase(state.data.importedCSVFiles.begin() + i);
+                                if (state.data.selectedCSVIndex == static_cast<int>(i)) {
+                                    state.data.selectedCSVIndex = -1;
+                                    clearedSelection = true;
+                                } else if (state.data.selectedCSVIndex > static_cast<int>(i)) {
+                                    state.data.selectedCSVIndex--;
+                                }
+                            }
+                            importedCSVFilesSnapshot = state.data.importedCSVFiles;
+                            selectedCSVIndexSnapshot = state.data.selectedCSVIndex;
+                        }
+                        if (clearedSelection) {
                             ghidra_editor.SetText("");
-                        } else if (state.data.selectedCSVIndex > static_cast<int>(i)) {
-                            state.data.selectedCSVIndex--;
                         }
                         ImGui::PopID();
                         break; // restart iteration next frame
@@ -709,10 +741,10 @@ void GUI::DrawStudio(StudioState& state) {
                 ImGui::Separator();
 
                 // Show content of selected CSV
-                if (state.data.selectedCSVIndex >= 0 &&
-                    state.data.selectedCSVIndex < static_cast<int>(state.data.importedCSVFiles.size())) {
+                if (selectedCSVIndexSnapshot >= 0 &&
+                    selectedCSVIndexSnapshot < static_cast<int>(importedCSVFilesSnapshot.size())) {
                     std::string selFileName = std::filesystem::path(
-                        state.data.importedCSVFiles[state.data.selectedCSVIndex]).filename().string();
+                        importedCSVFilesSnapshot[selectedCSVIndexSnapshot]).filename().string();
                     ImGui::TextDisabled("Content: %s", selFileName.c_str());
                     ImGui::Separator();
                     ghidra_editor.Render("GhidraEditor");

@@ -342,6 +342,12 @@ namespace
         return absolute.lexically_normal();
     }
 
+    std::mutex &runtimeIoPathsMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
     PS2Runtime::IoPaths &runtimeIoPaths()
     {
         static PS2Runtime::IoPaths paths = []()
@@ -357,6 +363,35 @@ namespace
         }();
 
         return paths;
+    }
+
+    PS2Runtime::IoPaths normalizeIoPaths(PS2Runtime::IoPaths normalized)
+    {
+        normalized.elfPath = normalizeAbsolutePath(normalized.elfPath);
+        normalized.elfDirectory = normalizeAbsolutePath(normalized.elfDirectory);
+        normalized.hostRoot = normalizeAbsolutePath(normalized.hostRoot);
+        normalized.cdRoot = normalizeAbsolutePath(normalized.cdRoot);
+        normalized.mcRoot = normalizeAbsolutePath(normalized.mcRoot);
+        normalized.cdImage = normalizeAbsolutePath(normalized.cdImage);
+
+        if (normalized.elfDirectory.empty() && !normalized.elfPath.empty())
+        {
+            normalized.elfDirectory = normalized.elfPath.parent_path();
+        }
+
+        if (normalized.hostRoot.empty())
+        {
+            normalized.hostRoot = normalized.elfDirectory;
+        }
+        if (normalized.cdRoot.empty())
+        {
+            normalized.cdRoot = normalized.elfDirectory;
+        }
+        if (normalized.mcRoot.empty())
+        {
+            normalized.mcRoot = normalized.elfDirectory / "mc0";
+        }
+        return normalized;
     }
 
     std::string readGuestPrintableString(const uint8_t *rdram, uint32_t addr, size_t maxLen)
@@ -1186,46 +1221,25 @@ bool PS2Runtime::loadELF(const std::string &elfPath)
     return true;
 }
 
-const PS2Runtime::IoPaths &PS2Runtime::getIoPaths()
+PS2Runtime::IoPaths PS2Runtime::getIoPaths()
 {
+    std::lock_guard<std::mutex> lock(runtimeIoPathsMutex());
     return runtimeIoPaths();
 }
 
 void PS2Runtime::setIoPaths(const IoPaths &paths)
 {
-    IoPaths normalized = paths;
-    normalized.elfPath = normalizeAbsolutePath(normalized.elfPath);
-    normalized.elfDirectory = normalizeAbsolutePath(normalized.elfDirectory);
-    normalized.hostRoot = normalizeAbsolutePath(normalized.hostRoot);
-    normalized.cdRoot = normalizeAbsolutePath(normalized.cdRoot);
-    normalized.mcRoot = normalizeAbsolutePath(normalized.mcRoot);
-    normalized.cdImage = normalizeAbsolutePath(normalized.cdImage);
-
-    if (normalized.elfDirectory.empty() && !normalized.elfPath.empty())
-    {
-        normalized.elfDirectory = normalized.elfPath.parent_path();
-    }
-
-    if (normalized.hostRoot.empty())
-    {
-        normalized.hostRoot = normalized.elfDirectory;
-    }
-    if (normalized.cdRoot.empty())
-    {
-        normalized.cdRoot = normalized.elfDirectory;
-    }
-    if (normalized.mcRoot.empty())
-    {
-        normalized.mcRoot = normalized.elfDirectory / "mc0";
-    }
-
-    runtimeIoPaths() = normalized;
+    IoPaths normalized = normalizeIoPaths(paths);
+    std::lock_guard<std::mutex> lock(runtimeIoPathsMutex());
+    runtimeIoPaths() = std::move(normalized);
 }
 
 void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
 {
+    const std::filesystem::path normalizedElf = normalizeAbsolutePath(std::filesystem::path(elfPath));
+    std::lock_guard<std::mutex> lock(runtimeIoPathsMutex());
     IoPaths paths = runtimeIoPaths();
-    paths.elfPath = normalizeAbsolutePath(std::filesystem::path(elfPath));
+    paths.elfPath = normalizedElf;
     if (!paths.elfPath.empty())
     {
         paths.elfDirectory = paths.elfPath.parent_path();
@@ -1238,7 +1252,7 @@ void PS2Runtime::configureIoPathsFromElf(const std::string &elfPath)
         paths.mcRoot = paths.elfDirectory / "mc0";
     }
 
-    setIoPaths(paths);
+    runtimeIoPaths() = normalizeIoPaths(std::move(paths));
 }
 
 namespace

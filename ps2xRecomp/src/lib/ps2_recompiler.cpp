@@ -1223,7 +1223,7 @@ namespace ps2recomp
                 function.isSkipped = false;
                 function.isRecompiled = true;
                 m_reporter.recordFunctionRecompiled();
-#if _DEBUG
+#ifdef _DEBUG
                 processedCount++;
                 if (processedCount % 100 == 0)
                 {

@@ -167,6 +167,24 @@ namespace ps2_stubs
             g_cdStreamingEndLbn = cdStreamingEndLbnForStart(lbn);
             resetCdStreamProduction(runtime);
         }
+
+        uint8_t *resolveCdSectorBuffer(uint8_t *rdram, uint32_t bufAddr, uint32_t sectors, size_t &bytesOut)
+        {
+            bytesOut = 0u;
+            if (sectors == 0u)
+            {
+                return nullptr;
+            }
+
+            const uint64_t requested = static_cast<uint64_t>(sectors) * static_cast<uint64_t>(kCdSectorSize);
+            if (requested > PS2_RAM_SIZE)
+            {
+                return nullptr;
+            }
+
+            bytesOut = static_cast<size_t>(requested);
+            return getMemRange(rdram, bufAddr, bytesOut);
+        }
     }
 
     CdDebugSnapshot getCdDebugSnapshot()
@@ -234,29 +252,21 @@ namespace ps2_stubs
             const char *tag = "";
         };
 
-        auto clampReadBytes = [](uint32_t sectors, uint32_t offset) -> size_t
-        {
-            const uint64_t requested = static_cast<uint64_t>(sectors) * static_cast<uint64_t>(kCdSectorSize);
-            if (requested == 0)
-            {
-                return 0;
-            }
-
-            const uint64_t maxBytes = static_cast<uint64_t>(PS2_RAM_SIZE - offset);
-            const uint64_t clamped = std::min<uint64_t>(requested, maxBytes);
-            return static_cast<size_t>(clamped);
-        };
-
         auto tryRead = [&](const CdReadArgs &args) -> bool
         {
-            const uint32_t offset = args.buf & PS2_RAM_MASK;
-            const size_t bytes = clampReadBytes(args.sectors, offset);
-            if (bytes == 0)
+            if (args.sectors == 0u)
             {
                 return true;
             }
 
-            return readCdSectors(args.lbn, args.sectors, rdram + offset, bytes);
+            size_t bytes = 0u;
+            uint8_t *dst = resolveCdSectorBuffer(rdram, args.buf, args.sectors, bytes);
+            if (!dst)
+            {
+                return false;
+            }
+
+            return readCdSectors(args.lbn, args.sectors, dst, bytes);
         };
 
         CdReadArgs selected{a0, a1, a2, "a0/a1/a2"};
@@ -309,11 +319,10 @@ namespace ps2_stubs
 
             if (!ok)
             {
-                const uint32_t offset = a2 & PS2_RAM_MASK;
-                const size_t bytes = clampReadBytes(a1, offset);
-                if (bytes > 0)
+                size_t bytes = 0u;
+                if (uint8_t *dst = resolveCdSectorBuffer(rdram, a2, a1, bytes))
                 {
-                    std::memset(rdram + offset, 0, bytes);
+                    std::memset(dst, 0, bytes);
                 }
 
                 static uint32_t unresolvedLogCount = 0;
@@ -511,15 +520,9 @@ namespace ps2_stubs
                 break;
             }
 
-            uint32_t offset = buf & PS2_RAM_MASK;
-            size_t bytes = static_cast<size_t>(sectors) * kCdSectorSize;
-            const size_t maxBytes = PS2_RAM_SIZE - offset;
-            if (bytes > maxBytes)
-            {
-                bytes = maxBytes;
-            }
-
-            if (!readCdSectors(lbn, sectors, rdram + offset, bytes))
+            size_t bytes = 0u;
+            uint8_t *dst = resolveCdSectorBuffer(rdram, buf, sectors, bytes);
+            if (!dst || !readCdSectors(lbn, sectors, dst, bytes))
             {
                 ok = false;
                 break;
@@ -834,12 +837,21 @@ namespace ps2_stubs
 
                 uint32_t sectors = std::min(remaining, available);
                 const uint64_t destination64 = static_cast<uint64_t>(state.buffer) + static_cast<uint64_t>(state.sectorsRead) * kCdSectorSize;
-                const uint32_t destination = static_cast<uint32_t>(destination64);
-                const uint32_t offset = destination & PS2_RAM_MASK;
-                const size_t maxBytes = PS2_RAM_SIZE - offset;
-                sectors = std::min<uint32_t>(sectors, static_cast<uint32_t>(maxBytes / kCdSectorSize));
+                size_t readBytes = 0u;
+                uint8_t *dst = nullptr;
+                if (destination64 <= std::numeric_limits<uint32_t>::max())
+                {
+                    const uint32_t destination = static_cast<uint32_t>(destination64);
+                    const size_t maxBytes = ps2GuestContiguousBytes(destination);
+                    sectors = std::min<uint32_t>(sectors, static_cast<uint32_t>(maxBytes / kCdSectorSize));
+                    dst = resolveCdSectorBuffer(rdram, destination, sectors, readBytes);
+                }
+                else
+                {
+                    sectors = 0u;
+                }
 
-                if (sectors == 0u)
+                if (sectors == 0u || !dst)
                 {
                     g_lastCdError = -1;
                     const int32_t err = g_lastCdError;
@@ -849,8 +861,7 @@ namespace ps2_stubs
                 }
 
                 const uint32_t readLbn = g_cdStreamingLbn;
-                const size_t readBytes = static_cast<size_t>(sectors) * kCdSectorSize;
-                if (!readCdSectors(readLbn, sectors, rdram + offset, readBytes))
+                if (!readCdSectors(readLbn, sectors, dst, readBytes))
                 {
                     const int32_t err = g_lastCdError;
                     lock.unlock();

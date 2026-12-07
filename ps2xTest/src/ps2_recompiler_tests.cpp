@@ -5,6 +5,7 @@
 #include "ps2recomp/instructions.h"
 #include "ps2recomp/types.h"
 #include "ps2_runtime_calls.h"
+#include "../../ps2xStudio/include/StudioConfig.hpp"
 #include <elfio/elfio.hpp>
 #include <algorithm>
 #include <array>
@@ -2065,6 +2066,80 @@ void register_ps2_recompiler_tests()
             }
             t.IsTrue(foundTextReloc && foundDataReloc,
                      "ET_REL relocations must add target section base addresses");
+
+            std::error_code removeError;
+            std::filesystem::remove_all(tempRoot, removeError);
+        });
+
+        tc.Run("Studio config default schema and merge preserve patches and @0xADDR selectors", [](TestCase &t)
+        {
+            const std::string uniqueSuffix =
+                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+            const std::filesystem::path tempRoot =
+                std::filesystem::temp_directory_path() / ("ps2recomp-studio-config-" + uniqueSuffix);
+            std::filesystem::create_directories(tempRoot);
+
+            const std::filesystem::path defaultPath = tempRoot / "default.toml";
+            {
+                std::ofstream out(defaultPath);
+                out << ps2studio_config::defaultConfigToml();
+            }
+            const RecompilerConfig defaultCfg = ConfigManager(defaultPath.string()).loadConfig();
+            t.Equals(defaultCfg.outputPath, std::string("output"),
+                     "Studio default config should define [general].output");
+            t.IsTrue(defaultCfg.patchCop0 && defaultCfg.patchCache && !defaultCfg.patchSyscalls &&
+                         !defaultCfg.singleFileOutput,
+                     "Studio default config should use expected [general] boolean defaults");
+
+            const std::filesystem::path mergedPath = tempRoot / "merged.toml";
+            {
+                std::ofstream out(mergedPath);
+                out << "[general]\n"
+                    << "input = \"old.elf\"\n"
+                    << "output = \"old_out\"\n"
+                    << "stubs = [\"dup_fn@0x00100020\", \"dup_fn@0x00100080\", \"old_stub\"]\n"
+                    << "skip = [\"dup_fn@0x001000C0\"]\n\n"
+                    << "[[patches.instructions]]\n"
+                    << "address = \"0x00100010\"\n"
+                    << "value = \"0x00000000\"\n";
+            }
+
+            const std::map<std::string, OverrideStatus> overrides = {
+                {"dup_fn", OverrideStatus::Stub},
+                {"old_stub", OverrideStatus::Default},
+                {"dup_fn@0x00100080", OverrideStatus::Skip},
+            };
+            const toml::value merged = ps2studio_config::mergeConfigFile(
+                mergedPath.string(), "game.elf", "out_dir", "syms.csv", overrides);
+            {
+                std::ofstream out(mergedPath);
+                out << merged;
+            }
+
+            const RecompilerConfig loaded = ConfigManager(mergedPath.string()).loadConfig();
+            t.Equals(loaded.inputPath, std::string("game.elf"), "merged config should update input");
+            t.Equals(loaded.outputPath, std::string("out_dir"), "merged config should update output");
+            t.Equals(loaded.ghidraMapPath, std::string("syms.csv"), "merged config should update ghidra_output");
+            t.IsTrue(loaded.patches.contains(0x00100010u) && loaded.patches.at(0x00100010u) == "0x00000000",
+                     "Studio merge must preserve existing [patches] entries");
+            t.IsTrue(std::find(loaded.stubImplementations.begin(), loaded.stubImplementations.end(),
+                               "dup_fn@0x00100020") != loaded.stubImplementations.end(),
+                     "plain override must preserve disambiguated @0xADDR stub entries");
+            t.IsTrue(std::find(loaded.stubImplementations.begin(), loaded.stubImplementations.end(),
+                               "dup_fn") != loaded.stubImplementations.end(),
+                     "plain override should write plain selector stub");
+            t.IsTrue(std::find(loaded.stubImplementations.begin(), loaded.stubImplementations.end(),
+                               "old_stub") == loaded.stubImplementations.end(),
+                     "exact Default override should remove old_stub");
+            t.IsTrue(std::find(loaded.stubImplementations.begin(), loaded.stubImplementations.end(),
+                               "dup_fn@0x00100080") == loaded.stubImplementations.end(),
+                     "exact @0xADDR Skip override should move it out of stubs");
+            t.IsTrue(std::find(loaded.skipFunctions.begin(), loaded.skipFunctions.end(),
+                               "dup_fn@0x001000C0") != loaded.skipFunctions.end(),
+                     "plain override must preserve disambiguated @0xADDR skip entries");
+            t.IsTrue(std::find(loaded.skipFunctions.begin(), loaded.skipFunctions.end(),
+                               "dup_fn@0x00100080") != loaded.skipFunctions.end(),
+                     "exact @0xADDR Skip override should be added to skip");
 
             std::error_code removeError;
             std::filesystem::remove_all(tempRoot, removeError);

@@ -194,7 +194,7 @@ namespace
             return false;
         }
 
-        uint8_t *ptr = getMemPtr(rdram, addr);
+        const uint8_t *ptr = getConstMemRange(rdram, addr, sizeof(T));
         if (!ptr)
         {
             return false;
@@ -368,20 +368,8 @@ namespace
 
     uint32_t readGuestU32NoThrow(uint8_t *rdram, uint32_t addr)
     {
-        if (!rdram || addr == 0u)
-        {
-            return 0u;
-        }
-
-        uint8_t *ptr = getMemPtr(rdram, addr);
-        if (!ptr)
-        {
-            return 0u;
-        }
-
         uint32_t value = 0u;
-        std::memcpy(&value, ptr, sizeof(value));
-        return value;
+        return readGuestObjectNoThrow(rdram, addr, value) ? value : 0u;
     }
 
     std::string pathToString(const std::filesystem::path &path)
@@ -703,8 +691,12 @@ namespace
         const uint32_t alignedStart = startAddr & ~0x0fu;
         for (uint32_t off = 0u; off < bytes; off += 16u)
         {
+            if (off > 0xFFFFFFFFu - alignedStart)
+            {
+                break;
+            }
             const uint32_t addr = alignedStart + off;
-            uint8_t *ptr = getMemPtr(rdram, addr);
+            const uint8_t *ptr = getConstMemRange(rdram, addr, 16u);
             if (!ptr)
             {
                 ImGui::Text("%08X: <invalid>", addr);
