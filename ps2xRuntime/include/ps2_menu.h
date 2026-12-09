@@ -35,5 +35,7 @@ namespace ps2menu
     void addInfo(const std::string &section, Text label, Text value);
 
     bool isOpen();
+    void open(int tabIndex = 0);
+    void openSection(const std::string &sectionId);
     void close();
 }

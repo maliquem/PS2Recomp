@@ -43,6 +43,16 @@ namespace ps2gameui
     bool isPtLanguage();
     void invalidateLanguageCache();
 
+    // Pointer (Mouse) vs Gamepad/Keyboard input mode tracking (hides row daggers when Mouse dagger cursor is active).
+    bool isPointerInputMode();
+    void setPointerInputMode(bool pointerMode);
+
+    // Ensures embedded Gothic calligraphy font (UnifrakturMaguntia -> "ShGothic") and custom Gothic Dagger SDL cursor are loaded.
+    void ensureGothicAssetsReady();
+
+    // Resolves PlayStation / Xbox Gothic 1913 button icon virtual path ("mem://sh_btn_...png"), or empty if unavailable.
+    std::string buttonIconPath(int actionType, ps2input::PromptDevice device);
+
     // ---- Text sanitization + Shadow Hearts control tag conversion -> safe RML ----
 
     struct ShFormattedText
@@ -173,6 +183,7 @@ namespace ps2gameui
         int level = 0;
         DialogPortraitHud portrait;
         uint16_t statusMask = 0;
+        std::string subtitle;
     };
 
     struct CommandMenuItemHud
@@ -298,6 +309,153 @@ namespace ps2gameui
         std::vector<GenericWindowItemHud> items;
     };
 
+    enum class SubmenuKind : uint8_t
+    {
+        None = 0,
+        Status,
+        Item,
+        Equipment,
+        SpSkill,
+        KeyItem,
+        Formation,
+        Help,
+        SaveLoad,
+        Library,
+        Score,
+    };
+
+    struct SubmenuKeyValHud
+    {
+        std::string label;
+        std::string value;
+        std::string badge;
+        int delta = 0; // <0 down, 0 neutral, >0 up
+    };
+
+    struct SubmenuEntryHud
+    {
+        std::string label;
+        std::string sublabel;
+        std::string qty;
+        std::string cost;
+        std::string desc;
+        std::string badge;
+        std::string hitId;
+        bool selected = false;
+        bool enabled = true;
+        uint32_t rgba = 0xFFE6DCC8u;
+    };
+
+    struct SubmenuPartyTabHud
+    {
+        int charId = -1;
+        std::string name;
+        bool active = false;
+        int hp = 0;
+        int maxHp = 0;
+        int mp = 0;
+        int maxMp = 0;
+        int sp = 0;
+        int maxSp = 0;
+        int level = 0;
+        bool frontRow = true;
+        bool selected = false;
+        bool picked = false;
+        std::string hitId;
+        std::string portraitPath;
+    };
+
+    struct SubmenuModalHud
+    {
+        bool active = false;
+        std::string prompt;
+        std::vector<SubmenuEntryHud> options;
+    };
+
+    struct StatusViewHud
+    {
+        int charId = 0;
+        std::string name;
+        std::string element;
+        int elementId = -1;
+        int level = 0;
+        int hp = 0;
+        int maxHp = 0;
+        int mp = 0;
+        int maxMp = 0;
+        int sp = 0;
+        int maxSp = 0;
+        uint32_t exp = 0;
+        uint32_t nextExp = 0;
+        std::vector<SubmenuKeyValHud> stats;
+        std::vector<SubmenuKeyValHud> resists;
+        std::vector<SubmenuKeyValHud> equipLines;
+        std::vector<SubmenuPartyTabHud> partyTabs;
+        std::string actionLabel;
+        std::string rotationLabel;
+        std::string footerDesc;
+        bool has3dModelHint = false;
+    };
+
+    struct ListDetailViewHud
+    {
+        std::string title;
+        std::vector<SubmenuEntryHud> tabs;
+        std::vector<SubmenuEntryHud> categories;
+        std::vector<SubmenuEntryHud> items;
+        std::string detailTitle;
+        std::string detailBody;
+        std::vector<SubmenuKeyValHud> detailStats;
+        int detailCharId = -1;
+        std::vector<SubmenuPartyTabHud> targets;
+        bool targetActive = false;
+        std::string footerDesc;
+        SubmenuModalHud modal;
+    };
+
+    struct EquipmentViewHud
+    {
+        int charId = 0;
+        std::string name;
+        std::vector<SubmenuPartyTabHud> partyTabs;
+        std::vector<SubmenuEntryHud> actions;
+        std::vector<SubmenuEntryHud> slots;
+        std::vector<SubmenuEntryHud> candidates;
+        std::vector<SubmenuKeyValHud> statDiffs;
+        std::string footerDesc;
+        bool candidatesActive = false;
+    };
+
+    struct FormationViewHud
+    {
+        std::vector<SubmenuPartyTabHud> members;
+        std::string footerDesc;
+        int swapSourceIdx = -1;
+    };
+
+    struct SaveSlotHud
+    {
+        int index = 0;
+        bool empty = true;
+        std::string location;
+        std::string playTime;
+        std::string cash;
+        std::string areaTag;
+        std::vector<int> partyCharIds;
+        bool selected = false;
+        bool enabled = true;
+        std::string hitId;
+    };
+
+    struct SaveLoadViewHud
+    {
+        bool isSave = false;
+        std::string title;
+        std::string headerNote;
+        std::vector<SaveSlotHud> slots;
+        SubmenuModalHud modal;
+    };
+
     struct DialogChoiceHud
     {
         std::string label;
@@ -358,10 +516,17 @@ namespace ps2gameui
         FieldHud field;
         TitleHud title;
 
-        // Generic migrated submenus (Item, Skills, Equipment, Graveyard, Valuables, Formation,
-        // Status, Help, Save/Load, Score, Library, Options, Shop, Smith, WorldMap, Vibration)
+        // Generic migrated submenus (fallback when no dedicated custom view is active)
         std::vector<GenericWindowHud> genericWindows;
         std::string submenuHeader;
+
+        // Data-driven custom RDRAM submenu views (Gothic 1913 widescreen layouts)
+        SubmenuKind activeSubmenu = SubmenuKind::None;
+        StatusViewHud statusView;
+        ListDetailViewHud listDetailView;
+        EquipmentViewHud equipmentView;
+        FormationViewHud formationView;
+        SaveLoadViewHud saveLoadView;
     };
 
     struct HudHitRect

@@ -630,6 +630,9 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
         src/lib/host/ps2_smooth_motion.cpp
         src/lib/host/ps2_input.cpp
         src/lib/host/ps2_game_ui.cpp
+        src/lib/host/ps2_game_ui_view_status_help.cpp
+        src/lib/host/ps2_game_ui_view_inventory.cpp
+        src/lib/host/ps2_game_ui_view_data_lib.cpp
         "${PS2X_GAMEUI_FONTS_SRC}"
         src/lib/host/ps2_menu.cpp
         src/lib/ps2_user_config.cpp
@@ -645,7 +648,13 @@ if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_link_libraries(ps2_runtime PUBLIC toml11::toml11 RmlUi::Core Vulkan::Headers)
     target_link_libraries(ps2_runtime PRIVATE lunasvg::lunasvg)
     # Portuguese UI literals: UTF-8 source, kept out of unity batches so /utf-8 stays per file.
-    set_source_files_properties(src/lib/host/ps2_input.cpp src/lib/host/ps2_game_ui.cpp src/lib/host/ps2_menu.cpp PROPERTIES
+    set_source_files_properties(
+        src/lib/host/ps2_input.cpp
+        src/lib/host/ps2_game_ui.cpp
+        src/lib/host/ps2_game_ui_view_status_help.cpp
+        src/lib/host/ps2_game_ui_view_inventory.cpp
+        src/lib/host/ps2_game_ui_view_data_lib.cpp
+        src/lib/host/ps2_menu.cpp PROPERTIES
         COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>" SKIP_UNITY_BUILD_INCLUSION TRUE)
     set_source_files_properties(src/lib/host/ps2_frame_graph.cpp src/lib/host/ps2_vk_presenter.cpp PROPERTIES
         SKIP_UNITY_BUILD_INCLUSION TRUE)

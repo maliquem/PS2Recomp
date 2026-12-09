@@ -776,18 +776,20 @@ namespace
         {
             display.items.push_back(info({"Post-processing", "Pós-processamento"}, {"Requires Vulkan", "Exige Vulkan"}));
         }
+        initHdrSubpage();
         initUiSubpage();
-        display.items.push_back(makeUiModeChoiceItem());
-        {
-            Item uiItem = action({"Interface (UI)", "Interface (UI)"}, [] { enterSubpage("ui"); });
-            uiItem.getValue = []() -> Text {
-                const int scale = ps2post::clampUiTextScalePct(ps2post::uiTextScalePct.load(std::memory_order_relaxed));
-                const std::string s = (ps2post::isNovaUiActive() ? "Nova · " : "PS2 · ") + std::to_string(scale) + "% >";
-                return {s, s};
-            };
-            display.items.push_back(std::move(uiItem));
-        }
         g_sections.push_back(std::move(display));
+
+        // Promote HDR and Interface (UI) to top-level tabs for direct access (L1/R1 or click).
+        Section hdrTab{"hdr", {"HDR", "HDR"}};
+        for (size_t i = 1; i < g_hdrSection.items.size(); ++i)
+            hdrTab.items.push_back(g_hdrSection.items[i]);
+        g_sections.push_back(std::move(hdrTab));
+
+        Section uiTab{"ui", {"Interface", "Interface"}};
+        for (size_t i = 1; i < g_uiSection.items.size(); ++i)
+            uiTab.items.push_back(g_uiSection.items[i]);
+        g_sections.push_back(std::move(uiTab));
 
         Section audio{"audio", {"Audio", "Áudio"}};
         {
@@ -947,30 +949,38 @@ namespace
     // ---- RmlUi -> ImGui draw list (delegated to shared host in ps2_game_ui.cpp) ----
 
     constexpr const char *kDocument = R"(<rml><head><style>
-body { width: 100%; height: 100%; font-family: Roboto; font-size: 17dp; color: #e6e8f2; }
+body { width: 100%; height: 100%; font-family: LatoLatin; font-size: 16dp; color: #efe7d8; }
 div { display: block; }
-#shade { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background-color: #000000a8; }
-#panel { position: absolute; left: 50%; top: 50%; width: 780dp; height: 622dp; margin-left: -410dp; margin-top: -327dp;
-  padding: 16dp 20dp; background-color: #14151eff; border: 1dp #474d6b; border-radius: 6dp; }
-#title { font-size: 26dp; height: 36dp; }
-#tabs { height: 34dp; border-bottom: 1dp #474d6b; margin-bottom: 8dp; }
-.tab { display: inline-block; height: 34dp; line-height: 34dp; padding: 0 16dp; color: #959bb5; }
-.tab:hover { color: #ffffff; }
-.tab.sel { color: #ffffff; background-color: #2d3253; border-radius: 4dp 4dp 0 0; }
-#list { height: 512dp; overflow-y: auto; }
-.row { height: 34dp; line-height: 34dp; padding: 0 10dp; }
-.row:hover { background-color: #23273f; }
-.row.sel { background-color: #343b66; }
-.label { display: inline-block; width: 340dp; }
-.label.full { width: 700dp; }
-.val { display: inline-block; width: 180dp; padding: 0 8dp; color: #b9c4ff; }
-.val.wide { width: 340dp; }
-.val.cur { background-color: #5562b0; color: #ffffff; }
-.dim { color: #7d849e; }
-#hint { margin-top: 12dp; font-size: 14dp; color: #8a90aa; }
+#shade { position: absolute; left: 0; top: 0; right: 0; bottom: 0; background-color: #090708cc; decorator: sh-fx(gothic-backdrop); }
+#panel { position: absolute; left: 50%; top: 50%; width: 1120dp; height: 644dp; margin-left: -560dp; margin-top: -322dp;
+  box-sizing: border-box; padding: 22dp 40dp 20dp 40dp; background-color: transparent; decorator: sh-fx(scroll-frame); }
+#panel.input-mouse .row-dagger { display: none; }
+#title { font-family: ShGothic; font-size: 38dp; height: 46dp; line-height: 46dp; color: #f6e4bc; letter-spacing: 0.8dp; font-effect: shadow(2px 2px #000000); text-align: center; margin-bottom: 8dp; }
+#tabs-bar { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 6dp; height: 40dp; margin-bottom: 12dp; }
+.tab-bumper { display: inline-block; width: 38dp; height: 24dp; vertical-align: middle; margin: 0 4dp; }
+#tabs { display: flex; flex-direction: row; align-items: center; justify-content: center; gap: 6dp; }
+.tab { display: inline-block; height: 36dp; line-height: 36dp; padding: 0 22dp; color: #cbbca0; font-family: ShSerif; font-size: 13dp; font-weight: bold; letter-spacing: 0.5dp; decorator: sh-fx(speaker-cartouche); font-effect: shadow(1dp 1dp #000000); }
+.tab:hover { color: #fff4d6; }
+.tab.sel { color: #fff6dc; decorator: sh-fx(tab-active); }
+#list { height: 416dp; overflow-y: auto; padding: 4dp 10dp; margin-bottom: 10dp; }
+.row { position: relative; min-height: 38dp; line-height: 34dp; padding: 2dp 12dp 6dp 12dp; }
+.row:hover .label { color: #fff4d6; }
+.row.sel .label { color: #fff4d6; font-weight: bold; }
+.row-dagger { display: inline-block; width: 18dp; height: 16dp; vertical-align: middle; margin-right: 6dp; }
+.label-wrap { display: inline-block; width: 540dp; vertical-align: top; }
+.label-wrap.full { width: 960dp; }
+.label { display: inline-block; font-family: ShSerif; font-size: 16dp; color: #dfd4be; font-effect: shadow(1dp 1dp #000000); }
+.uf-opt-wrap { display: inline-block; position: relative; }
+.uf-sel { display: block; width: 100%; min-width: 124dp; height: 22dp; margin-top: -4dp; }
+.val { display: inline-block; width: 220dp; padding: 0 8dp; color: #e8cfa0; font-family: ShSerif; font-size: 15dp; vertical-align: top; font-effect: shadow(1dp 1dp #000000); }
+.val.wide { width: 430dp; text-align: right; }
+.val.cur { color: #fff6d2; font-weight: bold; }
+.btn-ico { display: inline-block; width: 22dp; height: 22dp; vertical-align: middle; margin-right: 7dp; }
+.dim { color: #8c8272; }
+#hint { margin-top: 6dp; font-size: 13dp; color: #bda986; text-align: center; font-family: ShSerif; font-effect: shadow(1dp 1dp #000000); }
 scrollbarvertical { width: 8dp; }
-scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
-</style></head><body><div id="shade"></div><div id="panel"><div id="title"></div><div id="tabs"></div><div id="list"></div><div id="hint"></div></div></body></rml>)";
+scrollbarvertical sliderbar { background-color: #8f7245; border-radius: 4dp; }
+</style></head><body><div id="shade"></div><div id="panel"><div id="title"></div><div id="tabs-bar"></div><div id="list"></div><div id="hint"></div></div></body></rml>)";
 
     bool selectable(const Item &it) { return it.kind != Kind::Info; }
 
@@ -1014,22 +1024,44 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
         g_lastHdrSig = currentHdrSignature();
         if (!g_doc)
             return;
+        ps2gameui::ensureGothicAssetsReady();
+        if (g_doc)
+        {
+            if (Rml::Element *titleEl = g_doc->GetElementById("title"))
+            {
+                const bool hasGothicFont = ps2gameui::hasVirtualFile("mem://UnifrakturMaguntia.ttf");
+                titleEl->SetProperty("font-family", hasGothicFont ? "ShGothic" : "ShSerif");
+            }
+        }
         const bool pt = ps2gameui::isPtLanguage();
+        if (Rml::Element *panel = g_doc->GetElementById("panel"))
+            panel->SetAttribute("class", ps2gameui::isPointerInputMode() ? "input-mouse" : "");
         const char *titleText = nullptr;
         if (g_subpage == "hdr")
-            titleText = pt ? "Pausado · Vídeo · HDR" : "Paused · Display · HDR";
+            titleText = pt ? "Configurações · HDR" : "Settings · HDR";
         else if (g_subpage == "ui")
-            titleText = pt ? "Pausado · Vídeo · Interface (UI)" : "Paused · Display · Interface (UI)";
+            titleText = pt ? "Configurações · Interface" : "Settings · Interface";
         else
-            titleText = pt ? "Pausado" : "Paused";
+            titleText = pt ? "Configurações" : "Settings";
         g_doc->GetElementById("title")->SetInnerRML(titleText);
 
-        std::string tabs;
+        const ps2input::PromptDevice dev =
+            ps2input::resolvedPromptDevice(ps2post::uiPromptMode.load(std::memory_order_relaxed));
+        const std::string lbIcon = ps2gameui::buttonIconPath(5, dev);
+        const std::string rbIcon = ps2gameui::buttonIconPath(8, dev);
+        std::string tabsBar;
+        if (!lbIcon.empty())
+            tabsBar += "<img class=\"tab-bumper\" id=\"tab-prev\" src=\"" + lbIcon + "\"/>";
+        tabsBar += "<div id=\"tabs\">";
         for (size_t i = 0; i < g_sections.size(); ++i)
-            tabs += "<span class=\"tab" + std::string(static_cast<int>(i) == g_tab ? " sel" : "") + "\" id=\"tab-" +
-                    std::to_string(i) + "\">" + esc(tr(g_sections[i].title)) + "</span>";
-        g_doc->GetElementById("tabs")->SetInnerRML(tabs);
+            tabsBar += "<span class=\"tab" + std::string(static_cast<int>(i) == g_tab ? " sel" : "") + "\" id=\"tab-" +
+                       std::to_string(i) + "\">" + esc(tr(g_sections[i].title)) + "</span>";
+        tabsBar += "</div>";
+        if (!rbIcon.empty())
+            tabsBar += "<img class=\"tab-bumper\" id=\"tab-next\" src=\"" + rbIcon + "\"/>";
+        g_doc->GetElementById("tabs-bar")->SetInnerRML(tabsBar);
 
+        const bool hasDagger = ps2gameui::hasVirtualFile("mem://sh_cursor_gold.png");
         std::string rows;
         const auto &items = curSection().items;
         for (size_t r = 0; r < items.size(); ++r)
@@ -1040,17 +1072,46 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
             const Text dynLabel = it.getDynamicLabel ? it.getDynamicLabel() : it.label;
             const bool hasVal = it.getValue || it.kind != Kind::Action;
             const bool fullWidthInfo = (it.kind == Kind::Info && !it.getValue && it.value.en.empty() && it.value.pt.empty());
-            rows += "<div class=\"row" + std::string(sel ? " sel" : "") + "\" id=\"row-" + id + "\"><span class=\"label" +
-                    std::string(it.kind == Kind::Info ? " dim" : "") + std::string(fullWidthInfo ? " full" : "") + "\">" +
-                    esc(tr(dynLabel)) + "</span>";
+            rows += "<div class=\"row" + std::string(sel ? " sel" : "") + "\" id=\"row-" + id + "\">";
+            rows += "<span class=\"label-wrap" + std::string(fullWidthInfo ? " full" : "") + "\">";
+            if (sel && hasDagger)
+                rows += "<img class=\"row-dagger\" src=\"mem://sh_cursor_gold.png\"/>";
+            rows += "<span class=\"label" + std::string(it.kind == Kind::Info ? " dim" : "") +
+                    std::string(sel ? " uf-opt-wrap" : "") + "\">" + esc(tr(dynLabel));
+            if (sel)
+                rows += "<shcanvas class=\"uf-sel\" kind=\"underline\"></shcanvas>";
+            rows += "</span></span>";
             const int cells = fullWidthInfo ? 0 : (it.kind == Kind::KeyBind ? ps2input::kKeysPerAction : (hasVal ? 1 : 0));
             for (int c = 0; c < cells; ++c)
             {
                 const bool capturing = sel && g_capture != Capture::None && (it.kind != Kind::KeyBind || c == g_col);
                 const bool cur = sel && (it.kind == Kind::KeyBind ? c == g_col : it.kind == Kind::PadBind);
+                std::string icoHtml;
+                if (it.kind == Kind::PadBind && !capturing)
+                {
+                    const std::string src = ps2input::padBinding(it.bind);
+                    int act = 0;
+                    if (src == "a") act = 1;
+                    else if (src == "b") act = 2;
+                    else if (src == "y") act = 3;
+                    else if (src == "x") act = 4;
+                    else if (src == "leftshoulder") act = 5;
+                    else if (src == "lefttrigger") act = 6;
+                    else if (src == "leftstick") act = 7;
+                    else if (src == "rightshoulder") act = 8;
+                    else if (src == "righttrigger") act = 9;
+                    else if (src == "rightstick") act = 10;
+                    else if (src == "back") act = 11;
+                    else if (src == "start") act = 12;
+                    else if (src.rfind("dp", 0) == 0) act = 13;
+                    const std::string ico = ps2gameui::buttonIconPath(act, dev);
+                    if (!ico.empty())
+                        icoHtml = "<img class=\"btn-ico\" src=\"" + ico + "\"/>";
+                }
                 rows += "<span class=\"val" + std::string(cells == 1 ? " wide" : "") +
                         std::string(cur ? " cur" : "") + std::string(it.kind == Kind::Info ? " dim" : "") +
-                        "\" id=\"cell-" + id + "-" + std::to_string(c) + "\">" + (capturing ? "..." : valueText(it, c)) + "</span>";
+                        "\" id=\"cell-" + id + "-" + std::to_string(c) + "\">" + icoHtml +
+                        (capturing ? "..." : valueText(it, c)) + "</span>";
             }
             rows += "</div>";
         }
@@ -1216,6 +1277,13 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
         for (Rml::Element *el = g_ctx ? g_ctx->GetHoverElement() : nullptr; el; el = el->GetParentNode())
         {
             const std::string &id = el->GetId();
+            if (id == "tab-prev" || id == "tab-next")
+            {
+                kind = id;
+                a = (id == "tab-prev") ? -1 : 1;
+                b = 0;
+                return true;
+            }
             int x = -1, y = -1;
             if (std::sscanf(id.c_str(), "cell-%d-%d", &x, &y) == 2 || std::sscanf(id.c_str(), "row-%d", &x) == 1 ||
                 std::sscanf(id.c_str(), "tab-%d", &x) == 1)
@@ -1235,6 +1303,12 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
         int a = 0, b = 0;
         if (!hitTest(kind, a, b))
             return;
+        if (kind == "tab-prev" || kind == "tab-next")
+        {
+            if (click)
+                moveTab(a);
+            return;
+        }
         if (kind == "tab")
         {
             if (click && a < static_cast<int>(g_sections.size()) && (a != g_tab || !g_subpage.empty()))
@@ -1382,6 +1456,30 @@ namespace ps2menu
     }
 
     bool isOpen() { return g_open.load(std::memory_order_relaxed); }
+    void open(int tabIndex)
+    {
+        ensureBuiltins();
+        if (!g_sections.empty())
+        {
+            g_subpage.clear();
+            g_tab = std::clamp(tabIndex, 0, static_cast<int>(g_sections.size()) - 1);
+            firstRow();
+        }
+        setOpen(true);
+    }
+    void openSection(const std::string &sectionId)
+    {
+        ensureBuiltins();
+        for (size_t i = 0; i < g_sections.size(); ++i)
+        {
+            if (g_sections[i].id == sectionId)
+            {
+                open(static_cast<int>(i));
+                return;
+            }
+        }
+        open(0);
+    }
     void close() { setOpen(false); }
 }
 
@@ -1399,6 +1497,7 @@ namespace ps2menu::host
             std::fprintf(stderr, "[menu] RmlUi failed to start\n");
             return;
         }
+        ps2gameui::ensureGothicAssetsReady();
         g_rmlReady = true;
         g_ctx = Rml::CreateContext("pause", Rml::Vector2i(std::max(w, 1), std::max(h, 1)));
         if (g_ctx)
@@ -1461,6 +1560,11 @@ namespace ps2menu::host
         switch (e.type)
         {
         case SDL_EVENT_KEY_DOWN:
+            if (ps2gameui::isPointerInputMode())
+            {
+                ps2gameui::setPointerInputMode(false);
+                g_dirty = true;
+            }
             switch (e.key.scancode)
             {
             case SDL_SCANCODE_UP: navigate(0); break;
@@ -1487,6 +1591,11 @@ namespace ps2menu::host
             }
             return true;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+            if (ps2gameui::isPointerInputMode())
+            {
+                ps2gameui::setPointerInputMode(false);
+                g_dirty = true;
+            }
             switch (e.gbutton.button)
             {
             case SDL_GAMEPAD_BUTTON_SOUTH: activate(0); break;
@@ -1508,10 +1617,20 @@ namespace ps2menu::host
                 g_stickY = e.gaxis.value;
             return true;
         case SDL_EVENT_MOUSE_MOTION:
+            if (!ps2gameui::isPointerInputMode())
+            {
+                ps2gameui::setPointerInputMode(true);
+                g_dirty = true;
+            }
             g_ctx->ProcessMouseMove(static_cast<int>(e.motion.x), static_cast<int>(e.motion.y), 0);
             mouseSelect(false);
             return true;
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
+            if (!ps2gameui::isPointerInputMode())
+            {
+                ps2gameui::setPointerInputMode(true);
+                g_dirty = true;
+            }
             g_ctx->ProcessMouseMove(static_cast<int>(e.button.x), static_cast<int>(e.button.y), 0);
             if (e.button.button == SDL_BUTTON_LEFT)
             {
@@ -1519,7 +1638,9 @@ namespace ps2menu::host
                 mouseSelect(true);
             }
             else if (e.button.button == SDL_BUTTON_RIGHT)
+            {
                 back();
+            }
             return true;
         case SDL_EVENT_MOUSE_BUTTON_UP:
             if (e.button.button == SDL_BUTTON_LEFT)
