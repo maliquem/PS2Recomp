@@ -236,6 +236,23 @@ public:
     std::filesystem::path pipeCachePath;
     bool pipeCacheDirty = false;
     std::map<uint64_t, VkPipeline> pipes;
+    struct FastPipeEntry
+    {
+        int32_t key = INT32_MIN;
+        uint32_t filter = UINT32_MAX;
+        uint64_t pk = 0u;
+        VkPipeline pipe = VK_NULL_HANDLE;
+        bool hasDyn = false;
+        VkBool32 depthTestEnable = VK_TRUE;
+        VkBool32 depthWriteEnable = VK_FALSE;
+        VkCompareOp depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        bool msk = false;
+        VkBool32 blendEnable = VK_FALSE;
+        VkColorBlendEquationEXT eq{VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD,
+                                   VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD};
+        VkColorComponentFlags colorMask = 0xFu;
+    };
+    FastPipeEntry fastPipeCache[64]{};
     std::thread prewarmThread;
     std::mutex prewarmMtx;
     std::atomic<bool> prewarmStop{false};
@@ -829,17 +846,49 @@ public:
         }
     }
 
-    VkPipeline drawPipe(int key)
+    const FastPipeEntry *resolveFastPipe(int key)
     {
+        const uint32_t h = static_cast<uint32_t>(key) * 2654435761u;
+        FastPipeEntry &e = fastPipeCache[(h ^ (h >> 16u)) & 63u];
+        if (e.key == key && e.filter == curTexFilter && e.pipe != VK_NULL_HANDLE)
+            return &e;
         drainPrewarm(false);
+        const DynPipeState ds = computeDynPipeState(key);
         const uint64_t pk = canonicalPipeKey(key, curTexFilter);
+        VkPipeline p = VK_NULL_HANDLE;
         auto it = pipes.find(pk);
         if (it != pipes.end())
-            return it->second;
-        VkPipeline p = graphics(static_cast<int32_t>(uint32_t(pk)), static_cast<uint32_t>(pk >> 32u));
-        if (p)
-            pipeCacheDirty = true;
-        return pipes[pk] = p;
+        {
+            p = it->second;
+        }
+        else
+        {
+            p = graphics(static_cast<int32_t>(uint32_t(pk)), static_cast<uint32_t>(pk >> 32u));
+            if (p)
+                pipeCacheDirty = true;
+            pipes[pk] = p;
+        }
+        if (p == VK_NULL_HANDLE)
+            return nullptr;
+        e.key = key;
+        e.filter = curTexFilter;
+        e.pk = pk;
+        e.pipe = p;
+        e.hasDyn = true;
+        e.depthTestEnable = ds.depthTestEnable;
+        e.depthWriteEnable = ds.depthWriteEnable;
+        e.depthCompareOp = ds.depthCompareOp;
+        e.msk = ds.msk;
+        e.blendEnable = ds.blendEnable;
+        e.eq = ds.eq;
+        e.colorMask = ds.colorMask;
+        return &e;
+    }
+
+    VkPipeline drawPipe(int key)
+    {
+        const FastPipeEntry *e = resolveFastPipe(key);
+        return e ? e->pipe : VK_NULL_HANDLE;
     }
 
     void startPrewarm(uint32_t filter, std::vector<uint64_t> extraKeys, const std::vector<uint8_t> *initBlob = nullptr)
@@ -2032,6 +2081,14 @@ public:
             int lastRunKey = INT32_MIN;
             if (g_partHook)
                 g_partHook(cb, kPartRuns);
+            int32_t lastScX0 = INT32_MIN, lastScY0 = INT32_MIN;
+            uint32_t lastScW = 0u, lastScH = 0u;
+            bool hasLastDepthDyn = false, hasLastBlendDyn = false;
+            VkBool32 lastDepthTest = VK_FALSE, lastDepthWrite = VK_FALSE;
+            VkCompareOp lastDepthOp = VK_COMPARE_OP_MAX_ENUM;
+            VkBool32 lastBlendEnable = VK_FALSE;
+            VkColorBlendEquationEXT lastEq{};
+            VkColorComponentFlags lastColorMask = 0xFFFFFFFFu;
             for (uint32_t i = 0; i < bt.runCount && !(skip & 4u); ++i)
             {
                 const Run &q = runs[bt.firstRun + i];
@@ -2041,8 +2098,16 @@ public:
                     continue;
                 const DrawPush dp{{2.0f / float(VW), 2.0f / float(VH)}, q.first, S};
                 vkCmdPushConstants(cb, layout, VK_SHADER_STAGE_ALL, 0, sizeof(dp), &dp);
-                const VkRect2D sc{{x0, y0}, {uint32_t(x1 - x0), uint32_t(y1 - y0)}};
-                vkCmdSetScissor(cb, 0, 1, &sc);
+                const uint32_t scW = uint32_t(x1 - x0), scH = uint32_t(y1 - y0);
+                if (x0 != lastScX0 || y0 != lastScY0 || scW != lastScW || scH != lastScH)
+                {
+                    const VkRect2D sc{{x0, y0}, {scW, scH}};
+                    vkCmdSetScissor(cb, 0, 1, &sc);
+                    lastScX0 = x0;
+                    lastScY0 = y0;
+                    lastScW = scW;
+                    lastScH = scH;
+                }
                 // A two-pass run (no two of its draws overlap: the backend splits the runs) draws the passing samples,
                 // then the failing ones.
                 for (const int k : {q.key, (((q.key >> 12) & 3) && !(skip & 128u)) || (q.key & kKeyMsk) ? q.key | kKeyFail : INT32_MIN})
@@ -2051,26 +2116,71 @@ public:
                         continue;
                     if (k != lastRunKey)
                     {
-                        const uint64_t pk = canonicalPipeKey(k, curTexFilter);
-                        if (pk != boundPipeKey)
+                        const FastPipeEntry *fe = resolveFastPipe(k);
+                        if (fe && fe->pk != boundPipeKey)
                         {
-                            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, drawPipe(k));
-                            boundPipeKey = pk;
+                            vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, fe->pipe);
+                            boundPipeKey = fe->pk;
                         }
-                        if (extDynState1 || extDynState3)
+                        if (!fe)
                         {
-                            const DynPipeState ds = computeDynPipeState(k);
+                            hasLastDepthDyn = false;
+                            hasLastBlendDyn = false;
+                        }
+                        else if (extDynState1 || extDynState3)
+                        {
                             if (extDynState1)
                             {
-                                cmdSetDepthTestEnableEXT(cb, ds.depthTestEnable);
-                                cmdSetDepthWriteEnableEXT(cb, ds.depthWriteEnable);
-                                cmdSetDepthCompareOpEXT(cb, ds.depthCompareOp);
+                                if (!hasLastDepthDyn || fe->depthTestEnable != lastDepthTest)
+                                {
+                                    cmdSetDepthTestEnableEXT(cb, fe->depthTestEnable);
+                                    lastDepthTest = fe->depthTestEnable;
+                                }
+                                if (!hasLastDepthDyn || fe->depthWriteEnable != lastDepthWrite)
+                                {
+                                    cmdSetDepthWriteEnableEXT(cb, fe->depthWriteEnable);
+                                    lastDepthWrite = fe->depthWriteEnable;
+                                }
+                                if (!hasLastDepthDyn || fe->depthCompareOp != lastDepthOp)
+                                {
+                                    cmdSetDepthCompareOpEXT(cb, fe->depthCompareOp);
+                                    lastDepthOp = fe->depthCompareOp;
+                                }
+                                hasLastDepthDyn = true;
                             }
-                            if (extDynState3 && !ds.msk)
+                            if (extDynState3)
                             {
-                                cmdSetColorBlendEnableEXT(cb, 0u, 1u, &ds.blendEnable);
-                                cmdSetColorBlendEquationEXT(cb, 0u, 1u, &ds.eq);
-                                cmdSetColorWriteMaskEXT(cb, 0u, 1u, &ds.colorMask);
+                                if (fe->msk)
+                                {
+                                    // kKeyMsk pipelines omit VK_DYNAMIC_STATE_COLOR_BLEND_*, leaving dynamic
+                                    // color-blend state undefined for subsequent non-msk pipelines.
+                                    hasLastBlendDyn = false;
+                                }
+                                else
+                                {
+                                    if (!hasLastBlendDyn || fe->blendEnable != lastBlendEnable)
+                                    {
+                                        cmdSetColorBlendEnableEXT(cb, 0u, 1u, &fe->blendEnable);
+                                        lastBlendEnable = fe->blendEnable;
+                                    }
+                                    if (!hasLastBlendDyn ||
+                                        fe->eq.srcColorBlendFactor != lastEq.srcColorBlendFactor ||
+                                        fe->eq.dstColorBlendFactor != lastEq.dstColorBlendFactor ||
+                                        fe->eq.colorBlendOp != lastEq.colorBlendOp ||
+                                        fe->eq.srcAlphaBlendFactor != lastEq.srcAlphaBlendFactor ||
+                                        fe->eq.dstAlphaBlendFactor != lastEq.dstAlphaBlendFactor ||
+                                        fe->eq.alphaBlendOp != lastEq.alphaBlendOp)
+                                    {
+                                        cmdSetColorBlendEquationEXT(cb, 0u, 1u, &fe->eq);
+                                        lastEq = fe->eq;
+                                    }
+                                    if (!hasLastBlendDyn || fe->colorMask != lastColorMask)
+                                    {
+                                        cmdSetColorWriteMaskEXT(cb, 0u, 1u, &fe->colorMask);
+                                        lastColorMask = fe->colorMask;
+                                    }
+                                    hasLastBlendDyn = true;
+                                }
                             }
                         }
                         lastRunKey = k;

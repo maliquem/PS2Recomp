@@ -38,6 +38,10 @@ namespace ps2x::iop
         [[nodiscard]] bool canBindRpc(uint32_t sid) const noexcept;
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
         void onSifTransfer(const SifTransfer &transfer);
+        void completeEeRpc(uint32_t completionToken,
+                           uint32_t endFunction = 0u,
+                           uint32_t endParameter = 0u,
+                           uint32_t endGp = 0u);
 
         // Physical IOP RAM access shared by the emulator, SIF DMA, and HLE services. Addresses are IOP addresses.
         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);

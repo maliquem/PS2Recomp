@@ -36,4 +36,7 @@ namespace ps2menu
 
     bool isOpen();
     void close();
+    // When true, the RmlUi pause menu opens on F10 or Shift+Esc instead of bare Esc (so Esc stays in-game).
+    void setPcHotkeyMode(bool on);
+    bool pcHotkeyMode();
 }

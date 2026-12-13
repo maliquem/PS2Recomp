@@ -93,6 +93,20 @@ namespace
 
     std::mutex g_mouseMutex;
     ps2input::MouseState g_mouseState;
+    ps2input::MouseState g_eeMouseState;
+
+    std::mutex g_eeKeyMutex;
+    bool g_eeKeyDown[SDL_SCANCODE_COUNT]{};
+    bool g_eeKeyPressed[SDL_SCANCODE_COUNT]{};
+    std::atomic<bool> g_gameOwnsKeyboard{false};
+
+    std::mutex g_captureMutex;
+    std::atomic<bool> g_captureActive{false};
+    bool g_captureGamepadOnly = false;
+    bool g_hasCaptured = false;
+    ps2input::CapturedInput g_captured;
+    SDL_Scancode g_suppressKeyUntilUp = SDL_SCANCODE_UNKNOWN;
+    uint8_t g_suppressMouseBtnUntilUp = 0;
 
     struct UiPulse
     {
@@ -209,7 +223,7 @@ namespace
     {
         ps2host::PadInput in;
         SDL_Gamepad *pad = port < static_cast<int>(g_pads.size()) ? g_pads[port] : nullptr;
-        const bool keyboard = port == 0;
+        const bool keyboard = (port == 0) && !g_gameOwnsKeyboard.load(std::memory_order_relaxed);
         int analog[ps2input::kButtons];
         for (int b = 0; b < ps2input::kButtons; ++b)
         {
@@ -378,18 +392,38 @@ namespace
         }
         else if (kind == "mouse" && down)
         {
+            const float prevX = g_simMouseX;
+            const float prevY = g_simMouseY;
             std::sscanf(arg.c_str(), "%f,%f", &g_simMouseX, &g_simMouseY);
             ev.type = SDL_EVENT_MOUSE_MOTION;
             ev.motion.windowID = SDL_GetWindowID(g_window);
             ev.motion.x = g_simMouseX;
             ev.motion.y = g_simMouseY;
+            ev.motion.xrel = g_simMouseX - prevX;
+            ev.motion.yrel = g_simMouseY - prevY;
             SDL_PushEvent(&ev);
         }
-        else if (kind == "click" || kind == "rclick")
+        else if (kind == "mrel" && down)
+        {
+            float dx = 0.0f, dy = 0.0f;
+            std::sscanf(arg.c_str(), "%f,%f", &dx, &dy);
+            ev.type = SDL_EVENT_MOUSE_MOTION;
+            ev.motion.windowID = SDL_GetWindowID(g_window);
+            ev.motion.x = g_simMouseX;
+            ev.motion.y = g_simMouseY;
+            ev.motion.xrel = dx;
+            ev.motion.yrel = dy;
+            SDL_PushEvent(&ev);
+        }
+        else if (kind == "click" || kind == "rclick" || kind == "mclick" || kind == "x1click" || kind == "x2click")
         {
             ev.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
             ev.button.windowID = SDL_GetWindowID(g_window);
-            ev.button.button = kind == "click" ? SDL_BUTTON_LEFT : SDL_BUTTON_RIGHT;
+            if (kind == "click") ev.button.button = SDL_BUTTON_LEFT;
+            else if (kind == "rclick") ev.button.button = SDL_BUTTON_RIGHT;
+            else if (kind == "mclick") ev.button.button = SDL_BUTTON_MIDDLE;
+            else if (kind == "x1click") ev.button.button = SDL_BUTTON_X1;
+            else ev.button.button = SDL_BUTTON_X2;
             ev.button.down = down;
             ev.button.clicks = 1;
             ev.button.x = g_simMouseX;
@@ -484,22 +518,72 @@ namespace ps2input
     void beginFrameEvents()
     {
         std::lock_guard<std::mutex> lock(g_mouseMutex);
+        g_mouseState.dx = 0.0f;
+        g_mouseState.dy = 0.0f;
         g_mouseState.wheelY = 0.0f;
         g_mouseState.moved = false;
         g_mouseState.leftPressed = false;
         g_mouseState.leftReleased = false;
         g_mouseState.rightPressed = false;
         g_mouseState.rightReleased = false;
+        g_mouseState.middlePressed = false;
+        g_mouseState.middleReleased = false;
+        g_mouseState.x1Pressed = false;
+        g_mouseState.x1Released = false;
+        g_mouseState.x2Pressed = false;
+        g_mouseState.x2Released = false;
+        // Expire unconsumed EE mouse deltas/edges if the EE game loop is stalled in a load/fade (>2 host frames).
+        static uint32_t s_eeMouseStaleFrames = 0;
+        const bool hasPending = g_eeMouseState.moved || g_eeMouseState.dx != 0.0f || g_eeMouseState.dy != 0.0f ||
+                                g_eeMouseState.wheelY != 0.0f || g_eeMouseState.leftPressed || g_eeMouseState.rightPressed ||
+                                g_eeMouseState.middlePressed || g_eeMouseState.x1Pressed || g_eeMouseState.x2Pressed;
+        if (hasPending)
+        {
+            if (++s_eeMouseStaleFrames > 3u)
+            {
+                g_eeMouseState.dx = 0.0f;
+                g_eeMouseState.dy = 0.0f;
+                g_eeMouseState.wheelY = 0.0f;
+                g_eeMouseState.moved = false;
+                g_eeMouseState.leftPressed = g_eeMouseState.leftReleased = false;
+                g_eeMouseState.rightPressed = g_eeMouseState.rightReleased = false;
+                g_eeMouseState.middlePressed = g_eeMouseState.middleReleased = false;
+                g_eeMouseState.x1Pressed = g_eeMouseState.x1Released = false;
+                g_eeMouseState.x2Pressed = g_eeMouseState.x2Released = false;
+                s_eeMouseStaleFrames = 0;
+            }
+        }
+        else
+        {
+            s_eeMouseStaleFrames = 0;
+        }
     }
 
     void handleEvent(const SDL_Event &e)
     {
+        const bool capturing = g_captureActive.load(std::memory_order_acquire);
         switch (e.type)
         {
         case SDL_EVENT_KEY_DOWN:
         case SDL_EVENT_KEY_UP:
             if (e.key.scancode < SDL_SCANCODE_COUNT)
+            {
                 g_keyDown[e.key.scancode] = e.key.down;
+                if (!e.key.down && e.key.scancode == g_suppressKeyUntilUp)
+                    g_suppressKeyUntilUp = SDL_SCANCODE_UNKNOWN;
+                const bool suppressed = capturing || (e.key.scancode == g_suppressKeyUntilUp);
+                std::lock_guard<std::mutex> lock(g_eeKeyMutex);
+                if (suppressed)
+                {
+                    g_eeKeyDown[e.key.scancode] = false;
+                }
+                else
+                {
+                    g_eeKeyDown[e.key.scancode] = e.key.down;
+                    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)
+                        g_eeKeyPressed[e.key.scancode] = true;
+                }
+            }
             if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat)
                 g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
             break;
@@ -508,7 +592,17 @@ namespace ps2input
                 std::lock_guard<std::mutex> lock(g_mouseMutex);
                 g_mouseState.x = e.motion.x;
                 g_mouseState.y = e.motion.y;
+                g_mouseState.dx += e.motion.xrel;
+                g_mouseState.dy += e.motion.yrel;
                 g_mouseState.moved = true;
+                g_eeMouseState.x = e.motion.x;
+                g_eeMouseState.y = e.motion.y;
+                if (!capturing)
+                {
+                    g_eeMouseState.dx += e.motion.xrel;
+                    g_eeMouseState.dy += e.motion.yrel;
+                    g_eeMouseState.moved = true;
+                }
             }
             if (std::fabs(e.motion.xrel) >= 1.0f || std::fabs(e.motion.yrel) >= 1.0f)
                 g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
@@ -516,25 +610,62 @@ namespace ps2input
         case SDL_EVENT_MOUSE_BUTTON_DOWN:
         case SDL_EVENT_MOUSE_BUTTON_UP:
             {
+                if (!e.button.down && e.button.button == g_suppressMouseBtnUntilUp)
+                    g_suppressMouseBtnUntilUp = 0;
+                const bool suppressed = capturing || (e.button.button == g_suppressMouseBtnUntilUp);
                 std::lock_guard<std::mutex> lock(g_mouseMutex);
-                g_mouseState.x = e.button.x;
-                g_mouseState.y = e.button.y;
-                if (e.button.button == SDL_BUTTON_LEFT)
-                {
-                    g_mouseState.leftDown = e.button.down;
-                    if (e.button.down)
-                        g_mouseState.leftPressed = true;
-                    else
-                        g_mouseState.leftReleased = true;
-                }
-                else if (e.button.button == SDL_BUTTON_RIGHT)
-                {
-                    g_mouseState.rightDown = e.button.down;
-                    if (e.button.down)
-                        g_mouseState.rightPressed = true;
-                    else
-                        g_mouseState.rightReleased = true;
-                }
+                auto applyBtn = [&](MouseState &ms, bool suppressEdges) {
+                    ms.x = e.button.x;
+                    ms.y = e.button.y;
+                    const bool down = suppressEdges ? false : e.button.down;
+                    if (e.button.button == SDL_BUTTON_LEFT)
+                    {
+                        ms.leftDown = down;
+                        if (!suppressEdges)
+                        {
+                            if (e.button.down) ms.leftPressed = true;
+                            else ms.leftReleased = true;
+                        }
+                    }
+                    else if (e.button.button == SDL_BUTTON_RIGHT)
+                    {
+                        ms.rightDown = down;
+                        if (!suppressEdges)
+                        {
+                            if (e.button.down) ms.rightPressed = true;
+                            else ms.rightReleased = true;
+                        }
+                    }
+                    else if (e.button.button == SDL_BUTTON_MIDDLE)
+                    {
+                        ms.middleDown = down;
+                        if (!suppressEdges)
+                        {
+                            if (e.button.down) ms.middlePressed = true;
+                            else ms.middleReleased = true;
+                        }
+                    }
+                    else if (e.button.button == SDL_BUTTON_X1)
+                    {
+                        ms.x1Down = down;
+                        if (!suppressEdges)
+                        {
+                            if (e.button.down) ms.x1Pressed = true;
+                            else ms.x1Released = true;
+                        }
+                    }
+                    else if (e.button.button == SDL_BUTTON_X2)
+                    {
+                        ms.x2Down = down;
+                        if (!suppressEdges)
+                        {
+                            if (e.button.down) ms.x2Pressed = true;
+                            else ms.x2Released = true;
+                        }
+                    }
+                };
+                applyBtn(g_mouseState, false);
+                applyBtn(g_eeMouseState, suppressed);
             }
             g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
             break;
@@ -544,15 +675,29 @@ namespace ps2input
                 g_mouseState.wheelY += e.wheel.y;
                 g_mouseState.x = e.wheel.mouse_x;
                 g_mouseState.y = e.wheel.mouse_y;
+                g_eeMouseState.x = e.wheel.mouse_x;
+                g_eeMouseState.y = e.wheel.mouse_y;
+                if (!capturing)
+                    g_eeMouseState.wheelY += e.wheel.y;
             }
             g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::KeyboardMouse), std::memory_order_relaxed);
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
             std::fill(std::begin(g_keyDown), std::end(g_keyDown), false);
+            g_suppressKeyUntilUp = SDL_SCANCODE_UNKNOWN;
+            g_suppressMouseBtnUntilUp = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_eeKeyMutex);
+                std::fill(std::begin(g_eeKeyDown), std::end(g_eeKeyDown), false);
+                std::fill(std::begin(g_eeKeyPressed), std::end(g_eeKeyPressed), false);
+            }
             {
                 std::lock_guard<std::mutex> lock(g_mouseMutex);
-                g_mouseState.leftDown = false;
-                g_mouseState.rightDown = false;
+                g_mouseState.leftDown = g_mouseState.rightDown = g_mouseState.middleDown = false;
+                g_mouseState.x1Down = g_mouseState.x2Down = false;
+                g_eeMouseState.leftDown = g_eeMouseState.rightDown = g_eeMouseState.middleDown = false;
+                g_eeMouseState.x1Down = g_eeMouseState.x2Down = false;
+                g_eeMouseState.dx = g_eeMouseState.dy = g_eeMouseState.wheelY = 0.0f;
             }
             break;
         case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
@@ -570,7 +715,8 @@ namespace ps2input
             {
                 g_pads.push_back(pad);
                 refreshPrimaryPadState();
-                g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::Gamepad), std::memory_order_relaxed);
+                if (!g_simJoy || e.gdevice.which != SDL_GetJoystickID(g_simJoy))
+                    g_lastDevice.store(static_cast<uint8_t>(InputDeviceKind::Gamepad), std::memory_order_relaxed);
                 const char *name = SDL_GetGamepadName(pad);
                 std::fprintf(stderr, "[input] controller %zu: %s\n", g_pads.size(), name ? name : "?");
             }
@@ -596,7 +742,26 @@ namespace ps2input
         const uint64_t now = SDL_GetTicksNS();
         ps2host::PadInput ports[kPorts];
         if (menuOpen)
+        {
             ps2input::clearUiPulses();
+            {
+                std::lock_guard<std::mutex> lock(g_eeKeyMutex);
+                std::fill(std::begin(g_eeKeyDown), std::end(g_eeKeyDown), false);
+                std::fill(std::begin(g_eeKeyPressed), std::end(g_eeKeyPressed), false);
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_mouseMutex);
+                g_eeMouseState.dx = g_eeMouseState.dy = g_eeMouseState.wheelY = 0.0f;
+                g_eeMouseState.moved = false;
+                g_eeMouseState.leftDown = g_eeMouseState.rightDown = g_eeMouseState.middleDown = false;
+                g_eeMouseState.x1Down = g_eeMouseState.x2Down = false;
+                g_eeMouseState.leftPressed = g_eeMouseState.leftReleased = false;
+                g_eeMouseState.rightPressed = g_eeMouseState.rightReleased = false;
+                g_eeMouseState.middlePressed = g_eeMouseState.middleReleased = false;
+                g_eeMouseState.x1Pressed = g_eeMouseState.x1Released = false;
+                g_eeMouseState.x2Pressed = g_eeMouseState.x2Released = false;
+            }
+        }
         for (int p = 0; p < kPorts; ++p)
         {
             uint16_t raw = 0;
@@ -761,6 +926,152 @@ namespace ps2input
         return g_mouseState;
     }
 
+    MouseState consumeMouseInput()
+    {
+        std::lock_guard<std::mutex> lock(g_mouseMutex);
+        MouseState out = g_eeMouseState;
+        g_eeMouseState.dx = 0.0f;
+        g_eeMouseState.dy = 0.0f;
+        g_eeMouseState.wheelY = 0.0f;
+        g_eeMouseState.moved = false;
+        g_eeMouseState.leftPressed = false;
+        g_eeMouseState.leftReleased = false;
+        g_eeMouseState.rightPressed = false;
+        g_eeMouseState.rightReleased = false;
+        g_eeMouseState.middlePressed = false;
+        g_eeMouseState.middleReleased = false;
+        g_eeMouseState.x1Pressed = false;
+        g_eeMouseState.x1Released = false;
+        g_eeMouseState.x2Pressed = false;
+        g_eeMouseState.x2Released = false;
+        return out;
+    }
+
+    void consumeKeySnapshot(bool outDown[SDL_SCANCODE_COUNT], bool outPressed[SDL_SCANCODE_COUNT])
+    {
+        std::lock_guard<std::mutex> lock(g_eeKeyMutex);
+        if (outDown)
+            std::copy(std::begin(g_eeKeyDown), std::end(g_eeKeyDown), outDown);
+        if (outPressed)
+            std::copy(std::begin(g_eeKeyPressed), std::end(g_eeKeyPressed), outPressed);
+        std::fill(std::begin(g_eeKeyPressed), std::end(g_eeKeyPressed), false);
+    }
+
+    void setGameOwnsKeyboard(bool on)
+    {
+        g_gameOwnsKeyboard.store(on, std::memory_order_relaxed);
+    }
+
+    bool gameOwnsKeyboard()
+    {
+        return g_gameOwnsKeyboard.load(std::memory_order_relaxed);
+    }
+
+    void setCaptureMode(bool active, bool gamepadOnly)
+    {
+        std::lock_guard<std::mutex> lock(g_captureMutex);
+        g_captureGamepadOnly = gamepadOnly;
+        if (active)
+            g_hasCaptured = false;
+        g_captureActive.store(active, std::memory_order_release);
+    }
+
+    bool isCaptureActive()
+    {
+        return g_captureActive.load(std::memory_order_acquire);
+    }
+
+    bool pollCapturedInput(CapturedInput &out)
+    {
+        std::lock_guard<std::mutex> lock(g_captureMutex);
+        if (!g_hasCaptured)
+            return false;
+        out = g_captured;
+        g_hasCaptured = false;
+        return true;
+    }
+
+    bool handleCaptureEvent(const SDL_Event &e)
+    {
+        if (!g_captureActive.load(std::memory_order_acquire))
+            return false;
+        std::lock_guard<std::mutex> lock(g_captureMutex);
+        if (!g_captureActive.load(std::memory_order_relaxed))
+            return false;
+        auto finish = [&](CapturedInput cap) {
+            g_captured = std::move(cap);
+            g_hasCaptured = true;
+            g_captureActive.store(false, std::memory_order_release);
+        };
+        if (e.type == SDL_EVENT_KEY_DOWN)
+        {
+            if (e.key.repeat)
+                return true;
+            g_suppressKeyUntilUp = e.key.scancode;
+            if (e.key.scancode == SDL_SCANCODE_ESCAPE)
+            {
+                finish(CapturedInput{CapturedKind::Cancelled});
+                return true;
+            }
+            if (e.key.scancode == SDL_SCANCODE_DELETE)
+            {
+                finish(CapturedInput{CapturedKind::Cleared});
+                return true;
+            }
+            if (!g_captureGamepadOnly)
+            {
+                CapturedInput cap;
+                cap.kind = CapturedKind::Key;
+                cap.scancode = e.key.scancode;
+                finish(std::move(cap));
+            }
+            return true;
+        }
+        if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN)
+        {
+            g_suppressMouseBtnUntilUp = e.button.button;
+            if (!g_captureGamepadOnly)
+            {
+                CapturedInput cap;
+                cap.kind = CapturedKind::MouseButton;
+                cap.mouseButton = e.button.button;
+                finish(std::move(cap));
+            }
+            else
+            {
+                finish(CapturedInput{CapturedKind::Cancelled});
+            }
+            return true;
+        }
+        if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_AXIS_MOTION)
+        {
+            if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE)
+            {
+                finish(CapturedInput{CapturedKind::Cancelled});
+                return true;
+            }
+            if (g_captureGamepadOnly)
+            {
+                const std::string src = padSourceFromEvent(e);
+                if (!src.empty())
+                {
+                    CapturedInput cap;
+                    cap.kind = CapturedKind::Gamepad;
+                    cap.padName = src;
+                    finish(std::move(cap));
+                }
+            }
+            else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN)
+            {
+                finish(CapturedInput{CapturedKind::Cancelled});
+            }
+            return true;
+        }
+        return e.type == SDL_EVENT_KEY_UP || e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+               e.type == SDL_EVENT_GAMEPAD_BUTTON_UP || e.type == SDL_EVENT_MOUSE_WHEEL ||
+               e.type == SDL_EVENT_TEXT_INPUT;
+    }
+
     InputDeviceKind lastActiveDevice()
     {
         return static_cast<InputDeviceKind>(g_lastDevice.load(std::memory_order_acquire));
@@ -853,6 +1164,7 @@ namespace ps2input
         {
             std::lock_guard<std::mutex> lock(g_mouseMutex);
             g_mouseState = *mouse;
+            g_eeMouseState = *mouse;
         }
     }
 }

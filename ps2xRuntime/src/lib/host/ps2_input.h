@@ -42,6 +42,8 @@ namespace ps2input
     {
         float x = 0.0f;
         float y = 0.0f;
+        float dx = 0.0f;
+        float dy = 0.0f;
         float wheelY = 0.0f;
         bool moved = false;
         bool leftDown = false;
@@ -50,6 +52,33 @@ namespace ps2input
         bool rightDown = false;
         bool rightPressed = false;
         bool rightReleased = false;
+        bool middleDown = false;
+        bool middlePressed = false;
+        bool middleReleased = false;
+        bool x1Down = false;
+        bool x1Pressed = false;
+        bool x1Released = false;
+        bool x2Down = false;
+        bool x2Pressed = false;
+        bool x2Released = false;
+    };
+
+    enum class CapturedKind : uint8_t
+    {
+        None = 0,
+        Key = 1,
+        MouseButton = 2,
+        Gamepad = 3,
+        Cancelled = 4,
+        Cleared = 5,
+    };
+
+    struct CapturedInput
+    {
+        CapturedKind kind = CapturedKind::None;
+        SDL_Scancode scancode = SDL_SCANCODE_UNKNOWN;
+        uint8_t mouseButton = 0;
+        std::string padName;
     };
 
     const char *actionName(int action, bool pt);
@@ -70,6 +99,18 @@ namespace ps2input
 
     // Thread-safe host mouse & active device queries for HUD/UI/prompts.
     MouseState mouseState();
+    // Thread-safe EE-side consumer: returns latest mouse position/held state plus accumulated deltas/wheel/edges since last consume.
+    MouseState consumeMouseInput();
+    // Thread-safe EE-side raw keyboard snapshot: copies held states and consumes newly pressed edge flags.
+    void consumeKeySnapshot(bool outDown[SDL_SCANCODE_COUNT], bool outPressed[SDL_SCANCODE_COUNT]);
+    // When true, port 0 PadInput comes from gamepad/UI pulses only; the game override owns keyboard->pad routing.
+    void setGameOwnsKeyboard(bool on);
+    bool gameOwnsKeyboard();
+    // Raw input capture for in-game native remapping menus.
+    void setCaptureMode(bool active, bool gamepadOnly = false);
+    bool isCaptureActive();
+    bool pollCapturedInput(CapturedInput &out);
+    bool handleCaptureEvent(const SDL_Event &e);
     InputDeviceKind lastActiveDevice();
     GamepadTypeFamily activeGamepadFamily();
     bool hasConnectedGamepad();

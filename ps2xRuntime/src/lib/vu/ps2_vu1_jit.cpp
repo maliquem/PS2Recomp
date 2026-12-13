@@ -52,7 +52,11 @@ namespace
     constexpr int32_t kOffCycles = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, cycles));
     constexpr int32_t kOffIssue = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, issueCycle));
     constexpr int32_t kOffProf = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, profPairs));
+    constexpr int32_t kOffMacIssue = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, macIssue));
+    constexpr int32_t kOffMacValue = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, macValue));
+    constexpr int32_t kOffMacCount = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, macCount));
     constexpr int32_t kOffQ = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, q));
+    constexpr int32_t kOffP = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, p));
     constexpr int32_t kOffI = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, iReg));
     constexpr int32_t kOffClip = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, clip));
     constexpr int32_t kOffExitKind = static_cast<int32_t>(offsetof(VU1Interpreter::FastCtx, exitKind));
@@ -254,7 +258,7 @@ namespace
         }
     };
 
-    constexpr uint32_t kCcE = 0x4, kCcNe = 0x5, kCcA = 0x7, kCcL = 0xC, kCcGe = 0xD, kCcLe = 0xE, kCcG = 0xF;
+    constexpr uint32_t kCcE = 0x4, kCcNe = 0x5, kCcBe = 0x6, kCcA = 0x7, kCcL = 0xC, kCcGe = 0xD, kCcLe = 0xE, kCcG = 0xF;
 
     enum Arith : uint8_t { A_ADD, A_SUB, A_MUL, A_MAX, A_MIN, A_MADD, A_MSUB };
     enum TSrc : uint8_t { T_BC, T_Q, T_I, T_FULL };
@@ -331,6 +335,7 @@ namespace
     struct PairEmitter
     {
         Emitter &e;
+        bool entryReadsStatus = false;
 
         void storeIssueCycle()
         {
@@ -341,9 +346,11 @@ namespace
         void callHelper(int32_t fnOff, const void *pair)
         {
             storeIssueCycle();
+            e.u8(0x4C); e.u8(0x89); e.mrbx(4, kOffCycles); // mov [rbx+cycles], r12
             e.u8(0x48); e.u8(0x8B); e.mrbx(1, kOffHelperObj); // mov rcx, [rbx+helperObj]
             e.u8(0x48); e.u8(0xBA); e.u64(reinterpret_cast<uint64_t>(pair)); // mov rdx, imm64
             e.u8(0xFF); e.mrbx(2, fnOff);                     // call [rbx+fn]
+            e.u8(0x4C); e.u8(0x8B); e.mrbx(4, kOffCycles); // mov r12, [rbx+cycles]
         }
         void callProducer(uint32_t pairIdx)
         {
@@ -351,6 +358,285 @@ namespace
             e.u8(0x48); e.u8(0x8B); e.mrbx(1, kOffHelperObj);
             e.u8(0xBA); e.u32(pairIdx); // mov edx, imm32
             e.u8(0xFF); e.mrbx(2, kOffHelperProducer);
+        }
+
+        // Inline SSE2 MAC/status producer: computes result in xmm r, checks every enabled lane has a normal
+        // non-zero finite exponent (1 <= exp <= 254) or guaranteed exact zero, and falls back to exact callProducer otherwise.
+        void macProducerUpper(const VU1Interpreter::FastPair &p, uint32_t pairIdx)
+        {
+            if (!(inlineMask() & 2u) || p.uDest == 0u)
+            {
+                callProducer(pairIdx);
+                return;
+            }
+            uint32_t r = 0;
+            uint32_t exactZeroOkReg = 2; // register holding mask of lanes where exp(r)==0 is guaranteed exact zero (not underflow)
+            bool toAcc = false;
+            bool hasSubnormProdMask = false; // xmm1 holds lane mask where non-zero inputs underflowed or overflowed in prod
+            bool hasProdExtraSticky = false; // r9d holds extraSticky (bit0=prodZero, bit1=prodSign) for product-sum ops
+            const uint8_t laneMask = blendImm(p.uDest);
+            // Helper for MADD/MSUB/OPMSUB: compute product xmm0 = xmm0 * xmm1 and flag any lane where
+            // |fs|!=0 && |ft|!=0 && exp(prod)==0 in xmm1 (preserves bit-exact RZ rounding vs non-FTZ interpreter).
+            auto mulAndTrackSubnorm = [&]() {
+                e.broadcastImm(4, 0x7FFFFFFFu);
+                e.movapsRR(3, 0);
+                e.sseR(0x66, 0xDB, 3, 4); // pand xmm3, 0x7FFFFFFF (|fs|)
+                e.movapsRR(5, 1);
+                e.sseR(0x66, 0xDB, 5, 4); // pand xmm5, 0x7FFFFFFF (|ft|)
+                e.sseR(0x66, 0xEF, 4, 4); // pxor xmm4, xmm4 (0)
+                e.sseR(0x66, 0x76, 3, 4); // pcmpeqd xmm3, 0 (fs == +-0)
+                e.sseR(0x66, 0x76, 5, 4); // pcmpeqd xmm5, 0 (ft == +-0)
+                e.sseR(0x66, 0xEB, 3, 5); // por xmm3, xmm5 (either input is +-0)
+                e.sseR(0, 0x59, 0, 1);    // mulps xmm0, xmm1
+                e.broadcastImm(4, 0x7F800000u);
+                e.movapsRR(5, 0);
+                e.sseR(0x66, 0xDB, 5, 4); // pand xmm5, 0x7F800000 (exp(prod))
+                if (entryReadsStatus)
+                    e.sseR(0x66, 0x76, 4, 5); // pcmpeqd xmm4, xmm5 (exp(prod) == 0xFF -> overflow)
+                e.sseR(0x66, 0xEF, 1, 1); // pxor xmm1, xmm1 (0)
+                e.sseR(0x66, 0x76, 5, 1); // pcmpeqd xmm5, 0 (exp(prod) == 0)
+                e.sseR(0x66, 0xDF, 3, 5); // pandn xmm3, xmm5 (~eitherZero & (exp(prod)==0))
+                e.movapsRR(1, 3);
+                if (entryReadsStatus)
+                {
+                    e.sseR(0x66, 0xEB, 1, 4); // por xmm1, xmm4 (reject exp(prod) == 0xFF too)
+                    // Compute extraSticky from prod (xmm0 sign, xmm5 zero) into r9d.
+                    e.u8(0x0F); e.u8(0x50); e.u8(0xC0); // movmskps eax, xmm0
+                    e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
+                    e.u8(0x41); e.u8(0x0F); e.u8(0x95); e.u8(0xC1); // setnz r9b
+                    e.u8(0x45); e.u8(0x0F); e.u8(0xB6); e.u8(0xC9); // movzx r9d, r9b
+                    e.u8(0x45); e.u8(0x01); e.u8(0xC9);             // add r9d, r9d (bit 1 = S)
+                    e.u8(0x0F); e.u8(0x50); e.u8(0xC5); // movmskps eax, xmm5 (exp(prod)==0)
+                    e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
+                    e.u8(0x0F); e.u8(0x95); e.u8(0xC0); // setnz al
+                    e.u8(0x0F); e.u8(0xB6); e.u8(0xC0); // movzx eax, al
+                    e.u8(0x41); e.u8(0x09); e.u8(0xC1); // or r9d, eax (bit 0 = Z)
+                    hasProdExtraSticky = true;
+                }
+                hasSubnormProdMask = true;
+            };
+            // Helper for MADD/MSUB/OPMSUB exact-zero mask: both |acc|==0 and |prod|==0 (with subnormProdMask already checked).
+            auto computeAccExactZeroOk = [&]() {
+                e.broadcastImm(4, 0x7FFFFFFFu);
+                e.movapsRR(3, 2);
+                e.sseR(0x66, 0xDB, 3, 4); // pand xmm3, 0x7FFFFFFF (|acc|)
+                e.movapsRR(5, 0);
+                e.sseR(0x66, 0xDB, 5, 4); // pand xmm5, 0x7FFFFFFF (|prod|)
+                e.sseR(0x66, 0xEB, 3, 5); // por xmm3, xmm5
+                e.sseR(0x66, 0xEF, 5, 5); // pxor xmm5, xmm5 (0)
+                e.sseR(0x66, 0x76, 3, 5); // pcmpeqd xmm3, 0
+            };
+            const UpperForm f = upperForm(p.upperOp);
+            if (f.valid && f.arith != A_MAX && f.arith != A_MIN)
+            {
+                e.movapsLoad(0, vfOff(p.uFs));
+                switch (f.t)
+                {
+                case T_BC:
+                    e.movapsLoad(1, vfOff(p.uFt));
+                    e.shufps(1, 1, p.uAux * 0x55u);
+                    break;
+                case T_Q:
+                    e.movssLoad(1, kOffQ);
+                    e.shufps(1, 1, 0);
+                    break;
+                case T_I:
+                    e.movssLoad(1, kOffI);
+                    e.shufps(1, 1, 0);
+                    break;
+                case T_FULL:
+                    e.movapsLoad(1, vfOff(p.uFt));
+                    break;
+                }
+                switch (f.arith)
+                {
+                case A_ADD:
+                case A_SUB:
+                    // |fs| == |ft| guarantees exp(fs +- ft) == 0 is exact zero, never subnormal cancellation underflow.
+                    e.broadcastImm(4, 0x7FFFFFFFu);
+                    e.movapsRR(2, 0);
+                    e.sseR(0x66, 0xDB, 2, 4); // pand xmm2, 0x7FFFFFFF
+                    e.movapsRR(3, 1);
+                    e.sseR(0x66, 0xDB, 3, 4); // pand xmm3, 0x7FFFFFFF
+                    e.sseR(0x66, 0x76, 2, 3); // pcmpeqd xmm2, xmm3
+                    e.sseR(0, f.arith == A_ADD ? 0x58 : 0x5C, 0, 1);
+                    r = 0;
+                    exactZeroOkReg = 2;
+                    break;
+                case A_MUL:
+                    // exp(fs)==0 || exp(ft)==0 guarantees exp(fs*ft)==0 is exact zero (Inf*0 gives NaN, caught by exp==0xFF).
+                    e.broadcastImm(4, 0x7F800000u);
+                    e.movapsRR(2, 0);
+                    e.sseR(0x66, 0xDB, 2, 4); // pand xmm2, 0x7F800000
+                    e.movapsRR(3, 1);
+                    e.sseR(0x66, 0xDB, 3, 4); // pand xmm3, 0x7F800000
+                    e.sseR(0x66, 0xEF, 5, 5); // pxor xmm5, xmm5
+                    e.sseR(0x66, 0x76, 2, 5); // pcmpeqd xmm2, 0
+                    e.sseR(0x66, 0x76, 3, 5); // pcmpeqd xmm3, 0
+                    e.sseR(0x66, 0xEB, 2, 3); // por xmm2, xmm3
+                    e.sseR(0, 0x59, 0, 1);
+                    r = 0;
+                    exactZeroOkReg = 2;
+                    break;
+                case A_MADD:
+                case A_MSUB:
+                    mulAndTrackSubnorm();
+                    e.movapsLoad(2, kOffAcc);
+                    computeAccExactZeroOk();
+                    e.sseR(0, f.arith == A_MADD ? 0x58 : 0x5C, 2, 0);
+                    e.movapsRR(0, 3); // move exactZeroOk into free xmm0
+                    r = 2;
+                    exactZeroOkReg = 0;
+                    break;
+                default:
+                    callProducer(pairIdx);
+                    return;
+                }
+                toAcc = f.toAcc;
+            }
+            else if (p.upperOp == FU_OPMULA || p.upperOp == FU_OPMSUB)
+            {
+                if ((p.uDest & 1u) != 0u)
+                {
+                    callProducer(pairIdx);
+                    return;
+                }
+                e.movapsLoad(0, vfOff(p.uFs));
+                e.shufps(0, 0, 0xC9);
+                e.movapsLoad(1, vfOff(p.uFt));
+                e.shufps(1, 1, 0xD2);
+                if (p.upperOp == FU_OPMSUB)
+                {
+                    mulAndTrackSubnorm();
+                    e.movapsLoad(2, kOffAcc);
+                    computeAccExactZeroOk();
+                    e.sseR(0, 0x5C, 2, 0);
+                    e.movapsRR(0, 3);
+                    r = 2;
+                    exactZeroOkReg = 0;
+                }
+                else
+                {
+                    e.broadcastImm(4, 0x7F800000u);
+                    e.movapsRR(2, 0);
+                    e.sseR(0x66, 0xDB, 2, 4);
+                    e.movapsRR(3, 1);
+                    e.sseR(0x66, 0xDB, 3, 4);
+                    e.sseR(0x66, 0xEF, 5, 5);
+                    e.sseR(0x66, 0x76, 2, 5);
+                    e.sseR(0x66, 0x76, 3, 5);
+                    e.sseR(0x66, 0xEB, 2, 3);
+                    e.sseR(0, 0x59, 0, 1);
+                    r = 0;
+                    exactZeroOkReg = 2;
+                }
+                toAcc = (p.upperOp == FU_OPMULA);
+            }
+            else
+            {
+                callProducer(pairIdx);
+                return;
+            }
+
+            // Reject any enabled lane with exp == 0xFF (overflow/Inf/NaN), exp == 0 unless guaranteed exact zero,
+            // or a non-zero intermediate product that underflowed to exp == 0 under FTZ/DAZ.
+            e.movapsRR(3, r);
+            e.broadcastImm(4, 0x7F800000u);
+            e.sseR(0x66, 0xDB, 3, 4); // pand xmm3, xmm4 (exponent bits)
+            e.sseR(0x66, 0x76, 4, 3); // pcmpeqd xmm4, xmm3 (exp == 0xFF)
+            e.sseR(0x66, 0xEF, 5, 5); // pxor xmm5, xmm5 (0)
+            e.sseR(0x66, 0x76, 5, 3); // pcmpeqd xmm5, xmm3 (exp == 0 -> Z lane mask, preserved for MAC flags)
+            e.movapsRR(3, exactZeroOkReg);
+            e.sseR(0x66, 0xDF, 3, 5); // pandn xmm3, xmm5 (~exactZeroOk & (exp == 0))
+            e.sseR(0x66, 0xEB, 4, 3); // por xmm4, xmm3
+            if (hasSubnormProdMask)
+                e.sseR(0x66, 0xEB, 4, 1); // por xmm4, xmm1
+            e.u8(0x0F); e.u8(0x50); e.u8(0xC4); // movmskps eax, xmm4
+            e.u8(0xA8); e.u8(blendImm(p.uDest)); // test al, laneMask
+            const size_t jFallback = e.jcc32(kCcNe);
+
+            // Fast path: compute sign + exact-zero MAC flags BEFORE storeMasked (which clobbers xmm5), then write dst and push ring.
+            e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | r);               // movmskps eax, xmmR
+            e.u8(0xC1); e.u8(0xE0); e.u8(0x02);                    // shl eax, 2
+            e.u8(0x89); e.u8(0xC1);                                // mov ecx, eax
+            e.u8(0x48); e.u8(0xBA); e.u64(0xF7B3D591E6A2C480ull);  // mov rdx, bitrev4_lut
+            e.u8(0x49); e.u8(0x89); e.u8(0xD0);                    // mov r8, rdx
+            e.u8(0x48); e.u8(0xD3); e.u8(0xEA);                    // shr rdx, cl
+            e.u8(0xC1); e.u8(0xE2); e.u8(0x04);                    // shl edx, 4
+            e.u8(0x81); e.u8(0xE2); e.u32(uint32_t(p.uDest) << 4); // and edx, uDest << 4
+            e.u8(0x0F); e.u8(0x50); e.u8(0xC5);                    // movmskps eax, xmm5 (Z lanes)
+            e.u8(0xC1); e.u8(0xE0); e.u8(0x02);                    // shl eax, 2
+            e.u8(0x89); e.u8(0xC1);                                // mov ecx, eax
+            e.u8(0x49); e.u8(0xD3); e.u8(0xE8);                    // shr r8, cl
+            e.u8(0x41); e.u8(0x83); e.u8(0xE0); e.u8(p.uDest);     // and r8d, uDest
+            e.u8(0x44); e.u8(0x09); e.u8(0xC2);                    // or edx, r8d
+            if (toAcc || p.uFd != 0u)
+                e.storeMasked(toAcc ? kOffAcc : vfOff(p.uFd), r, p.uDest);
+            e.movEaxM(1, kOffMacCount);                         // mov ecx, [rbx+macCount]
+            e.u8(0x41); e.u8(0x89); e.u8(0xC8);                 // mov r8d, ecx
+            e.u8(0x41); e.u8(0x83); e.u8(0xE0); e.u8(0x07);     // and r8d, 7
+            e.u8(0x42); e.u8(0x89); e.u8(0x94); e.u8(0x83); e.u32(static_cast<uint32_t>(kOffMacValue)); // mov [rbx+r8*4+macValue], edx
+            e.u8(0x49); e.u8(0x8D); e.u8(0x44); e.u8(0x24); e.u8(0xFF); // lea rax, [r12-1]
+            e.u8(0x4A); e.u8(0x89); e.u8(0x84); e.u8(0xC3); e.u32(static_cast<uint32_t>(kOffMacIssue)); // mov [rbx+r8*8+macIssue], rax
+            e.u8(0xFF); e.u8(0xC1);                             // inc ecx
+            e.movMEax(kOffMacCount, 1);                         // mov [rbx+macCount], ecx
+            if (entryReadsStatus)
+            {
+                // Pack ecx = stVal | (extraSticky << 16) where stVal bit0 = (mac & 0xF)!=0, bit1 = (mac & 0xF0)!=0.
+                e.u8(0x31); e.u8(0xC9);                                     // xor ecx, ecx
+                e.u8(0xF6); e.u8(0xC2); e.u8(0x0F);                         // test dl, 0x0F
+                e.u8(0x0F); e.u8(0x95); e.u8(0xC1);                         // setnz cl
+                e.u8(0xF6); e.u8(0xC2); e.u8(0xF0);                         // test dl, 0xF0
+                e.u8(0x0F); e.u8(0x95); e.u8(0xC0);                         // setnz al
+                e.u8(0x0F); e.u8(0xB6); e.u8(0xC0);                         // movzx eax, al
+                e.u8(0x8D); e.u8(0x0C); e.u8(0x41);                         // lea ecx, [rcx + rax*2]
+                if (hasProdExtraSticky)
+                {
+                    e.u8(0x41); e.u8(0xC1); e.u8(0xE1); e.u8(0x10);         // shl r9d, 16
+                    e.u8(0x44); e.u8(0x09); e.u8(0xC9);                     // or ecx, r9d
+                }
+                e.u8(0x48); e.u8(0x8B); e.mrbx(0, kOffHelperObj);           // mov rax, [rbx+helperObj]
+                e.u8(0x48); e.u8(0x8B); e.u8(0x00);                         // mov rax, [rax] (FastStatusRing*)
+                e.u8(0x44); e.u8(0x8B); e.u8(0x10);                         // mov r10d, [rax] (count)
+                e.u8(0x45); e.u8(0x89); e.u8(0xD3);                         // mov r11d, r10d
+                e.u8(0x41); e.u8(0x83); e.u8(0xE3); e.u8(0x1F);             // and r11d, 31
+                e.u8(0x41); e.u8(0xC1); e.u8(0xE3); e.u8(0x04);             // shl r11d, 4 (slot*16)
+                e.u8(0x4E); e.u8(0x8D); e.u8(0x44); e.u8(0x18); e.u8(0x08); // lea r8, [rax + r11 + 8]
+                e.u8(0x41); e.u8(0x83); e.u8(0xFA); e.u8(0x20);             // cmp r10d, 32
+                const size_t jSkipEvict = e.jcc32(0x2u);                    // jb skipEvict
+                e.u8(0x8B); e.u8(0x50); e.u8(0x04);                         // mov edx, [rax + 4] (base)
+                e.u8(0x41); e.u8(0x80); e.u8(0x78); e.u8(0x0C); e.u8(0x00); // cmp byte [r8+12], 0 (writesStatus)
+                const size_t jCheckSticky = e.jcc32(kCcE);
+                e.u8(0x45); e.u8(0x0F); e.u8(0xB7); e.u8(0x48); e.u8(0x08); // movzx r9d, word [r8+8] (ev.status)
+                e.u8(0x41); e.u8(0x83); e.u8(0xE1); e.u8(0x0F);             // and r9d, 0x0F
+                e.u8(0x45); e.u8(0x0F); e.u8(0xB7); e.u8(0x58); e.u8(0x0A); // movzx r11d, word [r8+10] (ev.extraSticky)
+                e.u8(0x45); e.u8(0x09); e.u8(0xCB);                         // or r11d, r9d
+                e.u8(0x41); e.u8(0xC1); e.u8(0xE3); e.u8(0x06);             // shl r11d, 6
+                e.u8(0x81); e.u8(0xE2); e.u32(0xFF0u);                      // and edx, 0xFF0
+                e.u8(0x44); e.u8(0x09); e.u8(0xCA);                         // or edx, r9d
+                e.u8(0x44); e.u8(0x09); e.u8(0xDA);                         // or edx, r11d
+                e.patch(jCheckSticky, e.b.size());
+                e.u8(0x41); e.u8(0x80); e.u8(0x78); e.u8(0x0D); e.u8(0x00); // cmp byte [r8+13], 0 (writesSticky)
+                const size_t jDoneEvict = e.jcc32(kCcE);
+                e.u8(0x45); e.u8(0x0F); e.u8(0xB7); e.u8(0x48); e.u8(0x08); // movzx r9d, word [r8+8]
+                e.u8(0x41); e.u8(0x81); e.u8(0xE1); e.u32(0xFC0u);          // and r9d, 0xFC0
+                e.u8(0x83); e.u8(0xE2); e.u8(0x3F);                         // and edx, 0x3F
+                e.u8(0x44); e.u8(0x09); e.u8(0xCA);                         // or edx, r9d
+                e.patch(jDoneEvict, e.b.size());
+                e.u8(0x89); e.u8(0x50); e.u8(0x04);                         // mov [rax + 4], edx
+                e.patch(jSkipEvict, e.b.size());
+                e.u8(0x49); e.u8(0x8D); e.u8(0x54); e.u8(0x24); e.u8(0xFF); // lea rdx, [r12-1]
+                e.u8(0x49); e.u8(0x89); e.u8(0x10);                         // mov [r8], rdx (issueCycle)
+                e.u8(0x41); e.u8(0x89); e.u8(0x48); e.u8(0x08);             // mov [r8+8], ecx (status | extraSticky<<16)
+                e.u8(0x41); e.u8(0xC7); e.u8(0x40); e.u8(0x0C); e.u32(1u);  // mov dword [r8+12], 1 (writesStatus=1, writesSticky=0)
+                e.u8(0x41); e.u8(0xFF); e.u8(0xC2);                         // inc r10d
+                e.u8(0x44); e.u8(0x89); e.u8(0x10);                         // mov [rax], r10d (count)
+            }
+            const size_t jDone = e.jmp32();
+
+            e.patch(jFallback, e.b.size());
+            callProducer(pairIdx);
+            e.patch(jDone, e.b.size());
         }
 
         void upper(const VU1Interpreter::FastPair &p)
@@ -484,6 +770,11 @@ namespace
                 return;
             case FU_CLIPw:
             {
+                if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                {
+                    callHelper(kOffHelperUpper, &p);
+                    return;
+                }
                 // eax = limit, ecx = flags, edx = lane bits, r8d = bit.
                 e.movEaxM(0, vfOff(p.uFt, 3));
                 e.u8(0x89); e.u8(0xC2);                     // mov edx, eax
@@ -592,7 +883,7 @@ namespace
         void lower(const VU1Interpreter::FastPair &p)
         {
             const bool branch = p.lowerOp == FL_B || (p.lowerOp >= FL_IBEQ && p.lowerOp <= FL_IBGEZ);
-            if (!(inlineMask() & 1u) && !branch && p.lowerOp != FL_NOP && p.lowerOp != FL_WAITQ)
+            if (!(inlineMask() & 1u) && !branch && p.lowerOp != FL_NOP && p.lowerOp != FL_WAITQ && p.lowerOp != FL_WAITP)
             {
                 callHelper(kOffHelperLower, &p);
                 return;
@@ -601,6 +892,7 @@ namespace
             {
             case FL_NOP:
             case FL_WAITQ:
+            case FL_WAITP:
                 return;
             case FL_LOI:
                 e.movMImm(kOffI, normalizeOperandBits(p.imm24));
@@ -679,6 +971,13 @@ namespace
                 e.pshufd(0, 0, 0);
                 e.storeMasked(vfOff(p.lReg1), 0, p.lDest);
                 return;
+            case FL_MFP:
+                if (p.lReg1 == 0u || p.lDest == 0u)
+                    return;
+                e.movssLoad(0, kOffP);
+                e.shufps(0, 0, 0);
+                e.storeMasked(vfOff(p.lReg1), 0, p.lDest);
+                return;
             case FL_IADD: viBinary(p, 0x03); return;
             case FL_ISUB: viBinary(p, 0x2B); return;
             case FL_IAND: viBinary(p, 0x23); return;
@@ -687,6 +986,11 @@ namespace
             case FL_IADDIU: viImm(p, p.imm); return;
             case FL_ISUBIU: viImm(p, -static_cast<int32_t>(p.imm)); return;
             case FL_FCAND:
+                if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                {
+                    callHelper(kOffHelperLower, &p);
+                    return;
+                }
                 e.movEaxM(0, kOffClip);
                 e.u8(0x31); e.u8(0xC9);                         // xor ecx, ecx
                 e.u8(0xA9); e.u32(p.imm24);                     // test eax, imm
@@ -694,6 +998,11 @@ namespace
                 e.movMEax(viOff(1), 1);
                 return;
             case FL_FCEQ:
+                if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                {
+                    callHelper(kOffHelperLower, &p);
+                    return;
+                }
                 e.movEaxM(0, kOffClip);
                 e.u8(0x25); e.u32(0x00FFFFFFu);                 // and eax, 0xFFFFFF
                 e.u8(0x31); e.u8(0xC9);
@@ -702,6 +1011,11 @@ namespace
                 e.movMEax(viOff(1), 1);
                 return;
             case FL_FCOR:
+                if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                {
+                    callHelper(kOffHelperLower, &p);
+                    return;
+                }
                 e.movEaxM(0, kOffClip);
                 e.u8(0x0D); e.u32(p.imm24);                     // or eax, imm
                 e.u8(0x31); e.u8(0xC9);
@@ -710,9 +1024,80 @@ namespace
                 e.movMEax(viOff(1), 1);
                 return;
             case FL_FCSET:
+                if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                {
+                    callHelper(kOffHelperLower, &p);
+                    return;
+                }
                 e.movMImm(kOffClip, p.imm24);
                 return;
+            case FL_FCGET:
+                if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                {
+                    callHelper(kOffHelperLower, &p);
+                    return;
+                }
+                if (p.lReg1 != 0u)
+                {
+                    e.movEaxM(0, kOffClip);
+                    e.u8(0x25); e.u32(0x00000FFFu); // and eax, 0xFFF
+                    e.movMEax(viOff(p.lReg1), 0);
+                }
+                return;
+            case FL_FMEQ:
+            case FL_FMAND:
+            case FL_FMOR:
+            {
+                if (p.lReg1 == 0u)
+                    return;
+                e.movEaxM(1, kOffMacCount);                     // mov ecx, [rbx+macCount]
+                e.u8(0x85); e.u8(0xC9);                         // test ecx, ecx
+                const size_t jEmpty = e.jcc32(kCcE);
+                e.u8(0x41); e.u8(0xB9); e.u32(8u);              // mov r9d, 8
+                e.u8(0x44); e.u8(0x39); e.u8(0xC9);             // cmp ecx, r9d
+                e.u8(0x44); e.u8(0x0F); e.u8(0x42); e.u8(0xC9); // cmovb r9d, ecx
+                e.u8(0x4D); e.u8(0x8D); e.u8(0x54); e.u8(0x24); e.u8(0xFF); // lea r10, [r12-1]
+                const size_t loopHead = e.b.size();
+                e.u8(0xFF); e.u8(0xC9);                         // dec ecx
+                e.u8(0x41); e.u8(0x89); e.u8(0xC8);             // mov r8d, ecx
+                e.u8(0x41); e.u8(0x83); e.u8(0xE0); e.u8(0x07); // and r8d, 7
+                e.u8(0x4A); e.u8(0x8B); e.u8(0x84); e.u8(0xC3); e.u32(static_cast<uint32_t>(kOffMacIssue)); // mov rax, [rbx+r8*8+macIssue]
+                e.u8(0x48); e.u8(0x83); e.u8(0xC0); e.u8(0x04); // add rax, 4
+                e.u8(0x4C); e.u8(0x39); e.u8(0xD0);             // cmp rax, r10
+                const size_t jFound = e.jcc32(kCcBe);
+                e.u8(0x41); e.u8(0xFF); e.u8(0xC9);             // dec r9d
+                e.patch(e.jcc32(kCcNe), loopHead);
+
+                e.patch(jEmpty, e.b.size());
+                callHelper(kOffHelperLower, &p);
+                const size_t jDone = e.jmp32();
+
+                e.patch(jFound, e.b.size());
+                e.u8(0x42); e.u8(0x8B); e.u8(0x84); e.u8(0x83); e.u32(static_cast<uint32_t>(kOffMacValue)); // mov eax, [rbx+r8*4+macValue]
+                e.u8(0x0F); e.u8(0xB7); e.mrbx(1, viOff(p.lReg2)); // movzx ecx, word [rbx+vi(r2)]
+                if (p.lowerOp == FL_FMEQ)
+                {
+                    e.u8(0x25); e.u32(0xFFFFu);                 // and eax, 0xFFFF
+                    e.u8(0x31); e.u8(0xD2);                     // xor edx, edx
+                    e.u8(0x39); e.u8(0xC8);                     // cmp eax, ecx
+                    e.u8(0x0F); e.u8(0x94); e.u8(0xC2);         // sete dl
+                    e.movMEax(viOff(p.lReg1), 2);               // mov [rbx+vi(r1)], edx
+                }
+                else
+                {
+                    e.u8(p.lowerOp == FL_FMAND ? 0x21 : 0x09); e.u8(0xC8); // and/or eax, ecx
+                    e.movsxEaxAx();
+                    e.movMEax(viOff(p.lReg1), 0);
+                }
+                e.patch(jDone, e.b.size());
+                return;
+            }
             case FL_B:
+                e.u8(0x41); e.u8(0xBE); e.u32(1u); // mov r14d, 1
+                return;
+            case FL_JALR:
+                if (p.lReg2 != 0u)
+                    e.movMImm(viOff(p.lReg2), static_cast<uint32_t>(static_cast<int32_t>(p.imm)));
                 e.u8(0x41); e.u8(0xBE); e.u32(1u); // mov r14d, 1
                 return;
             case FL_IBEQ:
@@ -733,8 +1118,94 @@ namespace
                 setTaken(p.lowerOp == FL_IBLTZ ? kCcL : p.lowerOp == FL_IBGTZ ? kCcG
                                                   : p.lowerOp == FL_IBLEZ ? kCcLe : kCcGe);
                 return;
+            case FL_XTOP:
+            case FL_XITOP:
+                if (p.lReg1 != 0u)
+                {
+                    e.u8(0x48); e.u8(0x8B); e.mrbx(0, kOffHelperObj); // mov rax, [rbx+helperObj]
+                    e.u8(0x0F); e.u8(0xB7); e.u8(0x40); e.u8(p.lowerOp == FL_XTOP ? 8u : 10u); // movzx eax, word [rax+8/10]
+                    e.movMEax(viOff(p.lReg1), 0);
+                }
+                return;
+            case FL_DIV:
+            {
+                e.movEaxM(0, vfOff(p.lReg2, p.lDest & 3u));
+                e.movEaxM(1, vfOff(p.lReg1, (p.lDest >> 2u) & 3u));
+                e.u8(0x89); e.u8(0xC2); e.u8(0x81); e.u8(0xE2); e.u32(0x7F800000u); // edx = num & 0x7F800000
+                e.u8(0x81); e.u8(0xFA); e.u32(0x7F800000u);
+                const size_t jFb1 = e.jcc32(kCcE);
+                e.u8(0x89); e.u8(0xCA); e.u8(0x81); e.u8(0xE2); e.u32(0x7F800000u); // edx = den & 0x7F800000
+                e.u8(0x85); e.u8(0xD2);
+                const size_t jFb2 = e.jcc32(kCcE);
+                e.u8(0x81); e.u8(0xFA); e.u32(0x7F800000u);
+                const size_t jFb3 = e.jcc32(kCcE);
+                e.sseR(0x66, 0x6E, 0, 0); // movd xmm0, eax
+                e.sseR(0x66, 0x6E, 1, 1); // movd xmm1, ecx
+                e.sseR(0xF3, 0x5E, 0, 1); // divss xmm0, xmm1
+                e.sseR(0x66, 0x7E, 0, 0); // movd eax, xmm0
+                e.u8(0x89); e.u8(0xC2); e.u8(0x81); e.u8(0xE2); e.u32(0x7F800000u);
+                e.u8(0x81); e.u8(0xFA); e.u32(0x7F800000u);
+                const size_t jFb4 = e.jcc32(kCcE);
+                e.movMEax(kOffQ, 0);
+                const size_t jDone = e.jmp32();
+                e.patch(jFb1, e.b.size());
+                e.patch(jFb2, e.b.size());
+                e.patch(jFb3, e.b.size());
+                e.patch(jFb4, e.b.size());
+                callHelper(kOffHelperLower, &p);
+                e.patch(jDone, e.b.size());
+                return;
+            }
+            case FL_SQRT:
+            {
+                e.movEaxM(0, vfOff(p.lReg1, p.lDest & 3u));
+                e.u8(0x25); e.u32(0x7FFFFFFFu); // fabs
+                e.u8(0x89); e.u8(0xC2); e.u8(0x81); e.u8(0xE2); e.u32(0x7F800000u);
+                e.u8(0x81); e.u8(0xFA); e.u32(0x7F800000u);
+                const size_t jFb = e.jcc32(kCcE);
+                e.sseR(0x66, 0x6E, 0, 0); // movd xmm0, eax
+                e.sseR(0xF3, 0x51, 0, 0); // sqrtss xmm0, xmm0
+                e.sseR(0x66, 0x7E, 0, 0); // movd eax, xmm0
+                e.movMEax(kOffQ, 0);
+                const size_t jDone = e.jmp32();
+                e.patch(jFb, e.b.size());
+                callHelper(kOffHelperLower, &p);
+                e.patch(jDone, e.b.size());
+                return;
+            }
+            case FL_RSQRT:
+            {
+                e.movEaxM(0, vfOff(p.lReg2, p.lDest & 3u));
+                e.movEaxM(1, vfOff(p.lReg1, (p.lDest >> 2u) & 3u));
+                e.u8(0x81); e.u8(0xE1); e.u32(0x7FFFFFFFu); // fabs(den)
+                e.u8(0x89); e.u8(0xC2); e.u8(0x81); e.u8(0xE2); e.u32(0x7F800000u);
+                e.u8(0x81); e.u8(0xFA); e.u32(0x7F800000u);
+                const size_t jFb1 = e.jcc32(kCcE);
+                e.u8(0x89); e.u8(0xCA); e.u8(0x81); e.u8(0xE2); e.u32(0x7F800000u);
+                e.u8(0x85); e.u8(0xD2);
+                const size_t jFb2 = e.jcc32(kCcE);
+                e.u8(0x81); e.u8(0xFA); e.u32(0x7F800000u);
+                const size_t jFb3 = e.jcc32(kCcE);
+                e.sseR(0x66, 0x6E, 0, 0); // movd xmm0, eax
+                e.sseR(0x66, 0x6E, 1, 1); // movd xmm1, ecx
+                e.sseR(0xF3, 0x51, 1, 1); // sqrtss xmm1, xmm1
+                e.sseR(0xF3, 0x5E, 0, 1); // divss xmm0, xmm1
+                e.sseR(0x66, 0x7E, 0, 0); // movd eax, xmm0
+                e.u8(0x89); e.u8(0xC2); e.u8(0x81); e.u8(0xE2); e.u32(0x7F800000u);
+                e.u8(0x81); e.u8(0xFA); e.u32(0x7F800000u);
+                const size_t jFb4 = e.jcc32(kCcE);
+                e.movMEax(kOffQ, 0);
+                const size_t jDone = e.jmp32();
+                e.patch(jFb1, e.b.size());
+                e.patch(jFb2, e.b.size());
+                e.patch(jFb3, e.b.size());
+                e.patch(jFb4, e.b.size());
+                callHelper(kOffHelperLower, &p);
+                e.patch(jDone, e.b.size());
+                return;
+            }
             default:
-                // DIV/SQRT/RSQRT, FMEQ/FMAND/FMOR, XTOP/XITOP, XGKICK: the interpreter's own code.
+                // XGKICK, FSSET/FSAND, EFU: the interpreter's own code.
                 callHelper(kOffHelperLower, &p);
                 return;
             }
@@ -748,10 +1219,10 @@ namespace
                 if (lowerFirst)
                 {
                     lower(p);
-                    callProducer(n.pair);
+                    macProducerUpper(p, n.pair);
                     return;
                 }
-                callProducer(n.pair);
+                macProducerUpper(p, n.pair);
                 lower(p);
                 return;
             }
@@ -820,7 +1291,7 @@ bool VU1Interpreter::compileFastJit(uint32_t entryPair, std::vector<uint8_t> &ou
         return false;
 
     Emitter e{out};
-    PairEmitter pe{e};
+    PairEmitter pe{e, m_fastEntryStatus[entryPair] == 3u};
     std::vector<int64_t> label(nodeCount, -1);
     std::vector<std::pair<size_t, uint32_t>> fixups; // rel32 position -> node
     struct Stub

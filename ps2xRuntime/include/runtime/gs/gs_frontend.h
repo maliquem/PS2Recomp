@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <vector>
 
@@ -104,7 +105,7 @@ class GS
 {
 public:
     GS();
-    ~GS() = default;
+    ~GS();
 
     void init(uint8_t *vram, uint32_t vramSize, struct GSRegisters *privRegs = nullptr, std::mutex *privRegsMutex = nullptr);
     void reset();
@@ -248,7 +249,7 @@ private:
     struct GSRegisters *m_privRegs = nullptr;
     std::mutex *m_privRegsMutex = nullptr;
     mutable std::recursive_mutex m_stateMutex;
-    mutable std::mutex m_backendLifetimeMutex;
+    mutable std::shared_mutex m_backendLifetimeMutex;
     mutable std::mutex m_presentationMutex;
 
     GSContext m_ctx[2];

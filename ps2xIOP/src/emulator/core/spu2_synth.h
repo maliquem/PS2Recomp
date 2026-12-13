@@ -34,7 +34,7 @@ namespace ps2x::iop::detail
     // the music ratio is below 1; give stream music a game-time bus of its own if a game needs it.
     // shortcut: the SPU2 interrupt (IRQA) is tested where voices read sound RAM, not on the reverb
     // work area, the capture areas or DMA transfers; add those if a game waits on such an address.
-    // shortcut: STATX always reports the transfer as done, DMA being instant here.
+    // shortcut: STATX asserts DREQ ready whenever ATTR bits [5:4] select DMA, DMA being instant here.
     class Spu2Synth
     {
     public:
@@ -58,6 +58,8 @@ namespace ps2x::iop::detail
         void dmaRead(int core, uint8_t *dst, uint32_t byteSize);
 
         [[nodiscard]] bool isAutoDmaEnabled(int core) const noexcept;
+        [[nodiscard]] uint32_t pendingInputFrames(int core) const noexcept;
+        [[nodiscard]] bool hasPendingInput(int core) const noexcept { return pendingInputFrames(core) != 0u; }
         // AutoDMA: the core's PCM input for its next 256 samples (1024 bytes: 256 left, 256 right).
         void setInputBlock(int core, const uint8_t *block1024);
 
@@ -198,6 +200,10 @@ namespace ps2x::iop::detail
         uint32_t m_musicAcc = 0u;
         bool m_irq = false;
         bool m_reverbEnabled = true;
+        // Host-only cache for ADPCM block loop flags (kept outside m_cores so savestate layout stays unchanged).
+        uint32_t m_ramWriteGen = 1u;
+        uint32_t m_voiceLoopBlock[kCoreCount][kVoicesPerCore]{};
+        uint32_t m_voiceLoopGen[kCoreCount][kVoicesPerCore]{};
 
         // PS2X_SPU2_TRACE=<file>: every register write, DMA and render call goes to the file, for the
         // offline replayer (tests/spu2_trace_replay.cpp). Format: one tag byte per event, then

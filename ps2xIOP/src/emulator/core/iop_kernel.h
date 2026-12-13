@@ -24,6 +24,7 @@ namespace ps2x::iop::detail
         Delay,
         Semaphore,
         EventFlag,
+        External,
         Suspended,
         Dead,
     };
@@ -64,8 +65,15 @@ namespace ps2x::iop::detail
 
         void sleepCurrent(IopCpuState &cpu);
         void delayCurrentUntil(uint64_t wakeCycle, IopCpuState &cpu);
+        [[nodiscard]] bool blockCurrentExternal(uint32_t token, IopCpuState &cpu);
+        [[nodiscard]] bool wakeExternal(uint32_t token);
 
         [[nodiscard]] IopThread *beginNextReady(uint64_t currentCycle);
+        [[nodiscard]] IopThread *currentThread() noexcept { return m_currentThread; }
+        [[nodiscard]] IopThread *findThread(int id) noexcept;
+        void setCurrentThread(IopThread *thread) noexcept { m_currentThread = thread; }
+        [[nodiscard]] IopThread &createTransientThread(int id, uint32_t priority);
+        void removeTransientThread(int id);
         [[nodiscard]] uint64_t nextWakeCycle(uint64_t fallback) const;
         void endTimeslice(IopThread &thread, uint32_t returnSentinel);
         void cleanupDeadThreads();
@@ -107,5 +115,6 @@ namespace ps2x::iop::detail
         uint32_t m_nextSemaphoreId = 1;
         uint32_t m_nextEventFlagId = 1;
         IopThread *m_currentThread = nullptr;
+        bool m_hasDeadThreads = false;
     };
 }

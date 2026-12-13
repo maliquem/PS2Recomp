@@ -262,6 +262,182 @@ namespace ps2_syscalls
         setReturnS32(ctx, 0);
     }
 
+    bool lookupEeRpcServer(const uint8_t *rdram,
+                           uint32_t sid,
+                           uint32_t &serverAddress,
+                           uint32_t &serverBuffer,
+                           uint32_t &serverCallbackBuffer)
+    {
+        serverAddress = 0u;
+        serverBuffer = 0u;
+        serverCallbackBuffer = 0u;
+        if (!rdram)
+        {
+            return false;
+        }
+
+        uint32_t sdPtr = 0u;
+        {
+            std::lock_guard<std::mutex> lock(g_rpc_mutex);
+            const auto it = g_rpc_servers.find(sid);
+            if (it == g_rpc_servers.end() || it->second.sd_ptr == 0u)
+            {
+                return false;
+            }
+            sdPtr = it->second.sd_ptr;
+        }
+
+        const t_SifRpcServerData *sd = reinterpret_cast<const t_SifRpcServerData *>(
+            getConstMemRange(rdram, sdPtr, sizeof(t_SifRpcServerData)));
+        if (!sd || sd->func == 0u)
+        {
+            return false;
+        }
+
+        serverAddress = sdPtr;
+        serverBuffer = sd->buf;
+        serverCallbackBuffer = sd->cbuf;
+        return true;
+    }
+
+    bool dispatchEeRpcFromIop(PS2Runtime *runtime,
+                              uint8_t *rdram,
+                              uint32_t serverAddress,
+                              uint32_t function,
+                              uint32_t mode,
+                              const void *sendData,
+                              uint32_t sendSize,
+                              uint32_t receiveIopAddress,
+                              uint32_t receiveSize,
+                              uint32_t completionToken,
+                              uint32_t endFunction,
+                              uint32_t endParameter,
+                              uint32_t endGp)
+    {
+        (void)mode;
+        if (!runtime || !rdram || serverAddress == 0u)
+        {
+            return false;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(g_rpc_mutex);
+            const bool registered = std::any_of(
+                g_rpc_servers.begin(), g_rpc_servers.end(),
+                [serverAddress](const auto &entry)
+                {
+                    return entry.second.sd_ptr == serverAddress;
+                });
+            if (!registered)
+            {
+                return false;
+            }
+        }
+
+        t_SifRpcServerData *sd = reinterpret_cast<t_SifRpcServerData *>(
+            getMemRange(rdram, serverAddress, sizeof(t_SifRpcServerData)));
+        if (!sd || sd->func == 0u || !runtime->hasFunction(sd->func))
+        {
+            return false;
+        }
+
+        uint32_t eeBuf = sd->buf;
+        uint32_t tempSendAlloc = 0u;
+        if (sendSize != 0u)
+        {
+            if (!sendData)
+            {
+                return false;
+            }
+            uint8_t *dest = (eeBuf != 0u) ? getMemRange(rdram, eeBuf, sendSize) : nullptr;
+            if (!dest)
+            {
+                tempSendAlloc = runtime->guestMalloc(sendSize, 16u);
+                if (tempSendAlloc == 0u)
+                {
+                    return false;
+                }
+                dest = getMemRange(rdram, tempSendAlloc, sendSize);
+                if (!dest)
+                {
+                    runtime->guestFree(tempSendAlloc);
+                    return false;
+                }
+                eeBuf = tempSendAlloc;
+            }
+            ps2TraceGuestRangeWrite(rdram, eeBuf, sendSize, "IOP-to-EE RPC payload", nullptr);
+            std::memcpy(dest, sendData, sendSize);
+        }
+
+        sd->rpc_number = static_cast<int>(function);
+        sd->size = static_cast<int>(sendSize);
+        sd->recvbuf = receiveIopAddress;
+        sd->rsize = static_cast<int>(receiveSize);
+
+        const uint32_t serverFunc = sd->func;
+        const uint32_t serverSid = static_cast<uint32_t>(sd->sid);
+        const R5900Context *baseContext = runtime->eeScheduler().currentContext();
+
+        try
+        {
+            GuestInvocation invocation{};
+            invocation.kind = GuestInvocationKind::RpcCallback;
+            invocation.tag = serverSid;
+            invocation.context = baseContext ? *baseContext : runtime->cpu();
+            invocation.context.pc = serverFunc;
+            SET_GPR_U32(&invocation.context, 4, function);
+            SET_GPR_U32(&invocation.context, 5, eeBuf);
+            SET_GPR_U32(&invocation.context, 6, sendSize);
+            SET_GPR_U32(&invocation.context, 7, 0u);
+            SET_GPR_U32(&invocation.context, 29, 0u);
+            SET_GPR_U32(&invocation.context, 31, 0u);
+            invocation.onComplete = [runtime, rdram, receiveIopAddress, receiveSize, eeBuf, tempSendAlloc,
+                                     completionToken, endFunction, endParameter, endGp](const R5900Context &completed, R5900Context &)
+            {
+                if (receiveIopAddress != 0u && receiveSize != 0u)
+                {
+                    uint32_t resultPtr = getRegU32(&completed, 2);
+                    if (resultPtr == 0u && tempSendAlloc == 0u)
+                    {
+                        resultPtr = eeBuf;
+                    }
+                    const uint8_t *src = resultPtr != 0u ? getConstMemRange(rdram, resultPtr, receiveSize) : nullptr;
+                    if (src)
+                    {
+                        (void)runtime->writeIopMemory(receiveIopAddress, src, receiveSize);
+                    }
+                    else
+                    {
+                        (void)runtime->zeroIopMemory(receiveIopAddress, receiveSize);
+                    }
+                }
+                if (tempSendAlloc != 0u)
+                {
+                    runtime->guestFree(tempSendAlloc);
+                }
+                PS2IopTransport::completeEeRpc(runtime, completionToken, endFunction, endParameter, endGp);
+            };
+            invocation.onCancel = [runtime, tempSendAlloc, completionToken]()
+            {
+                if (tempSendAlloc != 0u)
+                {
+                    runtime->guestFree(tempSendAlloc);
+                }
+                PS2IopTransport::completeEeRpc(runtime, completionToken, 0u, 0u, 0u);
+            };
+            runtime->eeScheduler().queueInvocation(std::move(invocation));
+            return true;
+        }
+        catch (...)
+        {
+            if (tempSendAlloc != 0u)
+            {
+                runtime->guestFree(tempSendAlloc);
+            }
+            return false;
+        }
+    }
+
     void SifBindRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
         uint32_t clientPtr = getRegU32(ctx, 4);

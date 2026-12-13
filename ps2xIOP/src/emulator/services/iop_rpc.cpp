@@ -12,6 +12,21 @@
 #include <vector>
 #include "ps2x/state_archive.h"
 
+namespace
+{
+    bool isValidIopRamRange(uint32_t address, uint32_t size) noexcept
+    {
+        const bool physSeg = address < ps2x::iop::detail::IopMemory::RamSize;
+        const bool cachedSeg = address >= 0x80000000u && address < 0x80200000u;
+        const bool uncachedSeg = address >= 0xA0000000u && address < 0xA0200000u;
+        if (!physSeg && !cachedSeg && !uncachedSeg)
+            return false;
+        const uint32_t phys = ps2x::iop::detail::IopMemory::physicalAddress(address);
+        return phys <= ps2x::iop::detail::IopMemory::RamSize &&
+               size <= ps2x::iop::detail::IopMemory::RamSize - phys;
+    }
+}
+
 namespace ps2x::iop::detail
 {
     IopRpcBridge::IopRpcBridge(IopHost &host, IopMemory &memory, IopKernel &kernel) noexcept
@@ -23,7 +38,8 @@ namespace ps2x::iop::detail
     {
         m_servers.clear();
         m_nextDmaId = 1u;
-        m_sifInitialized = false;
+        m_sifInitialized = true;
+        m_nextEeRpcToken = 1u;
     }
 
     bool IopRpcBridge::dispatchSifManImport(uint16_t ordinal, IopCpuState &cpu)
@@ -149,10 +165,111 @@ namespace ps2x::iop::detail
         case 10:
         case 11:
         case 14: // InitRpc
-        case 15:
-        case 16:
             setV0(0);
             return true;
+        case 15: // sceSifBindRpc(cd, sid, mode)
+        {
+            const uint32_t clientAddress = cpu.gpr[4];
+            const uint32_t sid = cpu.gpr[5];
+            const uint32_t mode = cpu.gpr[6];
+            if (!isValidIopRamRange(clientAddress, 40u))
+            {
+                setV0(-1);
+                return true;
+            }
+            for (uint32_t off = 0u; off < 40u; off += 4u)
+                m_memory.write32(clientAddress + off, 0u);
+            m_memory.write32(clientAddress + 0x04u, m_nextDmaId++);
+            m_memory.write32(clientAddress + 0x08u, 0xFFFFFFFFu);
+            m_memory.write32(clientAddress + 0x0Cu, mode);
+
+            uint32_t serverAddress = 0u;
+            uint32_t serverBuffer = 0u;
+            uint32_t serverCallbackBuffer = 0u;
+            if (m_host.bindEeRpc(sid, serverAddress, serverBuffer, serverCallbackBuffer) && serverAddress != 0u)
+            {
+                m_memory.write32(clientAddress + 0x14u, serverBuffer);
+                m_memory.write32(clientAddress + 0x18u, serverCallbackBuffer);
+                m_memory.write32(clientAddress + 0x24u, serverAddress);
+            }
+            setV0(0);
+            return true;
+        }
+        case 16: // sceSifCallRpc(cd, rpcNum, mode, send, ssize, recv, rsize, endFunc, endParam)
+        {
+            const uint32_t clientAddress = cpu.gpr[4];
+            const uint32_t rpcNum = cpu.gpr[5];
+            const uint32_t mode = cpu.gpr[6];
+            const uint32_t sendAddress = cpu.gpr[7];
+            const uint32_t sp = cpu.gpr[29];
+            if (!isValidIopRamRange(clientAddress, 40u) || sp > 0xFFFFFFDCu || !isValidIopRamRange(sp + 16u, 20u))
+            {
+                setV0(-1);
+                return true;
+            }
+            const uint32_t serverAddress = m_memory.read32(clientAddress + 0x24u);
+            if (serverAddress == 0u)
+            {
+                setV0(-1);
+                return true;
+            }
+            const uint32_t sendSize = m_memory.read32(sp + 16u);
+            const uint32_t recvAddress = m_memory.read32(sp + 20u);
+            const uint32_t recvSize = m_memory.read32(sp + 24u);
+            const uint32_t endFunction = m_memory.read32(sp + 28u);
+            const uint32_t endParameter = m_memory.read32(sp + 32u);
+            if ((sendSize != 0u && !isValidIopRamRange(sendAddress, sendSize)) ||
+                (recvSize != 0u && !isValidIopRamRange(recvAddress, recvSize)))
+            {
+                setV0(-1);
+                return true;
+            }
+
+            std::vector<uint8_t> sendBuffer(sendSize);
+            if (sendSize != 0u && !m_memory.readRam(sendAddress, sendBuffer.data(), sendSize))
+            {
+                setV0(-1);
+                return true;
+            }
+
+            m_memory.write32(clientAddress + 0x0Cu, mode);
+            m_memory.write32(clientAddress + 0x10u, rpcNum);
+            m_memory.write32(clientAddress + 0x1Cu, endFunction);
+            m_memory.write32(clientAddress + 0x20u, endParameter);
+
+            const bool nowait = (mode & 1u) != 0u;
+            uint32_t completionToken = 0u;
+            if (!nowait)
+            {
+                completionToken = m_nextEeRpcToken++;
+                if (m_nextEeRpcToken == 0u)
+                    m_nextEeRpcToken = 1u;
+                if (!m_kernel.blockCurrentExternal(completionToken, cpu))
+                    completionToken = 0u;
+            }
+
+            const bool queued = m_host.callEeRpc(
+                serverAddress,
+                rpcNum,
+                mode,
+                sendSize != 0u ? sendBuffer.data() : nullptr,
+                sendSize,
+                recvAddress,
+                recvSize,
+                completionToken,
+                endFunction,
+                endParameter,
+                cpu.gpr[28]);
+            if (!queued)
+            {
+                if (completionToken != 0u)
+                    (void)m_kernel.wakeExternal(completionToken);
+                setV0(-1);
+                return true;
+            }
+            setV0(0);
+            return true;
+        }
         case 12: // sceSifSendCmd
         case 13: // isceSifSendCmd
         {
@@ -235,6 +352,8 @@ namespace ps2x::iop::detail
             setV0(0);
             return true;
         case 19: // SetRpcQueue
+            if (isValidIopRamRange(cpu.gpr[4], 4u))
+                m_memory.write32(cpu.gpr[4], cpu.gpr[5]);
             setV0(cpu.gpr[4]);
             return true;
         case 20:
@@ -297,12 +416,17 @@ namespace ps2x::iop::detail
             }
         }
 
-        uint32_t returnPointer = executor.executeGuestFunction(server.function,
-                                                               request.function,
-                                                               server.buffer,
-                                                               request.send.size,
-                                                               0u,
-                                                               server.gp);
+        const int32_t queueThreadId =
+            (server.queue != 0u && isValidIopRamRange(server.queue, 4u))
+                ? static_cast<int32_t>(m_memory.read32(server.queue))
+                : 0;
+        uint32_t returnPointer = executor.executeRpcFunction(server.function,
+                                                             request.function,
+                                                             server.buffer,
+                                                             request.send.size,
+                                                             0u,
+                                                             server.gp,
+                                                             queueThreadId);
         if (returnPointer == 0u)
             returnPointer = server.buffer;
         if (request.receive.address != 0u && request.receive.size != 0u && returnPointer != 0u)
@@ -354,6 +478,6 @@ namespace ps2x::iop::detail
 
     void IopRpcBridge::stateIo(ps2x::state::Archive &ar)
     {
-        ar(m_servers, m_nextDmaId, m_sifInitialized);
+        ar(m_servers, m_nextDmaId, m_nextEeRpcToken, m_sifInitialized);
     }
 }

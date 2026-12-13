@@ -17,4 +17,22 @@ namespace ps2_syscalls
     void sceSifCallRpc(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceSifSendCmd(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
     void sceRpcGetPacket(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime);
+    bool lookupEeRpcServer(const uint8_t *rdram,
+                           uint32_t sid,
+                           uint32_t &serverAddress,
+                           uint32_t &serverBuffer,
+                           uint32_t &serverCallbackBuffer);
+    bool dispatchEeRpcFromIop(PS2Runtime *runtime,
+                              uint8_t *rdram,
+                              uint32_t serverAddress,
+                              uint32_t function,
+                              uint32_t mode,
+                              const void *sendData,
+                              uint32_t sendSize,
+                              uint32_t receiveIopAddress,
+                              uint32_t receiveSize,
+                              uint32_t completionToken,
+                              uint32_t endFunction,
+                              uint32_t endParameter,
+                              uint32_t endGp);
 }

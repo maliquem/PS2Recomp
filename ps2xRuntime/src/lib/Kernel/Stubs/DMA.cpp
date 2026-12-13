@@ -167,7 +167,68 @@ namespace ps2_stubs
 
     void sceDmaRecvN(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
-        TODO_NAMED("sceDmaRecvN", rdram, ctx, runtime);
+        if (!runtime)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+
+        const uint32_t chanArg = getRegU32(ctx, 4);
+        const uint32_t dstArg = getRegU32(ctx, 5);
+        const uint32_t qwcArg = getRegU32(ctx, 6);
+        const uint32_t channelBase = resolveDmaChannelBase(rdram, chanArg);
+        if (channelBase == 0u)
+        {
+            setReturnS32(ctx, -1);
+            return;
+        }
+
+        const uint32_t dstPhys = toDmaPhys(dstArg);
+        const uint32_t qwc = normalizeQwcFromArg(qwcArg);
+        const uint32_t totalBytes = qwc * 16u;
+        PS2Memory &mem = runtime->memory();
+
+        // Preserve Dn_TADR (0x30): normal-mode RecvN only updates MADR/QWC/CHCR (Busin 0 resumes VIF1 chain from TADR).
+        if (channelBase == 0x10009000u && totalBytes > 0u)
+        {
+            if (uint8_t *dst = getMemRange(rdram, dstPhys, totalBytes))
+            {
+                const uint32_t got = runtime->gs().consumeLocalToHostBytes(dst, totalBytes);
+                if (got < totalBytes)
+                {
+                    std::memset(dst + got, 0, totalBytes - got);
+                }
+            }
+        }
+
+        const uint32_t prevChcr = mem.readIORegister(channelBase + 0x00u);
+        mem.writeIORegister(channelBase + 0x10u, dstPhys + totalBytes);
+        mem.writeIORegister(channelBase + 0x20u, 0u);
+        // Real PS2 libdma sceDmaRecvN only clears DIR (0x1), MOD (0xC), and STR (0x100) on completion;
+        // preserving TTE (0x40) is critical when a caller resumes a VIF1 chain via sceDmaSend(ch1, D1_TADR).
+        mem.writeIORegister(channelBase + 0x00u, prevChcr & ~0x0000010Du);
+
+        uint32_t cause = UINT32_MAX;
+        switch (channelBase)
+        {
+        case 0x10008000u: cause = 0u; break;
+        case 0x10009000u: cause = 1u; break;
+        case 0x1000A000u: cause = 2u; break;
+        case 0x1000B000u: cause = 3u; break;
+        case 0x1000B400u: cause = 4u; break;
+        case 0x1000C000u: cause = 5u; break;
+        case 0x1000C400u: cause = 6u; break;
+        case 0x1000C800u: cause = 7u; break;
+        case 0x1000D000u: cause = 8u; break;
+        case 0x1000D400u: cause = 9u; break;
+        default: break;
+        }
+        if (cause != UINT32_MAX)
+        {
+            ps2_syscalls::dispatchDmacHandlersForCause(rdram, runtime, cause);
+        }
+
+        setReturnS32(ctx, 0);
     }
 
     void sceDmaReset(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)

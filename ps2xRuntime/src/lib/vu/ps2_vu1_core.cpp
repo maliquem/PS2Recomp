@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <limits>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 #include <ps2_log.h>
@@ -75,8 +76,61 @@ VU1Interpreter::VU1Interpreter(Unit unit)
     reset();
 }
 
+namespace
+{
+    // Track per-instance clean scheduler state without modifying ps2_vu1.h (included by ps2_runtime.h PCH).
+    struct VuSchedulerCleanSlot
+    {
+        const VU1Interpreter *inst = nullptr;
+        uint64_t cycle = 0;
+        bool clean = false;
+    };
+    thread_local VuSchedulerCleanSlot g_vuSchedClean[4]{};
+
+    bool isVuSchedulerClean(const VU1Interpreter *inst, uint64_t cycle)
+    {
+        for (const auto &s : g_vuSchedClean)
+            if (s.inst == inst)
+                return s.clean && s.cycle == cycle;
+        return false;
+    }
+
+    void setVuSchedulerClean(const VU1Interpreter *inst, uint64_t cycle, bool clean)
+    {
+        for (auto &s : g_vuSchedClean)
+        {
+            if (s.inst == inst)
+            {
+                s.cycle = cycle;
+                s.clean = clean;
+                return;
+            }
+        }
+        for (auto &s : g_vuSchedClean)
+        {
+            if (s.inst == nullptr)
+            {
+                s = {inst, cycle, clean};
+                return;
+            }
+        }
+        g_vuSchedClean[0] = {inst, cycle, clean};
+    }
+}
+
 void VU1Interpreter::resetScheduler()
 {
+    if (m_decodedCodeCacheValid && isVuSchedulerClean(this, m_cycle))
+    {
+        m_workingClip = m_state.clip;
+        m_viBranchBackupValue = 0;
+        m_viBranchBackupReg = 0;
+        m_viBranchBackupValid = false;
+        m_stopRequested = false;
+        m_pendingHaltD = false;
+        m_pendingHaltT = false;
+        return;
+    }
     m_flagPipeline.clear();
     std::memset(&m_fdiv, 0, sizeof(m_fdiv)); // padding goes into the state hash
     std::memset(m_efu.data(), 0, sizeof(m_efu));
@@ -97,10 +151,12 @@ void VU1Interpreter::resetScheduler()
     m_stopRequested = false;
     m_pendingHaltD = false;
     m_pendingHaltT = false;
+    setVuSchedulerClean(this, m_cycle, true);
 }
 
 void VU1Interpreter::reset()
 {
+    setVuSchedulerClean(this, 0, false);
     std::memset(&m_state, 0, sizeof(m_state));
     m_state.vf[0][3] = 1.0f;
     m_state.q = 1.0f;
@@ -843,10 +899,16 @@ void VU1Interpreter::finishXgkick()
     if (!m_xgkick.active)
         return;
 
+    // GS/Vulkan float paths expect default round-to-nearest; do not leak VU1's FE_TOWARDZERO into PATH1 submits.
+    const int savedRound = std::fegetround();
+    if (savedRound != FE_TONEAREST)
+        std::fesetround(FE_TONEAREST);
     if (m_activeMemory)
         m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), m_xgkick.totalBytes);
     else if (m_activeGs)
         m_activeGs->processGIFPacket(m_xgkick.packet.data(), m_xgkick.totalBytes);
+    if (savedRound != FE_TONEAREST)
+        std::fesetround(savedRound);
     m_xgkick.active = false;
 }
 
@@ -1567,18 +1629,16 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeGs = &gs;
     m_activeMemory = memory;
 
-    const int previousRoundingMode = std::fegetround();
-    const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
     const uint64_t budgetEnd = m_cycle + maxCycles;
     const auto *decodedCode = getDecodedCodeCache(vuCode, codeSize, memory);
     const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
 
-    if (m_unit == Unit::VU1 &&
-        decodedCode != nullptr &&
+    const uint32_t minFastCycles = (m_unit == Unit::VU1) ? 16384u : 4096u;
+    if (decodedCode != nullptr &&
         vuData != nullptr &&
         dataSize >= 16u &&
         (dataSize & (dataSize - 1u)) == 0u &&
-        maxCycles >= 16384u &&
+        maxCycles >= minFastCycles &&
         !m_stopRequested &&
         !m_state.dBitEnabled &&
         !m_state.tBitEnabled &&
@@ -1593,14 +1653,23 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
          (decodedCode[m_state.pc / 8u].lowerUsage.viRead & (1u << m_viBranchBackupReg)) == 0u) &&
         isFastEntryEligible(m_state.pc / 8u, pairCount))
     {
+#if !defined(__SSE2__) && !defined(_M_X64)
+        const int previousRoundingMode = std::fegetround();
+        const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+#endif
         m_viBranchBackupValid = false;
-        ps2x::prof::count(ps2x::prof::CntVu1FastRuns);
+        ps2x::prof::count(m_unit == Unit::VU1 ? ps2x::prof::CntVu1FastRuns : ps2x::prof::CntVu0Runs);
         runFastDirect(vuData, dataSize, pairCount, budgetEnd);
+#if !defined(__SSE2__) && !defined(_M_X64)
         if (useVuRounding && previousRoundingMode != -1)
             std::fesetround(previousRoundingMode);
+#endif
         return;
     }
 
+    setVuSchedulerClean(this, 0, false);
+    const int previousRoundingMode = std::fegetround();
+    const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
     bool programEnded = false;
     uint64_t profPairs = 0u;
     ps2x::prof::count(m_unit == Unit::VU1 ? ps2x::prof::CntVu1SlowRuns : ps2x::prof::CntVu0Runs);
@@ -1904,8 +1973,6 @@ bool VU1Interpreter::buildFastPair(const DecodedInstructionPair &decoded,
     out = {};
     if (decoded.eBit)
         out.flags |= kFastFlagEBit;
-    if (decoded.upperUsage.writesClip && decoded.lowerUsage.readsClip)
-        return false;
 
     if (decoded.upperVfShadowReg != 0u)
     {
@@ -2078,10 +2145,40 @@ bool VU1Interpreter::buildFastPair(const DecodedInstructionPair &decoded,
         return true;
     case 0x12: out.lowerOp = FL_FCAND; out.imm24 = lower & 0xFFFFFFu; return true;
     case 0x13: out.lowerOp = FL_FCOR; out.imm24 = lower & 0xFFFFFFu; return true;
+    case 0x15:
+    {
+        const uint32_t uOp = upper & 0x3Fu;
+        const uint32_t uA = uOp >= 0x3Cu ? ((upper & 3u) | ((upper >> 4) & 0x7Cu)) : uOp;
+        if (DEST(upper) != 0u &&
+            (uA <= 0x0Fu || (uA >= 0x18u && uA <= 0x1Cu) || uA == 0x1Eu || (uA >= 0x20u && uA <= 0x2Eu && uA != 0x2Bu)))
+            return false;
+        out.lowerOp = FL_FSSET;
+        out.imm24 = (((lower >> 21) & 0x1u) << 11) | (lower & 0x7FFu);
+        return true;
+    }
+    case 0x16:
+    {
+        const uint32_t imm12 = (((lower >> 21) & 0x1u) << 11) | (lower & 0x7FFu);
+        if ((imm12 & 0x03Fu) != 0u)
+            return false;
+        out.lowerOp = FL_FSAND;
+        out.lReg1 = viT;
+        out.imm24 = imm12;
+        return true;
+    }
+    case 0x1C: out.lowerOp = FL_FCGET; out.lReg1 = viT; return true;
     case 0x18: out.lowerOp = FL_FMEQ; out.lReg1 = viT; out.lReg2 = viS; return true;
     case 0x1A: out.lowerOp = FL_FMAND; out.lReg1 = viT; out.lReg2 = viS; return true;
     case 0x1B: out.lowerOp = FL_FMOR; out.lReg1 = viT; out.lReg2 = viS; return true;
     case 0x20: out.lowerOp = FL_B; out.flags |= kFastFlagUncondBranch; return setBranchTarget();
+    case 0x24: out.lowerOp = FL_B; out.lReg1 = viS; out.flags |= kFastFlagIsBranch | kFastFlagUncondBranch; return true;
+    case 0x25:
+        out.lowerOp = FL_JALR;
+        out.lReg1 = viS;
+        out.lReg2 = viT;
+        out.imm = static_cast<int16_t>((((pairIndex * 8u) + 16u) & pcMask) / 8u);
+        out.flags |= kFastFlagIsBranch | kFastFlagUncondBranch;
+        return true;
     case 0x28: out.lowerOp = FL_IBEQ; out.lReg1 = viS; out.lReg2 = viT; return setBranchTarget();
     case 0x29: out.lowerOp = FL_IBNE; out.lReg1 = viS; out.lReg2 = viT; return setBranchTarget();
     case 0x2C: out.lowerOp = FL_IBLTZ; out.lReg1 = viS; return setBranchTarget();
@@ -2140,9 +2237,21 @@ bool VU1Interpreter::buildFastPair(const DecodedInstructionPair &decoded,
     case 0x3D: out.lowerOp = FL_MFIR; out.lReg1 = vfT; out.lReg2 = viS; out.lDest = dest; return true;
     case 0x3E: out.lowerOp = FL_ILWR; out.lReg1 = viT; out.lReg2 = viS; out.lDest = dest; return true;
     case 0x3F: out.lowerOp = FL_ISWR; out.lReg1 = viT; out.lReg2 = viS; out.lDest = dest; out.flags |= kFastFlagIsStore; return true;
+    case 0x64:
+        out.lowerOp = (vfT == 0u || dest == 0u) ? FL_NOP : FL_MFP;
+        out.lReg1 = vfT;
+        out.lDest = dest;
+        if (out.lowerOp == FL_MFP)
+            out.flags |= kFastFlagReadsP;
+        return true;
     case 0x68: out.lowerOp = FL_XTOP; out.lReg1 = viT; return true;
     case 0x69: out.lowerOp = FL_XITOP; out.lReg1 = viT; return true;
     case 0x6C: out.lowerOp = FL_XGKICK; out.lReg1 = viS; return true;
+    case 0x77: out.lowerOp = FL_ERSQRT; out.lReg1 = vfS; out.lDest = static_cast<uint8_t>((lower >> 21) & 3u); return true;
+    case 0x78: out.lowerOp = FL_ESQRT; out.lReg1 = vfS; out.lDest = static_cast<uint8_t>((lower >> 21) & 3u); return true;
+    case 0x79: out.lowerOp = FL_ESIN; out.lReg1 = vfS; out.lDest = static_cast<uint8_t>((lower >> 21) & 3u); return true;
+    case 0x7A: out.lowerOp = FL_ERCPR; out.lReg1 = vfS; out.lDest = static_cast<uint8_t>((lower >> 21) & 3u); return true;
+    case 0x7B: out.lowerOp = FL_WAITP; return true;
     default:
         return false;
     }
@@ -2154,154 +2263,465 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
         return false;
     const uint8_t cached = m_fastEntryStatus[entryPair];
     if (cached != 0u)
-        return cached == 1u;
+        return (cached & 1u) != 0u;
 
     m_fastEntryStatus[entryPair] = 2u;
 
+    auto evalSpecVi = [](const DecodedInstructionPair &d, const FastPair &fp, uint8_t reg, uint16_t curVal) -> uint16_t
+    {
+        if (d.iBit || reg == 0u)
+            return curVal;
+        switch (fp.lowerOp)
+        {
+        case FL_IADDIU:
+        case FL_IADDI:
+            if (fp.lReg1 == reg)
+                return fp.lReg2 == 0u ? static_cast<uint16_t>(fp.imm) : 0xFFFFu;
+            return curVal;
+        case FL_ISUBIU:
+            if (fp.lReg1 == reg)
+                return fp.lReg2 == 0u ? static_cast<uint16_t>(-static_cast<int32_t>(fp.imm)) : 0xFFFFu;
+            return curVal;
+        case FL_JALR:
+            if (fp.lReg2 == reg)
+                return static_cast<uint16_t>(fp.imm);
+            return curVal;
+        default:
+            if ((d.lowerUsage.viWrite & static_cast<uint16_t>(1u << reg)) != 0u)
+                return 0xFFFFu;
+            return curVal;
+        }
+    };
+
     // Pass 1: Reachability BFS + FastPair lowering + CFG edges into a staged table
     // so a rejected or conflicting entry never mutates already-committed entries.
+    // First try specViReg=0 (fast single-state Pass 1); if an indirect JR/JALR has multiple
+    // static call-site return addresses in one register, retry once specializing that register.
     std::vector<FastPair> staged(pairCount);
     std::array<uint8_t, kMaxDecodedPairs> visited{};
     std::array<uint8_t, kMaxDecodedPairs> isDelaySlot{};
     std::array<uint8_t, kMaxDecodedPairs> isTerminalDelay{};
+    std::array<uint8_t, kMaxDecodedPairs> isSpecIndDelay{};
+    std::array<uint8_t, kMaxDecodedPairs> isIndTarget{};
     std::array<uint8_t, kMaxDecodedPairs> inDegree{};
     std::array<uint8_t, kMaxDecodedPairs> succCount{};
     std::array<std::array<uint16_t, 2>, kMaxDecodedPairs> succ{};
     std::array<uint16_t, kMaxDecodedPairs> queue{};
+    std::array<uint8_t, kMaxDecodedPairs> inQueue{};
+    static_assert((kMaxDecodedPairs & (kMaxDecodedPairs - 1u)) == 0u, "queue ring mask requires power-of-two");
     std::array<uint16_t, kMaxDecodedPairs> reachableList{};
     std::array<uint16_t, kMaxDecodedPairs> delayTaken{};
     std::array<uint16_t, kMaxDecodedPairs> delayFall{};
-    uint32_t qHead = 0u, qTail = 0u, reachableCount = 0u;
-
-    auto enqueue = [&](uint32_t idx) -> bool
+    struct ConstViState
     {
-        if (idx >= pairCount)
-            return false;
-        if (!visited[idx])
-        {
-            visited[idx] = 1u;
-            queue[qTail++] = static_cast<uint16_t>(idx);
-            reachableList[reachableCount++] = static_cast<uint16_t>(idx);
-        }
-        return true;
+        uint16_t validMask = 1u; // vi0 = 0 is always constant
+        std::array<uint16_t, 16> val{};
     };
+    std::array<ConstViState, kMaxDecodedPairs> constIn{};
+    std::array<uint16_t, kMaxDecodedPairs> resolvedIndirectTarget{};
+    uint32_t reachableCount = 0u;
+    uint8_t specViReg = 0u;
 
-    auto addEdge = [&](uint32_t from, uint32_t to) -> bool
+    for (int attempt = 0; attempt < 2; ++attempt)
     {
-        if (to >= pairCount || succCount[from] >= 2u)
-            return false;
-        for (uint8_t k = 0u; k < succCount[from]; ++k)
-            if (succ[from][k] == to)
-                return true;
-        succ[from][succCount[from]++] = static_cast<uint16_t>(to);
-        if (inDegree[to] < 255u)
-            ++inDegree[to];
-        return enqueue(to);
-    };
+        visited.fill(0u);
+        isDelaySlot.fill(0u);
+        isTerminalDelay.fill(0u);
+        isSpecIndDelay.fill(0u);
+        isIndTarget.fill(0u);
+        inDegree.fill(0u);
+        succCount.fill(0u);
+        inQueue.fill(0u);
+        constIn.fill(ConstViState{});
+        resolvedIndirectTarget.fill(0xFFFFu);
+        uint32_t qHead = 0u, qTail = 0u;
+        reachableCount = 0u;
+        bool hasEBit = false;
+        uint8_t retryReg = 0u;
 
-    enqueue(entryPair);
-    bool hasXgkick = false;
-    bool hasEBit = false;
-
-    while (qHead < qTail)
-    {
-        const uint32_t idx = queue[qHead++];
-        const DecodedInstructionPair &d = m_decodedCodeCache[idx];
-        FastPair fp{};
-        if (!buildFastPair(d, idx, pairCount, fp))
-            return false;
-        staged[idx] = fp;
-
-        if (fp.lowerOp == FL_XGKICK)
-            hasXgkick = true;
-
-        const uint32_t nextIdx = (idx + 1u < pairCount) ? (idx + 1u) : 0u;
-        if (isDelaySlot[idx])
+        auto evalConstVi = [&](const DecodedInstructionPair &d, const FastPair &fp, ConstViState &st)
         {
-            if ((fp.flags & (kFastFlagIsBranch | kFastFlagEBit)) != 0u || fp.lowerOp == FL_XGKICK)
-                return false;
-            continue;
-        }
-
-        if ((fp.flags & kFastFlagEBit) != 0u)
-        {
-            hasEBit = true;
-            if ((fp.flags & kFastFlagIsBranch) != 0u)
-                return false;
-            isDelaySlot[nextIdx] = 1u;
-            isTerminalDelay[nextIdx] = 1u;
-            if (!addEdge(idx, nextIdx))
-                return false;
-            continue;
-        }
-
-        if ((fp.flags & kFastFlagIsBranch) != 0u)
-        {
-            const uint32_t delayIdx = nextIdx;
-            const uint32_t fallIdx = (delayIdx + 1u < pairCount) ? (delayIdx + 1u) : 0u;
-            const uint32_t targetIdx = static_cast<uint32_t>(fp.imm);
-            isDelaySlot[delayIdx] = 1u;
-            delayTaken[delayIdx] = static_cast<uint16_t>(targetIdx);
-            delayFall[delayIdx] = static_cast<uint16_t>((fp.flags & kFastFlagUncondBranch) != 0u ? targetIdx : fallIdx);
-            if (!addEdge(idx, delayIdx))
-                return false;
-            if (!addEdge(delayIdx, targetIdx))
-                return false;
-            if ((fp.flags & kFastFlagUncondBranch) == 0u)
+            if (d.iBit)
+                return;
+            auto applyBin = [&](uint8_t dst, int32_t immVal, uint8_t src)
             {
-                if (!addEdge(delayIdx, fallIdx))
+                if (dst == 0u)
+                    return;
+                if ((st.validMask & (1u << src)) != 0u)
+                {
+                    st.val[dst] = static_cast<uint16_t>(static_cast<int32_t>(static_cast<int16_t>(st.val[src])) + immVal);
+                    st.validMask |= static_cast<uint16_t>(1u << dst);
+                }
+                else
+                {
+                    st.validMask &= static_cast<uint16_t>(~(1u << dst));
+                }
+            };
+            switch (fp.lowerOp)
+            {
+            case FL_IADDIU:
+            case FL_IADDI:
+                applyBin(fp.lReg1, fp.imm, fp.lReg2);
+                break;
+            case FL_ISUBIU:
+                applyBin(fp.lReg1, -static_cast<int32_t>(fp.imm), fp.lReg2);
+                break;
+            case FL_IADD:
+            case FL_ISUB:
+            case FL_IAND:
+            case FL_IOR:
+                if (fp.lReg1 != 0u)
+                {
+                    if ((st.validMask & (1u << fp.lReg2)) != 0u && (st.validMask & (1u << fp.lReg3)) != 0u)
+                    {
+                        const uint16_t a = st.val[fp.lReg2];
+                        const uint16_t b = st.val[fp.lReg3];
+                        st.val[fp.lReg1] = fp.lowerOp == FL_IADD ? static_cast<uint16_t>(a + b)
+                                         : fp.lowerOp == FL_ISUB ? static_cast<uint16_t>(a - b)
+                                         : fp.lowerOp == FL_IAND ? static_cast<uint16_t>(a & b)
+                                                                 : static_cast<uint16_t>(a | b);
+                        st.validMask |= static_cast<uint16_t>(1u << fp.lReg1);
+                    }
+                    else
+                    {
+                        st.validMask &= static_cast<uint16_t>(~(1u << fp.lReg1));
+                    }
+                }
+                break;
+            case FL_JALR:
+                if (fp.lReg2 != 0u)
+                {
+                    st.val[fp.lReg2] = static_cast<uint16_t>(fp.imm);
+                    st.validMask |= static_cast<uint16_t>(1u << fp.lReg2);
+                }
+                break;
+            default:
+                st.validMask &= static_cast<uint16_t>(~(d.lowerUsage.viWrite & ~1u));
+                break;
+            }
+            st.validMask |= 1u;
+            st.val[0] = 0u;
+        };
+
+        if (specViReg == 0u)
+        {
+            auto enqueueWithState = [&](uint32_t idx, const ConstViState &st) -> bool
+            {
+                if (idx >= pairCount)
+                    return false;
+                if (!visited[idx])
+                {
+                    visited[idx] = 1u;
+                    constIn[idx] = st;
+                    inQueue[idx] = 1u;
+                    queue[qTail++ & (kMaxDecodedPairs - 1u)] = static_cast<uint16_t>(idx);
+                    reachableList[reachableCount++] = static_cast<uint16_t>(idx);
+                    return true;
+                }
+                uint16_t mergedMask = static_cast<uint16_t>(constIn[idx].validMask & st.validMask);
+                for (uint32_t r = 1u; r < 16u; ++r)
+                {
+                    const uint16_t bit = static_cast<uint16_t>(1u << r);
+                    if ((mergedMask & bit) != 0u && constIn[idx].val[r] != st.val[r])
+                        mergedMask &= static_cast<uint16_t>(~bit);
+                }
+                mergedMask |= 1u;
+                if (mergedMask != constIn[idx].validMask)
+                {
+                    constIn[idx].validMask = mergedMask;
+                    if (!inQueue[idx])
+                    {
+                        inQueue[idx] = 1u;
+                        queue[qTail++ & (kMaxDecodedPairs - 1u)] = static_cast<uint16_t>(idx);
+                    }
+                }
+                return true;
+            };
+
+            auto addEdge = [&](uint32_t from, uint32_t to, const ConstViState &st) -> bool
+            {
+                if (to >= pairCount)
+                    return false;
+                bool exists = false;
+                for (uint8_t k = 0u; k < succCount[from]; ++k)
+                    if (succ[from][k] == to)
+                        exists = true;
+                if (!exists)
+                {
+                    if (succCount[from] >= 2u)
+                        return false;
+                    succ[from][succCount[from]++] = static_cast<uint16_t>(to);
+                    if (inDegree[to] < 255u)
+                        ++inDegree[to];
+                }
+                return enqueueWithState(to, st);
+            };
+
+            enqueueWithState(entryPair, ConstViState{});
+
+            while (qHead != qTail)
+            {
+                const uint32_t idx = queue[qHead++ & (kMaxDecodedPairs - 1u)];
+                inQueue[idx] = 0u;
+                const DecodedInstructionPair &d = m_decodedCodeCache[idx];
+                FastPair fp{};
+                if (!buildFastPair(d, idx, pairCount, fp))
+                    return false;
+                staged[idx] = fp;
+
+                ConstViState outState = constIn[idx];
+                evalConstVi(d, fp, outState);
+
+                const uint32_t nextIdx = (idx + 1u < pairCount) ? (idx + 1u) : 0u;
+                if (isDelaySlot[idx])
+                {
+                    if ((fp.flags & (kFastFlagIsBranch | kFastFlagEBit)) != 0u || fp.lowerOp == FL_XGKICK)
+                        return false;
+                    if (!isTerminalDelay[idx])
+                    {
+                        if (!addEdge(idx, delayTaken[idx], outState))
+                            return false;
+                        if (delayFall[idx] != delayTaken[idx] && !addEdge(idx, delayFall[idx], outState))
+                            return false;
+                    }
+                    continue;
+                }
+
+                if ((fp.flags & kFastFlagEBit) != 0u)
+                {
+                    hasEBit = true;
+                    if ((fp.flags & kFastFlagIsBranch) != 0u)
+                        return false;
+                    isDelaySlot[nextIdx] = 1u;
+                    isTerminalDelay[nextIdx] = 1u;
+                    if (!addEdge(idx, nextIdx, outState))
+                        return false;
+                    continue;
+                }
+
+                if ((fp.flags & kFastFlagIsBranch) != 0u)
+                {
+                    const uint32_t delayIdx = nextIdx;
+                    const uint32_t fallIdx = (delayIdx + 1u < pairCount) ? (delayIdx + 1u) : 0u;
+                    uint32_t targetIdx = static_cast<uint32_t>(fp.imm);
+                    const uint8_t top7 = d.iBit ? 0u : static_cast<uint8_t>((d.lower >> 25) & 0x7Fu);
+                    if (top7 == 0x24u || top7 == 0x25u)
+                    {
+                        const uint8_t reg = fp.lReg1;
+                        if ((constIn[idx].validMask & (1u << reg)) == 0u)
+                        {
+                            if (attempt == 0 && reg != 0u) { retryReg = reg; break; }
+                            return false;
+                        }
+                        targetIdx = static_cast<uint32_t>(constIn[idx].val[reg]) & ((pairCount * 8u - 1u) >> 3);
+                        if (targetIdx >= pairCount)
+                            return false;
+                        if (resolvedIndirectTarget[idx] != 0xFFFFu && resolvedIndirectTarget[idx] != targetIdx)
+                        {
+                            if (attempt == 0 && reg != 0u) { retryReg = reg; break; }
+                            return false;
+                        }
+                        resolvedIndirectTarget[idx] = static_cast<uint16_t>(targetIdx);
+                    }
+                    isDelaySlot[delayIdx] = 1u;
+                    delayTaken[delayIdx] = static_cast<uint16_t>(targetIdx);
+                    delayFall[delayIdx] = static_cast<uint16_t>((fp.flags & kFastFlagUncondBranch) != 0u ? targetIdx : fallIdx);
+                    if (!addEdge(idx, delayIdx, outState))
+                        return false;
+                    continue;
+                }
+
+                if (!addEdge(idx, nextIdx, outState))
                     return false;
             }
-            continue;
+        }
+        else
+        {
+            // Context-sensitive Pass 1 specializing one indirect-jump register (specViReg).
+            struct SpecWork { uint16_t idx; uint16_t specVal; uint16_t pendingTgt; };
+            std::vector<SpecWork> sq;
+            std::unordered_map<uint64_t, ConstViState> specSeen;
+            const size_t maxSpecStates = static_cast<size_t>(pairCount) * 16u + 256u;
+
+            auto enqueueSpec = [&](uint32_t from, uint32_t to, uint16_t sVal, uint16_t pTgt, const ConstViState &st, bool recordSucc) -> bool
+            {
+                if (to >= pairCount)
+                    return false;
+                if (from != 0xFFFFFFFFu)
+                {
+                    if (recordSucc)
+                    {
+                        bool exists = false;
+                        for (uint8_t k = 0u; k < succCount[from]; ++k)
+                            if (succ[from][k] == to)
+                                exists = true;
+                        if (!exists)
+                        {
+                            if (succCount[from] >= 2u)
+                                return false;
+                            succ[from][succCount[from]++] = static_cast<uint16_t>(to);
+                            if (inDegree[to] < 255u)
+                                ++inDegree[to];
+                        }
+                    }
+                    else if (from + 1u != to)
+                    {
+                        isIndTarget[to] = 1u;
+                        if (isDelaySlot[to])
+                            return false;
+                    }
+                }
+                if (!visited[to])
+                {
+                    visited[to] = 1u;
+                    reachableList[reachableCount++] = static_cast<uint16_t>(to);
+                }
+                const uint64_t key = (uint64_t(to) << 32) | (uint64_t(sVal) << 16) | uint64_t(pTgt);
+                auto it = specSeen.find(key);
+                if (it == specSeen.end())
+                {
+                    if (specSeen.size() >= maxSpecStates)
+                        return false;
+                    specSeen.emplace(key, st);
+                    sq.push_back(SpecWork{static_cast<uint16_t>(to), sVal, pTgt});
+                    return true;
+                }
+                uint16_t mergedMask = static_cast<uint16_t>(it->second.validMask & st.validMask);
+                for (uint32_t r = 1u; r < 16u; ++r)
+                {
+                    const uint16_t bit = static_cast<uint16_t>(1u << r);
+                    if ((mergedMask & bit) != 0u && it->second.val[r] != st.val[r])
+                        mergedMask &= static_cast<uint16_t>(~bit);
+                }
+                mergedMask |= 1u;
+                if (mergedMask != it->second.validMask)
+                {
+                    it->second.validMask = mergedMask;
+                    sq.push_back(SpecWork{static_cast<uint16_t>(to), sVal, pTgt});
+                }
+                return true;
+            };
+
+            enqueueSpec(0xFFFFFFFFu, entryPair, 0xFFFFu, 0xFFFFu, ConstViState{}, false);
+            for (size_t qi = 0u; qi < sq.size(); ++qi)
+            {
+                const SpecWork cur = sq[qi];
+                const uint32_t idx = cur.idx;
+                const uint64_t key = (uint64_t(idx) << 32) | (uint64_t(cur.specVal) << 16) | uint64_t(cur.pendingTgt);
+                const ConstViState inState = specSeen[key];
+
+                const DecodedInstructionPair &d = m_decodedCodeCache[idx];
+                FastPair fp{};
+                if (!buildFastPair(d, idx, pairCount, fp))
+                    return false;
+                staged[idx] = fp;
+
+                ConstViState outState = inState;
+                evalConstVi(d, fp, outState);
+                const uint16_t nextSpecVal = evalSpecVi(d, fp, specViReg, cur.specVal);
+                const uint32_t nextIdx = (idx + 1u < pairCount) ? (idx + 1u) : 0u;
+
+                if (isDelaySlot[idx])
+                {
+                    if ((fp.flags & (kFastFlagIsBranch | kFastFlagEBit)) != 0u || fp.lowerOp == FL_XGKICK)
+                        return false;
+                    if (!isTerminalDelay[idx])
+                    {
+                        if (isSpecIndDelay[idx])
+                        {
+                            if (cur.pendingTgt >= pairCount)
+                                return false;
+                            if (!enqueueSpec(idx, cur.pendingTgt, nextSpecVal, 0xFFFFu, outState, false))
+                                return false;
+                        }
+                        else
+                        {
+                            if (!enqueueSpec(idx, delayTaken[idx], nextSpecVal, 0xFFFFu, outState, true))
+                                return false;
+                            if (delayFall[idx] != delayTaken[idx] &&
+                                !enqueueSpec(idx, delayFall[idx], nextSpecVal, 0xFFFFu, outState, true))
+                                return false;
+                        }
+                    }
+                    continue;
+                }
+
+                if ((fp.flags & kFastFlagEBit) != 0u)
+                {
+                    hasEBit = true;
+                    if ((fp.flags & kFastFlagIsBranch) != 0u)
+                        return false;
+                    isDelaySlot[nextIdx] = 1u;
+                    isTerminalDelay[nextIdx] = 1u;
+                    if (!enqueueSpec(idx, nextIdx, nextSpecVal, 0xFFFFu, outState, true))
+                        return false;
+                    continue;
+                }
+
+                if ((fp.flags & kFastFlagIsBranch) != 0u)
+                {
+                    const uint32_t delayIdx = nextIdx;
+                    const uint32_t fallIdx = (delayIdx + 1u < pairCount) ? (delayIdx + 1u) : 0u;
+                    uint32_t targetIdx = static_cast<uint32_t>(fp.imm);
+                    uint16_t pendingTgt = 0xFFFFu;
+                    const uint8_t top7 = d.iBit ? 0u : static_cast<uint8_t>((d.lower >> 25) & 0x7Fu);
+                    if (top7 == 0x24u || top7 == 0x25u)
+                    {
+                        const uint8_t reg = fp.lReg1;
+                        if (reg == specViReg)
+                        {
+                            if (cur.specVal == 0xFFFFu)
+                                return false;
+                            targetIdx = static_cast<uint32_t>(cur.specVal) & ((pairCount * 8u - 1u) >> 3);
+                            if (targetIdx >= pairCount)
+                                return false;
+                            isSpecIndDelay[delayIdx] = 1u;
+                            pendingTgt = static_cast<uint16_t>(targetIdx);
+                        }
+                        else
+                        {
+                            if ((inState.validMask & (1u << reg)) == 0u)
+                                return false;
+                            targetIdx = static_cast<uint32_t>(inState.val[reg]) & ((pairCount * 8u - 1u) >> 3);
+                            if (targetIdx >= pairCount)
+                                return false;
+                            if (resolvedIndirectTarget[idx] != 0xFFFFu && resolvedIndirectTarget[idx] != targetIdx)
+                                return false;
+                            resolvedIndirectTarget[idx] = static_cast<uint16_t>(targetIdx);
+                        }
+                    }
+                    isDelaySlot[delayIdx] = 1u;
+                    if (!isSpecIndDelay[delayIdx])
+                    {
+                        delayTaken[delayIdx] = static_cast<uint16_t>(targetIdx);
+                        delayFall[delayIdx] = static_cast<uint16_t>((fp.flags & kFastFlagUncondBranch) != 0u ? targetIdx : fallIdx);
+                    }
+                    if (!enqueueSpec(idx, delayIdx, nextSpecVal, pendingTgt, outState, true))
+                        return false;
+                    continue;
+                }
+
+                if (!enqueueSpec(idx, nextIdx, nextSpecVal, 0xFFFFu, outState, true))
+                    return false;
+            }
         }
 
-        if (!addEdge(idx, nextIdx))
+        if (retryReg != 0u)
+        {
+            specViReg = retryReg;
+            continue;
+        }
+        if (!hasEBit)
             return false;
+        break;
     }
 
-    if (!hasXgkick || !hasEBit)
-        return false;
-
-    // Delay slots must have unique entry from their branch/E-bit pair.
+    // Delay slots must have unique entry from their branch/E-bit pair (never an indirect jump target).
     for (uint32_t r = 0u; r < reachableCount; ++r)
     {
         const uint32_t idx = reachableList[r];
-        if (isDelaySlot[idx] && inDegree[idx] != 1u)
+        if (isDelaySlot[idx] && (inDegree[idx] != 1u || isIndTarget[idx]))
             return false;
-    }
-
-    // Verify every XGKICK is strictly terminal (cannot reach another XGKICK or any store, and reaches E-bit).
-    for (uint32_t r = 0u; r < reachableCount; ++r)
-    {
-        const uint32_t startIdx = reachableList[r];
-        if (staged[startIdx].lowerOp != FL_XGKICK)
-            continue;
-        std::array<uint8_t, kMaxDecodedPairs> seenAfter{};
-        uint32_t dHead = 0u, dTail = 0u;
-        for (uint8_t k = 0u; k < succCount[startIdx]; ++k)
-        {
-            const uint16_t s = succ[startIdx][k];
-            seenAfter[s] = 1u;
-            queue[dTail++] = s;
-        }
-        while (dHead < dTail)
-        {
-            const uint32_t cur = queue[dHead++];
-            const FastPair &cfp = staged[cur];
-            if (cfp.lowerOp == FL_XGKICK || (cfp.flags & kFastFlagIsStore) != 0u)
-                return false;
-            if (cur == startIdx)
-                return false;
-            for (uint8_t k = 0u; k < succCount[cur]; ++k)
-            {
-                const uint16_t s = succ[cur][k];
-                if (!seenAfter[s])
-                {
-                    seenAfter[s] = 1u;
-                    queue[dTail++] = s;
-                }
-            }
-        }
     }
 
     // Pass 2: walk (pair, pending-latency state) nodes from the entry. A pair reached under different pending
@@ -2312,7 +2732,12 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
         uint8_t vi[16]{};
         uint8_t clip = 0u;
         uint8_t fdiv = 0u;
+        uint8_t efu = 0u;
+        uint8_t efuRes = 0u;
         uint16_t branchDelayViMask = 0u;
+        uint16_t specViVal = 0xFFFFu;
+        uint16_t pendingIndTarget = 0xFFFFu;
+        uint16_t pad = 0u;
     };
     static_assert(std::has_unique_object_representations_v<RemState>, "states are compared with memcmp");
 
@@ -2355,10 +2780,14 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
             s.vi[r] = s.vi[r] > delta ? static_cast<uint8_t>(s.vi[r] - delta) : 0u;
         s.clip = s.clip > delta ? static_cast<uint8_t>(s.clip - delta) : 0u;
         s.fdiv = s.fdiv > delta ? static_cast<uint8_t>(s.fdiv - delta) : 0u;
+        s.efu = s.efu > delta ? static_cast<uint8_t>(s.efu - delta) : 0u;
+        s.efuRes = s.efuRes > delta ? static_cast<uint8_t>(s.efuRes - delta) : 0u;
     };
 
     nodeFor(entryPair, RemState{});
     bool readsMac = false;
+    bool readsStatus = false;
+    bool pipelinedClip = false;
     while (!work.empty())
     {
         const uint32_t n = work.back();
@@ -2370,7 +2799,13 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
 
         if (fp.lowerOp == FL_FMEQ || fp.lowerOp == FL_FMAND || fp.lowerOp == FL_FMOR)
             readsMac = true;
-        if ((fp.flags & kFastFlagIsBranch) != 0u && (d.lowerUsage.viRead & st.branchDelayViMask) != 0u)
+        if (fp.lowerOp == FL_FSAND)
+            readsStatus = true;
+        if (isTerminalDelay[idx] && fp.lowerOp == FL_FSSET)
+            return false;
+        if ((fp.flags & kFastFlagIsBranch) != 0u &&
+            (fp.flags & kFastFlagUncondBranch) == 0u &&
+            (d.lowerUsage.viRead & st.branchDelayViMask) != 0u)
             return false;
 
         // Compute stall cycles matching calculatePairReadyCycle.
@@ -2392,13 +2827,19 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
         }
         if (d.lowerUsage.pipeline == PipelineFdiv || d.lowerUsage.waitQ)
             stall = std::max(stall, st.fdiv);
+        if (d.lowerUsage.pipeline == PipelineEfu)
+            stall = std::max(stall, st.efuRes);
+        if (d.lowerUsage.waitP)
+            stall = std::max(stall, st.efu);
         advanceRem(st, stall);
         nodes[n].cycleStep = static_cast<uint8_t>(1u + stall);
 
-        // Non-stalling reads see only committed CLIP and Q, which the fast path applies at issue.
-        if (d.lowerUsage.readsClip && st.clip > 0u)
-            return false;
+        // Non-stalling reads see only committed CLIP, Q and P; pipelined CLIP uses a 4-cycle ring when needed.
+        if (d.lowerUsage.readsClip && (st.clip > 0u || d.upperUsage.writesClip))
+            pipelinedClip = true;
         if ((fp.flags & kFastFlagReadsQ) != 0u && st.fdiv > 0u)
+            return false;
+        if ((fp.flags & kFastFlagReadsP) != 0u && st.efu > 0u)
             return false;
 
         // Check WAW hazards (slower earlier write would overwrite faster later write).
@@ -2440,15 +2881,41 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
             st.clip = kFmacLatency;
         if (d.lowerUsage.pipeline == PipelineFdiv)
             st.fdiv = d.lowerUsage.latency;
+        if (d.lowerUsage.pipeline == PipelineEfu && !d.lowerUsage.waitP)
+        {
+            if (st.efu > 0u)
+                return false;
+            st.efu = d.lowerUsage.latency;
+            st.efuRes = d.lowerUsage.latency > 0u ? static_cast<uint8_t>(d.lowerUsage.latency - 1u) : 0u;
+        }
 
         st.branchDelayViMask = d.lowerUsage.delaysNextBranchRead ? static_cast<uint16_t>(d.lowerUsage.viWrite & ~1u) : 0u;
 
         // Advance 1 cycle at end of pair.
         advanceRem(st, 1u);
 
+        if (specViReg != 0u)
+        {
+            const uint16_t nextSpecVal = evalSpecVi(d, fp, specViReg, st.specViVal);
+            if (!isDelaySlot[idx] && (fp.flags & kFastFlagIsBranch) != 0u)
+            {
+                const uint8_t top7 = d.iBit ? 0u : static_cast<uint8_t>((d.lower >> 25) & 0x7Fu);
+                if ((top7 == 0x24u || top7 == 0x25u) && fp.lReg1 == specViReg)
+                {
+                    if (st.specViVal == 0xFFFFu)
+                        return false;
+                    const uint32_t tgt = static_cast<uint32_t>(st.specViVal) & ((pairCount * 8u - 1u) >> 3);
+                    if (tgt >= pairCount)
+                        return false;
+                    st.pendingIndTarget = static_cast<uint16_t>(tgt);
+                }
+            }
+            st.specViVal = nextSpecVal;
+        }
+
         if (isTerminalDelay[idx])
         {
-            uint8_t maxRem = std::max(st.clip, st.fdiv);
+            uint8_t maxRem = std::max(std::max(st.clip, st.fdiv), st.efu);
             for (uint32_t r = 1u; r < 32u; ++r)
                 for (uint32_t c = 0u; c < 4u; ++c)
                     maxRem = std::max(maxRem, st.vf[r][c]);
@@ -2460,8 +2927,22 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
 
         if (isDelaySlot[idx])
         {
-            const uint32_t taken = nodeFor(delayTaken[idx], st);
-            const uint32_t fall = nodeFor(delayFall[idx], st);
+            uint32_t taken = kNoNode;
+            uint32_t fall = kNoNode;
+            if (isSpecIndDelay[idx])
+            {
+                const uint32_t tgt = st.pendingIndTarget;
+                st.pendingIndTarget = 0xFFFFu;
+                if (tgt >= pairCount)
+                    return false;
+                taken = nodeFor(tgt, st);
+                fall = taken;
+            }
+            else
+            {
+                taken = nodeFor(delayTaken[idx], st);
+                fall = nodeFor(delayFall[idx], st);
+            }
             if (taken == kNoNode || fall == kNoNode)
                 return false;
             nodes[n].nextTaken = taken;
@@ -2476,9 +2957,20 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
         }
     }
 
-    // A MAC read (FMEQ/FMAND/FMOR) sees the newest FMAC result issued at least kFmacLatency cycles earlier. Walk
-    // back from each reader along every path and mark that producer: only marked nodes compute exact MAC flags.
-    if (readsMac)
+    if (pipelinedClip)
+    {
+        for (uint32_t r = 0u; r < reachableCount; ++r)
+        {
+            FastPair &sfp = staged[reachableList[r]];
+            if (sfp.upperOp == FU_CLIPw || sfp.lowerOp == FL_FCSET || sfp.lowerOp == FL_FCGET ||
+                sfp.lowerOp == FL_FCEQ || sfp.lowerOp == FL_FCAND || sfp.lowerOp == FL_FCOR)
+                sfp.flags |= kFastFlagPipelinedClip;
+        }
+    }
+
+    // A MAC/STATUS read sees results issued at least kFmacLatency cycles earlier. Walk back from each reader
+    // along every path and mark producers: only marked nodes compute exact MAC/STATUS flags.
+    if (readsMac || readsStatus)
     {
         auto writesMac = [&](uint32_t pair)
         {
@@ -2498,35 +2990,84 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
                 preds[nodes[n].nextTaken].push_back(n);
         }
 
-        for (uint32_t r = 0u; r < nodes.size(); ++r)
+        if (readsMac)
         {
-            const uint8_t op = staged[nodes[r].pair].lowerOp;
-            if (op != FL_FMEQ && op != FL_FMAND && op != FL_FMOR)
-                continue;
-            // The run's first pair sees the MAC from before the run, which the fast path does not keep.
-            if (r == 0u)
-                return false;
-            std::vector<uint8_t> seen(nodes.size() * kFmacLatency + nodes.size());
-            std::vector<std::pair<uint32_t, uint32_t>> stack;
-            for (uint32_t p : preds[r])
-                stack.emplace_back(p, std::min<uint32_t>(nodes[r].cycleStep, kFmacLatency));
-            while (!stack.empty())
+            for (uint32_t r = 0u; r < nodes.size(); ++r)
             {
-                const auto [x, dist] = stack.back();
-                stack.pop_back();
-                uint8_t &mark = seen[x * (kFmacLatency + 1u) + dist];
-                if (mark)
+                const uint8_t op = staged[nodes[r].pair].lowerOp;
+                if (op != FL_FMEQ && op != FL_FMAND && op != FL_FMOR)
                     continue;
-                mark = 1u;
-                if (dist >= kFmacLatency && writesMac(nodes[x].pair))
-                {
-                    nodes[x].macProducer = true;
-                    continue;
-                }
-                if (x == 0u)
+                // The run's first pair sees the MAC from before the run, which the fast path does not keep.
+                if (r == 0u)
                     return false;
-                for (uint32_t p : preds[x])
-                    stack.emplace_back(p, std::min<uint32_t>(dist + nodes[x].cycleStep, kFmacLatency));
+                std::vector<uint8_t> seen(nodes.size() * kFmacLatency + nodes.size());
+                std::vector<std::pair<uint32_t, uint32_t>> stack;
+                for (uint32_t p : preds[r])
+                    stack.emplace_back(p, std::min<uint32_t>(nodes[r].cycleStep, kFmacLatency));
+                while (!stack.empty())
+                {
+                    const auto [x, dist] = stack.back();
+                    stack.pop_back();
+                    uint8_t &mark = seen[x * (kFmacLatency + 1u) + dist];
+                    if (mark)
+                        continue;
+                    mark = 1u;
+                    if (dist >= kFmacLatency && writesMac(nodes[x].pair))
+                    {
+                        if (staged[nodes[x].pair].lowerOp == FL_XGKICK)
+                            return false;
+                        nodes[x].macProducer = true;
+                        continue;
+                    }
+                    if (x == 0u)
+                        return false;
+                    for (uint32_t p : preds[x])
+                        stack.emplace_back(p, std::min<uint32_t>(dist + nodes[x].cycleStep, kFmacLatency));
+                }
+            }
+        }
+
+        if (readsStatus)
+        {
+            for (uint32_t r = 0u; r < nodes.size(); ++r)
+            {
+                const FastPair &rfp = staged[nodes[r].pair];
+                if (rfp.lowerOp != FL_FSAND)
+                    continue;
+                if (r == 0u)
+                    return false;
+                std::vector<uint8_t> seen(nodes.size() * (kFmacLatency + 1u));
+                std::vector<std::pair<uint32_t, uint32_t>> stack;
+                for (uint32_t p : preds[r])
+                    stack.emplace_back(p, std::min<uint32_t>(nodes[r].cycleStep, kFmacLatency));
+                while (!stack.empty())
+                {
+                    const auto [x, dist] = stack.back();
+                    stack.pop_back();
+                    uint8_t &mark = seen[x * (kFmacLatency + 1u) + dist];
+                    if (mark)
+                        continue;
+                    mark = 1u;
+                    const FastPair &xfp = staged[nodes[x].pair];
+                    if (dist >= kFmacLatency)
+                    {
+                        if (xfp.lowerOp == FL_FSSET)
+                            continue;
+                        if ((rfp.imm24 & 0xC00u) != 0u &&
+                            (xfp.lowerOp == FL_DIV || xfp.lowerOp == FL_SQRT || xfp.lowerOp == FL_RSQRT))
+                            return false;
+                        if (writesMac(nodes[x].pair))
+                        {
+                            if (xfp.lowerOp == FL_XGKICK)
+                                return false;
+                            nodes[x].macProducer = true;
+                        }
+                    }
+                    if (x == 0u)
+                        return false;
+                    for (uint32_t p : preds[x])
+                        stack.emplace_back(p, std::min<uint32_t>(dist + nodes[x].cycleStep, kFmacLatency));
+                }
             }
         }
     }
@@ -2541,10 +3082,15 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
         m_fastNodes->push_back(node);
     }
     for (uint32_t r = 0u; r < reachableCount; ++r)
-        m_fastCodeCache[reachableList[r]] = staged[reachableList[r]];
+    {
+        const uint32_t idx = reachableList[r];
+        const uint8_t prevClipFlag = m_fastCodeCache[idx].flags & kFastFlagPipelinedClip;
+        m_fastCodeCache[idx] = staged[idx];
+        m_fastCodeCache[idx].flags |= prevClipFlag;
+    }
 
     m_fastEntryNode[entryPair] = base;
-    m_fastEntryStatus[entryPair] = 1u;
+    m_fastEntryStatus[entryPair] = readsStatus ? 3u : 1u;
     ps2x::prof::count(ps2x::prof::CntVu1EntryBuild);
     return true;
 }
@@ -2555,15 +3101,27 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
 {
     // PS2X_VU1_CHECK_BUDGET=<cycles> (test only): caps each fast run so the JIT's budget exits and the resume are compared.
     static const uint64_t checkBudget = [] { const char *v = std::getenv("PS2X_VU1_CHECK_BUDGET"); return v && *v ? std::strtoull(v, nullptr, 10) : 0ull; }();
+    static const bool jitOn = [] { const char *v = std::getenv("PS2X_VU1_JIT"); return !(v && *v == '0'); }();
+    static const bool checkOn = [] { const char *v = std::getenv("PS2X_VU1_CHECK"); return v && *v == '1'; }();
     if (checkBudget != 0u)
         budgetEnd = std::min(budgetEnd, m_cycle + checkBudget);
 #if defined(__SSE2__) || defined(_M_X64)
     ScopedVuMxcsr mxcsrGuard;
     FastCtx c;
-    std::memset(&c, 0, sizeof(c));
+    if (checkOn)
+        std::memset(&c, 0, sizeof(c));
+    else
+    {
+        c.profPairs = 0u;
+        c.macCount = 0u;
+        c.exitKind = 0u;
+        c.exitNode = 0u;
+        c.exitTaken = 0u;
+        c.delayOldVi = 0;
+    }
     auto &vf = c.vf;
     auto &acc = c.acc;
-    for (uint32_t r = 0u; r < 32u; ++r)
+    for (uint32_t r = 1u; r < 32u; ++r)
         vf[r] = _mm_loadu_ps(m_state.vf[r]);
     vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
     acc = _mm_loadu_ps(m_state.acc);
@@ -2598,9 +3156,11 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     vi[0] = 0;
 
     float &q = c.q;
+    float &pReg = c.p;
     float &iReg = c.iReg;
     uint32_t &clip = c.clip;
     q = m_state.q;
+    pReg = m_state.p;
     iReg = m_state.i;
     clip = m_state.clip;
     const uint32_t dataMask = dataSize - 1u;
@@ -2610,6 +3170,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     uint64_t &cycles = c.cycles;
     cycles = m_cycle;
     uint32_t pcIdx = m_state.pc / 8u;
+    const bool entryReadsStatus = (m_fastEntryStatus[pcIdx] == 3u);
     const FastPair *fast = m_fastCodeCache;
     const FastNode *nodes = m_fastNodes->data();
     const uint32_t entryNode = m_fastEntryNode[pcIdx];
@@ -2624,9 +3185,71 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     auto &macValue = c.macValue;
     uint32_t &macCount = c.macCount;
 
-    uint32_t &xgkickIssued = c.xgkickIssued;
-    uint64_t &xgkickIssueCycle = c.xgkickIssueCycle;
-    uint32_t &xgkickSourceQword = c.xgkickSourceQword;
+    c.xgkickDoneCycle = 0u;
+    c.xgkickHash = 0xCBF29CE484222325ull;
+    c.xgkickCount = 0u;
+    c.xgkickSubmit = 1u;
+
+    struct ClipEvent
+    {
+        uint64_t issueCycle;
+        uint32_t clip;
+    };
+    ClipEvent clipRing[8];
+    uint32_t clipCount = 0u;
+    const uint32_t clipInitial = m_state.clip;
+    FastStatusRing statusRing;
+    statusRing.count = 0u;
+    statusRing.base = m_state.status;
+    uint32_t &statusCount = statusRing.count;
+    uint32_t &statusBase = statusRing.base;
+
+    auto pushClip = [&](uint32_t v)
+    {
+        clipRing[clipCount & 7u] = {issueCycle, v};
+        ++clipCount;
+    };
+    auto readCommittedClip = [&]() -> uint32_t
+    {
+        const uint32_t avail = std::min<uint32_t>(clipCount, 8u);
+        for (uint32_t k = 0u; k < avail; ++k)
+        {
+            const uint32_t slot = (clipCount - 1u - k) & 7u;
+            if (clipRing[slot].issueCycle + kFmacLatency <= issueCycle)
+                return clipRing[slot].clip;
+        }
+        return clipInitial;
+    };
+    auto applyStatusEvent = [](uint32_t &s, const FastStatusEvent &ev)
+    {
+        if (ev.writesStatus != 0u)
+        {
+            const uint32_t cur = ev.status & 0xFu;
+            s = (s & 0xFF0u) | cur | ((cur | ev.extraSticky) << 6);
+        }
+        if (ev.writesSticky != 0u)
+            s = (s & 0x03Fu) | (ev.status & 0xFC0u);
+    };
+    auto pushStatus = [&](const FastStatusEvent &ev)
+    {
+        if (statusCount >= 32u)
+            applyStatusEvent(statusBase, statusRing.ev[statusCount & 31u]);
+        statusRing.ev[statusCount & 31u] = ev;
+        ++statusCount;
+    };
+    auto readCommittedStatus = [&]() -> uint32_t
+    {
+        uint32_t s = statusBase;
+        const uint32_t avail = std::min<uint32_t>(statusCount, 32u);
+        const uint32_t start = statusCount - avail;
+        for (uint32_t i = start; i < statusCount; ++i)
+        {
+            const FastStatusEvent &ev = statusRing.ev[i & 31u];
+            if (ev.issueCycle + kFmacLatency <= issueCycle)
+                applyStatusEvent(s, ev);
+        }
+        return s;
+    };
 
     auto execFastUpper = [&](const FastPair &p)
     {
@@ -2840,6 +3463,8 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             if (static_cast<int32_t>(sBits[2]) > limit) flags |= 0x10u;
             if (static_cast<int32_t>(sBits[2] ^ 0x80000000u) > limit) flags |= 0x20u;
             clip = ((clip << 6u) | flags) & 0x00FFFFFFu;
+            if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                pushClip(clip);
             return;
         }
         default:
@@ -2932,6 +3557,8 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             if (static_cast<int32_t>(bz) > limit) flags |= 0x10u;
             if (static_cast<int32_t>(bz ^ 0x80000000u) > limit) flags |= 0x20u;
             clip = ((clip << 6u) | flags) & 0x00FFFFFFu;
+            if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                pushClip(clip);
             return;
         }
         default: return;
@@ -3158,18 +3785,105 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             return false;
         }
         case FL_WAITQ:
+        case FL_WAITP:
             return false;
+        case FL_MFP:
+            if (p.lReg1 != 0u)
+            {
+#if defined(__SSE2__) || defined(_M_X64)
+                sseApplyMask(vf[p.lReg1], _mm_set1_ps(pReg), p.lDest);
+#else
+                for (int lane = 0; lane < 4; ++lane)
+                    if ((p.lDest & (8u >> lane)) != 0u)
+                        vf[p.lReg1][lane] = pReg;
+#endif
+            }
+            return false;
+        case FL_ERCPR:
+        case FL_ESQRT:
+        case FL_ERSQRT:
+        case FL_ESIN:
+        {
+            const float value = normalizeOperand(getLaneF(p.lReg1, p.lDest));
+#if defined(__SSE2__) || defined(_M_X64)
+            // Slow-path EFU runs with round-toward-zero and without FTZ/DAZ.
+            _mm_setcsr((mxcsrGuard.saved & ~0x6000u) | 0x6000u);
+#endif
+            float res = value;
+            if (p.lowerOp == FL_ERCPR)
+            {
+                res = (value != 0.0f) ? (1.0f / value) : value;
+            }
+            else if (p.lowerOp == FL_ESQRT)
+            {
+                res = (value >= 0.0f) ? std::sqrt(value) : value;
+            }
+            else if (p.lowerOp == FL_ERSQRT)
+            {
+                if (res >= 0.0f)
+                {
+                    res = std::sqrt(res);
+                    if (res != 0.0f)
+                        res = 1.0f / res;
+                }
+            }
+            else
+            {
+                res = vuEsin(value);
+            }
+            uint32_t ignored = 0u;
+            pReg = normalizeResult(res, ignored);
+#if defined(__SSE2__) || defined(_M_X64)
+            _mm_setcsr((mxcsrGuard.saved & ~0x6000u) | 0xE040u);
+#endif
+            return false;
+        }
         case FL_FCAND:
-            vi[1] = ((clip & p.imm24) != 0u) ? 1 : 0;
+        {
+            const uint32_t curClip = (p.flags & kFastFlagPipelinedClip) != 0u ? readCommittedClip() : clip;
+            vi[1] = ((curClip & p.imm24) != 0u) ? 1 : 0;
             return false;
+        }
         case FL_FCEQ:
-            vi[1] = ((clip & 0xFFFFFFu) == p.imm24) ? 1 : 0;
+        {
+            const uint32_t curClip = (p.flags & kFastFlagPipelinedClip) != 0u ? readCommittedClip() : clip;
+            vi[1] = ((curClip & 0xFFFFFFu) == p.imm24) ? 1 : 0;
             return false;
+        }
         case FL_FCOR:
-            vi[1] = ((clip | p.imm24) == 0xFFFFFFu) ? 1 : 0;
+        {
+            const uint32_t curClip = (p.flags & kFastFlagPipelinedClip) != 0u ? readCommittedClip() : clip;
+            vi[1] = ((curClip | p.imm24) == 0xFFFFFFu) ? 1 : 0;
             return false;
+        }
         case FL_FCSET:
             clip = p.imm24;
+            if ((p.flags & kFastFlagPipelinedClip) != 0u)
+                pushClip(clip);
+            return false;
+        case FL_FCGET:
+            if (p.lReg1 != 0u)
+            {
+                const uint32_t curClip = (p.flags & kFastFlagPipelinedClip) != 0u ? readCommittedClip() : clip;
+                vi[p.lReg1] = static_cast<int32_t>(curClip & 0x0FFFu);
+            }
+            return false;
+        case FL_FSSET:
+        {
+            const uint32_t avail = std::min<uint32_t>(statusCount, 32u);
+            const uint32_t start = statusCount - avail;
+            for (uint32_t i = start; i < statusCount; ++i)
+            {
+                FastStatusEvent &ev = statusRing.ev[i & 31u];
+                if (ev.issueCycle == issueCycle)
+                    ev.writesStatus = 0u;
+            }
+            pushStatus({issueCycle, static_cast<uint16_t>(p.imm24 & 0xFC0u), 0u, 0u, 1u, {0u, 0u}});
+            return false;
+        }
+        case FL_FSAND:
+            if (p.lReg1 != 0u)
+                vi[p.lReg1] = static_cast<int32_t>((readCommittedStatus() & 0xFFFu) & p.imm24);
             return false;
         case FL_FMEQ:
         case FL_FMAND:
@@ -3194,6 +3908,10 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             return false;
         case FL_B:
             return true;
+        case FL_JALR:
+            if (p.lReg2 != 0u)
+                vi[p.lReg2] = p.imm;
+            return true;
         case FL_IBEQ:
             return static_cast<int16_t>(vi[p.lReg1]) == static_cast<int16_t>(vi[p.lReg2]);
         case FL_IBNE:
@@ -3215,10 +3933,101 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
                 vi[p.lReg1] = static_cast<int16_t>(m_state.itop & 0x3FFu);
             return false;
         case FL_XGKICK:
-            xgkickIssued = 1u;
-            xgkickIssueCycle = issueCycle;
-            xgkickSourceQword = static_cast<uint16_t>(vi[p.lReg1]);
+        {
+            if (c.xgkickDoneCycle > issueCycle)
+            {
+                const uint64_t extra = c.xgkickDoneCycle - issueCycle;
+                issueCycle += extra;
+                cycles += extra;
+            }
+            const uint32_t sourceQword = static_cast<uint16_t>(vi[p.lReg1]);
+            const uint32_t sourceAddress = (sourceQword * 16u) & dataMask;
+            uint32_t copiedBytes = 0u;
+            bool validPacket = true;
+            for (;;)
+            {
+                if (copiedBytes > XgkickPipeline::kBufferSize - 16u)
+                {
+                    reportReservedInstruction(false, 0xFFFFFFFBu);
+                    validPacket = false;
+                    break;
+                }
+                const uint32_t tagSrc = (sourceAddress + copiedBytes) & dataMask;
+                uint64_t tagLo = 0u;
+                std::memcpy(&tagLo, vuData + tagSrc, sizeof(tagLo));
+                const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+                const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+                uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+                if (nreg == 0u)
+                    nreg = 16u;
+                uint64_t tagBytes = 16u;
+                if (format == 0u)
+                    tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+                else if (format == 1u)
+                    tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+                else if (format == 2u || format == 3u)
+                    tagBytes += static_cast<uint64_t>(nloop) * 16u;
+                else
+                {
+                    reportReservedInstruction(false, 0xFFFFFFF8u);
+                    validPacket = false;
+                    break;
+                }
+                if (tagBytes > XgkickPipeline::kBufferSize - copiedBytes)
+                {
+                    reportReservedInstruction(false, 0xFFFFFFFBu);
+                    validPacket = false;
+                    break;
+                }
+                copiedBytes += static_cast<uint32_t>(tagBytes);
+                const bool eop = ((tagLo >> 15) & 1u) != 0u;
+                if (eop)
+                    break;
+            }
+            if (validPacket)
+            {
+                const uint8_t *pkt = vuData + sourceAddress;
+                if (sourceAddress + copiedBytes > dataSize)
+                {
+                    uint32_t remaining = copiedBytes;
+                    uint32_t srcPos = sourceAddress;
+                    uint8_t *dstPtr = m_xgkick.packet.data();
+                    while (remaining > 0u)
+                    {
+                        const uint32_t chunk = std::min(remaining, dataSize - srcPos);
+                        std::memcpy(dstPtr, vuData + srcPos, chunk);
+                        dstPtr += chunk;
+                        srcPos = (srcPos + chunk) & dataMask;
+                        remaining -= chunk;
+                    }
+                    pkt = m_xgkick.packet.data();
+                }
+                if (checkOn)
+                {
+                    uint64_t h = c.xgkickHash ^ sourceQword;
+                    h *= 0x100000001B3ull;
+                    h ^= copiedBytes;
+                    h *= 0x100000001B3ull;
+                    for (uint32_t i = 0u; i < copiedBytes; ++i)
+                    {
+                        h ^= pkt[i];
+                        h *= 0x100000001B3ull;
+                    }
+                    c.xgkickHash = h;
+                }
+                ++c.xgkickCount;
+                const uint64_t totalQwords = copiedBytes / 16u;
+                c.xgkickDoneCycle = issueCycle + (totalQwords > 0u ? (2u * totalQwords - 1u) : 0u);
+                if (c.xgkickSubmit != 0u)
+                {
+                    if (m_activeMemory)
+                        m_activeMemory->submitGifPacket(GifPathId::Path1, pkt, copiedBytes);
+                    else if (m_activeGs)
+                        m_activeGs->processGIFPacket(pkt, copiedBytes);
+                }
+            }
             return false;
+        }
         default:
             return false;
         }
@@ -3242,15 +4051,32 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         m_state.q = q;
         m_state.i = iReg;
 #if defined(__SSE2__) || defined(_M_X64)
-        // The slow path runs without FTZ/DAZ; a flushed denormal product could change a MADD sum.
-        _mm_setcsr(mxcsrGuard.saved);
+        // The slow path runs with RZ and without FTZ/DAZ; a flushed denormal product could change a MADD sum.
+        _mm_setcsr((mxcsrGuard.saved & ~0x6000u) | 0x6000u);
         execUpper(upper);
         _mm_setcsr((mxcsrGuard.saved & ~0x6000u) | 0xE040u);
 #else
         execUpper(upper);
 #endif
         uint32_t mac = 0u;
-        m_flagPipeline.forEach([&](FlagPipelineEntry &entry) { if (entry.writesMac) mac = entry.mac; });
+        bool writesMac = false;
+        uint32_t stVal = 0u;
+        uint32_t exSticky = 0u;
+        bool writesStatus = false;
+        m_flagPipeline.forEach([&](FlagPipelineEntry &entry)
+        {
+            if (entry.writesMac)
+            {
+                mac = entry.mac;
+                writesMac = true;
+            }
+            if (entryReadsStatus && entry.writesStatus)
+            {
+                stVal = entry.status;
+                exSticky = entry.extraSticky;
+                writesStatus = true;
+            }
+        });
         m_flagPipeline.clear();
         const bool toAcc = (upper & 0x3Fu) >= 0x3Cu;
 #if defined(__SSE2__) || defined(_M_X64)
@@ -3266,9 +4092,14 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
                 dst[c] = src[c];
 #endif
         m_state.vf[0][0] = 0.0f; m_state.vf[0][1] = 0.0f; m_state.vf[0][2] = 0.0f; m_state.vf[0][3] = 1.0f;
-        macIssue[macCount & 7u] = issueCycle;
-        macValue[macCount & 7u] = mac;
-        ++macCount;
+        if (writesMac)
+        {
+            macIssue[macCount & 7u] = issueCycle;
+            macValue[macCount & 7u] = mac;
+            ++macCount;
+        }
+        if (entryReadsStatus && writesStatus)
+            pushStatus({issueCycle, static_cast<uint16_t>(stVal), static_cast<uint16_t>(exSticky), 1u, 0u, {0u, 0u}});
     };
 
     auto execPair = [&](const FastPair &p, const FastNode &n) -> bool
@@ -3312,10 +4143,10 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
                 return;
             }
 
-            issueCycle = nextCycles - 1u;
+            cycles = nextCycles;
+            issueCycle = cycles - 1u;
             ++c.profPairs;
             const bool taken = execPair(p, n);
-            cycles = nextCycles;
 
             if ((p.flags & (kFastFlagIsBranch | kFastFlagEBit)) == 0u)
             {
@@ -3326,7 +4157,8 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             const FastNode &dn = nodes[n.next];
             const uint32_t delayIdx = dn.pair;
             const FastPair &delay = fast[delayIdx];
-            if (cycles + dn.cycleStep > budgetEnd)
+            const uint64_t delayNextCycles = cycles + dn.cycleStep;
+            if (delayNextCycles > budgetEnd)
             {
                 c.exitKind = FastExitBudgetDelay;
                 c.exitNode = nodeIdx;
@@ -3339,10 +4171,10 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
                 (p.flags & kFastFlagEBit) != 0u && delayLower.delaysNextBranchRead ? (delayLower.viWrite & ~1u) : 0u;
             if (delayViWrite != 0u)
                 c.delayOldVi = vi[std::countr_zero(delayViWrite)];
-            issueCycle = cycles + dn.cycleStep - 1u;
+            cycles = delayNextCycles;
+            issueCycle = cycles - 1u;
             ++c.profPairs;
             (void)execPair(delay, dn);
-            cycles += dn.cycleStep;
 
             if ((p.flags & kFastFlagEBit) != 0u)
             {
@@ -3356,13 +4188,27 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     };
 
     // The JIT calls the interpreter's own ops for the rare ones through these captureless thunks.
+    // statusRing/top/itop offsets are fixed so the JIT can access them directly via [rbx+helperObj].
     struct HelperRefs
     {
+        FastStatusRing *statusRing;
+        uint16_t top;
+        uint16_t itop;
+        uint32_t pad;
         decltype(&execFastUpper) upper;
         decltype(&execFastLower) lower;
         decltype(&execProducerUpper) producer;
     };
-    HelperRefs helperRefs{&execFastUpper, &execFastLower, &execProducerUpper};
+    static_assert(offsetof(HelperRefs, statusRing) == 0u);
+    static_assert(offsetof(HelperRefs, top) == 8u);
+    static_assert(offsetof(HelperRefs, itop) == 10u);
+    HelperRefs helperRefs{&statusRing,
+                          static_cast<uint16_t>(m_state.top & 0x3FFu),
+                          static_cast<uint16_t>(m_state.itop & 0x3FFu),
+                          0u,
+                          &execFastUpper,
+                          &execFastLower,
+                          &execProducerUpper};
     c.helperObj = &helperRefs;
     c.helperUpper = [](void *o, const void *p) { (*static_cast<HelperRefs *>(o)->upper)(*static_cast<const FastPair *>(p)); };
     c.helperLower = [](void *o, const void *p) { (void)(*static_cast<HelperRefs *>(o)->lower)(*static_cast<const FastPair *>(p)); };
@@ -3370,8 +4216,6 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
 
     // The JIT is on by default (CHECK 0 diffs and hash equal on train, slot2, vilão and ataque, 2026-11-29); PS2X_VU1_JIT=0 turns it off.
     // PS2X_VU1_CHECK=1 runs both from the same state and keeps the interpreter's result.
-    static const bool jitOn = [] { const char *v = std::getenv("PS2X_VU1_JIT"); return !(v && *v == '0'); }();
-    static const bool checkOn = [] { const char *v = std::getenv("PS2X_VU1_CHECK"); return v && *v == '1'; }();
     void *jitBody = jitOn ? fastJitBody(pcIdx) : nullptr;
     if (jitBody && checkOn)
     {
@@ -3381,16 +4225,31 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         VU1State stateStart;
         std::memcpy(&stateStart, &m_state, sizeof(m_state));
         const auto flagStart = m_flagPipeline;
+        const uint32_t statusStartCount = statusRing.count;
+        const uint32_t statusStartBase = statusRing.base;
+        c.xgkickSubmit = 0u;
         runFastJit(c, jitBody);
         FastCtx jit;
         std::memcpy(&jit, &c, sizeof(c));
         const std::vector<uint8_t> dataJit(vuData, vuData + dataSize);
         VU1State stateJit;
         std::memcpy(&stateJit, &m_state, sizeof(m_state));
+        FastStatusRing statusJit;
+        statusJit.count = statusRing.count;
+        statusJit.base = statusRing.base;
+        {
+            const uint32_t avail = std::min<uint32_t>(statusJit.count, 32u);
+            for (uint32_t i = statusJit.count - avail; i < statusJit.count; ++i)
+                statusJit.ev[i & 31u] = statusRing.ev[i & 31u];
+        }
         std::memcpy(&c, &start, sizeof(c));
         std::memcpy(vuData, dataStart.data(), dataSize);
         std::memcpy(&m_state, &stateStart, sizeof(m_state));
         m_flagPipeline = flagStart;
+        c.xgkickSubmit = 1u;
+        clipCount = 0u;
+        statusRing.count = statusStartCount;
+        statusRing.base = statusStartBase;
         interpLoop();
         const auto firstDiff = [](const void *a, const void *b, size_t n) -> long long
         {
@@ -3402,20 +4261,56 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             return -1;
         };
         jit.issueCycle = c.issueCycle; // scratch inside the loop; the JIT stores it only before a helper call
+        // execProducerUpper uses m_state.{vf,acc,q,i} as scratch before final writeback; sync them from FastCtx before diffing.
+        VU1State stateInterp = m_state;
+        auto syncScratch = [](VU1State &st, const FastCtx &fc) {
+#if defined(__SSE2__) || defined(_M_X64)
+            for (uint32_t r = 1u; r < 32u; ++r)
+                _mm_storeu_ps(st.vf[r], fc.vf[r]);
+            _mm_storeu_ps(st.acc, fc.acc);
+#else
+            std::memcpy(st.vf + 1, fc.vf + 1, sizeof(st.vf) - sizeof(st.vf[0]));
+            std::memcpy(st.acc, fc.acc, sizeof(st.acc));
+#endif
+            st.q = fc.q;
+            st.i = fc.iReg;
+        };
+        syncScratch(stateInterp, c);
+        syncScratch(stateJit, jit);
         const long long ctxDiff = firstDiff(&c, &jit, offsetof(FastCtx, helperObj));
         const long long dataDiff = firstDiff(vuData, dataJit.data(), dataSize);
-        const long long stateDiff = firstDiff(&m_state, &stateJit, sizeof(m_state));
-        if (ctxDiff >= 0 || dataDiff >= 0 || stateDiff >= 0)
+        const long long stateDiff = firstDiff(&stateInterp, &stateJit, sizeof(m_state));
+        long long statusDiff = -1;
+        if (statusRing.count != statusJit.count)
+            statusDiff = 0;
+        else if (statusRing.base != statusJit.base)
+            statusDiff = 4;
+        else
+        {
+            const uint32_t avail = std::min<uint32_t>(statusRing.count, 32u);
+            for (uint32_t i = statusRing.count - avail; i < statusRing.count; ++i)
+            {
+                const auto &a = statusRing.ev[i & 31u];
+                const auto &b = statusJit.ev[i & 31u];
+                if (a.issueCycle != b.issueCycle || a.status != b.status || a.extraSticky != b.extraSticky ||
+                    a.writesStatus != b.writesStatus || a.writesSticky != b.writesSticky)
+                {
+                    statusDiff = static_cast<long long>(8u + (i & 31u) * sizeof(FastStatusEvent));
+                    break;
+                }
+            }
+        }
+        if (ctxDiff >= 0 || dataDiff >= 0 || stateDiff >= 0 || statusDiff >= 0)
         {
             ps2x::prof::count(ps2x::prof::CntVu1CheckDiff);
             static int reported = 0;
             if (reported < 20)
             {
                 ++reported;
-                std::fprintf(stderr, "[vu1 check] entry pc=0x%x: ctx byte %lld, data byte %lld, state byte %lld differ"
+                std::fprintf(stderr, "[vu1 check] entry pc=0x%x: ctx byte %lld, data byte %lld, state byte %lld, status byte %lld differ"
                                      " (exit interp %u/%u jit %u/%u; start cycle %llu budget %llu; cycles interp %llu jit %llu;"
                                      " pairs interp %llu jit %llu)\n",
-                             pcIdx * 8u, ctxDiff, dataDiff, stateDiff, c.exitKind, c.exitNode, jit.exitKind, jit.exitNode,
+                             pcIdx * 8u, ctxDiff, dataDiff, stateDiff, statusDiff, c.exitKind, c.exitNode, jit.exitKind, jit.exitNode,
                              static_cast<unsigned long long>(start.cycles), static_cast<unsigned long long>(budgetEnd),
                              static_cast<unsigned long long>(c.cycles), static_cast<unsigned long long>(jit.cycles),
                              static_cast<unsigned long long>(c.profPairs - start.profPairs),
@@ -3441,7 +4336,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         if (c.exitKind == FastExitBudget)
         {
             pcIdx = xn.pair;
-            cycles = budgetEnd;
+            cycles = std::max(cycles, budgetEnd);
         }
         else if (c.exitKind == FastExitBudgetDelay)
         {
@@ -3454,10 +4349,10 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
             else if (c.exitTaken != 0u)
             {
                 m_state.branchPending = true;
-                m_state.branchTarget = static_cast<uint32_t>(xp.imm) * 8u;
+                m_state.branchTarget = static_cast<uint32_t>(nodes[nodes[xn.next].nextTaken].pair) * 8u;
                 m_state.branchDelay = 1u;
             }
-            cycles = budgetEnd;
+            cycles = std::max(cycles, budgetEnd);
         }
         else
         {
@@ -3477,7 +4372,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         }
     }
 
-    ps2x::prof::g_counters[ps2x::prof::CntVu1FastPairs].fetch_add(c.profPairs, std::memory_order_relaxed);
+    ps2x::prof::g_counters[m_unit == Unit::VU1 ? ps2x::prof::CntVu1FastPairs : ps2x::prof::CntVu0Pairs].fetch_add(c.profPairs, std::memory_order_relaxed);
     // Write back local register state.
 #if defined(__SSE2__) || defined(_M_X64)
     for (uint32_t r = 1u; r < 32u; ++r)
@@ -3491,6 +4386,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     std::memcpy(m_state.vi + 1, vi + 1, sizeof(m_state.vi) - sizeof(m_state.vi[0]));
     m_state.vi[0] = 0;
     m_state.q = q;
+    m_state.p = pReg;
     m_state.i = iReg;
     m_state.clip = clip;
     m_workingClip = clip;
@@ -3499,91 +4395,80 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     if (programEnded)
     {
         cycles += terminalTailLatency;
-        if (xgkickIssued)
-        {
-            const uint32_t sourceAddress = (xgkickSourceQword * 16u) & dataMask;
-            uint32_t copiedBytes = 0u;
-            bool validPacket = true;
-            for (;;)
-            {
-                if (copiedBytes > XgkickPipeline::kBufferSize - 16u)
-                {
-                    reportReservedInstruction(false, 0xFFFFFFFBu);
-                    validPacket = false;
-                    break;
-                }
-                const uint32_t tagSrc = (sourceAddress + copiedBytes) & dataMask;
-                uint64_t tagLo = 0u;
-                std::memcpy(&tagLo, vuData + tagSrc, sizeof(tagLo));
-                const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
-                const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
-                uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
-                if (nreg == 0u)
-                    nreg = 16u;
-                uint64_t tagBytes = 16u;
-                if (format == 0u)
-                    tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
-                else if (format == 1u)
-                    tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
-                else if (format == 2u || format == 3u)
-                    tagBytes += static_cast<uint64_t>(nloop) * 16u;
-                else
-                {
-                    reportReservedInstruction(false, 0xFFFFFFF8u);
-                    validPacket = false;
-                    break;
-                }
-                if (tagBytes > XgkickPipeline::kBufferSize - copiedBytes)
-                {
-                    reportReservedInstruction(false, 0xFFFFFFFBu);
-                    validPacket = false;
-                    break;
-                }
-                const uint32_t copyLen = static_cast<uint32_t>(tagBytes);
-                uint32_t remaining = copyLen;
-                uint32_t srcPos = (sourceAddress + copiedBytes) & dataMask;
-                uint8_t *dstPtr = m_xgkick.packet.data() + copiedBytes;
-                while (remaining > 0u)
-                {
-                    const uint32_t chunk = std::min(remaining, dataSize - srcPos);
-                    std::memcpy(dstPtr, vuData + srcPos, chunk);
-                    dstPtr += chunk;
-                    srcPos = (srcPos + chunk) & dataMask;
-                    remaining -= chunk;
-                }
-                copiedBytes += copyLen;
-                const bool eop = ((tagLo >> 15) & 1u) != 0u;
-                if (eop)
-                    break;
-            }
-            if (validPacket)
-            {
-                const uint64_t totalQwords = copiedBytes / 16u;
-                const uint64_t xgkickDoneCycle = xgkickIssueCycle + (totalQwords > 0u ? (2u * totalQwords - 1u) : 0u);
-                if (xgkickDoneCycle > cycles)
-                    cycles = xgkickDoneCycle;
-                if (m_activeMemory)
-                    m_activeMemory->submitGifPacket(GifPathId::Path1, m_xgkick.packet.data(), copiedBytes);
-                else if (m_activeGs)
-                    m_activeGs->processGIFPacket(m_xgkick.packet.data(), copiedBytes);
-            }
-        }
+        if (c.xgkickDoneCycle > cycles)
+            cycles = c.xgkickDoneCycle;
         m_state.ebit = false;
         m_state.haltAfterDelaySlot = false;
         m_pendingHaltD = false;
         m_pendingHaltT = false;
     }
-    else if (xgkickIssued)
+    else
     {
-        m_cycle = xgkickIssueCycle;
-        startXgkick(xgkickSourceQword);
-        while (m_cycle < cycles)
+        if (clipCount > 0u)
         {
-            ++m_cycle;
-            progressXgkick();
+            const uint32_t avail = std::min<uint32_t>(clipCount, 8u);
+            uint32_t committedClip = clipInitial;
+            for (uint32_t k = 0u; k < avail; ++k)
+            {
+                const uint32_t slot = (clipCount - 1u - k) & 7u;
+                if (clipRing[slot].issueCycle + kFmacLatency <= cycles)
+                {
+                    committedClip = clipRing[slot].clip;
+                    break;
+                }
+            }
+            m_state.clip = committedClip;
+            m_workingClip = clip;
+            const uint32_t start = clipCount - avail;
+            for (uint32_t i = start; i < clipCount; ++i)
+            {
+                const ClipEvent &ev = clipRing[i & 7u];
+                if (ev.issueCycle + kFmacLatency > cycles)
+                {
+                    if (auto *slot = m_flagPipeline.schedule())
+                    {
+                        slot->issueCycle = ev.issueCycle;
+                        slot->readyCycle = ev.issueCycle + kFmacLatency;
+                        slot->clip = ev.clip;
+                        slot->writesClip = true;
+                    }
+                }
+            }
+        }
+        if (statusCount > 0u)
+        {
+            const uint32_t avail = std::min<uint32_t>(statusCount, 32u);
+            const uint32_t start = statusCount - avail;
+            for (uint32_t i = start; i < statusCount; ++i)
+            {
+                const FastStatusEvent &ev = statusRing.ev[i & 31u];
+                if (ev.issueCycle + kFmacLatency <= cycles)
+                    applyStatusEvent(statusBase, ev);
+            }
+            m_state.status = statusBase;
+            for (uint32_t i = start; i < statusCount; ++i)
+            {
+                const FastStatusEvent &ev = statusRing.ev[i & 31u];
+                if (ev.issueCycle + kFmacLatency > cycles)
+                {
+                    if (auto *slot = m_flagPipeline.schedule())
+                    {
+                        slot->issueCycle = ev.issueCycle;
+                        slot->readyCycle = ev.issueCycle + kFmacLatency;
+                        slot->status = ev.status;
+                        slot->extraSticky = ev.extraSticky;
+                        slot->writesStatus = ev.writesStatus != 0u;
+                        slot->writesSticky = ev.writesSticky != 0u;
+                    }
+                }
+            }
         }
     }
 
     m_cycle = cycles;
     m_state.cycles = m_cycle;
+    if (programEnded)
+        setVuSchedulerClean(this, m_cycle, true);
+    else
+        setVuSchedulerClean(this, 0, false);
 }

@@ -500,7 +500,7 @@ void register_ps2_runtime_io_tests()
             t.Equals(getRegS32(&test.ctx, 2), 0, "sceMcOpen should dispatch successfully");
 
             const int32_t fd = syncMc(test.rdram, &cmd);
-            t.IsTrue(fd > 0, "sceMcOpen should produce a positive descriptor in sceMcSync");
+            t.Equals(fd, 0, "sceMcOpen should produce a 0-based descriptor in sceMcSync");
             t.Equals(cmd, 0x02, "sceMcSync should report OPEN as the last command");
 
             clearContext(test.ctx);
@@ -657,6 +657,48 @@ void register_ps2_runtime_io_tests()
             ps2_stubs::sceMcSync(test.rdram.data(), &syncCtx, nullptr);
             t.Equals(getRegS32(&syncCtx, 2), -1,
                      "sceMcSync after sceMcEnd should report that no command is active");
+        });
+
+        tc.Run("sceMcSync non-blocking poll reports busy once before completion", [](TestCase &t)
+        {
+            TestContext test;
+
+            clearContext(test.ctx);
+            ps2_stubs::sceMcInit(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(getRegS32(&test.ctx, 2), 0, "sceMcInit should succeed");
+
+            constexpr uint32_t dirAddr = GUEST_STRING_AREA_START + 0xC00;
+            writeGuestString(test.rdram.data(), dirAddr, "/POLLTEST");
+
+            clearContext(test.ctx);
+            setRegU32(test.ctx, 4, 0u);
+            setRegU32(test.ctx, 5, 0u);
+            setRegU32(test.ctx, 6, dirAddr);
+            ps2_stubs::sceMcMkdir(test.rdram.data(), &test.ctx, nullptr);
+            t.Equals(getRegS32(&test.ctx, 2), 0, "sceMcMkdir should dispatch successfully");
+
+            R5900Context syncCtx{};
+            setRegU32(syncCtx, 4, 1u);
+            setRegU32(syncCtx, 5, GUEST_MC_SYNC_CMD_ADDR);
+            setRegU32(syncCtx, 6, GUEST_MC_SYNC_RESULT_ADDR);
+            ps2_stubs::sceMcSync(test.rdram.data(), &syncCtx, nullptr);
+            t.Equals(getRegS32(&syncCtx, 2), 0, "First non-blocking sceMcSync(1) should report in-flight (0)");
+
+            clearContext(syncCtx);
+            setRegU32(syncCtx, 4, 1u);
+            setRegU32(syncCtx, 5, GUEST_MC_SYNC_CMD_ADDR);
+            setRegU32(syncCtx, 6, GUEST_MC_SYNC_RESULT_ADDR);
+            ps2_stubs::sceMcSync(test.rdram.data(), &syncCtx, nullptr);
+            t.Equals(getRegS32(&syncCtx, 2), 1, "Second non-blocking sceMcSync(1) should report finished (1)");
+            t.Equals(readGuestS32(test.rdram.data(), GUEST_MC_SYNC_CMD_ADDR), 0x0B, "sceMcSync should report MKDIR");
+            t.Equals(readGuestS32(test.rdram.data(), GUEST_MC_SYNC_RESULT_ADDR), 0, "sceMcMkdir result should be 0");
+
+            clearContext(syncCtx);
+            setRegU32(syncCtx, 4, 1u);
+            setRegU32(syncCtx, 5, GUEST_MC_SYNC_CMD_ADDR);
+            setRegU32(syncCtx, 6, GUEST_MC_SYNC_RESULT_ADDR);
+            ps2_stubs::sceMcSync(test.rdram.data(), &syncCtx, nullptr);
+            t.Equals(getRegS32(&syncCtx, 2), -1, "Third sceMcSync(1) should report idle (-1)");
         });
 
         tc.Run("sceIoctl cmd1 updates wait flag state", [](TestCase &t)

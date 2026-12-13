@@ -9,10 +9,17 @@
 #include <atomic>
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <sstream>
+#include <thread>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 namespace
 {
@@ -104,6 +111,655 @@ namespace
     std::atomic<uint32_t> s_debugTexaWriteCount{0};
     std::atomic<uint32_t> s_debugCvFontUploadCount{0};
     std::atomic<uint32_t> s_debugLocalCopyCount{0};
+
+    // Async GS worker (MTGS, Estudo 04 / Ficha 3 passo 1): decouples GIF/GS/Vulkan recording from GameThread.
+    // Toggle PS2X_GS_ASYNC=0 for exact A/B and bit-identical hash verification.
+    bool gsAsyncEnabled()
+    {
+        static const bool on = [] {
+            const char *v = std::getenv("PS2X_GS_ASYNC");
+            return !(v && *v == '0');
+        }();
+        return on;
+    }
+
+    enum class GsAsyncCmdKind : uint32_t
+    {
+        GifPacket = 1u,
+        WriteReg = 2u,
+        NotifyDisplayFbp = 3u,
+        SetFrameCamera = 4u,
+        SetFrameAspect = 5u,
+        SetFrameBgKey = 6u,
+        SetFrameLights = 7u,
+        SetDrawTagScale = 8u,
+        SetVu1KickSources = 9u,
+        ClearVu1KickSources = 10u,
+        NativePackedGif = 11u,
+        UploadImageNative = 12u,
+    };
+
+    struct GsAsyncCmdHdr
+    {
+        uint32_t kind = 0u;
+        uint32_t payloadBytes = 0u;
+        uint32_t extra = 0u;
+        uint32_t sourceVu1Pc = ~0u;
+        uint8_t sourcePath = 0u;
+        uint8_t drawTag = 0u;
+        uint8_t drawTagExplicit = 0u;
+        uint8_t pad = 0u;
+    };
+
+    struct CommittedDisplayState
+    {
+        uint64_t pmode = 0u;
+        uint64_t smode2 = 0u;
+        uint64_t dispfb1 = 0u;
+        uint64_t display1 = 0u;
+        uint64_t dispfb2 = 0u;
+        uint64_t display2 = 0u;
+        uint64_t bgcolor = 0u;
+        uint64_t vsyncTick = 0u;
+    };
+
+    struct GsAsyncWorker;
+    thread_local GsAsyncWorker *g_activeWorkerCommit = nullptr;
+    thread_local const CommittedDisplayState *g_pendingCommittedDisp = nullptr;
+
+    struct GsAsyncWorker
+    {
+        static constexpr size_t kMaxProdBytes = 8u << 20;
+        static constexpr size_t kWakeBatchBytes = 16u << 10;
+
+        GS *owner = nullptr;
+        const GSRasterBackend *backend = nullptr;
+        std::mutex qMtx;
+        std::condition_variable qCv;
+        std::condition_variable doneCv;
+        std::vector<uint8_t> prodBuf;
+        std::vector<uint8_t> consBuf;
+        uint64_t enqueuedSeq = 0u;
+        uint64_t completedSeq = 0u;
+        uint64_t prevFieldSeq = 0u;
+        uint64_t lastNotifySeq = 0u;
+        uint32_t drainWaiters = 0u;
+        bool workerBusy = false;
+        bool stopping = false;
+        std::atomic<bool> tidReady{false};
+        std::thread::id workerTid{};
+        std::thread thread;
+
+        // Presentation state committed in exact FIFO order at NotifyDisplayFbp.
+        // Guarded by owner->m_stateMutex; hasCommittedDisp is atomic for pre-lock check.
+        std::atomic<bool> hasCommittedDisp{false};
+        CommittedDisplayState committedDisp{};
+        GSCameraData committedCamera{};
+        float committedAspect = 0.0f;
+        uint64_t committedBgKey = 0u;
+        std::vector<GSSceneLight> committedLights;
+
+        GsAsyncWorker(GS *gs, const GSRasterBackend *bk)
+            : owner(gs), backend(bk)
+        {
+            prodBuf.reserve(2u << 20);
+            consBuf.reserve(2u << 20);
+            thread = std::thread([this]() { run(); });
+            while (!tidReady.load(std::memory_order_acquire))
+                std::this_thread::yield();
+        }
+
+        ~GsAsyncWorker()
+        {
+            stop();
+        }
+
+        bool isWorkerThread() const noexcept
+        {
+            return std::this_thread::get_id() == workerTid;
+        }
+
+        void appendCmdLocked(GsAsyncCmdKind kind, uint32_t extra, const void *payload, uint32_t payloadBytes)
+        {
+            appendCmd2Locked(kind, extra, payload, payloadBytes, nullptr, 0u);
+        }
+
+        void appendCmd2Locked(GsAsyncCmdKind kind, uint32_t extra,
+                              const void *p1, uint32_t n1,
+                              const void *p2, uint32_t n2)
+        {
+            GsAsyncCmdHdr hdr{};
+            hdr.kind = static_cast<uint32_t>(kind);
+            hdr.payloadBytes = n1 + n2;
+            hdr.extra = extra;
+            hdr.sourceVu1Pc = g_gsSource.vu1Pc;
+            hdr.sourcePath = g_gsSource.path;
+            hdr.drawTag = g_gsDrawTag.tag;
+            hdr.drawTagExplicit = g_gsDrawTag.explicitTag ? 1u : 0u;
+            const size_t off = prodBuf.size();
+            prodBuf.resize(off + sizeof(hdr) + n1 + n2);
+            std::memcpy(prodBuf.data() + off, &hdr, sizeof(hdr));
+            if (n1 != 0u && p1 != nullptr)
+                std::memcpy(prodBuf.data() + off + sizeof(hdr), p1, n1);
+            if (n2 != 0u && p2 != nullptr)
+                std::memcpy(prodBuf.data() + off + sizeof(hdr) + n1, p2, n2);
+            ++enqueuedSeq;
+        }
+
+        void enqueue(GsAsyncCmdKind kind, uint32_t extra, const void *payload, uint32_t payloadBytes)
+        {
+            enqueue2(kind, extra, payload, payloadBytes, nullptr, 0u);
+        }
+
+        void enqueue2(GsAsyncCmdKind kind, uint32_t extra,
+                      const void *p1, uint32_t n1,
+                      const void *p2, uint32_t n2)
+        {
+            std::unique_lock<std::mutex> lk(qMtx);
+            if (prodBuf.size() >= kMaxProdBytes && !stopping)
+            {
+                ++drainWaiters;
+                qCv.notify_one();
+                doneCv.wait(lk, [&] { return prodBuf.size() < kMaxProdBytes || stopping; });
+                --drainWaiters;
+            }
+            if (stopping)
+                return;
+            appendCmd2Locked(kind, extra, p1, n1, p2, n2);
+            if (!workerBusy && prodBuf.size() >= kWakeBatchBytes)
+                qCv.notify_one();
+        }
+
+        void enqueueNotifyDisplayFbp(uint32_t fbpBlock, const CommittedDisplayState *dispSnap)
+        {
+            std::unique_lock<std::mutex> lk(qMtx);
+            // Bound pipelining to at most 1 field in flight (matches PCSX2 MTGS latency),
+            // without stalling on back-to-back PutDispEnv register writes with no draws between them.
+            const bool newField = (enqueuedSeq > lastNotifySeq);
+            if (newField && prevFieldSeq != 0u && completedSeq < prevFieldSeq && !stopping)
+            {
+                ++drainWaiters;
+                qCv.notify_one();
+                doneCv.wait(lk, [&] { return completedSeq >= prevFieldSeq || stopping; });
+                --drainWaiters;
+            }
+            if (stopping)
+                return;
+            appendCmdLocked(GsAsyncCmdKind::NotifyDisplayFbp, fbpBlock,
+                            dispSnap, dispSnap ? static_cast<uint32_t>(sizeof(*dispSnap)) : 0u);
+            if (newField)
+                prevFieldSeq = enqueuedSeq;
+            lastNotifySeq = enqueuedSeq;
+            if (!workerBusy)
+                qCv.notify_one();
+        }
+
+        void drain()
+        {
+            if (isWorkerThread())
+                return;
+            std::unique_lock<std::mutex> lk(qMtx);
+            const uint64_t target = enqueuedSeq;
+            if (completedSeq >= target)
+                return;
+            ++drainWaiters;
+            qCv.notify_one();
+            doneCv.wait(lk, [&] { return completedSeq >= target; });
+            --drainWaiters;
+        }
+
+        void stop()
+        {
+            if (isWorkerThread())
+                return;
+            {
+                std::lock_guard<std::mutex> lk(qMtx);
+                stopping = true;
+            }
+            qCv.notify_all();
+            doneCv.notify_all();
+            if (thread.joinable())
+                thread.join();
+        }
+
+        void run()
+        {
+            workerTid = std::this_thread::get_id();
+            tidReady.store(true, std::memory_order_release);
+            uint64_t batchSeq = 0u;
+            for (;;)
+            {
+                {
+                    std::unique_lock<std::mutex> lk(qMtx);
+                    workerBusy = false;
+                    completedSeq = batchSeq;
+                    if (drainWaiters > 0u)
+                        doneCv.notify_all();
+                    qCv.wait(lk, [&] { return !prodBuf.empty() || stopping; });
+                    if (stopping && prodBuf.empty())
+                    {
+                        completedSeq = enqueuedSeq;
+                        doneCv.notify_all();
+                        break;
+                    }
+                    consBuf.swap(prodBuf);
+                    prodBuf.clear();
+                    batchSeq = enqueuedSeq;
+                    workerBusy = true;
+                    if (drainWaiters > 0u)
+                        doneCv.notify_all();
+                }
+
+                size_t pos = 0u;
+                while (pos + sizeof(GsAsyncCmdHdr) <= consBuf.size())
+                {
+                    GsAsyncCmdHdr hdr{};
+                    std::memcpy(&hdr, consBuf.data() + pos, sizeof(hdr));
+                    pos += sizeof(hdr);
+                    const uint8_t *payload = (hdr.payloadBytes != 0u) ? (consBuf.data() + pos) : nullptr;
+                    pos += hdr.payloadBytes;
+
+                    const GsDrawTagScope tagScope{GsDrawTagState{hdr.drawTag, hdr.drawTagExplicit != 0u}};
+                    const GsSourceScope srcScope{GsSource{hdr.sourcePath, hdr.sourceVu1Pc}};
+                    switch (static_cast<GsAsyncCmdKind>(hdr.kind))
+                    {
+                    case GsAsyncCmdKind::GifPacket:
+                        owner->processGIFPacket(payload, hdr.payloadBytes);
+                        break;
+                    case GsAsyncCmdKind::WriteReg:
+                        if (hdr.payloadBytes == sizeof(uint64_t))
+                        {
+                            uint64_t val = 0u;
+                            std::memcpy(&val, payload, sizeof(val));
+                            owner->writeRegister(static_cast<uint8_t>(hdr.extra), val);
+                        }
+                        break;
+                    case GsAsyncCmdKind::NotifyDisplayFbp:
+                    {
+                        CommittedDisplayState dispSnap{};
+                        if (hdr.payloadBytes == sizeof(CommittedDisplayState))
+                        {
+                            std::memcpy(&dispSnap, payload, sizeof(dispSnap));
+                            g_activeWorkerCommit = this;
+                            g_pendingCommittedDisp = &dispSnap;
+                        }
+                        owner->notifyDisplayFbp(hdr.extra);
+                        g_pendingCommittedDisp = nullptr;
+                        g_activeWorkerCommit = nullptr;
+                        break;
+                    }
+                    case GsAsyncCmdKind::SetFrameCamera:
+                        if (hdr.payloadBytes == sizeof(GSCameraData))
+                        {
+                            GSCameraData cam{};
+                            std::memcpy(&cam, payload, sizeof(cam));
+                            owner->setFrameCamera(cam);
+                        }
+                        break;
+                    case GsAsyncCmdKind::SetFrameAspect:
+                        if (hdr.payloadBytes == sizeof(float))
+                        {
+                            float asp = 0.0f;
+                            std::memcpy(&asp, payload, sizeof(asp));
+                            owner->setFrameContentAspect(asp);
+                        }
+                        break;
+                    case GsAsyncCmdKind::SetFrameBgKey:
+                        if (hdr.payloadBytes == sizeof(uint64_t))
+                        {
+                            uint64_t key = 0u;
+                            std::memcpy(&key, payload, sizeof(key));
+                            owner->setFrameBgSceneKey(key);
+                        }
+                        break;
+                    case GsAsyncCmdKind::SetFrameLights:
+                        owner->setFrameSceneLights(reinterpret_cast<const GSSceneLight *>(payload),
+                                                   hdr.payloadBytes / sizeof(GSSceneLight));
+                        break;
+                    case GsAsyncCmdKind::SetDrawTagScale:
+                        if (hdr.payloadBytes == sizeof(float) * 2u)
+                        {
+                            float vals[2]{};
+                            std::memcpy(vals, payload, sizeof(vals));
+                            owner->setDrawTagXScale(static_cast<GSDrawTag>(hdr.extra), vals[0], vals[1]);
+                        }
+                        break;
+                    case GsAsyncCmdKind::SetVu1KickSources:
+                        owner->setVu1KickSources(reinterpret_cast<const GSVertexSource *>(payload),
+                                                 hdr.payloadBytes / sizeof(GSVertexSource));
+                        break;
+                    case GsAsyncCmdKind::ClearVu1KickSources:
+                        owner->clearVu1KickSources();
+                        break;
+                    case GsAsyncCmdKind::NativePackedGif:
+                        owner->processNativePackedGIFPacket(payload, hdr.payloadBytes);
+                        break;
+                    case GsAsyncCmdKind::UploadImageNative:
+                        if (hdr.payloadBytes > sizeof(uint64_t) * 4u)
+                        {
+                            uint64_t regs[4]{};
+                            std::memcpy(regs, payload, sizeof(regs));
+                            owner->uploadImageNative(regs[0], regs[1], regs[2], regs[3],
+                                                     payload + sizeof(regs),
+                                                     hdr.payloadBytes - static_cast<uint32_t>(sizeof(regs)));
+                        }
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                consBuf.clear();
+            }
+        }
+    };
+
+    std::mutex g_asyncRegistryMtx;
+    std::vector<std::shared_ptr<GsAsyncWorker>> g_asyncWorkers;
+    std::atomic<GsAsyncWorker *> g_fastAsyncWorker{nullptr};
+    thread_local const GS *g_stateLockOwner = nullptr;
+
+    std::shared_ptr<GsAsyncWorker> lookupAsyncWorkerShared(const GS *gs)
+    {
+        if (!g_fastAsyncWorker.load(std::memory_order_acquire))
+            return nullptr;
+        std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);
+        for (const auto &w : g_asyncWorkers)
+            if (w->owner == gs)
+                return w->isWorkerThread() ? nullptr : w;
+        return nullptr;
+    }
+
+    GsAsyncWorker *lookupAsyncWorkerFast(const GS *gs)
+    {
+        GsAsyncWorker *w = g_fastAsyncWorker.load(std::memory_order_acquire);
+        if (!w)
+            return nullptr;
+        if (w->owner == gs)
+            return w->isWorkerThread() ? nullptr : w;
+        std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);
+        for (const auto &e : g_asyncWorkers)
+            if (e->owner == gs)
+                return e->isWorkerThread() ? nullptr : e.get();
+        return nullptr;
+    }
+
+    void refreshFastAsyncWorkerLocked()
+    {
+        g_fastAsyncWorker.store(g_asyncWorkers.empty() ? nullptr : g_asyncWorkers.front().get(), std::memory_order_release);
+    }
+
+    bool isCurrentThreadAsyncWorker(const GS *gs)
+    {
+        GsAsyncWorker *w = g_fastAsyncWorker.load(std::memory_order_acquire);
+        if (!w)
+            return false;
+        if (w->owner == gs)
+            return w->isWorkerThread();
+        std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);
+        for (const auto &e : g_asyncWorkers)
+            if (e->owner == gs)
+                return e->isWorkerThread();
+        return false;
+    }
+
+    // Apply GS_REG_SIGNAL/FINISH/LABEL and 0x59..0x5F privileged register side effects synchronously on GameThread
+    // so EE polling GS_CSR / GS_SIGLBLID sees deterministic timing identical to sync mode without stalling MTGS.
+    void applyPrivRegWriteSync(GSRegisters *privRegs, std::mutex *privRegsMutex, uint8_t regAddr, uint64_t value)
+    {
+        if (!privRegs)
+            return;
+        switch (regAddr)
+        {
+        case GS_REG_SIGNAL:
+        {
+            std::unique_lock<std::mutex> regLock;
+            if (privRegsMutex)
+                regLock = std::unique_lock<std::mutex>(*privRegsMutex);
+            const uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFFull);
+            const uint32_t mask = static_cast<uint32_t>(value >> 32u);
+            uint32_t lo = static_cast<uint32_t>(privRegs->siglblid & 0xFFFFFFFFull);
+            lo = (lo & ~mask) | (id & mask);
+            privRegs->siglblid = (privRegs->siglblid & 0xFFFFFFFF00000000ull) | lo;
+            privRegs->csr.fetch_or(0x1ull);
+            break;
+        }
+        case GS_REG_FINISH:
+            privRegs->csr.fetch_or(0x2ull);
+            break;
+        case GS_REG_LABEL:
+        {
+            std::unique_lock<std::mutex> regLock;
+            if (privRegsMutex)
+                regLock = std::unique_lock<std::mutex>(*privRegsMutex);
+            const uint32_t id = static_cast<uint32_t>(value & 0xFFFFFFFFull);
+            const uint32_t mask = static_cast<uint32_t>(value >> 32u);
+            uint32_t hi = static_cast<uint32_t>(privRegs->siglblid >> 32u);
+            hi = (hi & ~mask) | (id & mask);
+            privRegs->siglblid = (static_cast<uint64_t>(hi) << 32u) | (privRegs->siglblid & 0xFFFFFFFFull);
+            break;
+        }
+        case 0x59:
+        case 0x5a:
+        case 0x5b:
+        case 0x5c:
+        case 0x5f:
+        {
+            std::unique_lock<std::mutex> regLock;
+            if (privRegsMutex)
+                regLock = std::unique_lock<std::mutex>(*privRegsMutex);
+            if (regAddr == 0x59)
+                privRegs->dispfb1 = value;
+            else if (regAddr == 0x5a)
+                privRegs->display1 = value;
+            else if (regAddr == 0x5b)
+                privRegs->dispfb2 = value;
+            else if (regAddr == 0x5c)
+                privRegs->display2 = value;
+            else
+                privRegs->bgcolor = value;
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+    void applyPrivRegsFromGifPacketSync(GSRegisters *privRegs, std::mutex *privRegsMutex, const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (!privRegs || !data || sizeBytes < 16u)
+            return;
+        uint32_t offset = 0u;
+        while (offset + 16u <= sizeBytes)
+        {
+            const uint64_t tagLo = loadLE64(data + offset);
+            const uint64_t tagHi = loadLE64(data + offset + 8u);
+            offset += 16u;
+
+            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const uint8_t flg = static_cast<uint8_t>((tagLo >> 58u) & 0x3u);
+            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60u) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+
+            if (flg == GIF_FMT_PACKED)
+            {
+                if (nreg == 1u && (tagHi & 0xFull) == 0xEull)
+                {
+                    for (uint32_t loop = 0u; loop < nloop; ++loop)
+                    {
+                        if (offset + 16u > sizeBytes)
+                            return;
+                        const uint8_t addr = data[offset + 8u];
+                        if (addr >= 0x59u && addr <= 0x62u)
+                            applyPrivRegWriteSync(privRegs, privRegsMutex, addr, loadLE64(data + offset));
+                        offset += 16u;
+                    }
+                }
+                else
+                {
+                    bool hasAd = false;
+                    uint8_t regs[16];
+                    for (uint32_t i = 0u; i < nreg; ++i)
+                    {
+                        regs[i] = static_cast<uint8_t>((tagHi >> (i * 4u)) & 0xFu);
+                        if (regs[i] == 0xEu)
+                            hasAd = true;
+                    }
+                    if (!hasAd)
+                    {
+                        const uint64_t skip = static_cast<uint64_t>(nloop) * nreg * 16ull;
+                        if (skip > sizeBytes - offset)
+                            return;
+                        offset += static_cast<uint32_t>(skip);
+                    }
+                    else
+                    {
+                        for (uint32_t loop = 0u; loop < nloop; ++loop)
+                        {
+                            for (uint32_t r = 0u; r < nreg; ++r)
+                            {
+                                if (offset + 16u > sizeBytes)
+                                    return;
+                                if (regs[r] == 0xEu)
+                                {
+                                    const uint8_t addr = data[offset + 8u];
+                                    if (addr >= 0x59u && addr <= 0x62u)
+                                        applyPrivRegWriteSync(privRegs, privRegsMutex, addr, loadLE64(data + offset));
+                                }
+                                offset += 16u;
+                            }
+                        }
+                    }
+                }
+            }
+            else if (flg == GIF_FMT_REGLIST)
+            {
+                const uint64_t skip = ((static_cast<uint64_t>(nloop) * nreg + 1ull) & ~1ull) * 8ull;
+                if (skip > sizeBytes - offset)
+                    return;
+                offset += static_cast<uint32_t>(skip);
+            }
+            else
+            {
+                const uint64_t skip = static_cast<uint64_t>(nloop) * 16ull;
+                if (skip > sizeBytes - offset)
+                    return;
+                offset += static_cast<uint32_t>(skip);
+            }
+        }
+    }
+
+    void startAsyncForGs(GS *gs, const GSRasterBackend *backend)
+    {
+        if (!gsAsyncEnabled() || !backend || !backend->HostGpuContext())
+            return;
+        auto w = std::make_shared<GsAsyncWorker>(gs, backend);
+        std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);
+        g_asyncWorkers.push_back(std::move(w));
+        refreshFastAsyncWorkerLocked();
+    }
+
+    void stopAsyncForGs(const GS *gs)
+    {
+        std::vector<std::shared_ptr<GsAsyncWorker>> toStop;
+        {
+            std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);
+            for (auto it = g_asyncWorkers.begin(); it != g_asyncWorkers.end();)
+            {
+                if ((*it)->owner == gs)
+                {
+                    toStop.push_back(std::move(*it));
+                    it = g_asyncWorkers.erase(it);
+                }
+                else
+                    ++it;
+            }
+            refreshFastAsyncWorkerLocked();
+        }
+        for (auto &w : toStop)
+            w->stop();
+    }
+}
+
+namespace ps2gs_internal
+{
+    struct ScopedStateLockMark
+    {
+        const GS *prev;
+        explicit ScopedStateLockMark(const GS *gs) noexcept;
+        ~ScopedStateLockMark() noexcept;
+    };
+
+    ScopedStateLockMark::ScopedStateLockMark(const GS *gs) noexcept
+        : prev(g_stateLockOwner)
+    {
+        g_stateLockOwner = gs;
+    }
+
+    ScopedStateLockMark::~ScopedStateLockMark() noexcept
+    {
+        g_stateLockOwner = prev;
+    }
+
+    void clearCommittedDisplay(const GS *gs)
+    {
+        if (auto w = lookupAsyncWorkerShared(gs))
+        {
+            w->hasCommittedDisp.store(false, std::memory_order_release);
+            w->committedCamera = {};
+            w->committedAspect = 0.0f;
+            w->committedBgKey = 0u;
+            w->committedLights.clear();
+        }
+    }
+
+    void drainAsync(const GS *gs)
+    {
+        if (auto w = lookupAsyncWorkerShared(gs))
+            w->drain();
+    }
+
+    void drainAsyncForBackend(const GSRasterBackend *backend)
+    {
+        if (!g_fastAsyncWorker.load(std::memory_order_acquire))
+            return;
+        std::shared_ptr<GsAsyncWorker> w;
+        {
+            std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);
+            for (const auto &e : g_asyncWorkers)
+                if (e->backend == backend)
+                {
+                    // Skip draining if this thread already holds owner->m_stateMutex (GS already drained
+                    // before locking; waiting on the worker here would invert lock order and deadlock).
+                    if (!e->isWorkerThread() && e->owner != g_stateLockOwner)
+                        w = e;
+                    break;
+                }
+        }
+        if (w)
+            w->drain();
+    }
+
+    void stopAsyncForBackend(const GSRasterBackend *backend)
+    {
+        std::vector<std::shared_ptr<GsAsyncWorker>> toStop;
+        {
+            std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);
+            for (auto it = g_asyncWorkers.begin(); it != g_asyncWorkers.end();)
+            {
+                if ((*it)->backend == backend)
+                {
+                    toStop.push_back(std::move(*it));
+                    it = g_asyncWorkers.erase(it);
+                }
+                else
+                    ++it;
+            }
+            refreshFastAsyncWorkerLocked();
+        }
+        for (auto &w : toStop)
+            w->stop();
+    }
 }
 
 
@@ -113,8 +769,14 @@ GS::GS()
     reset();
 }
 
+GS::~GS()
+{
+    stopAsyncForGs(this);
+}
+
 void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs, std::mutex *privRegsMutex)
 {
+    ps2gs_internal::drainAsync(this);
     m_localMemoryStorage = vram;
     m_localMemorySize = vramSize;
     m_privRegs = privRegs;
@@ -127,7 +789,9 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs, std::mute
 
 void GS::reset()
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ps2gs_internal::clearCommittedDisplay(this);
     std::memset(m_ctx, 0, sizeof(m_ctx));
     m_prim = {};
     m_primRegister = {};
@@ -210,7 +874,7 @@ void GS::snapshotVRAM()
     // Presentation/debug snapshots run outside m_stateMutex so the EE can keep
     // feeding the GS while a backend performs host-side conversion. Keep the
     // selected backend alive and unswappable for the duration of the call.
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     if (!m_backend)
         return;
     std::vector<uint8_t> snapshot;
@@ -235,6 +899,7 @@ const uint8_t *GS::lockDisplaySnapshot(uint32_t &outSize)
 
 GSDebugSnapshot GS::getDebugSnapshot() const
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
 
     GSDebugSnapshot snapshot{};
@@ -275,6 +940,7 @@ GSDebugSnapshot GS::getDebugSnapshot() const
 
 std::vector<GSDebugHistoryEntry> GS::getDebugHistory() const
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
 
     std::vector<GSDebugHistoryEntry> out;
@@ -485,6 +1151,7 @@ void GS::recordPresentDebugEventUnlocked(uint32_t displayFbp, uint32_t sourceFbp
 
 bool GS::getPreferredDisplaySource(GSFrameReg &outSource, uint32_t &outDestFbp) const
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!m_hasPreferredDisplaySource)
     {
@@ -510,6 +1177,7 @@ uint32_t GS::getLastDisplayBaseBytes() const
 
 void GS::refreshDisplaySnapshot()
 {
+    ps2gs_internal::drainAsync(this);
     snapshotVRAM();
 }
 
@@ -518,6 +1186,18 @@ GSPresentationRequest GS::buildPresentationRequestUnlocked() const
     GSPresentationRequest request{};
     if (!m_privRegs)
         return request;
+    if (auto w = lookupAsyncWorkerShared(this); w && w->hasCommittedDisp.load(std::memory_order_acquire))
+    {
+        request.pmode = w->committedDisp.pmode;
+        request.smode2 = w->committedDisp.smode2;
+        request.dispfb1 = w->committedDisp.dispfb1;
+        request.display1 = w->committedDisp.display1;
+        request.dispfb2 = w->committedDisp.dispfb2;
+        request.display2 = w->committedDisp.display2;
+        request.bgcolor = w->committedDisp.bgcolor;
+        request.vsyncTick = w->committedDisp.vsyncTick;
+    }
+    else
     {
         std::unique_lock<std::mutex> regLock;
         if (m_privRegsMutex)
@@ -611,22 +1291,30 @@ namespace
 void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie, std::optional<uint64_t> vsyncTickOverride)
 {
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
+    auto asyncWorker = lookupAsyncWorkerShared(this);
+    if (asyncWorker && !asyncWorker->hasCommittedDisp.load(std::memory_order_acquire))
+        asyncWorker->drain();
     GSPresentationRequest request{};
     PresentationFrame frame{};
     {
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
+        ps2gs_internal::ScopedStateLockMark lockMark(this);
         m_frameCount.fetch_add(1u, std::memory_order_relaxed);
-        m_frameCamera = {};
-        m_frameBgSceneKey = 0u;
-        if (movie)
-            m_frameContentAspect = 0.0f;
+        const bool useCommitted = asyncWorker && asyncWorker->hasCommittedDisp.load(std::memory_order_acquire);
+        if (!useCommitted)
+        {
+            m_frameCamera = {};
+            m_frameBgSceneKey = 0u;
+            if (movie)
+                m_frameContentAspect = 0.0f;
+        }
         if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
             return;
         if (vsyncTickOverride.has_value())
             request.vsyncTick = *vsyncTickOverride;
 
         {
-            std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+            std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
             if (m_backend)
             {
                 m_backend->Flush();
@@ -645,6 +1333,9 @@ void GS::latchHostPresentationFrame(uint32_t fullFrameHeight, bool movie, std::o
 bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out, bool movie, std::optional<uint64_t> vsyncTickOverride)
 {
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
+    auto asyncWorker = lookupAsyncWorkerShared(this);
+    if (asyncWorker && !asyncWorker->hasCommittedDisp.load(std::memory_order_acquire))
+        asyncWorker->drain();
     out = GSGpuFrame{};
     GSCameraData latchedCamera{};
     float latchedAspect = 0.0f;
@@ -653,16 +1344,26 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
     GSPresentationRequest request{};
     {
         std::unique_lock<std::recursive_mutex> stateLock(m_stateMutex);
+        ps2gs_internal::ScopedStateLockMark lockMark(this);
         m_frameCount.fetch_add(1u, std::memory_order_relaxed);
         if (!buildHostPresentationRequestUnlocked(fullFrameHeight, movie, request))
             return false;
         if (vsyncTickOverride.has_value())
             request.vsyncTick = *vsyncTickOverride;
 
+        const bool useCommitted = asyncWorker && asyncWorker->hasCommittedDisp.load(std::memory_order_acquire);
         if (movie)
         {
-            m_frameContentAspect = 0.0f;
+            if (!useCommitted)
+                m_frameContentAspect = 0.0f;
             latchedAspect = 4.0f / 3.0f;
+        }
+        else if (useCommitted)
+        {
+            latchedCamera = asyncWorker->committedCamera;
+            latchedAspect = asyncWorker->committedAspect;
+            latchedBgSceneKey = asyncWorker->committedBgKey;
+            latchedSceneLights = asyncWorker->committedLights;
         }
         else
         {
@@ -671,12 +1372,15 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
             latchedBgSceneKey = m_frameBgSceneKey;
             latchedSceneLights = std::move(m_frameSceneLights);
         }
-        m_frameCamera = {};
-        m_frameBgSceneKey = 0u;
-        m_frameSceneLights.clear();
+        if (!useCommitted)
+        {
+            m_frameCamera = {};
+            m_frameBgSceneKey = 0u;
+            m_frameSceneLights.clear();
+        }
 
         {
-            std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+            std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
             if (m_backend)
             {
                 m_backend->Flush();
@@ -714,7 +1418,7 @@ bool GS::latchHostPresentationFrameGpu(uint32_t fullFrameHeight, GSGpuFrame &out
                 bool eteDepthPending = false;
                 if (out.bgSceneKey != 0u)
                 {
-                    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+                    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
                     if (auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get()))
                     {
                         if (wantJ)
@@ -831,32 +1535,34 @@ bool GS::latchHostFramePacketGpu(uint32_t fullFrameHeight, FramePacket &out, boo
 
 const GSHostGpuContext *GS::hostGpuContext() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend ? m_backend->HostGpuContext() : nullptr;
 }
 
 void GS::setRenderScale(uint32_t scale, GSScaleMode mode)
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    ps2gs_internal::drainAsync(this);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     if (m_backend)
         m_backend->SetRenderScale(scale < 1u ? 1u : (scale > 8u ? 8u : scale), mode);
 }
 
 uint32_t GS::renderScale() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend ? m_backend->RenderScale() : 1u;
 }
 
 bool GS::hardwareRasterAvailable() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend && m_backend->HardwareRasterAvailable();
 }
 
 void GS::setTextureFilter(GSTexFilter filter, uint32_t anisotropy)
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    ps2gs_internal::drainAsync(this);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     m_texFilter = filter;
     m_texAnisotropy = gsClampAnisotropy(static_cast<int>(anisotropy));
     if (m_backend)
@@ -865,32 +1571,33 @@ void GS::setTextureFilter(GSTexFilter filter, uint32_t anisotropy)
 
 GSTexFilter GS::textureFilter() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_texFilter;
 }
 
 uint32_t GS::textureAnisotropy() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_texAnisotropy;
 }
 
 void GS::setHdGameId(const std::string &gameId)
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     if (!gameId.empty())
         m_hdGameId = gameId;
 }
 
 const std::string &GS::hdGameId() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_hdGameId;
 }
 
 void GS::setHdTextures(bool enabled, const std::string &packDir, const std::string &gameId)
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    ps2gs_internal::drainAsync(this);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     if (!gameId.empty())
         m_hdGameId = gameId;
     m_hdPackDir = packDir;
@@ -907,19 +1614,20 @@ void GS::setHdTextures(bool enabled, const std::string &packDir, const std::stri
 
 bool GS::hdTexturesEnabled() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend ? m_backend->HdTexturesEnabled() : m_hdEnabled;
 }
 
 size_t GS::hdTextureCount() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend ? m_backend->HdTextureCount() : 0u;
 }
 
 void GS::setSeparateUiMode(GSSeparateUiMode mode)
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    ps2gs_internal::drainAsync(this);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     m_separateUiMode = mode;
     if (m_backend)
         m_backend->SetSeparateUiMode(mode);
@@ -927,13 +1635,13 @@ void GS::setSeparateUiMode(GSSeparateUiMode mode)
 
 GSSeparateUiMode GS::separateUiMode() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend ? m_backend->SeparateUiMode() : m_separateUiMode;
 }
 
 void GS::setSeparateUiChecker(bool (*fn)())
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     m_separateUiChecker = fn;
     if (m_backend)
         m_backend->SetSeparateUiChecker(fn);
@@ -941,7 +1649,7 @@ void GS::setSeparateUiChecker(bool (*fn)())
 
 void GS::setUiFallbackHeuristic(bool enabled)
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     m_uiFallbackHeuristic = enabled;
     if (m_backend)
         m_backend->SetUiFallbackHeuristic(enabled);
@@ -949,7 +1657,7 @@ void GS::setUiFallbackHeuristic(bool enabled)
 
 bool GS::uiFallbackHeuristic() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_uiFallbackHeuristic;
 }
 
@@ -957,7 +1665,7 @@ void GS::registerDrawTagTextureHash(uint64_t hash, GSDrawTag tag)
 {
     if (hash == 0u)
         return;
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     m_drawTagTextureHashes.emplace_back(hash, tag);
     if (m_backend)
         m_backend->RegisterDrawTagTextureHash(hash, tag);
@@ -965,7 +1673,7 @@ void GS::registerDrawTagTextureHash(uint64_t hash, GSDrawTag tag)
 
 void GS::clearDrawTagTextureHashes()
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     m_drawTagTextureHashes.clear();
     if (m_backend)
         m_backend->ClearDrawTagTextureHashes();
@@ -973,13 +1681,55 @@ void GS::clearDrawTagTextureHashes()
 
 void GS::notifyDisplayFbp(uint32_t fbpBlock)
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-    if (m_backend)
-        m_backend->NotifyDisplayFbp(fbpBlock);
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        CommittedDisplayState snap{};
+        const CommittedDisplayState *snapPtr = nullptr;
+        if (m_privRegs)
+        {
+            std::unique_lock<std::mutex> regLock;
+            if (m_privRegsMutex)
+                regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
+            snap.pmode = m_privRegs->pmode;
+            snap.smode2 = m_privRegs->smode2;
+            snap.dispfb1 = m_privRegs->dispfb1;
+            snap.display1 = m_privRegs->display1;
+            snap.dispfb2 = m_privRegs->dispfb2;
+            snap.display2 = m_privRegs->display2;
+            snap.bgcolor = m_privRegs->bgcolor;
+            snap.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
+            snapPtr = &snap;
+        }
+        w->enqueueNotifyDisplayFbp(fbpBlock, snapPtr);
+        return;
+    }
+    {
+        std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
+        if (m_backend)
+            m_backend->NotifyDisplayFbp(fbpBlock);
+    }
+    if (g_activeWorkerCommit && g_pendingCommittedDisp)
+    {
+        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        g_activeWorkerCommit->committedDisp = *g_pendingCommittedDisp;
+        g_activeWorkerCommit->committedCamera = m_frameCamera;
+        g_activeWorkerCommit->committedAspect = m_frameContentAspect;
+        g_activeWorkerCommit->committedBgKey = m_frameBgSceneKey;
+        g_activeWorkerCommit->committedLights = std::move(m_frameSceneLights);
+        m_frameCamera = {};
+        m_frameBgSceneKey = 0u;
+        m_frameSceneLights.clear();
+        g_activeWorkerCommit->hasCommittedDisp.store(true, std::memory_order_release);
+    }
 }
 
 void GS::setFrameCamera(const GSCameraData &camera)
 {
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        w->enqueue(GsAsyncCmdKind::SetFrameCamera, 0u, &camera, static_cast<uint32_t>(sizeof(camera)));
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     // Keep metric GsScreen/clip-space camera intact if a later VU1 fused-matrix kick runs in the same frame.
     if (!camera.clipSpace && m_frameCamera.valid && m_frameCamera.clipSpace)
@@ -989,30 +1739,48 @@ void GS::setFrameCamera(const GSCameraData &camera)
 
 void GS::setFrameContentAspect(float aspect)
 {
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        w->enqueue(GsAsyncCmdKind::SetFrameAspect, 0u, &aspect, static_cast<uint32_t>(sizeof(aspect)));
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_frameContentAspect = aspect;
 }
 
 float GS::frameContentAspect() const
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_frameContentAspect;
 }
 
 void GS::setFrameBgSceneKey(uint64_t key)
 {
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        w->enqueue(GsAsyncCmdKind::SetFrameBgKey, 0u, &key, static_cast<uint32_t>(sizeof(key)));
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_frameBgSceneKey = key;
 }
 
 uint64_t GS::frameBgSceneKey() const
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_frameBgSceneKey;
 }
 
 void GS::setFrameSceneLights(const GSSceneLight *lights, size_t count)
 {
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        const size_t n = (lights && count != 0u) ? std::min<size_t>(count, 32u) : 0u;
+        w->enqueue(GsAsyncCmdKind::SetFrameLights, 0u, lights, static_cast<uint32_t>(n * sizeof(GSSceneLight)));
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_frameSceneLights.clear();
     if (!lights || count == 0u)
@@ -1026,6 +1794,12 @@ void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)
     const uint8_t idx = static_cast<uint8_t>(tag);
     if (idx >= m_drawTagScaleX.size())
         return;
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        const float vals[2] = {scaleX, centerPx};
+        w->enqueue(GsAsyncCmdKind::SetDrawTagScale, idx, vals, static_cast<uint32_t>(sizeof(vals)));
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_drawTagScaleX[idx] = (scaleX > 0.05f && scaleX < 4.0f) ? scaleX : 1.0f;
     m_drawTagCenterX[idx] = centerPx;
@@ -1033,14 +1807,16 @@ void GS::setDrawTagXScale(GSDrawTag tag, float scaleX, float centerPx)
 
 ps2gs::HdWidescreenResidency GS::queryWidescreenBackdrop(uint64_t canonicalKey, bool requestIfMissing) const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    ps2gs_internal::drainAsync(this);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get());
     return vk ? vk->QueryWidescreenBackdrop(canonicalKey, requestIfMissing) : ps2gs::HdWidescreenResidency{};
 }
 
 uint64_t GS::lastBackgroundSetKey() const
 {
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    ps2gs_internal::drainAsync(this);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get());
     return vk ? vk->LastBackgroundSetKey() : 0u;
 }
@@ -1049,12 +1825,13 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
 {
     if (sceneKey == 0u || viewH <= 0.0f)
         return false;
+    ps2gs_internal::drainAsync(this);
     const ps2gs::HdWidescreenResidency ws = queryWidescreenBackdrop(sceneKey, true);
     if (ws.hdId <= 0 || ws.wideW <= ws.origW || ws.origH == 0u)
         return false;
 
     std::lock_guard<std::recursive_mutex> stateLock(m_stateMutex);
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+    std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     if (!m_backend)
         return false;
     if (auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get()))
@@ -1118,21 +1895,47 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
     return true;
 }
 
+namespace
+{
+    std::atomic<bool> g_vu1KickSourcesEverUsed{false};
+}
+
 void GS::setVu1KickSources(const GSVertexSource *sources, size_t count)
 {
-    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!sources || count == 0u)
     {
+        if (!g_vu1KickSourcesEverUsed.load(std::memory_order_relaxed))
+            return;
+        if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+        {
+            w->enqueue(GsAsyncCmdKind::ClearVu1KickSources, 0u, nullptr, 0u);
+            return;
+        }
+        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
         m_vu1KickSources.clear();
         m_vu1KickCursor = 0u;
         return;
     }
+    g_vu1KickSourcesEverUsed.store(true, std::memory_order_relaxed);
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        w->enqueue(GsAsyncCmdKind::SetVu1KickSources, 0u, sources, static_cast<uint32_t>(count * sizeof(GSVertexSource)));
+        return;
+    }
+    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_vu1KickSources.assign(sources, sources + count);
     m_vu1KickCursor = 0u;
 }
 
 void GS::clearVu1KickSources()
 {
+    if (!g_vu1KickSourcesEverUsed.load(std::memory_order_relaxed))
+        return;
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        w->enqueue(GsAsyncCmdKind::ClearVu1KickSources, 0u, nullptr, 0u);
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     m_vu1KickSources.clear();
     m_vu1KickCursor = 0u;
@@ -1190,9 +1993,36 @@ bool GS::copyLatchedHostPresentationFrame(std::vector<uint8_t> &outPixels,
 
 void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (!data || sizeBytes < 16)
+        return;
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        applyPrivRegsFromGifPacketSync(m_privRegs, m_privRegsMutex, data, sizeBytes);
+        w->enqueue(GsAsyncCmdKind::GifPacket, 0u, data, sizeBytes);
+        return;
+    }
+#if defined(__SSE2__) || defined(_M_X64)
+    // Sync path (PS2X_GS_ASYNC=0 or CPU backend) can be entered from VU1 XGKICK with RZ+FTZ+DAZ active;
+    // normalize MXCSR to default round-to-nearest so sync and async MTGS rasterize identically.
+    struct ScopedDefaultMxcsr
+    {
+        uint32_t saved;
+        bool changed;
+        ScopedDefaultMxcsr() noexcept : saved(_mm_getcsr()), changed((saved & 0xE040u) != 0u)
+        {
+            if (changed)
+                _mm_setcsr(saved & ~0xE040u);
+        }
+        ~ScopedDefaultMxcsr() noexcept
+        {
+            if (changed)
+                _mm_setcsr(saved);
+        }
+    } mxcsrDefaultGuard;
+#endif
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-    if (!data || sizeBytes < 16 || !m_backend)
+    if (!m_backend)
         return;
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
@@ -1290,8 +2120,18 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (!data || sizeBytes < 16u)
+        return false;
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        if (!validatePackedGifPacket(data, sizeBytes))
+            return false;
+        applyPrivRegsFromGifPacketSync(m_privRegs, m_privRegsMutex, data, sizeBytes);
+        w->enqueue(GsAsyncCmdKind::NativePackedGif, 0u, data, sizeBytes);
+        return true;
+    }
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-    if (!data || sizeBytes < 16u || !m_backend)
+    if (!m_backend)
         return false;
 
     if (!validatePackedGifPacket(data, sizeBytes))
@@ -1335,6 +2175,15 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
                            const uint8_t *data,
                            uint32_t sizeBytes)
 {
+    if (!data || sizeBytes == 0u)
+        return;
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        const uint64_t regs[4] = {bitbltbuf, trxpos, trxreg, trxdir};
+        w->enqueue2(GsAsyncCmdKind::UploadImageNative, 0u,
+                    regs, static_cast<uint32_t>(sizeof(regs)), data, sizeBytes);
+        return;
+    }
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
@@ -1614,6 +2463,13 @@ void GS::writeRegisterPacked(uint8_t regDesc, uint64_t lo, uint64_t hi)
 
 void GS::writeRegister(uint8_t regAddr, uint64_t value)
 {
+    if (GsAsyncWorker *w = lookupAsyncWorkerFast(this))
+    {
+        if (regAddr >= 0x59u && regAddr <= 0x62u)
+            applyPrivRegWriteSync(m_privRegs, m_privRegsMutex, regAddr, value);
+        w->enqueue(GsAsyncCmdKind::WriteReg, regAddr, &value, static_cast<uint32_t>(sizeof(value)));
+        return;
+    }
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     writeRegisterUnlocked(regAddr, value);
@@ -2024,7 +2880,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     }
     case GS_REG_SIGNAL:
     {
-        if (m_privRegs)
+        if (m_privRegs && !isCurrentThreadAsyncWorker(this))
         {
             std::unique_lock<std::mutex> regLock;
             if (m_privRegsMutex)
@@ -2045,13 +2901,13 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             m_backend->Flush();
             m_backend->Sync(GSSyncReason::Finish);
         }
-        if (m_privRegs)
+        if (m_privRegs && !isCurrentThreadAsyncWorker(this))
             m_privRegs->csr.fetch_or(0x2);
         break;
     }
     case GS_REG_LABEL:
     {
-        if (m_privRegs)
+        if (m_privRegs && !isCurrentThreadAsyncWorker(this))
         {
             std::unique_lock<std::mutex> regLock;
             if (m_privRegsMutex)
@@ -2071,6 +2927,7 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
     case 0x5f:
         if (m_privRegs)
         {
+            const bool writePriv = !isCurrentThreadAsyncWorker(this);
             uint32_t notifyFbp = UINT32_MAX;
             {
                 std::unique_lock<std::mutex> regLock;
@@ -2078,21 +2935,29 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
                     regLock = std::unique_lock<std::mutex>(*m_privRegsMutex);
                 if (regAddr == 0x59)
                 {
-                    m_privRegs->dispfb1 = value;
+                    if (writePriv)
+                        m_privRegs->dispfb1 = value;
                     if (((m_privRegs->pmode & 1ull) != 0ull) && ((value >> 9u) & 0x3Fu) != 0u)
                         notifyFbp = GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu));
                 }
                 else if (regAddr == 0x5a)
-                    m_privRegs->display1 = value;
+                {
+                    if (writePriv)
+                        m_privRegs->display1 = value;
+                }
                 else if (regAddr == 0x5b)
                 {
-                    m_privRegs->dispfb2 = value;
+                    if (writePriv)
+                        m_privRegs->dispfb2 = value;
                     if (((m_privRegs->pmode & 2ull) != 0ull) && ((value >> 9u) & 0x3Fu) != 0u)
                         notifyFbp = GSInternal::framePageBaseToBlock(static_cast<uint32_t>(value & 0x1FFu));
                 }
                 else if (regAddr == 0x5c)
-                    m_privRegs->display2 = value;
-                else
+                {
+                    if (writePriv)
+                        m_privRegs->display2 = value;
+                }
+                else if (writePriv)
                     m_privRegs->bgcolor = value;
             }
             if (notifyFbp != UINT32_MAX && m_backend)
@@ -2264,18 +3129,21 @@ void GS::processImageData(const uint8_t *data, uint32_t sizeBytes)
 
 bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     return m_backend ? m_backend->ConsumeLocalToHostBytes(dst, maxBytes) : 0u;
 }
@@ -2285,47 +3153,57 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
     if (!backend)
         backend = std::make_unique<GSCpuBackend>();
 
-    std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
-    std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
-    if (m_backend)
+    stopAsyncForGs(this);
+    const GSRasterBackend *newBackendPtr = nullptr;
     {
-        m_backend->Flush();
-        m_backend->Sync(GSSyncReason::Reset);
-
-        // The external 4 MiB GS allocation is the backend hand-off format.
-        // This keeps hot backend replacement deterministic even when a future
-        // GPU backend keeps a private/mirrored local-memory representation.
-        if (m_localMemoryStorage && m_localMemorySize != 0u)
+        std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+        std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
+        if (m_backend)
         {
-            std::vector<uint8_t> localMemory;
-            m_backend->SnapshotVram(localMemory);
-            const size_t bytes = std::min<size_t>(localMemory.size(), m_localMemorySize);
-            if (bytes != 0u)
-                std::memcpy(m_localMemoryStorage, localMemory.data(), bytes);
-        }
-    }
+            m_backend->Flush();
+            m_backend->Sync(GSSyncReason::Reset);
 
-    m_backend = std::move(backend);
-    m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
-    m_backend->SetTextureFilter(m_texFilter, m_texAnisotropy);
-    m_backend->SetHdTextures(m_hdEnabled, m_hdPackDir, m_hdGameId);
-    m_backend->SetSeparateUiMode(m_separateUiMode);
-    m_backend->SetSeparateUiChecker(m_separateUiChecker);
-    m_backend->SetUiFallbackHeuristic(m_uiFallbackHeuristic);
-    m_backend->ClearDrawTagTextureHashes();
-    for (const auto &[hash, tag] : m_drawTagTextureHashes)
-        m_backend->RegisterDrawTagTextureHash(hash, tag);
+            // The external 4 MiB GS allocation is the backend hand-off format.
+            // This keeps hot backend replacement deterministic even when a future
+            // GPU backend keeps a private/mirrored local-memory representation.
+            if (m_localMemoryStorage && m_localMemorySize != 0u)
+            {
+                std::vector<uint8_t> localMemory;
+                m_backend->SnapshotVram(localMemory);
+                const size_t bytes = std::min<size_t>(localMemory.size(), m_localMemorySize);
+                if (bytes != 0u)
+                    std::memcpy(m_localMemoryStorage, localMemory.data(), bytes);
+            }
+        }
+
+        m_backend = std::move(backend);
+        m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
+        m_backend->SetTextureFilter(m_texFilter, m_texAnisotropy);
+        m_backend->SetHdTextures(m_hdEnabled, m_hdPackDir, m_hdGameId);
+        m_backend->SetSeparateUiMode(m_separateUiMode);
+        m_backend->SetSeparateUiChecker(m_separateUiChecker);
+        m_backend->SetUiFallbackHeuristic(m_uiFallbackHeuristic);
+        m_backend->ClearDrawTagTextureHashes();
+        for (const auto &[hash, tag] : m_drawTagTextureHashes)
+            m_backend->RegisterDrawTagTextureHash(hash, tag);
+        newBackendPtr = m_backend.get();
+    }
+    startAsyncForGs(this, newBackendPtr);
 }
 
 uint32_t GS::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ps2gs_internal::ScopedStateLockMark lockMark(this);
     return m_backend ? m_backend->ReadVram(psm, base, bw, x, y) : 0u;
 }
 
 void GS::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ps2gs_internal::ScopedStateLockMark lockMark(this);
     if (m_backend)
         m_backend->WriteVram(psm, base, bw, x, y, value);
 }

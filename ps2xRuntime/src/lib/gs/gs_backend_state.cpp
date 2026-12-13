@@ -47,16 +47,31 @@ void GSCpuBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint
     m_clutLutValid = false;
 }
 
+namespace ps2gs_internal
+{
+    void clearCommittedDisplay(const GS *gs);
+    void drainAsync(const GS *gs);
+    struct ScopedStateLockMark
+    {
+        const GS *prev;
+        explicit ScopedStateLockMark(const GS *gs) noexcept;
+        ~ScopedStateLockMark() noexcept;
+    };
+}
+
 void GS::stateIo(ps2x::state::Archive &ar)
 {
+    ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ps2gs_internal::ScopedStateLockMark lockMark(this);
+    ps2gs_internal::clearCommittedDisplay(this);
     ar(m_ctx, m_prim, m_primRegister, m_prmodeRegister,
        m_curR, m_curG, m_curB, m_curA, m_curQ, m_curS, m_curT, m_curU, m_curV, m_curFog, m_fogR, m_fogG, m_fogB,
        m_prmodecont, m_pabe, m_scanmsk, m_dimx, m_dthe, m_colclamp, m_texa, m_texclut,
        m_bitbltbuf, m_trxpos, m_trxreg, m_trxdir, m_vtxQueue, m_vtxCount, m_vtxIndex,
        m_lastDisplayBaseBytes, m_preferredDisplaySourceFrame, m_preferredDisplayDestFbp, m_hasPreferredDisplaySource);
     {
-        std::lock_guard<std::mutex> backendLock(m_backendLifetimeMutex);
+        std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
         if (!m_backend)
             throw std::runtime_error("GS has no backend");
         m_backend->stateIo(ar);

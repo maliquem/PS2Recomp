@@ -34,6 +34,10 @@ namespace ps2x::iop::detail
         [[nodiscard]] RpcResult handleRpc(const RpcRequest &request);
         [[nodiscard]] bool hasRpcServer(uint32_t sid) const noexcept;
         void onSifTransfer(const SifTransfer &transfer);
+        void completeEeRpc(uint32_t completionToken,
+                           uint32_t endFunction = 0u,
+                           uint32_t endParameter = 0u,
+                           uint32_t endGp = 0u);
 
         [[nodiscard]] uint32_t allocateMemory(uint32_t size, uint32_t alignment = 16u);
         [[nodiscard]] bool freeMemory(uint32_t address);

@@ -7,6 +7,7 @@
 #include "runtime/ps2_memory.h"
 #include "Kernel/Stubs/MemoryCard.h"
 #include "Kernel/Syscalls/Common.h"
+#include "Kernel/Syscalls/RPC.h"
 #include "runtime/ps2_audio_mix.h"
 
 #include <algorithm>
@@ -515,6 +516,51 @@ bool PS2IopHostAdapter::sendSifCommand(uint32_t commandId,
                                          commandId,
                                          packet,
                                          packetSize);
+}
+
+bool PS2IopHostAdapter::bindEeRpc(uint32_t sid,
+                                  uint32_t &serverAddress,
+                                  uint32_t &serverBuffer,
+                                  uint32_t &serverCallbackBuffer)
+{
+    uint8_t *const rdram = m_activeRdram
+                               ? m_activeRdram
+                               : m_runtime.memory().getRDRAM();
+    return ps2_syscalls::lookupEeRpcServer(rdram,
+                                           sid,
+                                           serverAddress,
+                                           serverBuffer,
+                                           serverCallbackBuffer);
+}
+
+bool PS2IopHostAdapter::callEeRpc(uint32_t serverAddress,
+                                  uint32_t function,
+                                  uint32_t mode,
+                                  const void *sendData,
+                                  uint32_t sendSize,
+                                  uint32_t receiveIopAddress,
+                                  uint32_t receiveSize,
+                                  uint32_t completionToken,
+                                  uint32_t endFunction,
+                                  uint32_t endParameter,
+                                  uint32_t endGp)
+{
+    uint8_t *const rdram = m_activeRdram
+                               ? m_activeRdram
+                               : m_runtime.memory().getRDRAM();
+    return ps2_syscalls::dispatchEeRpcFromIop(&m_runtime,
+                                              rdram,
+                                              serverAddress,
+                                              function,
+                                              mode,
+                                              sendData,
+                                              sendSize,
+                                              receiveIopAddress,
+                                              receiveSize,
+                                              completionToken,
+                                              endFunction,
+                                              endParameter,
+                                              endGp);
 }
 
 void PS2IopHostAdapter::log(ps2x::iop::LogLevel level, std::string_view message)

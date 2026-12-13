@@ -86,6 +86,21 @@ public:
                              uint32_t a3,
                              uint32_t *resultAddress) override;
     bool sendSifCommand(uint32_t commandId, const void *packet, size_t packetSize) override;
+    bool bindEeRpc(uint32_t sid,
+                   uint32_t &serverAddress,
+                   uint32_t &serverBuffer,
+                   uint32_t &serverCallbackBuffer) override;
+    bool callEeRpc(uint32_t serverAddress,
+                   uint32_t function,
+                   uint32_t mode,
+                   const void *sendData,
+                   uint32_t sendSize,
+                   uint32_t receiveIopAddress,
+                   uint32_t receiveSize,
+                   uint32_t completionToken,
+                   uint32_t endFunction,
+                   uint32_t endParameter,
+                   uint32_t endGp) override;
 
     void log(ps2x::iop::LogLevel level, std::string_view message) override;
 

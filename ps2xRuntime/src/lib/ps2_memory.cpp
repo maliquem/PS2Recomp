@@ -423,16 +423,8 @@ uint32_t PS2Memory::advanceEeTimers(uint64_t eeCycles) noexcept
         return 0u;
     }
 
-    constexpr uint32_t kGifStat = 0x10003020u;
     constexpr uint32_t kGifFqcMask = 0x1F000000u;
-    if (!m_gifStatRegister)
-    {
-        // unordered_map element addresses survive rehashing; only clear() in initialize() drops them.
-        auto gifStatIt = m_ioRegisters.find(kGifStat);
-        if (gifStatIt != m_ioRegisters.end())
-            m_gifStatRegister = &gifStatIt->second;
-    }
-    if (m_gifStatRegister)
+    if (m_gifStatRegister && (*m_gifStatRegister & kGifFqcMask) != 0u)
         *m_gifStatRegister &= ~kGifFqcMask;
 
     if (eeCycles < m_eeTimerFlushCycles - m_eeTimerPendingCycles)
@@ -1524,6 +1516,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                     int tagsProcessed = 0;
                     uint32_t lastTagUpper = (chcr >> 16) & 0xFFFFu;
+                    uint32_t lastMadr = madr;
 
                     while (tagsProcessed < kMaxChainTags)
                     {
@@ -1635,12 +1628,15 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         if (hasPayload)
                             appendData(dataAddr, tagQwc);
+                        if (id <= 7u)
+                            lastMadr = dataAddr + static_cast<uint32_t>(tagQwc) * 16u;
                         if (irq && tieEnabled)
                             endChain = true;
                         if (endChain)
                             break;
                     }
 
+                    m_ioRegisters[channelBase + 0x10] = lastMadr;
                     m_ioRegisters[channelBase + 0x30] = tagAddr;
                     m_ioRegisters[channelBase + 0x40] = asr0;
                     m_ioRegisters[channelBase + 0x50] = asr1;
@@ -1809,6 +1805,7 @@ void PS2Memory::processPendingTransfers()
         constexpr uint32_t kGifStat = 0x10003020u;
         constexpr uint32_t kGifFqcMask = 0x1F000000u;
         uint32_t &gifStat = m_ioRegisters[kGifStat];
+        m_gifStatRegister = &gifStat;
         gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
     }
 
@@ -2092,6 +2089,13 @@ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t 
             return;
         }
         flushMaskedPath3Packets(false);
+    }
+
+    if (m_gifArbiter && drainImmediately && m_gifArbiter->empty() && m_gifPacketCallback)
+    {
+        const GsSourceScope gsSrc{{static_cast<uint8_t>(pathId), pathId == GifPathId::Path1 ? g_vu1ProgPc : ~0u}};
+        m_gifPacketCallback(data, sizeBytes);
+        return;
     }
 
     if (m_gifArbiter)

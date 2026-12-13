@@ -302,6 +302,7 @@ public:
     // checkpointDue() for generated backward branches (ctx->pc is the loop head).
     [[nodiscard]] bool loopCheckpointDue(uint32_t cycles = kGeneratedCheckpointCycles) noexcept;
     void accountCycles(uint32_t cycles) noexcept;
+    void flushDeferredIopCycles() noexcept;
     [[nodiscard]] bool isExecutingGuest() const noexcept;
 
     // Kernel object API. All calls except postEvent/requestStop execute on the
@@ -465,6 +466,8 @@ private:
     uint32_t m_pendingEeTimerInterrupts = 0;
     uint64_t m_eeCycle = 0;
     uint64_t m_sliceEndCycle = kDefaultTimeSliceCycles;
+    uint64_t m_iopDeferredEeCycles = 0;
+    uint64_t m_iopIdleBudget = 0;
     std::thread::id m_executorThread{};
     std::atomic<bool> m_running{false};
     std::atomic<bool> m_guestExecuting{false};

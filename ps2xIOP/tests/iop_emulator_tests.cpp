@@ -71,11 +71,73 @@ namespace
         int32_t memoryCard(const MemoryCardRequest &) override { return 0; }
         bool hasGuestFunction(uint32_t) const override { return false; }
         bool invokeGuestFunction(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t *) override { return false; }
+        bool bindEeRpc(uint32_t sid,
+                       uint32_t &serverAddress,
+                       uint32_t &serverBuffer,
+                       uint32_t &serverCallbackBuffer) override
+        {
+            if (sid != expectedEeSid)
+                return false;
+            serverAddress = eeServerAddress;
+            serverBuffer = eeServerBuffer;
+            serverCallbackBuffer = 0u;
+            return true;
+        }
+        bool callEeRpc(uint32_t serverAddress,
+                       uint32_t function,
+                       uint32_t mode,
+                       const void *sendData,
+                       uint32_t sendSize,
+                       uint32_t receiveIopAddress,
+                       uint32_t receiveSize,
+                       uint32_t completionToken,
+                       uint32_t endFunction,
+                       uint32_t endParameter,
+                       uint32_t endGp) override
+        {
+            if (serverAddress != eeServerAddress)
+                return false;
+            RecordedEeRpc call{};
+            call.serverAddress = serverAddress;
+            call.function = function;
+            call.mode = mode;
+            if (sendData && sendSize != 0u)
+            {
+                const auto *bytes = static_cast<const uint8_t *>(sendData);
+                call.send.assign(bytes, bytes + sendSize);
+            }
+            call.receiveIopAddress = receiveIopAddress;
+            call.receiveSize = receiveSize;
+            call.completionToken = completionToken;
+            call.endFunction = endFunction;
+            call.endParameter = endParameter;
+            call.endGp = endGp;
+            eeRpcCalls.push_back(std::move(call));
+            return true;
+        }
         void log(LogLevel, std::string_view message) override { logs.emplace_back(message); }
+
+        struct RecordedEeRpc
+        {
+            uint32_t serverAddress = 0;
+            uint32_t function = 0;
+            uint32_t mode = 0;
+            std::vector<uint8_t> send;
+            uint32_t receiveIopAddress = 0;
+            uint32_t receiveSize = 0;
+            uint32_t completionToken = 0;
+            uint32_t endFunction = 0;
+            uint32_t endParameter = 0;
+            uint32_t endGp = 0;
+        };
 
         std::vector<uint8_t> guest;
         std::vector<std::string> logs;
         std::string cdRoot;
+        uint32_t expectedEeSid = 0u;
+        uint32_t eeServerAddress = 0u;
+        uint32_t eeServerBuffer = 0u;
+        std::vector<RecordedEeRpc> eeRpcCalls;
     };
 
 #pragma pack(push, 1)
@@ -883,6 +945,129 @@ namespace
         std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
     }
 
+    void writeEeRpcIrx(TestHost &host, uint32_t address)
+    {
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t workerAddress = loadAddress + 0x100u;
+        constexpr uint32_t endFuncAddress = loadAddress + 0x200u;
+        constexpr uint32_t thbaseTableAddress = loadAddress + 0x240u;
+        constexpr uint32_t createThreadStub = thbaseTableAddress + 20u;
+        constexpr uint32_t startThreadStub = createThreadStub + 8u;
+        constexpr uint32_t sifcmdTableAddress = loadAddress + 0x280u;
+        constexpr uint32_t bindRpcStub = sifcmdTableAddress + 20u;
+        constexpr uint32_t callRpcStub = bindRpcStub + 8u;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x500u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const auto lui = [](uint32_t rt, uint32_t hi) { return 0x3C000000u | (rt << 16u) | (hi & 0xFFFFu); };
+        const auto ori = [](uint32_t rt, uint32_t rs, uint32_t imm) { return 0x34000000u | (rs << 21u) | (rt << 16u) | (imm & 0xFFFFu); };
+        const auto addiu = [](uint32_t rt, uint32_t rs, int32_t simm) { return 0x24000000u | (rs << 21u) | (rt << 16u) | (static_cast<uint32_t>(simm) & 0xFFFFu); };
+        const auto lw = [](uint32_t rt, int32_t off, uint32_t rs) { return 0x8C000000u | (rs << 21u) | (rt << 16u) | (static_cast<uint32_t>(off) & 0xFFFFu); };
+        const auto sw = [](uint32_t rt, int32_t off, uint32_t rs) { return 0xAC000000u | (rs << 21u) | (rt << 16u) | (static_cast<uint32_t>(off) & 0xFFFFu); };
+        const auto beq = [](uint32_t rs, uint32_t rt, int32_t offWords) { return 0x10000000u | (rs << 21u) | (rt << 16u) | (static_cast<uint32_t>(offWords) & 0xFFFFu); };
+
+        const uint32_t entry[] = {
+            addiu(29u, 29u, -32), sw(31u, 28, 29u),
+            lui(4u, 1u), ori(4u, 4u, 0x0300u), jal(createThreadStub), 0u,
+            0x00402021u, // move a0, v0
+            0x00002821u, // move a1, zero
+            jal(startThreadStub), 0u,
+            lw(31u, 28, 29u), 0x00001021u, addiu(29u, 29u, 32), 0x03E00008u, 0u,
+        };
+
+        std::vector<uint32_t> worker = {
+            addiu(29u, 29u, -0x40), sw(31u, 0x3C, 29u), sw(16u, 0x38, 29u), sw(17u, 0x34, 29u),
+            lui(16u, 1u), ori(16u, 16u, 0x0340u), // s0 = cd
+            lui(17u, 1u), ori(17u, 17u, 0x0400u), // s1 = results
+            0x02002021u, addiu(5u, 0u, 0x1011), 0x00003021u,
+            jal(bindRpcStub), 0u,
+            lw(8u, 0x24, 16u), 0u,
+        };
+        const size_t beqIdx = worker.size();
+        worker.push_back(0u);
+        worker.push_back(0u);
+        for (uint32_t w : {
+                 sw(8u, 0x0, 17u),
+                 lui(9u, 0x1122u), ori(9u, 9u, 0x3344u),
+                 lui(7u, 1u), ori(7u, 7u, 0x0380u),
+                 sw(9u, 0, 7u),
+                 addiu(10u, 0u, 4), sw(10u, 16, 29u), sw(10u, 24, 29u),
+                 lui(11u, 1u), ori(11u, 11u, 0x0390u), sw(11u, 20, 29u),
+                 sw(0u, 28, 29u), sw(0u, 32, 29u),
+                 0x02002021u, addiu(5u, 0u, 7), 0x00003021u,
+                 jal(callRpcStub), 0u,
+                 lui(11u, 1u), ori(11u, 11u, 0x0390u), lw(12u, 0, 11u), 0u,
+                 sw(12u, 0x4, 17u),
+                 addiu(10u, 0u, 1), sw(10u, 0x8, 17u),
+                 sw(0u, 16, 29u), sw(0u, 20, 29u), sw(0u, 24, 29u),
+                 lui(10u, 1u), ori(10u, 10u, endFuncAddress & 0xFFFFu), sw(10u, 28, 29u),
+                 lui(10u, 0x5566u), ori(10u, 10u, 0x7788u), sw(10u, 32, 29u),
+                 0x02002021u, addiu(5u, 0u, 9), addiu(6u, 0u, 1), 0x00003821u,
+                 jal(callRpcStub), 0u,
+             })
+        {
+            worker.push_back(w);
+        }
+        const size_t epilogueIdx = worker.size();
+        worker[beqIdx] = beq(8u, 0u, static_cast<int32_t>(epilogueIdx - beqIdx - 1u));
+        for (uint32_t w : {
+                 lw(17u, 0x34, 29u), lw(16u, 0x38, 29u), lw(31u, 0x3C, 29u),
+                 addiu(29u, 29u, 0x40), 0x03E00008u, 0u,
+             })
+        {
+            worker.push_back(w);
+        }
+
+        const uint32_t endFunc[] = {
+            lui(8u, 1u), ori(8u, 8u, 0x0400u),
+            sw(4u, 0xC, 8u),
+            0x03E00008u, 0u,
+        };
+        const uint32_t thbaseImports[] = {
+            0x41E00000u, 0u, 0x00000101u,
+            0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u, // CreateThread
+            0x03E00008u, 0x24000006u, // StartThread
+            0u, 0u,
+        };
+        const uint32_t sifcmdImports[] = {
+            0x41E00000u, 0u, 0x00000101u,
+            0x63666973u, 0x0000646Du, // "sifcmd"
+            0x03E00008u, 0x2400000Fu, // sceSifBindRpc (#15)
+            0x03E00008u, 0x24000010u, // sceSifCallRpc (#16)
+            0u, 0u,
+        };
+        const uint32_t threadDesc[] = {0u, 0u, workerAddress, 0x400u, 10u};
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t offset, const void *data, size_t size)
+        {
+            std::memcpy(segment.data() + offset, data, size);
+        };
+        put(0u, entry, sizeof(entry));
+        put(0x100u, worker.data(), worker.size() * sizeof(uint32_t));
+        put(0x200u, endFunc, sizeof(endFunc));
+        put(0x240u, thbaseImports, sizeof(thbaseImports));
+        put(0x280u, sifcmdImports, sizeof(sifcmdImports));
+        put(0x300u, threadDesc, sizeof(threadDesc));
+
+        std::memset(host.guest.data() + address, 0, codeOffset + program.filesz);
+        std::memcpy(host.guest.data() + address, &header, sizeof(header));
+        std::memcpy(host.guest.data() + address + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + address + codeOffset, segment.data(), segment.size());
+    }
+
     bool expect(bool value, const char *message)
     {
         if (!value)
@@ -1235,6 +1420,194 @@ int main()
         { return message.find("unhandled import cdvdman:7") != std::string::npos; });
     if (!expect(!emittedUnhandledSeek,
                 "sceCdSeek still emitted an unhandled IOP import")) return 1;
+
+    iop.reset();
+    host.logs.clear();
+    host.expectedEeSid = 0x1011u;
+    host.eeServerAddress = 0x00123400u;
+    host.eeServerBuffer = 0x00123500u;
+    host.eeRpcCalls.clear();
+    writeEeRpcIrx(host, 0x100u);
+    const ModuleLoadResult eeRpcModule = iop.loadModuleBuffer(0x100u);
+    if (!expect(eeRpcModule.handled && eeRpcModule.startResult == 0,
+                "Synthetic IOP-to-EE RPC IRX did not start")) return 1;
+    iop.runEeCycles(8u * 512u);
+    uint32_t boundServer = 0u;
+    uint32_t syncMarker = 0u;
+    if (!expect(iop.readMemory(0x00010400u, &boundServer, sizeof(boundServer)) && boundServer == host.eeServerAddress,
+                "IOP sceSifBindRpc did not populate cd->serve from EE RPC server")) return 1;
+    if (!expect(iop.readMemory(0x00010408u, &syncMarker, sizeof(syncMarker)) && syncMarker == 0u,
+                "Synchronous IOP sceSifCallRpc did not block until EE completion")) return 1;
+    if (!expect(host.eeRpcCalls.size() == 1u && host.eeRpcCalls[0].function == 7u &&
+                    host.eeRpcCalls[0].completionToken != 0u && host.eeRpcCalls[0].send.size() == 4u &&
+                    std::memcmp(host.eeRpcCalls[0].send.data(), "\x44\x33\x22\x11", 4) == 0,
+                "Synchronous IOP sceSifCallRpc did not pass expected payload or token")) return 1;
+    const uint32_t eeReply = 0xAABBCCDDu;
+    if (!expect(iop.writeMemory(host.eeRpcCalls[0].receiveIopAddress, &eeReply, sizeof(eeReply)),
+                "Failed writing EE RPC response into IOP RAM")) return 1;
+    iop.completeEeRpc(host.eeRpcCalls[0].completionToken);
+    iop.runEeCycles(8u * 512u);
+    uint32_t observedReply = 0u;
+    if (!expect(iop.readMemory(0x00010404u, &observedReply, sizeof(observedReply)) && observedReply == eeReply &&
+                    iop.readMemory(0x00010408u, &syncMarker, sizeof(syncMarker)) && syncMarker == 1u,
+                "Waking blocked IOP thread did not resume with EE response")) return 1;
+    if (!expect(host.eeRpcCalls.size() == 2u && host.eeRpcCalls[1].function == 9u &&
+                    (host.eeRpcCalls[1].mode & 1u) != 0u && host.eeRpcCalls[1].completionToken == 0u &&
+                    host.eeRpcCalls[1].endFunction == 0x00010200u && host.eeRpcCalls[1].endParameter == 0x55667788u,
+                "Asynchronous IOP sceSifCallRpc did not forward NOWAIT end callback")) return 1;
+    iop.completeEeRpc(0u, host.eeRpcCalls[1].endFunction, host.eeRpcCalls[1].endParameter, host.eeRpcCalls[1].endGp);
+    iop.runEeCycles(8u * 512u);
+    uint32_t observedEndParam = 0u;
+    if (!expect(iop.readMemory(0x0001040Cu, &observedEndParam, sizeof(observedEndParam)) &&
+                    observedEndParam == 0x55667788u,
+                "IOP sceSifCallRpc async end callback did not execute")) return 1;
+
+    // Blocking RPC server handler: wakes a worker thread via SignalSema and waits on WaitSema before replying.
+    {
+        iop.reset();
+        host.logs.clear();
+        constexpr uint32_t codeOffset = 0x100u;
+        constexpr uint32_t loadAddress = 0x00010000u;
+        constexpr uint32_t workerAddr = loadAddress + 0x100u;
+        constexpr uint32_t rpcThreadAddr = loadAddress + 0x180u;
+        constexpr uint32_t rpcHandlerAddr = loadAddress + 0x220u;
+        constexpr uint32_t thbaseTable = loadAddress + 0x280u;
+        constexpr uint32_t createThreadStub = thbaseTable + 20u;
+        constexpr uint32_t startThreadStub = createThreadStub + 8u;
+        constexpr uint32_t getThreadIdStub = startThreadStub + 8u;
+        constexpr uint32_t thsemapTable = loadAddress + 0x2C0u;
+        constexpr uint32_t createSemaStub = thsemapTable + 20u;
+        constexpr uint32_t signalSemaStub = createSemaStub + 8u;
+        constexpr uint32_t waitSemaStub = signalSemaStub + 8u;
+        constexpr uint32_t sifcmdTable = loadAddress + 0x300u;
+        constexpr uint32_t registerRpcStub = sifcmdTable + 20u;
+        constexpr uint32_t setRpcQueueStub = registerRpcStub + 8u;
+        constexpr uint32_t rpcLoopStub = setRpcQueueStub + 8u;
+        constexpr uint32_t blockingSid = 0x55AA1010u;
+
+        ElfHeader header{};
+        header.ident[0] = 0x7Fu; header.ident[1] = 'E'; header.ident[2] = 'L'; header.ident[3] = 'F';
+        header.ident[4] = 1u; header.ident[5] = 1u; header.ident[6] = 1u;
+        header.type = 2u; header.machine = 8u; header.version = 1u;
+        header.entry = loadAddress; header.phoff = sizeof(ElfHeader);
+        header.ehsize = sizeof(ElfHeader); header.phentsize = sizeof(ProgramHeader); header.phnum = 1u;
+        ProgramHeader program{};
+        program.type = 1u; program.offset = codeOffset; program.vaddr = loadAddress; program.paddr = loadAddress;
+        program.filesz = 0x500u; program.memsz = 0x500u; program.flags = 7u; program.align = 4u;
+
+        const auto jal = [](uint32_t target) { return 0x0C000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        const auto jump = [](uint32_t target) { return 0x08000000u | ((target >> 2u) & 0x03FFFFFFu); };
+        // Data layout at 0x10400: +0x00=semWork, +0x04=semDone, +0x08=accum, +0x0C=rpcBuf, +0x20=semaDesc,
+        // +0x30=workerDesc, +0x48=rpcThreadDesc, +0x60=qd, +0x80=sd.
+        const uint32_t entry[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,
+            0x3C040001u, 0x34840420u, jal(createSemaStub), 0u,
+            0x3C080001u, 0xAD020400u, // semWork = v0
+            0x3C040001u, 0x34840420u, jal(createSemaStub), 0u,
+            0x3C080001u, 0xAD020404u, // semDone = v0
+            0x3C040001u, 0x34840430u, jal(createThreadStub), 0u,
+            0x00402021u, 0x00002821u, jal(startThreadStub), 0u,
+            0x3C040001u, 0x34840448u, jal(createThreadStub), 0u,
+            0x00402021u, 0x00002821u, jal(startThreadStub), 0u,
+            0x00001021u, 0x8FBF001Cu, 0x27BD0020u, 0x03E00008u, 0u,
+        };
+        const uint32_t worker[] = {
+            0x3C080001u, 0x8D040400u, 0u, jal(waitSemaStub), 0u,
+            0x3C080001u, 0x8D090408u, 0x8D0A040Cu, 0u, 0x012A4821u, 0xAD090408u, // accum += *rpcBuf
+            0x8D040404u, 0u, jal(signalSemaStub), 0u,
+            jump(workerAddr), 0u,
+        };
+        const uint32_t rpcThread[] = {
+            0x27BDFFC0u, 0xAFBF003Cu,
+            jal(getThreadIdStub), 0u,
+            0x3C040001u, 0x34840460u, 0x00402821u, jal(setRpcQueueStub), 0u,
+            0xAFA00010u, 0xAFA00014u,
+            0x3C080001u, 0x35080460u, 0xAFA80018u, // stack arg qd = 0x10460
+            0x3C040001u, 0x34840480u, // a0 = sd
+            0x3C0555AAu, 0x34A51010u, // a1 = sid
+            0x3C060001u, 0x34C60220u, // a2 = rpcHandler
+            0x3C070001u, 0x34E7040Cu, // a3 = rpcBuf
+            jal(registerRpcStub), 0u,
+            0x3C040001u, 0x34840460u, jal(rpcLoopStub), 0u,
+            0x8FBF003Cu, 0x27BD0040u, 0x03E00008u, 0u,
+        };
+        const uint32_t rpcHandler[] = {
+            0x27BDFFE0u, 0xAFBF001Cu,
+            0x3C080001u, 0x8D040400u, 0u, jal(signalSemaStub), 0u,
+            0x3C080001u, 0x8D040404u, 0u, jal(waitSemaStub), 0u,
+            0x3C020001u, 0x34420408u, // return &accum
+            0x8FBF001Cu, 0x27BD0020u, 0x03E00008u, 0u,
+        };
+        const uint32_t thbaseImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x61626874u, 0x00006573u, // "thbase"
+            0x03E00008u, 0x24000004u, // CreateThread
+            0x03E00008u, 0x24000006u, // StartThread
+            0x03E00008u, 0x24000014u, // GetThreadId
+            0u, 0u,
+        };
+        const uint32_t thsemapImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x65736874u, 0x0070616Du, // "thsemap"
+            0x03E00008u, 0x24000004u, // CreateSema
+            0x03E00008u, 0x24000006u, // SignalSema
+            0x03E00008u, 0x24000008u, // WaitSema
+            0u, 0u,
+        };
+        const uint32_t sifcmdImports[] = {
+            0x41E00000u, 0u, 0x00000101u, 0x63666973u, 0x0000646Du, // "sifcmd"
+            0x03E00008u, 0x24000011u, // sceSifRegisterRpc
+            0x03E00008u, 0x24000013u, // sceSifSetRpcQueue
+            0x03E00008u, 0x24000016u, // sceSifRpcLoop
+            0u, 0u,
+        };
+        const uint32_t semaDesc[] = {0u, 0u, 0u, 4u};
+        const uint32_t workerDesc[] = {0u, 0u, workerAddr, 0x400u, 32u};
+        const uint32_t rpcThreadDesc[] = {0u, 0u, rpcThreadAddr, 0x400u, 40u};
+
+        std::vector<uint8_t> segment(program.filesz, 0u);
+        const auto put = [&](uint32_t off, const void *data, size_t size) {
+            std::memcpy(segment.data() + off, data, size);
+        };
+        put(0x000u, entry, sizeof(entry));
+        put(0x100u, worker, sizeof(worker));
+        put(0x180u, rpcThread, sizeof(rpcThread));
+        put(0x220u, rpcHandler, sizeof(rpcHandler));
+        put(0x280u, thbaseImports, sizeof(thbaseImports));
+        put(0x2C0u, thsemapImports, sizeof(thsemapImports));
+        put(0x300u, sifcmdImports, sizeof(sifcmdImports));
+        put(0x420u, semaDesc, sizeof(semaDesc));
+        put(0x430u, workerDesc, sizeof(workerDesc));
+        put(0x448u, rpcThreadDesc, sizeof(rpcThreadDesc));
+        std::memset(host.guest.data() + 0x100u, 0, codeOffset + program.filesz);
+        std::memcpy(host.guest.data() + 0x100u, &header, sizeof(header));
+        std::memcpy(host.guest.data() + 0x100u + sizeof(header), &program, sizeof(program));
+        std::memcpy(host.guest.data() + 0x100u + codeOffset, segment.data(), segment.size());
+
+        const ModuleLoadResult mod = iop.loadModuleBuffer(0x100u);
+        if (!expect(mod.handled && mod.startResult == 0, "Blocking RPC server IRX did not start")) return 1;
+        iop.runEeCycles(8u * 512u);
+        if (!expect(iop.canBindRpc(blockingSid), "Blocking RPC server SID was not registered")) return 1;
+
+        auto sendAdd = [&](uint32_t delta) -> uint32_t {
+            std::memcpy(host.guest.data() + 0x800u, &delta, sizeof(delta));
+            uint32_t reply = 0u;
+            std::memcpy(host.guest.data() + 0x900u, &reply, sizeof(reply));
+            RpcRequest req{};
+            req.sid = blockingSid;
+            req.send = {0x800u, sizeof(delta)};
+            req.receive = {0x900u, sizeof(reply)};
+            const RpcResult res = iop.handleRpc(req);
+            if (!res.handled)
+                return 0xFFFFFFFFu;
+            std::memcpy(&reply, host.guest.data() + 0x900u, sizeof(reply));
+            return reply;
+        };
+        const uint32_t r1 = sendAdd(10u);
+        const uint32_t r2 = sendAdd(32u);
+        if (!expect(r1 == 10u && r2 == 42u,
+                    ("Blocking IOP RPC handler did not wait on WaitSema for worker thread (r1=" +
+                     std::to_string(r1) + " r2=" + std::to_string(r2) + ")").c_str()))
+            return 1;
+    }
 
     std::cout << "ps2xIOP emulator smoke tests passed\n";
     return 0;

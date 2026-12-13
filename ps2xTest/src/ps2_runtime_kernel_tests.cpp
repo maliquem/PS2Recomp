@@ -3,6 +3,7 @@
 #include "ps2_runtime_macros.h"
 #include "ps2_syscalls.h"
 #include "ps2_stubs.h"
+#include "ps2x/iop/iop_subsystem.h"
 #include "ps2x/state_archive.h"
 #include "runtime/ee_scheduler.h"
 
@@ -748,6 +749,12 @@ void register_ps2_runtime_kernel_tests()
             TestEnv signaled;
             int signalId = 0;
             blockMain(signaled, signalId);
+            R5900Context referSemaCtx{};
+            setRegU32(referSemaCtx, 4, static_cast<uint32_t>(signalId));
+            setRegU32(referSemaCtx, 5, 0x1200u);
+            ReferSemaStatus(signaled.rdram.data(), &referSemaCtx, &signaled.runtime);
+            t.Equals(getRegS32(referSemaCtx, 2), signalId,
+                     "ReferSemaStatus should return the semaphore id on success");
             t.Equals(signaled.runtime.eeScheduler().signalSemaphore(signalId, false), signalId,
                      "SignalSema should transfer directly to the FIFO waiter");
             t.Equals(getRegS32(signaled.runtime.eeScheduler().thread(1)->context, 2), signalId,
@@ -2103,6 +2110,115 @@ void register_ps2_runtime_kernel_tests()
 
             t.Equals(sBusyBeforeTerminate, 1, "client must be busy while RPC server invocation is suspended");
             t.Equals(sBusyAfterTerminate, 0, "TerminateThread cancellation must clear RPC client busy flag");
+        });
+
+        tc.Run("Started thread initializes VU0 constant VF0, Q and R registers", [](TestCase &t)
+        {
+            static constexpr uint32_t K_VF0_MAIN = 0x310200u;
+            static constexpr uint32_t K_VF0_CHILD = 0x310210u;
+            static std::array<float, 4> sChildVf0{};
+            static float sChildQ = 0.0f;
+            static uint32_t sChildR0 = 0u;
+            sChildVf0 = {};
+            sChildQ = 0.0f;
+            sChildR0 = 0u;
+
+            auto checkVu0Defaults = [](const R5900Context &ctx)
+            {
+                alignas(16) std::array<float, 4> vf0{};
+                _mm_storeu_ps(vf0.data(), ctx.vu0_vf[0]);
+                return vf0;
+            };
+
+            const std::array<float, 4> defaultVf0 = checkVu0Defaults(R5900Context{});
+            t.IsTrue(defaultVf0 == std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f},
+                     "Default R5900Context must set VF0=(0,0,0,1)");
+
+            auto vf0Child = [](uint8_t *, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                _mm_storeu_ps(sChildVf0.data(), ctx->vu0_vf[0]);
+                sChildQ = ctx->vu0_q;
+                sChildR0 = static_cast<uint32_t>(_mm_extract_epi32(_mm_castps_si128(ctx->vu0_r), 0));
+                ctx->pc = 0u;
+                runtime->requestStop();
+            };
+            auto vf0Main = [](uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
+            {
+                setRegU32(*ctx, 4, 0u);
+                setRegU32(*ctx, 5, 50u);
+                ChangeThreadPriority(rdram, ctx, runtime);
+
+                constexpr uint32_t kParamAddr = 0x00008700u;
+                EeThreadCreateAbi param{};
+                param.func = K_VF0_CHILD;
+                param.stack = 0x00027000u;
+                param.stack_size = 0x1000;
+                param.initial_priority = 10;
+                param.current_priority = 10;
+                std::memcpy(rdram + kParamAddr, &param, sizeof(param));
+                setRegU32(*ctx, 4, kParamAddr);
+                CreateThread(rdram, ctx, runtime);
+                const int32_t tid = getRegS32(*ctx, 2);
+
+                setRegU32(*ctx, 4, static_cast<uint32_t>(tid));
+                setRegU32(*ctx, 5, 0u);
+                StartThread(rdram, ctx, runtime);
+                SleepThread(rdram, ctx, runtime);
+            };
+
+            TestEnv env;
+            env.runtime.registerFunction(K_VF0_MAIN, vf0Main);
+            env.runtime.registerFunction(K_VF0_CHILD, vf0Child);
+            R5900Context mainCtx{};
+            mainCtx.pc = K_VF0_MAIN;
+            setRegU32(mainCtx, 29, 0x01FE0000u);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainCtx);
+            env.runtime.eeScheduler().run();
+
+            t.IsTrue(sChildVf0 == std::array<float, 4>{0.0f, 0.0f, 0.0f, 1.0f},
+                     "StartThread child context must start with VF0=(0,0,0,1)");
+            t.Equals(sChildQ, 1.0f, "StartThread child context must start with Q=1.0");
+            t.Equals(sChildR0, 0x3F800000u, "StartThread child context must start with R=1.0");
+        });
+
+        tc.Run("EeScheduler idle IOP cycle batching flushes across IOP module/RPC and savestate boundaries", [](TestCase &t)
+        {
+            TestEnv env;
+            R5900Context mainCtx{};
+            setRegU32(mainCtx, 29, 0x01FE0000u);
+            env.runtime.eeScheduler().reset(env.rdram.data(), mainCtx);
+
+            // First accountCycles primes IOP idleUntil and populates EeScheduler's m_iopIdleBudget.
+            env.runtime.eeScheduler().accountCycles(32u);
+            const uint64_t horizon = env.runtime.iop().idleEeCycleHorizon();
+            t.IsTrue(horizon >= 256u, "idle IOP should report a non-trivial EE cycle batching horizon");
+
+            const uint64_t c0 = env.runtime.iopDebugSnapshot().emulatorCycles;
+            // Accumulate EE cycles inside the idle horizon (each accountCycles(32) stays batched).
+            for (int i = 0; i < 8; ++i)
+                env.runtime.eeScheduler().accountCycles(32u); // 256 EE cycles total = 32 IOP cycles
+            t.Equals(env.runtime.iopDebugSnapshot().emulatorCycles, c0,
+                     "idle IOP cycles remain deferred inside EeScheduler until budget expires or boundary flushes");
+
+            // An IOP boundary call must flush deferred EE cycles before entering IOP.
+            (void)env.runtime.loadIopModule("rom0:NOT_A_REAL_MODULE");
+            const uint64_t cAfterIop = env.runtime.iopDebugSnapshot().emulatorCycles;
+            t.Equals(cAfterIop - c0, uint64_t{32u}, "loadIopModule flushes deferred EE cycles to IOP");
+
+            // Prime idle window again, batch more cycles, then verify EeScheduler::stateIo flushes them.
+            env.runtime.eeScheduler().accountCycles(32u);
+            const uint64_t c1 = env.runtime.iopDebugSnapshot().emulatorCycles;
+            for (int i = 0; i < 8; ++i)
+                env.runtime.eeScheduler().accountCycles(32u); // +256 EE cycles = +32 IOP cycles
+            t.Equals(env.runtime.iopDebugSnapshot().emulatorCycles, c1,
+                     "second idle batch stays deferred before savestate");
+            std::vector<uint8_t> blob;
+            {
+                ps2x::state::Archive ar(blob);
+                env.runtime.eeScheduler().stateIo(ar);
+            }
+            const uint64_t cAfterSave = env.runtime.iopDebugSnapshot().emulatorCycles;
+            t.Equals(cAfterSave - c1, uint64_t{32u}, "EeScheduler::stateIo flushes deferred EE cycles to IOP");
         });
     });
 }

@@ -332,6 +332,10 @@ namespace ps2x::iop::detail
         m_outPos = 0u;
         m_musicAcc = 0u;
         m_irq = false;
+        ++m_ramWriteGen;
+        if (m_ramWriteGen == 0u)
+            m_ramWriteGen = 1u;
+        std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
     }
 
     void Spu2Synth::clearOutput()
@@ -349,7 +353,17 @@ namespace ps2x::iop::detail
 
     void Spu2Synth::ramWrite(uint32_t halfword, int16_t value) noexcept
     {
-        std::memcpy(m_ram.data() + (halfword & kRamHalfwordMask) * 2u, &value, 2u);
+        const uint32_t hw = halfword & kRamHalfwordMask;
+        std::memcpy(m_ram.data() + hw * 2u, &value, 2u);
+        if (hw >= 0x1000u && (hw & 7u) == 0u)
+        {
+            ++m_ramWriteGen;
+            if (m_ramWriteGen == 0u)
+            {
+                m_ramWriteGen = 1u;
+                std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
+            }
+        }
     }
 
     uint16_t Spu2Synth::read16(uint32_t physAddr) const
@@ -397,7 +411,12 @@ namespace ps2x::iop::detail
         case kTsa + 2u: return static_cast<uint16_t>(core.tsa);
         case kEndx: return static_cast<uint16_t>(core.endx);
         case kEndx + 2u: return static_cast<uint16_t>(core.endx >> 16u);
-        case kStatx: return static_cast<uint16_t>((raw(c, kAttr) & 0x003Fu) | 0x0080u);
+        case kStatx:
+        {
+            const uint16_t attr = raw(c, kAttr);
+            // LIBSD reset polls STATX == 0 after clearing ATTR, while DMA loops wait for DREQ (bit 7).
+            return static_cast<uint16_t>((attr & 0x003Fu) | ((attr & 0x0030u) != 0u ? 0x0080u : 0u));
+        }
         default: return m_rawRegs[offset >> 1u];
         }
     }
@@ -514,6 +533,12 @@ namespace ps2x::iop::detail
             remaining -= chunk;
             dstByte = (dstByte + chunk) & (kRamBytes - 1u);
         }
+        ++m_ramWriteGen;
+        if (m_ramWriteGen == 0u)
+        {
+            m_ramWriteGen = 1u;
+            std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
+        }
         core.tsa = (core.tsa + (byteSize / 2u)) & kRamHalfwordMask;
         // A transfer into a reverb work area is the game clearing it: clear the other buses' copies too.
         for (uint32_t c = 0; c < kCoreCount; ++c)
@@ -554,6 +579,13 @@ namespace ps2x::iop::detail
         if (coreIndex < 0 || coreIndex >= static_cast<int>(kCoreCount))
             return false;
         return (raw(static_cast<uint32_t>(coreIndex), kAdmas) & (static_cast<uint32_t>(coreIndex) + 1u)) != 0u;
+    }
+
+    uint32_t Spu2Synth::pendingInputFrames(int coreIndex) const noexcept
+    {
+        return (coreIndex >= 0 && coreIndex < static_cast<int>(kCoreCount))
+                   ? m_cores[static_cast<size_t>(coreIndex)].inputLeft
+                   : 0u;
     }
 
     void Spu2Synth::setInputBlock(int coreIndex, const uint8_t *block1024)
@@ -658,18 +690,41 @@ namespace ps2x::iop::detail
     {
         Core &core = m_cores[c];
         Voice &voice = core.voices[index];
-        slideUpdate(voice.vol[0]);
-        slideUpdate(voice.vol[1]);
+        const bool anyIrq = m_cfg[0].irqEnable || m_cfg[1].irqEnable;
+        if ((voice.vol[0].reg & 0x8000u) != 0u)
+            slideUpdate(voice.vol[0]);
+        if ((voice.vol[1].reg & 0x8000u) != 0u)
+            slideUpdate(voice.vol[1]);
 
         const uint32_t block = voice.nax & 0xFFFF8u;
-        for (uint32_t i = 0; i < kCoreCount; ++i)
-            if (m_cfg[i].irqEnable && m_cfg[i].irqa == block)
-                raiseIrq(i);
-        voice.loopFlags = static_cast<uint8_t>(static_cast<uint16_t>(ramRead(block)) >> 8u); // 1 end, 2 repeat, 4 loop start
-        if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
-            voice.lsa = block;
+        if (anyIrq)
+        {
+            for (uint32_t i = 0; i < kCoreCount; ++i)
+                if (m_cfg[i].irqEnable && m_cfg[i].irqa == block)
+                    raiseIrq(i);
+        }
+        const bool needRefill = static_cast<int32_t>(voice.decWrite - voice.decRead) <= 12;
+        if (needRefill || !voice.loopMode)
+        {
+            if (block >= 0x1000u && m_voiceLoopBlock[c][index] == block && m_voiceLoopGen[c][index] == m_ramWriteGen)
+            {
+                if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
+                    voice.lsa = block;
+            }
+            else
+            {
+                voice.loopFlags = static_cast<uint8_t>(static_cast<uint16_t>(ramRead(block)) >> 8u); // 1 end, 2 repeat, 4 loop start
+                if (block >= 0x1000u)
+                {
+                    m_voiceLoopBlock[c][index] = block;
+                    m_voiceLoopGen[c][index] = m_ramWriteGen;
+                }
+                if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
+                    voice.lsa = block;
+            }
+        }
 
-        if (static_cast<int32_t>(voice.decWrite - voice.decRead) <= 12)
+        if (needRefill)
         {
             if (voice.phase != kStopped)
             {
@@ -712,17 +767,26 @@ namespace ps2x::iop::detail
             if (!stepAdsr(voice))
                 stopVoice(voice);
             value = mul15(value, voice.env);
+            voice.outX = value;
+            outL = mul15(value, voice.vol[0].value);
+            outR = mul15(value, voice.vol[1].value);
         }
-        voice.outX = value;
-        outL = mul15(value, voice.vol[0].value);
-        outR = mul15(value, voice.vol[1].value);
+        else
+        {
+            voice.outX = 0;
+            outL = 0;
+            outR = 0;
+        }
 
         int32_t pitch = voice.pitch;
-        if ((m_cfg[c].pmon & (1u << index)) != 0u)
+        if (pitch != 0 && (m_cfg[c].pmon & (1u << index)) != 0u)
             pitch = static_cast<int32_t>(std::clamp<int64_t>((int64_t{pitch} * (32768 + core.voices[index - 1u].outX)) >> 15, 0, 0x3FFF));
-        voice.sp += std::min(pitch, 0x3FFF);
-        voice.decRead += static_cast<uint32_t>(voice.sp >> 12);
-        voice.sp &= 0xFFF;
+        if (pitch != 0)
+        {
+            voice.sp += std::min(pitch, 0x3FFF);
+            voice.decRead += static_cast<uint32_t>(voice.sp >> 12);
+            voice.sp &= 0xFFF;
+        }
 
         // Voices 1 and 3 are captured into sound RAM, after the envelope.
         if (index == 1u)
@@ -755,6 +819,15 @@ namespace ps2x::iop::detail
         const int64_t base = rv.areaPos < size ? rv.areaPos : rv.areaPos % size; // the game may have shrunk the area
         if (r != 0u)
             rv.areaPos = static_cast<uint32_t>(base + 1 == size ? 0 : base + 1);
+        if (!cfg.fxEnable && cfg.evol[0] == 0 && cfg.evol[1] == 0)
+        {
+            rv.down[0][rv.pos] = rv.down[0][rv.pos | 64u] = static_cast<int16_t>(clamp16(in[0]));
+            rv.down[1][rv.pos] = rv.down[1][rv.pos | 64u] = static_cast<int16_t>(clamp16(in[1]));
+            rv.up[0][rv.pos] = rv.up[0][rv.pos | 64u] = 0;
+            rv.up[1][rv.pos] = rv.up[1][rv.pos | 64u] = 0;
+            rv.pos = (rv.pos + 1u) & 63u;
+            return;
+        }
         // Offsets below the position (sameDst - 1, a destination minus its size) arrive wrapped: signed.
         // Almost always within one area of it: wrap by one add or subtract, % only beyond that.
         const int64_t sz = size;
@@ -857,6 +930,7 @@ namespace ps2x::iop::detail
                         voice.envCounter = 0u;
                         voice.loopMode = false;
                         voice.loopFlags = 0u;
+                        m_voiceLoopGen[c][v] = 0u;
                         voice.sp = 0;
                         voice.nax = voice.ssa | 1u;
                         voice.prev1 = voice.prev2 = 0;
@@ -870,27 +944,47 @@ namespace ps2x::iop::detail
                 core.keyOn = core.keyOff = 0u;
             }
 
-            slideUpdate(core.mvol[0]);
-            slideUpdate(core.mvol[1]);
+            if ((core.mvol[0].reg & 0x8000u) != 0u)
+                slideUpdate(core.mvol[0]);
+            if ((core.mvol[1].reg & 0x8000u) != 0u)
+                slideUpdate(core.mvol[1]);
             updateNoise(core, cfg.noiseClk);
 
+            const bool anyIrq = m_cfg[0].irqEnable || m_cfg[1].irqEnable;
             int32_t dry[kBusCount][2] = {}, wet[kBusCount][2] = {};
             for (uint32_t v = 0; v < kVoicesPerCore; ++v)
             {
-                const uint32_t bus = core.voices[v].bus;
+                Voice &voice = core.voices[v];
+                const uint32_t bus = voice.bus;
                 if (!runs(static_cast<int>(bus)))
                     continue;
+                if (voice.phase == kStopped && voice.pitch == 0u && !anyIrq && v != 1u && v != 3u &&
+                    ((voice.vol[0].reg | voice.vol[1].reg) & 0x8000u) == 0u &&
+                    static_cast<int32_t>(voice.decWrite - voice.decRead) > 12)
+                {
+                    const uint32_t block = voice.nax & 0xFFFF8u;
+                    if (block >= 0x1000u && m_voiceLoopBlock[c][v] == block && m_voiceLoopGen[c][v] == m_ramWriteGen)
+                    {
+                        if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
+                            voice.lsa = block;
+                        voice.outX = 0;
+                        continue;
+                    }
+                }
                 int32_t l = 0, r = 0;
                 stepVoice(c, v, l, r);
-                const uint32_t bit = 1u << v;
-                dry[bus][0] += (cfg.vmix[0] & bit) ? l : 0;
-                dry[bus][1] += (cfg.vmix[1] & bit) ? r : 0;
-                wet[bus][0] += (cfg.vmix[2] & bit) ? l : 0;
-                wet[bus][1] += (cfg.vmix[3] & bit) ? r : 0;
+                if ((l | r) != 0)
+                {
+                    const uint32_t bit = 1u << v;
+                    dry[bus][0] += (cfg.vmix[0] & bit) ? l : 0;
+                    dry[bus][1] += (cfg.vmix[1] & bit) ? r : 0;
+                    wet[bus][0] += (cfg.vmix[2] & bit) ? l : 0;
+                    wet[bus][1] += (cfg.vmix[3] & bit) ? r : 0;
+                }
             }
 
             int32_t input[2] = {0, 0};
-            if (core.inputLeft != 0u)
+            if (runs(core.inputBus) && core.inputLeft != 0u)
             {
                 const uint32_t pos = kInputFrames - core.inputLeft--;
                 input[0] = mul15(core.input[pos], cfg.bvol[0]);
@@ -968,6 +1062,9 @@ namespace ps2x::iop::detail
                 trace('R', &event, sizeof(event));
             }
             loadConfig();
+            for (int bus = 0; bus < kBusCount; ++bus)
+                if ((m_busUsed & (1u << bus)) != 0u)
+                    m_out[static_cast<size_t>(bus)].reserve(m_out[static_cast<size_t>(bus)].size() + frames * 2u);
             for (size_t f = 0; f < frames; ++f)
                 tick();
         }
@@ -988,6 +1085,12 @@ namespace ps2x::iop::detail
         for (auto &area : m_reverbRam)
             ar(area);
         if (ar.loading())
+        {
             clearOutput(); // the chunk in progress belongs to the state being replaced
+            ++m_ramWriteGen;
+            if (m_ramWriteGen == 0u)
+                m_ramWriteGen = 1u;
+            std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
+        }
     }
 }

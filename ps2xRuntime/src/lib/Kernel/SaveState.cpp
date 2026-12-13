@@ -153,8 +153,8 @@ void PS2Memory::stateIo(Archive &ar)
     ar(m_eeTimerPendingCycles, m_eeTimerFlushCycles);
     if (ar.loading())
     {
-        // GIF STAT is located again on first use; VU programs changed under the decoded caches.
-        m_gifStatRegister = nullptr;
+        auto gifStatIt = m_ioRegisters.find(0x10003020u);
+        m_gifStatRegister = (gifStatIt != m_ioRegisters.end()) ? &gifStatIt->second : nullptr;
         markVU0CodeModified();
         markVU1CodeModified();
     }
@@ -252,6 +252,8 @@ void PS2Runtime::stateIo(Archive &ar)
     static_assert(std::is_trivially_copyable_v<R5900Context>);
 
     section(ar, "MEM ", 1);
+    if (!ar.loading() && m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
     m_memory.stateIo(ar);
     section(ar, "GIF ", 1);
     m_gifArbiter.stateIo(ar);
@@ -670,6 +672,7 @@ namespace ps2x::savestate
         // Hash of the deterministic guest state (no host deadlines), for the determinism tests.
         MachineHash machineHash(PS2Runtime &rt)
         {
+            rt.eeScheduler().flushDeferredIopCycles();
             std::vector<uint8_t> bytes;
             bytes.reserve(48u << 20);
             Archive ar(bytes);

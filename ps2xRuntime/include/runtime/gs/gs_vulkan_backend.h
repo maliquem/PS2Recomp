@@ -139,6 +139,7 @@ public:
                                     uint32_t startPixel, uint32_t pixelCount, bool markGpuWritten);
     void NoteRedrawGpuBatchForTests(uint32_t page, uint32_t blockMask = 0xFFFFFFFFu);
     std::shared_ptr<GSRedrawSnapshot> ConsumeRedrawSnapshotForTests(uint32_t displayFbp, uint32_t sourceFbp);
+    void RefreshRedrawHazardsForTests(GSRedrawSnapshot &snap) const { redrawRefreshDrawHazardsUnlocked(snap); }
     friend void gshw::clearRedrawSubRect(bool isTriangle, void *gpuDraw);
 
 private:
@@ -236,6 +237,7 @@ private:
                      // plane's subsample 0 into its 1x page (ficha imagem-autoridade passo 2)
         UiBatch,       // Etapa E: separated premultiplied RGBA8 UI raster batch into kUiColorSlot/kUiDepthSlot
         SnapshotDepth, // Etapa J: captures completed depth for an FBP before another FBP overwrites shared Z
+        RedrawClutSnap // Etapa I.2: captures m_clutGpu into m_redrawClutRing before mid-frame CLUT overwrite
     };
 
     // CPU view of one 8 KB page's scaled plane (etapa C2). slot is fixed once given; valid mirrors the GPU table
@@ -348,7 +350,8 @@ private:
     bool submitPresentUnlocked(const PresentPush &presentPush, uint32_t width, uint32_t height, uint32_t scale,
                                bool also1x, bool readbackScaled, bool countFrame = true,
                                const UiCopyRequest *uiCopy = nullptr, bool captureRedraw = false,
-                               const DepthResolveRequest *depthReq = nullptr) const;
+                               const DepthResolveRequest *depthReq = nullptr,
+                               const std::vector<uint64_t> *redrawClutIds = nullptr) const;
     bool ensureDepthResolveUnlocked(uint32_t scale, bool wantImage);
     DepthResolveRequest prepareDepthResolveUnlocked(uint32_t fbpBlock, uint32_t width, uint32_t height,
                                                     uint32_t originX, uint32_t originY, uint32_t field,
@@ -463,8 +466,10 @@ private:
     {
         bool used = false;
         uint32_t bp = 0, fbw = 0, psm = 0; // the buffer: FRAME (fbp, fpsm) of a color image, ZBUF of a depth image
-        PageMask fresh{}, newer{}; // fresh: the image holds the planes' content (or newer); newer: the planes are behind
+        PageMask fresh{}, newer{}, stalePages{}; // fresh: holds planes (or newer); newer: planes behind; stalePages: staleBlocks[p]!=0
         BlockMask usedBlocks{}, staleBlocks{}; // 256B blocks used by draws / overwritten by uploads while fresh
+        bool usedRectValid = false;
+        int32_t usedX0 = 0, usedY0 = 0, usedX1 = -1, usedY1 = -1;
         uint64_t lastUse = 0;
     };
     void hwPagesUnlocked(const HwTarget &t, int32_t x0, int32_t y0, int32_t x1, int32_t y1, PageMask &out) const;
@@ -479,7 +484,10 @@ private:
     // Ficha imagem-autoridade passo 2: without the 1x pass, m_dirty1x holds the pages whose planes (or a target image)
     // are ahead of the 1x page; reduce writes the planes' subsample 0 of pages & m_dirty1x into the 1x pages (the
     // images' newer pages stored first). The caller closes an open batch that writes them. why: PS2X_GS_STATS cause.
-    bool noPass1xUnlocked() const; // the C hybrid above 1x without the 1x pass
+    bool noPass1xUnlocked() const // the C hybrid above 1x without the 1x pass
+    {
+        return m_hwRaster && m_sampleMode && m_scale.load(std::memory_order_relaxed) > 1u && !m_pass1xAbove1x;
+    }
     void reduceUnlocked(const PageMask &pages, int why) const;
     void reduceAllUnlocked(int why) const;
     void hwResetTargetsUnlocked() const;
@@ -714,6 +722,8 @@ private:
     mutable std::array<DepthSnapSlot, kMaxZSnapSlots> m_zSnapSlots{};
     mutable std::vector<DepthSnapCmd> m_zSnapCmds;
     mutable std::unordered_map<uint32_t, ZBufferOwner> m_zOwners;
+    mutable uint32_t m_lastZOwnerKey = UINT32_MAX;
+    mutable ZBufferOwner *m_lastZOwnerPtr = nullptr;
     mutable uint64_t m_zSnapSeq = 0u;
     mutable std::atomic<uint64_t> m_presentSnapBufBits{0u};
     mutable uint32_t m_lastPresentW = 640u;
@@ -740,20 +750,33 @@ private:
     mutable PageMask m_batchScaleExpand{};
     struct BatchBlockBox
     {
-        bool valid = false;
+        bool valid = false;   // has unstamped rect [x0..x1, y0..y1]
+        bool stamped = false; // [sx0..sx1, sy0..sy1] is already stamped into m_batchWriteBlocks for (psm, bp, bw)
         uint32_t psm = 0u, bp = 0u, bw = 1u;
         int32_t x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+        int32_t sx0 = 0, sy0 = 0, sx1 = -1, sy1 = -1;
     };
+    struct BlockFootprintEntry
+    {
+        bool valid = false;
+        uint32_t psm = 0u, bp = 0u, bw = 0u;
+        int32_t x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+        PageMask pageMask{};
+        std::vector<std::pair<uint16_t, uint32_t>> pageBlocks;
+    };
+    static constexpr size_t kBlockFootprintCacheSize = 256u;
     void addBatchBoxUnlocked(BatchBlockBox &box, uint32_t psm, uint32_t bp, uint32_t bw,
                              int32_t x0, int32_t y0, int32_t x1, int32_t y1) const;
     void flushBatchBoxesUnlocked() const;
     void clearBatchBoxesUnlocked() const;
+    bool m_pass1xAbove1x = Pass1xAbove1x();
     mutable PageMask m_dirty1x{};                // ficha imagem-autoridade: see reduceUnlocked
     mutable BlockMask m_dirty1xBlocks{};         // fine 256B block mask synced with m_dirty1x
     mutable BatchBlockBox m_batchFbBox{};
     mutable BatchBlockBox m_batchZBox{};
     mutable BlockMask m_batchWriteBlocks{};
     mutable bool m_batchWriteBlocksUsed = false;
+    mutable std::array<BlockFootprintEntry, kBlockFootprintCacheSize> m_blockFootprintCache{};
     mutable std::vector<uint32_t> m_reduceCopies; // Reduce commands' (page | slot << 16), cleared on submission
     mutable uint32_t m_scaleSlotsUsed = 0u;
     mutable uint32_t m_scalePoolSlots = 0u;
@@ -784,6 +807,7 @@ private:
         uint16_t firstPage = 0u, lastPage = 0u;
         uint16_t bw = 1u;
         uint8_t psm = 0u;
+        std::vector<std::pair<uint16_t, uint32_t>> pageBlocks;
     };
     mutable std::unordered_map<uint32_t, std::vector<HdUploadRect>> m_hdUploadRects;
     struct HdReadbackRec
@@ -797,6 +821,7 @@ private:
         uint32_t tbw = 1u, origW = 0u, origH = 0u, accumChanged = 0u;
         uint16_t firstPage = 0u, lastPage = 0u;
         uint8_t psm = 0u, cpsm = 0u, csm = 0u, csa = 0u;
+        std::vector<std::pair<uint16_t, uint32_t>> pageBlocks;
     };
     mutable std::array<HdReadbackRec, 8> m_hdReadbacks{};
     mutable uint32_t m_hdReadbackCount = 0u, m_hdReadbackNext = 0u;
@@ -851,6 +876,9 @@ private:
     // batch's scratch for staging textures (never cached, so they do not spread over the cache's texels).
     mutable std::array<HwShelf, 2> m_hwShelf{};
     mutable std::map<std::array<uint32_t, 8>, std::pair<uint32_t, uint64_t>> m_hwTexSeen; // open batch: texture fields -> {slot, canonicalKey}
+    mutable bool m_hwTexLastValid = false;
+    mutable std::array<uint32_t, 8> m_hwTexLastKey{};
+    mutable std::pair<uint32_t, uint64_t> m_hwTexLastVal{};
     // Texture cache (ficha gs-hibrido-c passo 3): a decoded texture stays in the atlas across batches and submissions
     // while no page it reads is written after its decode. Key: the decode fields without the staging words, plus the
     // CLUT groups it reads. m_hwTexNew: the open batch's entries, gone with it when it closes empty.
@@ -861,6 +889,15 @@ private:
         uint64_t canonicalKey = 0u;
         uint8_t hdLayerTag = 0u;           // bit 7: valid, bit 6: isBc7, bits 3..0: layer
     };
+    struct DeferredClutCmd
+    {
+        PendingCmd cmd{};
+        uint32_t writtenMask = 0u;
+        uint32_t firstPage = 0u, lastPage = 0u;
+    };
+    void flushDeferredClutsUnlocked(bool splitOpenHwBatch) const;
+    mutable std::vector<DeferredClutCmd> m_deferredClutCmds;
+    mutable PageMask m_deferredClutReadPages{};
     using HwTexKey = std::array<uint32_t, 8>;
     mutable std::map<HwTexKey, HwTex> m_hwTexCache;
     mutable std::vector<HwTexKey> m_hwTexNew;
@@ -873,7 +910,12 @@ private:
     mutable std::vector<gshw::Run> m_hwRuns;
     mutable std::vector<gshw::Decode> m_hwDecodes;
     mutable std::vector<gshw::Sync> m_hwSyncs; // this submission's loads and stores
-    mutable std::vector<HwShape> m_hwGroup;    // the last run's draws when its key takes two passes (none overlap)
+    struct HwGroupEntry
+    {
+        HwShape shape;
+        int32_t minX, minY, maxX, maxY;
+    };
+    mutable std::vector<HwGroupEntry> m_hwGroup; // the last run's draws when its key takes two passes (none overlap)
     mutable std::array<HwTarget, gshw::kTargets + gshw::kZTargets> m_hwTargets{}; // color images, then depth images
     mutable uint64_t m_hwUse = 0u;
     mutable uint32_t m_hwEntryCount = 0u;
@@ -936,6 +978,8 @@ private:
         SceneFogState committedFog{};
     };
     mutable std::unordered_map<uint32_t, FbpSceneState> m_fbpSceneState;
+    mutable uint32_t m_lastFbpStateKey = UINT32_MAX;
+    mutable FbpSceneState *m_lastFbpStatePtr = nullptr;
     int findCleanHwDepthSlotUnlocked(uint32_t zbp, uint32_t fbw, uint32_t zpsm,
                                      uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1,
                                      const PageMask &zPages, PageMask &outFromImage) const;
@@ -969,8 +1013,14 @@ public:
 
     // Etapa I.2: Smooth Motion redraw draw-list & VRAM/CLUT snapshot.
     static constexpr uint32_t kRedrawBufCount = 4u;
+    static constexpr uint32_t kRedrawClutRingSlots = 2048u;
+    static constexpr uint32_t kRedrawMaxSnapCluts = 512u;
     GpuBuffer m_redrawVram[kRedrawBufCount]{};
     GpuBuffer m_redrawClut[kRedrawBufCount]{};
+    GpuBuffer m_redrawClutRing{};
+    mutable uint64_t m_redrawClutRingNext = 0u;
+    mutable uint64_t m_redrawClutCurrentId = 0u;
+    mutable bool m_redrawClutDirty = true;
     mutable std::shared_ptr<std::atomic<uint32_t>> m_redrawSlotLeases[kRedrawBufCount]{};
     mutable uint32_t m_redrawBufIdx = 0u;
     mutable std::vector<GSRedrawDraw> m_redrawDraws;
@@ -999,7 +1049,8 @@ public:
         uint32_t displayFbp, uint32_t sourceFbp, uint32_t fbw, uint32_t width, uint32_t height,
         uint32_t psm, uint32_t originX, uint32_t originY, uint32_t scale,
         const std::vector<uint32_t> &candBlocks, std::vector<GSRedrawDraw> *heldCandOut,
-        uint32_t &outRedrawEpoch, bool attachGpuBuffers) const;
+        uint32_t &outRedrawEpoch, bool attachGpuBuffers,
+        const std::vector<uint64_t> *snapClutIds = nullptr) const;
 
     // Etapa N: Additive scene light bounding boxes (1x GS coordinates) collected for HDR highlight boost.
     struct PendingHdrLight

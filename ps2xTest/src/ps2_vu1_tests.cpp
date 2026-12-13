@@ -1063,13 +1063,13 @@ void register_ps2_vu1_tests()
                      "the flag-driven branch should arrive at its target");
         });
 
-        tc.Run("JR shares the one-instruction VI branch visibility rule", [](TestCase &t)
+        tc.Run("JR observes an immediately preceding IADDIU VI write", [](TestCase &t)
         {
             Vu1Fixture fx;
             t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
 
             writeVuInstructionPair(
-                fx.code, 0u, makeVuIaddiu(1u, 0u, 2),
+                fx.code, 0u, makeVuIaddiu(1u, 0u, 4),
                 kVuUpperNop);
             writeVuInstructionPair(
                 fx.code, 8u, makeVuJr(1u),
@@ -1085,19 +1085,19 @@ void register_ps2_vu1_tests()
                 kVuUpperNop);
 
             VU1Interpreter vu1;
-            vu1.state().vi[1] = 4;
+            vu1.state().vi[1] = 3;
             vu1.execute(fx.code, PS2_VU1_CODE_SIZE,
                         fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem,
                         0u, 0u, 0u, 4u);
 
-            t.Equals(vu1.state().vi[1], 2,
-                     "the pending IALU write should still commit normally");
+            t.Equals(vu1.state().vi[1], 4,
+                     "the preceding IALU write should commit");
             t.Equals(vu1.state().vi[2], 2,
                      "JR should execute exactly one delay-slot pair");
             t.Equals(vu1.state().vi[3], 0,
-                     "JR should skip the sequential instruction after its delay slot");
+                     "JR should skip the stale target after its delay slot");
             t.Equals(vu1.state().vi[4], 4,
-                     "JR immediately after a VI write should branch using the previous VI value");
+                     "JR immediately after IADDIU should jump to the newly written VI target");
         });
 
         tc.Run("MPG upload invalidates cached VU1 decode before MSCAL", [](TestCase &t)
@@ -2334,6 +2334,294 @@ void register_ps2_vu1_tests()
                 const uint64_t cA2 = vu.state().cycles - beforeA2;
                 t.Equals(cA2, refA.state().cycles, "entry A fast cache must remain uncorrupted after entry B");
             }
+        });
+
+        tc.Run("VU1 fast path and JIT cover JR/JALR, non-XGKICK, pipelined CLIP/FCGET, multi-XGKICK, EFU, and FSSET/FSAND", [](TestCase &t)
+        {
+            auto verifyFastJitParity = [&](auto buildCode, auto initState, bool captureGif, const char *label)
+            {
+                auto runOne = [&](uint32_t maxCycles, VU1Interpreter &vuOut, std::vector<uint8_t> &dataOut,
+                                  std::vector<std::vector<uint8_t>> &pktsOut, uint64_t &slowDelta)
+                {
+                    Vu1Fixture fx;
+                    t.IsTrue(fx.initialize(), label);
+                    if (captureGif)
+                    {
+                        fx.mem.setGifPacketCallback([&](const uint8_t *pkt, uint32_t size)
+                        {
+                            pktsOut.emplace_back(pkt, pkt + size);
+                        });
+                    }
+                    buildCode(fx);
+                    initState(vuOut, fx.data);
+                    const uint64_t slowBefore = ps2x::prof::g_counters[ps2x::prof::CntVu1SlowRuns].load(std::memory_order_relaxed);
+                    vuOut.execute(fx.code, PS2_VU1_CODE_SIZE,
+                                  fx.data, PS2_VU1_DATA_SIZE, fx.gs, &fx.mem,
+                                  0u, 0u, 0u, maxCycles);
+                    const uint64_t slowAfter = ps2x::prof::g_counters[ps2x::prof::CntVu1SlowRuns].load(std::memory_order_relaxed);
+                    slowDelta = slowAfter - slowBefore;
+                    dataOut.assign(fx.data, fx.data + 256u);
+                };
+
+                VU1Interpreter refVu, fastVu;
+                std::vector<uint8_t> refData, fastData;
+                std::vector<std::vector<uint8_t>> refPkts, fastPkts;
+                uint64_t refSlow = 0u, fastSlow = 0u;
+                runOne(16383u, refVu, refData, refPkts, refSlow);
+                runOne(16384u, fastVu, fastData, fastPkts, fastSlow);
+
+                t.Equals(fastSlow, static_cast<uint64_t>(0u), label);
+                t.Equals(fastVu.state().cycles, refVu.state().cycles, label);
+                t.Equals(fastVu.state().pc, refVu.state().pc, label);
+                t.Equals(fastVu.state().clip, refVu.state().clip, label);
+                t.Equals(std::memcmp(&fastVu.state().p, &refVu.state().p, sizeof(float)), 0, label);
+                t.Equals(std::memcmp(fastVu.state().vf, refVu.state().vf, sizeof(refVu.state().vf)), 0, label);
+                t.Equals(std::memcmp(fastVu.state().vi, refVu.state().vi, sizeof(refVu.state().vi)), 0, label);
+                t.Equals(fastData == refData, true, label);
+                if (captureGif)
+                    t.Equals(fastPkts == refPkts, true, label);
+            };
+
+            // 1. JR trampoline + JALR/JR subroutine + non-XGKICK transform-only entry.
+            verifyFastJitParity(
+                [](Vu1Fixture &fx)
+                {
+                    writeVuInstructionPair(fx.code, 0u, makeVuBranch(3), kVuUpperNop);                          // B -> pair 4 (pc=32)
+                    writeVuInstructionPair(fx.code, 8u, makeVuIaddiu(1u, 0u, 6), kVuUpperNop);                 // delay: vi1 = 6
+                    writeVuInstructionPair(fx.code, 32u, (0x24u << 25) | (1u << 11), kVuUpperNop);              // JR vi1
+                    writeVuInstructionPair(fx.code, 40u, makeVuIaddiu(2u, 0u, 10), kVuUpperNop);                // delay: vi2 = 10
+                    writeVuInstructionPair(fx.code, 48u, (0x25u << 25) | (15u << 16) | (2u << 11), kVuUpperNop);// JALR vi15, vi2
+                    writeVuInstructionPair(fx.code, 56u, 0u, kVuUpperNop);                                      // delay
+                    writeVuInstructionPair(fx.code, 64u, makeVuSq(0xFu, 3u, 0u, 2), kVuUpperNop | 0x40000000u); // [E] SQ vf3 -> q2
+                    writeVuInstructionPair(fx.code, 72u, 0u, kVuUpperNop);                                      // E-delay
+                    writeVuInstructionPair(fx.code, 80u, (0x24u << 25) | (15u << 11), kVuUpperNop);             // sub @ pair 10: JR vi15
+                    writeVuInstructionPair(fx.code, 88u, 0u, makeVuUpper(0x28u, 0xFu, 2u, 1u, 3u));             // delay: ADD vf3, vf1, vf2
+                },
+                [](VU1Interpreter &vu, uint8_t *)
+                {
+                    vu.state().vf[1][0] = 1.5f; vu.state().vf[1][1] = 2.5f;
+                    vu.state().vf[2][0] = 3.0f; vu.state().vf[2][1] = -0.5f;
+                },
+                false, "JR trampoline + JALR/JR + non-XGKICK must run in fast/JIT and match reference");
+
+            // 2. Pipelined CLIPw -> FCGET (1-cycle gap) and same-pair CLIPw | FCGET.
+            verifyFastJitParity(
+                [](Vu1Fixture &fx)
+                {
+                    writeVuInstructionPair(fx.code, 0u, 0u, makeVuUpperSpecial(0x1Fu, 0u, 2u, 1u));           // CLIPw vf1, vf2.w
+                    writeVuInstructionPair(fx.code, 8u, (0x1Cu << 25) | (4u << 16), kVuUpperNop);             // FCGET vi4 (gap 1 -> sees old clip)
+                    writeVuInstructionPair(fx.code, 16u, (0x1Cu << 25) | (5u << 16),
+                                           makeVuUpperSpecial(0x1Fu, 0u, 2u, 3u));                            // same-pair CLIPw | FCGET vi5
+                    for (uint32_t pc = 24u; pc <= 56u; pc += 8u)
+                        writeVuInstructionPair(fx.code, pc, 0u, kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 64u, (0x1Cu << 25) | (6u << 16), kVuUpperNop | 0x40000000u); // [E] FCGET vi6
+                    writeVuInstructionPair(fx.code, 72u, 0u, kVuUpperNop);
+                },
+                [](VU1Interpreter &vu, uint8_t *)
+                {
+                    vu.state().clip = 0x123u;
+                    vu.state().vf[1][0] = 5.0f; vu.state().vf[3][1] = -5.0f; vu.state().vf[2][3] = 2.0f;
+                },
+                false, "pipelined CLIPw->FCGET and same-pair CLIPw|FCGET must run in fast/JIT and match reference");
+
+            // 3. Multi-XGKICK loop + post-XGKICK store + back-to-back XGKICK stall.
+            verifyFastJitParity(
+                [](Vu1Fixture &fx)
+                {
+                    writeVuInstructionPair(fx.code, 0u, makeVuIaddiu(3u, 0u, 2), kVuUpperNop);                 // vi3 = 2
+                    writeVuInstructionPair(fx.code, 8u, makeVuLowerSpecial(0x6Cu, 0u), kVuUpperNop);           // loop: XGKICK vi0
+                    writeVuInstructionPair(fx.code, 16u, makeVuLowerDirect(0x32u, 3u, 3u, 0x1Fu), kVuUpperNop); // IADDI vi3, vi3, -1
+                    writeVuInstructionPair(fx.code, 24u, makeVuSq(0xFu, 1u, 0u, 8), kVuUpperNop);              // post-XGKICK SQ vf1 -> q8 (1 pair gap before IBNE)
+                    writeVuInstructionPair(fx.code, 32u, (0x29u << 25) | (3u << 11) | (static_cast<uint32_t>(-4) & 0x7FFu), kVuUpperNop); // IBNE vi3, vi0 -> loop
+                    writeVuInstructionPair(fx.code, 40u, 0u, kVuUpperNop);                                     // delay
+                    writeVuInstructionPair(fx.code, 48u, 0u, kVuUpperNop | 0x40000000u);                       // [E]
+                    writeVuInstructionPair(fx.code, 56u, 0u, kVuUpperNop);
+                },
+                [](VU1Interpreter &vu, uint8_t *data)
+                {
+                    const uint64_t tag = makeGifTag(2u, GIF_FMT_PACKED, 1u, true);
+                    std::memcpy(data, &tag, sizeof(tag));
+                    vu.state().vf[1][0] = 7.0f;
+                },
+                true, "multi-XGKICK loop + post-XGKICK store must run in fast/JIT and match reference");
+
+            // 4. EFU: ERCPR + ESIN + WAITP + MFP.
+            verifyFastJitParity(
+                [](Vu1Fixture &fx)
+                {
+                    writeVuInstructionPair(fx.code, 0u, makeVuLowerSpecial(0x7Au, 1u), kVuUpperNop);           // ERCPR vf1.x
+                    writeVuInstructionPair(fx.code, 8u, makeVuLowerSpecial(0x7Bu, 0u), kVuUpperNop);           // WAITP
+                    writeVuInstructionPair(fx.code, 16u, makeVuLowerSpecial(0x64u, 0u, 3u, 0u, 0xFu), kVuUpperNop); // MFP vf3, P
+                    writeVuInstructionPair(fx.code, 24u, makeVuLowerSpecial(0x79u, 2u), kVuUpperNop);          // ESIN vf2.x
+                    writeVuInstructionPair(fx.code, 32u, makeVuLowerSpecial(0x7Bu, 0u), kVuUpperNop);          // WAITP
+                    writeVuInstructionPair(fx.code, 40u, makeVuLowerSpecial(0x64u, 0u, 4u, 0u, 0xFu), kVuUpperNop | 0x40000000u); // [E] MFP vf4, P
+                    writeVuInstructionPair(fx.code, 48u, 0u, kVuUpperNop);
+                },
+                [](VU1Interpreter &vu, uint8_t *)
+                {
+                    vu.state().vf[1][0] = 4.0f;
+                    vu.state().vf[2][0] = 0.5f;
+                },
+                false, "EFU ERCPR/ESIN/WAITP/MFP must run in fast/JIT and match reference");
+
+            // 5. FSSET + FMACs + FSAND sticky sign bit (0x080).
+            verifyFastJitParity(
+                [](Vu1Fixture &fx)
+                {
+                    writeVuInstructionPair(fx.code, 0u, makeVuFlagImmediate(0x15u, 0u, 0x000u), kVuUpperNop);  // FSSET 0x000
+                    writeVuInstructionPair(fx.code, 8u, 0u, makeVuUpper(0x28u, 0xCu, 2u, 1u, 3u));             // ADD.xy vf3, vf1, vf2 (neg result)
+                    for (uint32_t pc = 16u; pc <= 40u; pc += 8u)
+                        writeVuInstructionPair(fx.code, pc, 0u, kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 48u, makeVuFlagImmediate(0x16u, 10u, 0x080u), kVuUpperNop | 0x40000000u); // [E] FSAND vi10, 0x080
+                    writeVuInstructionPair(fx.code, 56u, 0u, kVuUpperNop);
+                },
+                [](VU1Interpreter &vu, uint8_t *)
+                {
+                    vu.state().vf[1][0] = -5.0f; vu.state().vf[2][0] = 1.0f;
+                },
+                false, "FSSET + FMAC + FSAND sticky sign must run in fast/JIT and match reference");
+
+            // 6. Contextual specViReg specialization: 2-caller JALR/JR helper returning to 2 distinct PCs.
+            verifyFastJitParity(
+                [](Vu1Fixture &fx)
+                {
+                    auto makeJalr = [](uint8_t linkVi, uint8_t tgtVi) -> uint32_t {
+                        return (0x25u << 25) | (static_cast<uint32_t>(linkVi & 0xFu) << 16) | (static_cast<uint32_t>(tgtVi & 0xFu) << 11);
+                    };
+                    // 0: IADDIU vi4, vi0, 9 (helper at pair 9); 1: JALR vi15, vi4; 2: delay vi2=7;
+                    // 3: JALR vi15, vi4; 4: delay vi3=9; 5: [E]; 6: delay;
+                    // 9: JR vi15; 10: delay IADDI vi1, vi1, 1
+                    writeVuInstructionPair(fx.code, 0u, makeVuIaddiu(4u, 0u, 9), kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 8u, makeJalr(15u, 4u), kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 16u, makeVuIaddiu(2u, 0u, 7), kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 24u, makeJalr(15u, 4u), kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 32u, makeVuIaddiu(3u, 0u, 9), kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 40u, 0u, kVuUpperNop | 0x40000000u);
+                    writeVuInstructionPair(fx.code, 48u, 0u, kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 72u, makeVuJr(15u), kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 80u, makeVuLowerDirect(0x32u, 1u, 1u, 1u), kVuUpperNop);
+                },
+                [](VU1Interpreter &, uint8_t *) {},
+                false, "2-caller JALR/JR helper must specialize vi15 in fast/JIT and match reference");
+
+            // 7. macProducerUpper subnormal MADD product fallback + normal inline macProducer + inline FMAND/FMEQ/FMOR.
+            verifyFastJitParity(
+                [](Vu1Fixture &fx)
+                {
+                    // 0: MADD.x vf3, vf1, vf2 (1.0 + 1e-20 * -1e-20 -> 0x3F7FFFFF, macProducer for pair 4 FMAND)
+                    writeVuInstructionPair(fx.code, 0u, 0u, makeVuUpper(0x29u, 0x8u, 2u, 1u, 3u));
+                    for (uint32_t pc = 8u; pc <= 24u; pc += 8u)
+                        writeVuInstructionPair(fx.code, pc, 0u, kVuUpperNop);
+                    // 4: FMAND vi4, vi1 (reads MADD MAC flags, triggering macProducerUpper subnormal fallback)
+                    writeVuInstructionPair(fx.code, 32u, makeVuFlagRegister(0x1Au, 4u, 1u), kVuUpperNop);
+                    // 5: ADD.x vf4, vf5, vf6 (negative -> MAC sign flag 0x80, normal inline macProducerUpper fast path)
+                    writeVuInstructionPair(fx.code, 40u, 0u, makeVuUpper(0x28u, 0x8u, 6u, 5u, 4u));
+                    for (uint32_t pc = 48u; pc <= 64u; pc += 8u)
+                        writeVuInstructionPair(fx.code, pc, 0u, kVuUpperNop);
+                    // 9: FMEQ vi5, vi2; 10: [E] FMOR vi6, vi3
+                    writeVuInstructionPair(fx.code, 72u, makeVuFlagRegister(0x18u, 5u, 2u), kVuUpperNop);
+                    writeVuInstructionPair(fx.code, 80u, makeVuFlagRegister(0x1Bu, 6u, 3u), kVuUpperNop | 0x40000000u);
+                    writeVuInstructionPair(fx.code, 88u, 0u, kVuUpperNop);
+                },
+                [](VU1Interpreter &vu, uint8_t *)
+                {
+                    vu.state().acc[0] = 1.0f;
+                    vu.state().vf[1][0] = 1.0e-20f;
+                    vu.state().vf[2][0] = -1.0e-20f;
+                    vu.state().vf[5][0] = -4.0f;
+                    vu.state().vf[6][0] = 1.0f;
+                    vu.state().vi[1] = 0x080;
+                    vu.state().vi[2] = 0x080;
+                    vu.state().vi[3] = 0x001;
+                },
+                false, "subnormal MADD product + FMAND/FMEQ/FMOR must preserve bit-exact parity in fast/JIT");
+        });
+
+        tc.Run("VU1 specViReg safely rejects JR targeting another branch delay slot", [](TestCase &t)
+        {
+            Vu1Fixture fxRef, fxFast;
+            t.IsTrue(fxRef.initialize() && fxFast.initialize(), "fixtures should initialize");
+            auto loadProg = [](Vu1Fixture &fx)
+            {
+                auto makeBal = [](uint8_t linkVi, int16_t imm) -> uint32_t {
+                    return (0x21u << 25) | (static_cast<uint32_t>(linkVi & 0xFu) << 16) | (static_cast<uint32_t>(imm) & 0x7FFu);
+                };
+                // Pair 0: BAL vi15 -> pair 5 (helper), link=2; pair 1: delay;
+                // pair 2: IADDIU vi15, vi0, 10 (pair 9's delay slot); pair 3: IBNE vi0, vi0, +5 (static edge -> 9, never taken);
+                // pair 4: NOP (delay of IBNE); pair 5: JR vi15 (1st returns to 2, 2nd jumps to 10);
+                // pair 6: delay IADDIU vi3, vi3, 1; pair 7: [E]; pair 8: delay;
+                // pair 9: B +3 (-> 13); pair 10: delay IADDIU vi2, vi0, 11 (targeted by JR!);
+                // pair 11: B -5 (-> 7 [E]); pair 12: NOP (delay of 11); pair 13: IADDIU vi4, vi0, 22; pair 14: [E]; pair 15: delay.
+                writeVuInstructionPair(fx.code, 0u, makeBal(15u, 4), kVuUpperNop);            // 0 -> 5, link=2
+                writeVuInstructionPair(fx.code, 8u, makeVuIaddiu(1u, 0u, 1), kVuUpperNop);    // 1: delay
+                writeVuInstructionPair(fx.code, 16u, makeVuIaddiu(15u, 0u, 10), kVuUpperNop); // 2: vi15 = 10
+                writeVuInstructionPair(fx.code, 24u, makeVuIbne(0u, 0u, 5), kVuUpperNop);     // 3: static edge -> 9 (never taken)
+                writeVuInstructionPair(fx.code, 32u, 0u, kVuUpperNop);                        // 4: delay of IBNE
+                writeVuInstructionPair(fx.code, 40u, makeVuJr(15u), kVuUpperNop);             // 5: JR vi15
+                writeVuInstructionPair(fx.code, 48u, makeVuIaddiu(3u, 3u, 1), kVuUpperNop);   // 6: delay
+                writeVuInstructionPair(fx.code, 56u, 0u, kVuUpperNop | 0x40000000u);          // 7: [E]
+                writeVuInstructionPair(fx.code, 64u, 0u, kVuUpperNop);                        // 8: delay
+                writeVuInstructionPair(fx.code, 72u, makeVuBranch(3), kVuUpperNop);           // 9: B -> 13
+                writeVuInstructionPair(fx.code, 80u, makeVuIaddiu(2u, 0u, 11), kVuUpperNop);  // 10: delay of 9, JR target!
+                writeVuInstructionPair(fx.code, 88u, makeVuBranch(-5), kVuUpperNop);          // 11: B -> 7 [E]
+                writeVuInstructionPair(fx.code, 96u, 0u, kVuUpperNop);                        // 12: delay of 11
+                writeVuInstructionPair(fx.code, 104u, makeVuIaddiu(4u, 0u, 22), kVuUpperNop); // 13: target of 9 (unreached)
+                writeVuInstructionPair(fx.code, 112u, 0u, kVuUpperNop | 0x40000000u);         // 14: [E]
+                writeVuInstructionPair(fx.code, 120u, 0u, kVuUpperNop);                       // 15: delay
+            };
+            loadProg(fxRef);
+            loadProg(fxFast);
+            VU1Interpreter refVu, fastVu;
+            refVu.execute(fxRef.code, PS2_VU1_CODE_SIZE, fxRef.data, PS2_VU1_DATA_SIZE, fxRef.gs, &fxRef.mem, 0u, 0u, 0u, 64u);
+            fastVu.execute(fxFast.code, PS2_VU1_CODE_SIZE, fxFast.data, PS2_VU1_DATA_SIZE, fxFast.gs, &fxFast.mem, 0u, 0u, 0u, 200u);
+            t.Equals(fastVu.state().vi[2], static_cast<uint16_t>(11u), "JR landing on branch delay slot must execute pair 10");
+            t.Equals(fastVu.state().vi[2], refVu.state().vi[2], "JR landing on branch delay slot must match reference vi2");
+            t.Equals(fastVu.state().vi[3], refVu.state().vi[3], "JR delay slot count must match reference vi3");
+            t.Equals(fastVu.state().vi[4], refVu.state().vi[4], "JR landing on branch delay slot must not jump to pair 13");
+        });
+
+        tc.Run("VIF1 fast UNPACK handles V4_32 wrap, V3_16 signed/unsigned and V2_8", [](TestCase &t)
+        {
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "PS2Memory should initialize");
+            uint8_t *vuData = mem.getVU1Data();
+            std::memset(vuData, 0, PS2_VU1_DATA_SIZE);
+
+            // 1) V4_32 (cmd 0x6C) num=3 starting at qw 1022 -> writes qw 1022, 1023, 0 (wraps at 1024).
+            std::vector<uint32_t> pkt;
+            pkt.push_back(makeVifCmd(0x01u, 0u, 0x0101u)); // STCYCL cl=1 wl=1
+            pkt.push_back(makeVifCmd(0x6Cu, 3u, 1022u));   // UNPACK V4_32, num=3, addr=1022
+            for (uint32_t q = 0u; q < 3u; ++q)
+                for (uint32_t c = 0u; c < 4u; ++c)
+                    pkt.push_back(0x100u * (q + 1u) + c);
+            // 2) V3_16 signed (cmd 0x69, usn=0) + unsigned (usn=1 -> bit14) at qw 10 and 11.
+            pkt.push_back(makeVifCmd(0x69u, 1u, 10u));
+            pkt.push_back(0x0002FFFEu); // x=-2, y=2
+            pkt.push_back(0x0000FFFFu); // z=-1
+            pkt.push_back(makeVifCmd(0x69u, 1u, static_cast<uint16_t>(0x4000u | 11u)));
+            pkt.push_back(0x0002FFFEu); // x=65534, y=2
+            pkt.push_back(0x0000FFFFu); // z=65535
+            // 3) V2_8 unsigned (cmd 0x66, usn=1) at qw 12.
+            pkt.push_back(makeVifCmd(0x66u, 1u, static_cast<uint16_t>(0x4000u | 12u)));
+            pkt.push_back(0x000080FEu); // x=0xFE, y=0x80
+
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(pkt.data()),
+                                static_cast<uint32_t>(pkt.size() * sizeof(uint32_t)));
+
+            auto readU32At = [&](uint32_t qw, uint32_t lane) {
+                uint32_t v = 0u;
+                std::memcpy(&v, vuData + (qw * 16u) + (lane * 4u), 4u);
+                return v;
+            };
+            t.Equals(readU32At(1022u, 0u), 0x100u, "V4_32 qw 1022 lane 0");
+            t.Equals(readU32At(1023u, 3u), 0x203u, "V4_32 qw 1023 lane 3");
+            t.Equals(readU32At(0u, 2u), 0x302u, "V4_32 wrapped qw 0 lane 2");
+            t.Equals(readU32At(10u, 0u), 0xFFFFFFFEu, "V3_16 signed extends -2");
+            t.Equals(readU32At(10u, 2u), 0xFFFFFFFFu, "V3_16 signed extends -1");
+            t.Equals(readU32At(11u, 0u), 0x0000FFFEu, "V3_16 unsigned zero-extends 0xFFFE");
+            t.Equals(readU32At(11u, 2u), 0x0000FFFFu, "V3_16 unsigned zero-extends 0xFFFF");
+            t.Equals(readU32At(12u, 0u), 0x000000FEu, "V2_8 unsigned zero-extends 0xFE");
+            t.Equals(readU32At(12u, 1u), 0x00000080u, "V2_8 unsigned zero-extends 0x80");
         });
 
         tc.Run("reserved opcodes stop before executing or corrupting state", [](TestCase &t)

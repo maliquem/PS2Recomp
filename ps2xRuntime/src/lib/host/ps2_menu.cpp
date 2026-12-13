@@ -91,6 +91,7 @@ namespace
 
     // EE side: scePadRead parks in waitWhileMenuOpen while the menu is open.
     std::atomic<bool> g_open{false};
+    std::atomic<bool> g_pcHotkeyMode{false};
     bool g_comboHeld = false; // opened by Back+Start: the partner button's press must not close it again
     std::atomic<bool> g_parked{false};
     std::mutex g_pauseMutex;
@@ -1328,7 +1329,14 @@ scrollbarvertical sliderbar { background-color: #4a5070; border-radius: 4dp; }
     bool openShortcut(const SDL_Event &e)
     {
         if (e.type == SDL_EVENT_KEY_DOWN)
-            return !e.key.repeat && e.key.scancode == SDL_SCANCODE_ESCAPE;
+        {
+            if (e.key.repeat)
+                return false;
+            if (g_pcHotkeyMode.load(std::memory_order_relaxed))
+                return e.key.scancode == SDL_SCANCODE_F10 ||
+                       (e.key.scancode == SDL_SCANCODE_ESCAPE && (e.key.mod & SDL_KMOD_SHIFT));
+            return e.key.scancode == SDL_SCANCODE_ESCAPE;
+        }
         if (e.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN)
             return false;
         if (e.gbutton.button == SDL_GAMEPAD_BUTTON_GUIDE)
@@ -1383,6 +1391,8 @@ namespace ps2menu
 
     bool isOpen() { return g_open.load(std::memory_order_relaxed); }
     void close() { setOpen(false); }
+    void setPcHotkeyMode(bool on) { g_pcHotkeyMode.store(on, std::memory_order_relaxed); }
+    bool pcHotkeyMode() { return g_pcHotkeyMode.load(std::memory_order_relaxed); }
 }
 
 namespace ps2menu::host
@@ -1474,9 +1484,21 @@ namespace ps2menu::host
                     activate(0);
                 break;
             case SDL_SCANCODE_ESCAPE:
+                if (!e.key.repeat)
+                {
+                    if (g_pcHotkeyMode.load(std::memory_order_relaxed) && (e.key.mod & SDL_KMOD_SHIFT))
+                        setOpen(false);
+                    else
+                        back();
+                }
+                break;
             case SDL_SCANCODE_BACKSPACE:
                 if (!e.key.repeat)
                     back();
+                break;
+            case SDL_SCANCODE_F10:
+                if (!e.key.repeat && g_pcHotkeyMode.load(std::memory_order_relaxed))
+                    setOpen(false);
                 break;
             case SDL_SCANCODE_Q:
             case SDL_SCANCODE_PAGEUP: moveTab(-1); break;

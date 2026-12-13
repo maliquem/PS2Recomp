@@ -85,6 +85,7 @@ namespace
     X(vkBindBufferMemory)         \
     X(vkMapMemory)                \
     X(vkCmdCopyImageToBuffer)     \
+    X(vkCmdCopyBuffer)            \
     X(vkCreateShaderModule)       \
     X(vkDestroyShaderModule)      \
     X(vkCreateDescriptorSetLayout) \
@@ -204,6 +205,16 @@ namespace
         const float c = std::clamp(lin, 0.0f, 1.0f);
         const float s = (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
         return static_cast<uint8_t>(std::lround(std::clamp(s, 0.0f, 1.0f) * 255.0f));
+    }
+
+    // Detects in-frame self-FB local blur/interlace-deflicker sprites (Cs ~= Cd, e.g. Busin 0's 2-pass deflicker)
+    // so Smooth Motion redraws don't reject or ghost t=1 over t=0.5.
+    bool isSelfFbSpatialFilterDraw(const GSRedrawDraw &d, uint32_t snapPsm)
+    {
+        return d.hdKey == 0u && d.texFromGpuFb && !d.isTriangle && (d.hwKey & 3) != 0 &&
+               ((d.texMeta >> 6u) & 0x3Fu) == snapPsm &&
+               std::fabs(d.origX[0] - d.s[0]) <= 4.0f && std::fabs(d.origY[0] - d.t[0]) <= 4.0f &&
+               std::fabs(d.origX[1] - d.s[1]) <= 4.0f && std::fabs(d.origY[1] - d.t[1]) <= 4.0f;
     }
 }
 
@@ -372,6 +383,7 @@ struct VkPresenter::Impl
     HostBuf redrawEntriesBuf{};
     HostBuf redrawSlotsBuf{};
     HostBuf redrawDecodesBuf{};
+    HostBuf redrawClutStageBuf{};
     HostBuf redrawDummyBuf{};
     HostBuf redrawColorCopyBuf{};
     std::vector<GSRedrawDraw> placedDraws;
@@ -2025,6 +2037,7 @@ struct VkPresenter::Impl
         destroyHostBuf(redrawEntriesBuf);
         destroyHostBuf(redrawSlotsBuf);
         destroyHostBuf(redrawDecodesBuf);
+        destroyHostBuf(redrawClutStageBuf);
         destroyHostBuf(redrawDummyBuf);
         destroyHostBuf(redrawColorCopyBuf);
         olderPacket = {};
@@ -2197,7 +2210,10 @@ struct VkPresenter::Impl
             }
         }
 
-        constexpr size_t kDrawStride = 256u;
+        constexpr size_t kSpriteStride = sizeof(GpuSpriteDraw);
+        constexpr size_t kTriStride = sizeof(GpuTriangleDraw);
+        static_assert(kSpriteStride <= sizeof(GSRedrawDraw::gpuDraw), "GpuSpriteDraw fits in GSRedrawDraw");
+        static_assert(kTriStride <= sizeof(GSRedrawDraw::gpuDraw), "GpuTriangleDraw fits in GSRedrawDraw");
         redrawSpritesCpu.clear();
         redrawTrisCpu.clear();
         redrawEntriesCpu.clear();
@@ -2213,18 +2229,19 @@ struct VkPresenter::Impl
             else
                 ++spriteCount;
         }
-        redrawSpritesCpu.resize(std::max<size_t>(spriteCount, 1u) * kDrawStride, 0u);
-        redrawTrisCpu.resize(std::max<size_t>(triCount, 1u) * kDrawStride, 0u);
+        redrawSpritesCpu.resize(std::max<size_t>(spriteCount, 1u) * kSpriteStride, 0u);
+        redrawTrisCpu.resize(std::max<size_t>(triCount, 1u) * kTriStride, 0u);
         std::vector<uint32_t> spriteSlots(std::max<size_t>(spriteCount, 1u), 0u);
         std::vector<uint32_t> triSlots(std::max<size_t>(triCount, 1u), 0u);
         redrawEntriesCpu.reserve(placedDraws.size());
 
         struct TexKey
         {
-            uint32_t tbp0, texMeta, texDim, texaPacked;
+            uint32_t tbp0, texMeta, texDim, texaPacked, clutSlot;
             bool operator==(const TexKey &o) const
             {
-                return tbp0 == o.tbp0 && texMeta == o.texMeta && texDim == o.texDim && texaPacked == o.texaPacked;
+                return tbp0 == o.tbp0 && texMeta == o.texMeta && texDim == o.texDim &&
+                       texaPacked == o.texaPacked && clutSlot == o.clutSlot;
             }
         };
         struct TexKeyHash
@@ -2235,10 +2252,12 @@ struct VkPresenter::Impl
                 h ^= static_cast<uint64_t>(k.texMeta) << 17u;
                 h ^= static_cast<uint64_t>(k.texDim) * 0xBF58476D1CE4E5B9ull;
                 h ^= k.texaPacked;
+                h ^= static_cast<uint64_t>(k.clutSlot) * 0x94D049BB133111EBull;
                 return static_cast<size_t>(h);
             }
         };
         std::unordered_map<TexKey, uint32_t, TexKeyHash> atlasCache;
+        std::vector<std::pair<uint32_t, gshw::Decode>> stagedDecodes;
         int32_t atlasX = 0, atlasY = 0, atlasRowH = 0;
 
         uint32_t sIdx = 0u, tIdx = 0u;
@@ -2259,9 +2278,16 @@ struct VkPresenter::Impl
                 }
                 else
                 {
-                    if (d.vramTexInvalidated || (hdUploadIncomplete && d.hdKey != 0u))
+                    if (d.vramTexInvalidated)
+                    {
+                        if (isSelfFbSpatialFilterDraw(d, snap.psm))
+                            continue;
                         return false;
-                    const TexKey tk{d.tbp0, d.texMeta, d.texDim, d.texaPacked};
+                    }
+                    if (hdUploadIncomplete && d.hdKey != 0u)
+                        return false;
+                    const uint32_t drawClutSlot = (d.clutSnapSlot < snap.clutSlotCount) ? d.clutSnapSlot : 0u;
+                    const TexKey tk{d.tbp0, d.texMeta, d.texDim, d.texaPacked, drawClutSlot};
                     auto it = atlasCache.find(tk);
                     if (it != atlasCache.end())
                     {
@@ -2279,7 +2305,7 @@ struct VkPresenter::Impl
                         }
                         if (atlasY + th > gshw::kAtlasSize)
                             return false;
-                        redrawDecodes.push_back({atlasX, atlasY, tw, th, d.tbp0, d.texMeta, d.texDim, d.texaPacked, 0u, 0u});
+                        stagedDecodes.push_back({drawClutSlot, {atlasX, atlasY, tw, th, d.tbp0, d.texMeta, d.texDim, d.texaPacked, 0u, 0u}});
                         texSlot = static_cast<uint32_t>(atlasX) | (static_cast<uint32_t>(atlasY) << 16u);
                         atlasX += tw;
                         atlasRowH = std::max(atlasRowH, th);
@@ -2291,8 +2317,8 @@ struct VkPresenter::Impl
             uint32_t encodedIdx = 0u;
             if (d.isTriangle)
             {
-                void *dst = redrawTrisCpu.data() + size_t(tIdx) * kDrawStride;
-                std::memcpy(dst, d.gpuDraw, kDrawStride);
+                void *dst = redrawTrisCpu.data() + size_t(tIdx) * kTriStride;
+                std::memcpy(dst, d.gpuDraw, kTriStride);
                 if (!usedHd)
                     gshw::clearRedrawSubRect(true, dst);
                 triSlots[tIdx] = texSlot;
@@ -2301,8 +2327,8 @@ struct VkPresenter::Impl
             }
             else
             {
-                void *dst = redrawSpritesCpu.data() + size_t(sIdx) * kDrawStride;
-                std::memcpy(dst, d.gpuDraw, kDrawStride);
+                void *dst = redrawSpritesCpu.data() + size_t(sIdx) * kSpriteStride;
+                std::memcpy(dst, d.gpuDraw, kSpriteStride);
                 if (!usedHd)
                     gshw::clearRedrawSubRect(false, dst);
                 spriteSlots[sIdx] = texSlot;
@@ -2334,6 +2360,17 @@ struct VkPresenter::Impl
         if (redrawEntriesCpu.empty() || redrawRuns.empty())
             return false;
 
+        const bool hasMultiClut = std::any_of(stagedDecodes.begin(), stagedDecodes.end(),
+                                              [](const auto &p) { return p.first != 0u; });
+        if (hasMultiClut)
+        {
+            std::stable_sort(stagedDecodes.begin(), stagedDecodes.end(),
+                             [](const auto &a, const auto &b) { return a.first < b.first; });
+        }
+        redrawDecodes.reserve(stagedDecodes.size());
+        for (const auto &p : stagedDecodes)
+            redrawDecodes.push_back(p.second);
+
         const VkBufferUsageFlags ssboUsage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         const VkDeviceSize neededSlotBytes = (0x100000u + std::max<size_t>(triCount, 1u)) * sizeof(uint32_t);
         const VkDeviceSize neededDecodeBytes = std::max<size_t>(redrawDecodes.size(), 1u) * sizeof(gshw::Decode);
@@ -2343,6 +2380,8 @@ struct VkPresenter::Impl
             !ensureHostBuf(redrawSlotsBuf, neededSlotBytes, ssboUsage, true) ||
             !ensureHostBuf(redrawDecodesBuf, neededDecodeBytes, ssboUsage, true) ||
             !ensureHostBuf(redrawDummyBuf, 256u, ssboUsage, false) ||
+            (hasMultiClut && !ensureHostBuf(redrawClutStageBuf, 1024u,
+                                            ssboUsage | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false)) ||
             !ensureHostBuf(redrawColorCopyBuf, VkDeviceSize(outW) * outH * 4u,
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false))
             return false;
@@ -2358,7 +2397,7 @@ struct VkPresenter::Impl
 
         gshw::Buffers bufs{};
         bufs.vram = snap.vramBuffer;
-        bufs.clut = snap.clutBuffer;
+        bufs.clut = hasMultiClut ? reinterpret_cast<uint64_t>(redrawClutStageBuf.buf) : snap.clutBuffer;
         bufs.staging = reinterpret_cast<uint64_t>(redrawDummyBuf.buf);
         bufs.sprites = reinterpret_cast<uint64_t>(redrawSpritesBuf.buf);
         bufs.tris = reinterpret_cast<uint64_t>(redrawTrisBuf.buf);
@@ -2396,11 +2435,41 @@ struct VkPresenter::Impl
         batch.firstRun = 0u;
         batch.runCount = static_cast<uint32_t>(redrawRuns.size());
         batch.firstDecode = 0u;
-        batch.decodeCount = static_cast<uint32_t>(redrawDecodes.size());
+        batch.decodeCount = hasMultiClut ? 0u : static_cast<uint32_t>(redrawDecodes.size());
         batch.slot = gshw::kUiColorSlot;
         batch.zslot = gshw::kUiDepthSlot;
         batch.firstLoad = 0u;
         batch.loadCount = 0u;
+
+        if (hasMultiClut)
+        {
+            for (uint32_t start = 0u; start < static_cast<uint32_t>(stagedDecodes.size());)
+            {
+                const uint32_t clutSlot = stagedDecodes[start].first;
+                uint32_t end = start + 1u;
+                while (end < static_cast<uint32_t>(stagedDecodes.size()) && stagedDecodes[end].first == clutSlot)
+                    ++end;
+                VkMemoryBarrier preCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                preCopy.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+                preCopy.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+                vk.vkCmdPipelineBarrier(cmd,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                                            VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        0u, 1u, &preCopy, 0u, nullptr, 0u, nullptr);
+                const VkBufferCopy cp{VkDeviceSize(clutSlot) * 1024u, 0u, 1024u};
+                vk.vkCmdCopyBuffer(cmd, reinterpret_cast<VkBuffer>(snap.clutBuffer), redrawClutStageBuf.buf, 1u, &cp);
+                VkMemoryBarrier postCopy{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                postCopy.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+                postCopy.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                vk.vkCmdPipelineBarrier(cmd,
+                                        VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                        0u, 1u, &postCopy, 0u, nullptr, 0u, nullptr);
+                redrawRaster->decode(cmd, bufs, redrawDecodes.data(), start, end - start);
+                start = end;
+            }
+        }
 
         const bool recOk = redrawRaster->record(cmd, bufs, batch, redrawRuns.data(), redrawDecodes.data(), nullptr);
         if (!recOk)
@@ -3021,8 +3090,19 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
                 p.newerDrawSeq = packet->redraw->drawSequence;
                 if (p.olderPacket.redraw && p.newerPacket.redraw && !p.olderPacket.movie && !p.newerPacket.movie)
                 {
-                    const bool eligible = VkPresenter::isRedrawSnapshotSelfContained(*p.olderPacket.redraw) &&
-                                          VkPresenter::isRedrawSnapshotSelfContained(*p.newerPacket.redraw);
+                    bool eligible = false;
+                    uint32_t eligFail = 0u;
+                    if (p.olderPacket.redraw->hasTruncatedDraws || p.newerPacket.redraw->hasTruncatedDraws)
+                    {
+                        eligFail = 1u;
+                    }
+                    else
+                    {
+                        eligible = VkPresenter::isRedrawSnapshotSelfContained(*p.olderPacket.redraw) &&
+                                   VkPresenter::isRedrawSnapshotSelfContained(*p.newerPacket.redraw);
+                        if (!eligible)
+                            eligFail = 2u;
+                    }
                     if (eligible)
                     {
                         p.smoothFit = p.smoothMatcher.fit(*p.olderPacket.redraw, *p.newerPacket.redraw,
@@ -3037,11 +3117,14 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
                     }
                     static const bool s_smoothLog = [] { const char *v = std::getenv("PS2X_SMOOTH_LOG"); return v && *v && *v != '0'; }();
                     if (s_smoothLog)
-                        std::fprintf(stderr, "[smooth] fit ok=%d cam=%d matched=%u inliers=%u angle=%.2f trans=%.2f draws=%zu disp=0x%x->0x%x\n",
+                    {
+                        std::fprintf(stderr, "[smooth] fit ok=%d cam=%d matched=%u inliers=%u angle=%.2f trans=%.2f draws=%zu disp=0x%x->0x%x elig=%d fail=%u\n",
                                      p.smoothFitReady ? 1 : 0, p.smoothFit.hasCameraFit ? 1 : 0,
                                      p.smoothFit.matchedPairs, p.smoothFit.inlierPairs,
                                      p.smoothFit.camAngleDeg, p.smoothFit.camTrans, p.newerPacket.redraw->draws.size(),
-                                     p.olderPacket.redraw->displayFbp, p.newerPacket.redraw->displayFbp);
+                                     p.olderPacket.redraw->displayFbp, p.newerPacket.redraw->displayFbp,
+                                     eligible ? 1 : 0, eligFail);
+                    }
                 }
                 else
                 {
@@ -3110,7 +3193,10 @@ bool VkPresenter::isRedrawSnapshotSelfContained(const GSRedrawSnapshot &snap)
     for (const GSRedrawDraw &d : snap.draws)
     {
         if (d.vramTexInvalidated && d.hdKey == 0u)
-            return false;
+        {
+            if (!isSelfFbSpatialFilterDraw(d, snap.psm))
+                return false;
+        }
         if (coveredCount >= 192u)
             continue;
 

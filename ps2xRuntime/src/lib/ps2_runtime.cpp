@@ -664,18 +664,24 @@ PS2Runtime::~PS2Runtime()
 
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModule(std::string_view path, const void *arguments, uint32_t argumentSize)
 {
+    if (m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModule(path, arguments, argumentSize);
 }
 
 ps2x::iop::ModuleLoadResult PS2Runtime::loadIopModuleBuffer(uint32_t guestAddress, const void *arguments, uint32_t argumentSize)
 {
+    if (m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->loadModuleBuffer(guestAddress, arguments, argumentSize);
 }
 
 bool PS2Runtime::stopIopModule(int32_t moduleId, int32_t *result)
 {
+    if (m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
     auto scope = m_iopHost->enterCall(nullptr, m_memory.getRDRAM());
     return m_iopSubsystem->stopModule(moduleId, result);
 }
@@ -692,6 +698,8 @@ bool PS2Runtime::canBindIopRpc(uint32_t sid) const noexcept
 
 ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request)
 {
+    if (m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
     auto scope = m_iopHost->enterCall(ctx, rdram);
     request.callToken = scope.token();
     return m_iopSubsystem->handleRpc(request);
@@ -699,8 +707,23 @@ ps2x::iop::RpcResult PS2Runtime::handleIopRpc(uint8_t *rdram, R5900Context *ctx,
 
 void PS2Runtime::notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer)
 {
+    if (m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
     auto scope = m_iopHost->enterCall(nullptr, rdram);
     m_iopSubsystem->onSifTransfer(transfer);
+}
+
+void PS2Runtime::completeIopEeRpc(uint32_t completionToken,
+                                  uint32_t endFunction,
+                                  uint32_t endParameter,
+                                  uint32_t endGp)
+{
+    if (m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
+    if (m_iopSubsystem)
+    {
+        m_iopSubsystem->completeEeRpc(completionToken, endFunction, endParameter, endGp);
+    }
 }
 
 void PS2Runtime::advanceIopEeCycles(uint64_t eeCycles) noexcept
@@ -715,6 +738,8 @@ uint64_t PS2Runtime::iopIdleEeCycleHorizon() const noexcept
 
 void PS2Runtime::resetIop()
 {
+    if (m_eeScheduler)
+        m_eeScheduler->flushDeferredIopCycles();
     m_iopSubsystem->reset();
 }
 
@@ -798,6 +823,8 @@ bool PS2Runtime::syncCoreSubsystems()
     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
                                     { m_gs.processGIFPacket(data, size); });
     m_memory.setGifArbiter(&m_gifArbiter);
+    m_memory.setGifPacketCallback([this](const uint8_t *data, uint32_t size)
+                                  { m_gs.processGIFPacket(data, size); });
     m_memory.setDisplayFbpCallback([this](uint32_t fbpBlock)
                                    { m_gs.notifyDisplayFbp(fbpBlock); });
     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
@@ -1700,15 +1727,19 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
     // Every inter-function transfer is also a deterministic EE safe point.
     // Backward edges inside generated functions use eeCheckpointDue(), while
     // this charge bounds straight-line call chains that have no local loop.
-    m_guestUnwinding = m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles);
+    m_guestUnwinding = !m_suppressUnwind && m_eeScheduler && m_eeScheduler->checkpointDue(EeScheduler::kGuestDispatchCycles);
     if (m_guestUnwinding)
     {
         return false;
     }
 
+    uint32_t slot = 0u;
+    RecompiledFunction targetFn =
+        generatedFunctionTableSlot(targetPc, slot) ? g_ps2RecompiledFunctionTable[slot] : nullptr;
+
     if (!isCall)
     {
-        if (!hasFunction(targetPc))
+        if (targetFn == nullptr)
         {
             reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
         }
@@ -1718,7 +1749,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    if (!hasFunction(targetPc))
+    if (targetFn == nullptr)
     {
         reportMissingFunction(rdram, ctx, targetPc, sourcePc, kind, debugName);
 
@@ -1740,7 +1771,7 @@ bool PS2Runtime::dispatchGuestBranch(uint8_t *rdram,
         return false;
     }
 
-    RecompiledFunction targetFn = lookupFunction(targetPc);
+    pushDispatchPc(targetPc);
     const uint32_t entryPc = ctx->pc;
     targetFn(rdram, ctx, this);
 
@@ -2564,8 +2595,62 @@ void PS2Runtime::postEeEvent(EeEvent event)
 
 bool PS2Runtime::eeCheckpointDue(uint32_t cycles) noexcept
 {
+    if (m_suppressUnwind)
+        return false;
     m_guestUnwinding = m_eeScheduler->loopCheckpointDue(cycles);
     return m_guestUnwinding;
+}
+
+void PS2Runtime::callGuestSynchronously(uint32_t address, uint8_t *rdram, R5900Context *ctx, RecompiledFunction directFn)
+{
+    if (!rdram || !ctx)
+        return;
+    const uint32_t returnPc = GPR_U32(ctx, 31);
+    struct Guard
+    {
+        PS2Runtime *rt;
+        bool prevSuppress;
+        bool prevUnwinding;
+        ~Guard()
+        {
+            rt->m_guestUnwinding = prevUnwinding;
+            rt->m_suppressUnwind = prevSuppress;
+        }
+    } guard{this, m_suppressUnwind, m_guestUnwinding};
+    m_suppressUnwind = true;
+    ctx->pc = address;
+    bool reachedReturn = false;
+    for (int step = 0; step < 64 && !isStopRequested(); ++step)
+    {
+        RecompiledFunction fn = (step == 0 && directFn) ? directFn : lookupFunction(ctx->pc);
+        if (!fn)
+        {
+            static uint32_t s_missingLogCount = 0;
+            if (s_missingLogCount < 16u)
+            {
+                ++s_missingLogCount;
+                std::fprintf(stderr, "[runtime] callGuestSynchronously(0x%08x): missing fn at pc=0x%08x\n", address, ctx->pc);
+            }
+            break;
+        }
+        m_guestUnwinding = false;
+        fn(rdram, ctx, this);
+        if (ctx->pc == returnPc || ctx->pc == 0u)
+        {
+            reachedReturn = true;
+            break;
+        }
+    }
+    if (!reachedReturn && !isStopRequested())
+    {
+        static uint32_t s_budgetLogCount = 0;
+        if (s_budgetLogCount < 16u)
+        {
+            ++s_budgetLogCount;
+            std::fprintf(stderr, "[runtime] callGuestSynchronously(0x%08x): did not reach ra=0x%08x (stopped at pc=0x%08x)\n",
+                         address, returnPc, ctx->pc);
+        }
+    }
 }
 
 [[noreturn]] void PS2Runtime::eeWaitVSyncTicks(uint32_t ticks, uint32_t resumePc)

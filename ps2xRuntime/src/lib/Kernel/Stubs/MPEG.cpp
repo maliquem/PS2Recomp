@@ -565,6 +565,7 @@ namespace ps2_stubs
             bool sawInput = false;
             bool sawSequenceEnd = false;
             bool streamEnded = false;
+            bool nodataEnded = false;
             bool decoderFailed = false;
             uint64_t cdStreamGeneration = 0u;
             bool waitingForVideoSequenceHeader = true;
@@ -871,7 +872,12 @@ namespace ps2_stubs
 
         MpegPlaybackState &getPlaybackState(uint32_t mpegAddr)
         {
-            return g_mpeg_stub_state.playbackByMpeg[mpegAddr];
+            auto [it, inserted] = g_mpeg_stub_state.playbackByMpeg.try_emplace(mpegAddr);
+            if (inserted)
+            {
+                it->second.cdStreamGeneration = g_mpeg_stub_state.cdStreamGeneration;
+            }
+            return it->second;
         }
 
         MpegPlaybackState makeFreshPlaybackState()
@@ -1181,6 +1187,24 @@ namespace ps2_stubs
 
             playback.videoSequenceSyncBuffer.clear();
             flushDecoderIfEnded(playback);
+        }
+
+        bool findNodataCallback(uint32_t mpegAddr, MpegRegisteredCallback &out)
+        {
+            auto it = g_mpeg_stub_state.callbacksByMpeg.find(mpegAddr);
+            if (it == g_mpeg_stub_state.callbacksByMpeg.end())
+            {
+                return false;
+            }
+            for (const MpegRegisteredCallback &cb : it->second)
+            {
+                if (!cb.stream && cb.type == 1u && cb.func != 0u) // sceMpegCbNodata
+                {
+                    out = cb;
+                    return true;
+                }
+            }
+            return false;
         }
 
         void erasePssPrefix(MpegPlaybackState &playback, size_t count)
@@ -2006,7 +2030,13 @@ namespace ps2_stubs
     {
         const uint32_t mpegAddr = getRegU32(ctx, 4);
         const uint32_t dataAddr = getRegU32(ctx, 5);
-        const uint32_t byteCount = getRegU32(ctx, 6);
+        // PS2 libmpeg sceMpegAddBs transfers ((len + 19) / 16) * 16 bytes to IPU DMA;
+        // games like Busin 0 pass chunkSize - 0x13 so the QWC transfer matches chunkSize.
+        const int32_t rawLen = static_cast<int32_t>(getRegU32(ctx, 6));
+        const int64_t alignedLen = rawLen > -19 ? ((static_cast<int64_t>(rawLen) + 19) / 16) * 16 : 0;
+        const uint32_t byteCount = alignedLen > 0
+                                       ? static_cast<uint32_t>(std::min<int64_t>(alignedLen, static_cast<int64_t>(PS2_RAM_SIZE)))
+                                       : 0u;
 
         size_t copied = 0u;
         bool wakePictureWaiter = false;
@@ -2429,18 +2459,72 @@ namespace ps2_stubs
         {
             std::unique_lock<std::mutex> lock(g_mpeg_stub_mutex);
             MpegPlaybackState &playback = getPlaybackState(mpegAddr);
+            const bool cdStreamEof = g_mpeg_stub_state.currentCdStreamEofSeen &&
+                                     playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration;
             if (playback.decodedFrames.empty() &&
-                !g_mpeg_stub_state.currentCdStreamEofSeen &&
+                !cdStreamEof &&
                 !playback.streamEnded &&
                 !playback.decoderFailed)
             {
+                MpegRegisteredCallback nodataCb{};
+                if (runtime && findNodataCallback(mpegAddr, nodataCb) && runtime->hasFunction(nodataCb.func))
+                {
+                    lock.unlock();
+                    const uint32_t cbDataAddr = runtime->guestMalloc(16u, 16u);
+                    if (cbDataAddr != 0u)
+                    {
+                        mpegGuestWrite32(rdram, cbDataAddr + 0u, 1u); // sceMpegCbNodata
+                        mpegGuestWrite32(rdram, cbDataAddr + 4u, 0u);
+                        mpegGuestWrite32(rdram, cbDataAddr + 8u, 0u);
+                        mpegGuestWrite32(rdram, cbDataAddr + 12u, 0u);
+
+                        R5900Context cbCtx = *ctx;
+                        SET_GPR_U32(&cbCtx, 4, mpegAddr);
+                        SET_GPR_U32(&cbCtx, 5, cbDataAddr);
+                        SET_GPR_U32(&cbCtx, 6, nodataCb.data);
+                        SET_GPR_U32(&cbCtx, 7, 0u);
+                        SET_GPR_U32(&cbCtx, 29, 0u);
+                        SET_GPR_U32(&cbCtx, 31, 0u);
+                        cbCtx.pc = nodataCb.func;
+
+                        GuestInvocation inv{};
+                        inv.kind = GuestInvocationKind::RpcCallback;
+                        inv.context = cbCtx;
+                        inv.onComplete = [rdram, runtime, mpegAddr, cbDataAddr](const R5900Context &doneCtx, R5900Context &resumeCtx)
+                        {
+                            runtime->guestFree(cbDataAddr);
+                            if (static_cast<int32_t>(getRegU32(&doneCtx, 2)) == 0)
+                            {
+                                std::lock_guard<std::mutex> lk(g_mpeg_stub_mutex);
+                                MpegPlaybackState &pb = getPlaybackState(mpegAddr);
+                                pb.nodataEnded = true;
+                                pb.streamEnded = true;
+                                flushDecoderIfEnded(pb);
+                                if (pb.decodedFrames.empty())
+                                {
+                                    pb.presentationEndTickQ32 = std::numeric_limits<uint64_t>::max();
+                                }
+                            }
+                            sceMpegGetPicture(rdram, &resumeCtx, runtime);
+                        };
+                        inv.onCancel = [runtime, cbDataAddr]()
+                        {
+                            runtime->guestFree(cbDataAddr);
+                        };
+                        runtime->eeScheduler().invokeCurrent(std::move(inv));
+                        return;
+                    }
+                    lock.lock();
+                }
+
+                MpegPlaybackState &pbWait = getPlaybackState(mpegAddr);
                 if (g_mpeg_stub_state.getPictureWaitTraceCount < 32u)
                 {
                     PS2_IF_AGRESSIVE_LOGS({
                         std::cerr << "[MPEG:GetPicture] waiting for frames, mpeg=0x" << std::hex << mpegAddr
-                                  << std::dec << " ended=" << playback.streamEnded
-                                  << " failed=" << playback.decoderFailed
-                                  << " sawInput=" << playback.sawInput << std::endl;
+                                  << std::dec << " ended=" << pbWait.streamEnded
+                                  << " failed=" << pbWait.decoderFailed
+                                  << " sawInput=" << pbWait.sawInput << std::endl;
                     });
                     ++g_mpeg_stub_state.getPictureWaitTraceCount;
                 }
@@ -2457,6 +2541,7 @@ namespace ps2_stubs
                         }
                         sceMpegGetPicture(rdram, &resumeContext, runtime);
                     });
+                return;
             }
 
             if (!playback.decodedFrames.empty())
@@ -2523,6 +2608,10 @@ namespace ps2_stubs
                 width = playback.width;
                 height = playback.height;
                 frameCount = playback.picturesServed;
+                if (playback.nodataEnded)
+                {
+                    playback.presentationEndTickQ32 = std::numeric_limits<uint64_t>::max();
+                }
             }
         }
 
@@ -2598,8 +2687,9 @@ namespace ps2_stubs
         // be observed while more PSS data is still buffered, and a decoder
         // failure before producer EOF may still recover on a later sequence.
         const bool producerEnded =
-            g_mpeg_stub_state.currentCdStreamEofSeen &&
-            playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration;
+            (g_mpeg_stub_state.currentCdStreamEofSeen &&
+             playback.cdStreamGeneration == g_mpeg_stub_state.cdStreamGeneration) ||
+            playback.nodataEnded;
         const bool ended = producerEnded &&
                            (playback.streamEnded || (playback.decoderFailed && playback.sawInput));
         const uint64_t presentationEnd = playback.presentationEndTickQ32;

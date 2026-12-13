@@ -128,6 +128,8 @@ void EeScheduler::reset(uint8_t *rdram, const R5900Context &mainContext)
     m_pendingEeTimerInterrupts = 0u;
     m_eeCycle = 0u;
     m_sliceEndCycle = kDefaultTimeSliceCycles;
+    m_iopDeferredEeCycles = 0u;
+    m_iopIdleBudget = 0u;
     m_stopRequested.store(false, std::memory_order_release);
     m_checkpointPending.store(false, std::memory_order_release);
     m_pendingGsCallbacks = 0;
@@ -623,6 +625,7 @@ bool EeScheduler::loopCheckpointDue(uint32_t cycles) noexcept
     room = std::min(room, m_sliceEndCycle > m_eeCycle ? m_sliceEndCycle - m_eeCycle - 1u : 0u);
     const uint64_t timerQuiet = m_runtime.memory().eeTimerQuietCycles();
     room = std::min(room, timerQuiet != 0u ? timerQuiet - 1u : 0u);
+    flushDeferredIopCycles();
     room = std::min(room, m_runtime.iopIdleEeCycleHorizon());
 
     const uint64_t skip = room - room % step;
@@ -634,12 +637,38 @@ bool EeScheduler::loopCheckpointDue(uint32_t cycles) noexcept
     return false;
 }
 
+void EeScheduler::flushDeferredIopCycles() noexcept
+{
+    if (m_iopDeferredEeCycles != 0u)
+    {
+        const uint64_t deferred = m_iopDeferredEeCycles;
+        m_iopDeferredEeCycles = 0u;
+        m_iopIdleBudget = 0u;
+        m_runtime.advanceIopEeCycles(deferred);
+    }
+    else
+    {
+        m_iopIdleBudget = 0u;
+    }
+}
+
 void EeScheduler::accountCycles(uint32_t cycles) noexcept
 {
     const uint64_t elapsed = std::max<uint64_t>(1u, cycles);
     m_eeCycle += elapsed;
     m_pendingEeTimerInterrupts |= m_runtime.memory().advanceEeTimers(elapsed);
-    m_runtime.advanceIopEeCycles(elapsed);
+    if (elapsed <= m_iopIdleBudget)
+    {
+        m_iopDeferredEeCycles += elapsed;
+        m_iopIdleBudget -= elapsed;
+    }
+    else
+    {
+        const uint64_t total = m_iopDeferredEeCycles + elapsed;
+        m_iopDeferredEeCycles = 0u;
+        m_runtime.advanceIopEeCycles(total);
+        m_iopIdleBudget = m_runtime.iopIdleEeCycleHorizon();
+    }
     if (m_pendingEeTimerInterrupts != 0u)
     {
         m_checkpointPending.store(true, std::memory_order_release);
@@ -1489,19 +1518,20 @@ int EeScheduler::setIrqHandlerEnabled(bool dmac, int id, bool enabled)
 int EeScheduler::setIrqCauseEnabled(bool dmac, uint32_t cause, bool enabled)
 {
     assertExecutor();
-    if (cause < 32u)
+    if (cause >= 32u)
     {
-        uint32_t &mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
-        if (enabled)
-        {
-            mask |= 1u << cause;
-        }
-        else
-        {
-            mask &= ~(1u << cause);
-        }
+        return 0;
     }
-    return KE_OK;
+    uint32_t &mask = dmac ? m_enabledDmacMask : m_enabledIntcMask;
+    const uint32_t bit = 1u << cause;
+    const bool wasEnabled = (mask & bit) != 0u;
+    if (enabled)
+    {
+        mask |= bit;
+        return wasEnabled ? 0 : 1;
+    }
+    mask &= ~bit;
+    return wasEnabled ? 1 : 0;
 }
 
 void EeScheduler::dispatchIrq(bool dmac, uint32_t cause)
@@ -2546,6 +2576,13 @@ bool EeScheduler::stateQuiescent() const
 void EeScheduler::stateIo(ps2x::state::Archive &ar)
 {
     assertExecutor();
+    if (!ar.loading())
+        flushDeferredIopCycles();
+    else
+    {
+        m_iopDeferredEeCycles = 0u;
+        m_iopIdleBudget = 0u;
+    }
     if (!ar.loading() && !stateQuiescent())
         throw std::runtime_error("EE host continuation pending");
 

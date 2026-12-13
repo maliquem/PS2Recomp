@@ -309,6 +309,103 @@ namespace
         check(third.size() / 2u >= 1332u && third.size() / 2u <= 1334u, "ratio 1/3: a third of the music frames");
         check(std::equal(half.begin(), half.end(), full.begin()) && std::equal(third.begin(), third.end(), full.begin()),
               "and they are the same music, only made later");
+
+        // AutoDMA routed to kBusMusic advances inputLeft only on music ticks, without dropping samples.
+        int16_t block[512];
+        for (size_t i = 0; i < 256u; ++i)
+        {
+            block[i] = static_cast<int16_t>(100 + i);
+            block[256u + i] = static_cast<int16_t>(-100 - static_cast<int>(i));
+        }
+        const auto runAdma = [&](uint32_t ratio, size_t totalTicks)
+        {
+            auto s = makeSynth();
+            w(*s, 0x1B0u, 1u); // AutoDMA on core 0
+            s->setInputBus(0, Spu2Synth::kBusMusic);
+            s->setMusicRatio(ratio);
+            s->setInputBlock(0, reinterpret_cast<const uint8_t *>(block));
+            s->render(totalTicks);
+            return s;
+        };
+        const auto fullAdma = runAdma(0x10000u, 256u);
+        check(!fullAdma->hasPendingInput(0), "AutoDMA block finishes in 256 ticks at 1.0x");
+        const auto throttledAdma = runAdma(0x5555u, 256u);
+        check(throttledAdma->hasPendingInput(0), "AutoDMA block stays pending while music clock is throttled");
+        throttledAdma->render(515u);
+        check(!throttledAdma->hasPendingInput(0), "AutoDMA block completes after 256 music ticks");
+        const auto &fullOut = fullAdma->output(Spu2Synth::kBusMusic);
+        const auto &mOut = throttledAdma->output(Spu2Synth::kBusMusic);
+        check(fullOut.size() == 512u && mOut.size() >= 512u &&
+                  std::equal(fullOut.begin(), fullOut.end(), mOut.begin()),
+              "AutoDMA on music bus renders all 256 samples in order without skipping");
+    }
+
+    void testStatxResetAndDreq()
+    {
+        Spu2Synth s;
+        for (uint32_t core = 0u; core < 2u; ++core)
+        {
+            const uint32_t attrAddr = 0x1F90019Au + core * 0x400u;
+            const uint32_t statxAddr = 0x1F900344u + core * 0x400u;
+
+            // Reset/stop mode clears ATTR bits [5:4]; STATX & 0x7FF must read 0 so LIBSD reset does not time out.
+            s.write16(attrAddr, 0x0000u);
+            check((s.read16(statxAddr) & 0x07FFu) == 0u, "statx clears DREQ when ATTR DMA bits are zero");
+
+            // DMA write / read modes keep DREQ (bit 7) asserted together with the echoed ATTR mode bits.
+            s.write16(attrAddr, 0x0010u);
+            check(s.read16(statxAddr) == 0x0090u, "statx asserts DREQ for DMA write mode");
+            s.write16(attrAddr, 0x0020u);
+            check(s.read16(statxAddr) == 0x00A0u, "statx asserts DREQ for DMA read mode");
+        }
+    }
+
+    void testStoppedCaptureVoicesZeroRam()
+    {
+        auto s = makeSynth();
+        upload(*s, 0u, 0x07u, kFlat); // looping flat block (non-zero decoded samples)
+        for (uint32_t core = 0u; core < 2u; ++core)
+        {
+            for (const uint32_t v : {1u, 3u})
+                setVoice(*s, core, v, 0u);
+            keyOn(*s, core, (1u << 1u) | (1u << 3u));
+        }
+        // Run long enough for voices 1 & 3 to fill capture buffers and prime their FIFO/loop cache.
+        s->render(512u);
+
+        auto readCaptureHalfwords = [&](uint32_t halfwordAddr, uint32_t count)
+        {
+            std::vector<int16_t> out(count, 0);
+            w(*s, 0x1A8u, static_cast<uint16_t>(halfwordAddr >> 16u));
+            w(*s, 0x1AAu, static_cast<uint16_t>(halfwordAddr & 0xFFFFu));
+            s->dmaRead(0, reinterpret_cast<uint8_t *>(out.data()), count * 2u);
+            return out;
+        };
+
+        const uint32_t capBases[4] = {0x400u, 0x600u, 0xC00u, 0xE00u};
+        for (uint32_t base : capBases)
+        {
+            const auto buf = readCaptureHalfwords(base, 512u);
+            const bool anyNonZero = std::any_of(buf.begin(), buf.end(), [](int16_t x) { return x != 0; });
+            check(anyNonZero, "active voice 1/3 should populate capture RAM at 0x" + std::to_string(base));
+        }
+
+        // Stop voices 1 & 3, let them reach kStopped with pitch == 0 (the fast-skip criteria for other voices),
+        // then render a full 512-sample capture ring and verify every capture slot is zeroed.
+        for (uint32_t core = 0u; core < 2u; ++core)
+            keyOff(*s, core, (1u << 1u) | (1u << 3u));
+        s->render(2200u); // release shift 10 -> reaches 0 in 2048 samples
+        for (uint32_t core = 0u; core < 2u; ++core)
+            for (const uint32_t v : {1u, 3u})
+                w(*s, core * 0x400u + v * 0x10u + 0x4u, 0u); // pitch = 0
+        s->render(512u);
+
+        for (uint32_t base : capBases)
+        {
+            const auto buf = readCaptureHalfwords(base, 512u);
+            const bool allZero = std::all_of(buf.begin(), buf.end(), [](int16_t x) { return x == 0; });
+            check(allZero, "stopped voice 1/3 with pitch=0 must still zero capture RAM at 0x" + std::to_string(base));
+        }
     }
 }
 
@@ -321,6 +418,8 @@ int main()
     testInputBlock();
     testReverbAndBuses();
     testMusicClock();
+    testStatxResetAndDreq();
+    testStoppedCaptureVoicesZeroRam();
     if (g_failed != 0)
     {
         std::cout << g_failed << " spu2 synth checks failed\n";

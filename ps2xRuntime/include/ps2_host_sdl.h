@@ -149,4 +149,42 @@ namespace ps2host
     // EE thread, from scePadRead: while the pause menu is open, blocks up to `timeoutMs` and returns true
     // (the caller loops, checking for a stop request); returns false at once when the menu is closed.
     bool waitWhileMenuOpen(int timeoutMs);
+
+    // Thread-safe host viewport snapshot for exact mouse -> PS2 UI coordinate mapping.
+    struct ViewportInfo
+    {
+        float winW = 1280.0f;
+        float winH = 720.0f;
+        float fbW = 1280.0f;
+        float fbH = 720.0f;
+        float vpX = 0.0f; // in framebuffer pixels
+        float vpY = 0.0f;
+        float vpW = 1280.0f;
+        float vpH = 720.0f;
+        float contentAspect = 4.0f / 3.0f;
+        bool separateUi = false;
+    };
+    ViewportInfo viewportInfo();
+
+    // Thread-safe mouse capture & OS cursor visibility requests (applied on the SDL main thread).
+    void setRelativeMouseMode(bool enabled);
+    bool relativeMouseMode();
+    void setSystemCursorVisible(bool visible);
+
+    // Swappable custom pointer overlay base (drawn in drawOverlay on top of the game, below ps2_menu).
+    struct PointerOverlayState
+    {
+        bool visible = false;
+        float x = 0.0f; // SDL logical window coordinates
+        float y = 0.0f;
+        bool hoveredInteractive = false;
+        bool pressed = false;
+        uint8_t style = 0;
+    };
+    using PointerOverlayDrawFn = void (*)(const PointerOverlayState &state,
+                                          const ViewportInfo &vp,
+                                          void *imguiDrawList,
+                                          void *userData);
+    void setPointerOverlayState(const PointerOverlayState &state);
+    void setPointerOverlayDrawCallback(PointerOverlayDrawFn fn, void *userData = nullptr);
 }

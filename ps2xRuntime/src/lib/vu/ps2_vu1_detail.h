@@ -58,4 +58,20 @@ static inline uint8_t vuNormalizeFmacExactResult(float &value, long double exact
     return flags;
 }
 
+static inline float vuEsin(float value)
+{
+    constexpr float coefficients[] = {
+        1.0f,
+        -0.166666567325592f,
+        0.008333025500178f,
+        -0.000198074136279f,
+        0.000002601886990f};
+
+    const float squared = value * value;
+    float polynomial = coefficients[4];
+    for (int index = 3; index >= 0; --index)
+        polynomial = coefficients[index] + squared * polynomial;
+    return value * polynomial;
+}
+
 #endif

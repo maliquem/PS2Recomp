@@ -43,6 +43,17 @@ namespace ps2x::iop::detail
         {
             return executeGuestFunction(address, a0, a1, a2, a3, gp);
         }
+        [[nodiscard]] virtual uint32_t executeRpcFunction(uint32_t address,
+                                                          uint32_t a0,
+                                                          uint32_t a1,
+                                                          uint32_t a2,
+                                                          uint32_t a3,
+                                                          uint32_t gp,
+                                                          int32_t queueThreadId)
+        {
+            (void)queueThreadId;
+            return executeGuestFunction(address, a0, a1, a2, a3, gp);
+        }
     };
 
     class IopRpcBridge
@@ -81,6 +92,7 @@ namespace ps2x::iop::detail
         IopKernel &m_kernel;
         std::unordered_map<uint32_t, RpcServer> m_servers;
         uint32_t m_nextDmaId = 1u;
-        bool m_sifInitialized = false;
+        uint32_t m_nextEeRpcToken = 1u;
+        bool m_sifInitialized = true;
     };
 }

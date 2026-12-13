@@ -83,9 +83,10 @@ namespace ps2_stubs
         };
 
         std::mutex g_mcStateMutex;
-        int32_t g_mcNextFd = 1;
+        int32_t g_mcNextFd = 0;
         int32_t g_mcLastCmd = 0;
         bool g_mcCommandPending = false;
+        int32_t g_mcPendingBusyPolls = 0;
         int32_t g_mcLastResult = 0;
         std::unordered_map<int32_t, McOpenFile> g_mcFiles;
         std::array<McPortState, 2> g_mcPorts{};
@@ -365,6 +366,7 @@ namespace ps2_stubs
             g_mcLastCmd = cmd;
             g_mcLastResult = result;
             g_mcCommandPending = true;
+            g_mcPendingBusyPolls = 1;
         }
 
         void closeMcFilesLocked()
@@ -410,19 +412,14 @@ namespace ps2_stubs
                 return kMcResultUpLimitHandle;
             }
 
-            for (int attempt = 0; attempt < 0x10000; ++attempt)
+            for (int32_t fd = 0; fd < static_cast<int32_t>(kMcMaxOpenFiles); ++fd)
             {
-                if (g_mcNextFd <= 0)
-                {
-                    g_mcNextFd = 1;
-                }
-
-                const int32_t fd = g_mcNextFd++;
                 if (g_mcFiles.find(fd) != g_mcFiles.end())
                 {
                     continue;
                 }
 
+                g_mcNextFd = fd + 1;
                 g_mcFiles.emplace(fd, McOpenFile{file, port, hostPath});
                 return fd;
             }
@@ -634,10 +631,11 @@ namespace ps2_stubs
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             closeMcFilesLocked();
-            g_mcNextFd = 1;
+            g_mcNextFd = 0;
             g_mcLastCmd = 0;
             g_mcLastResult = 0;
             g_mcCommandPending = false;
+            g_mcPendingBusyPolls = 0;
             for (McPortState &state : g_mcPorts)
             {
                 state.currentDir = "/";
@@ -921,10 +919,11 @@ namespace ps2_stubs
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             closeMcFilesLocked();
-            g_mcNextFd = 1;
+            g_mcNextFd = 0;
             g_mcLastCmd = 0;
             g_mcLastResult = 0;
             g_mcCommandPending = false;
+            g_mcPendingBusyPolls = 0;
             for (McPortState &state : g_mcPorts)
             {
                 state.currentDir = "/";
@@ -1192,15 +1191,26 @@ namespace ps2_stubs
 
     void sceMcSync(uint8_t *rdram, R5900Context *ctx, PS2Runtime *runtime)
     {
+        const int32_t mode = static_cast<int32_t>(getRegU32(ctx, 4));
         const uint32_t cmdPtr = getRegU32(ctx, 5);
         const uint32_t resultPtr = getRegU32(ctx, 6);
         int32_t cmd = 0;
         int32_t result = 0;
         bool hadPending = false;
+        bool stillBusy = false;
         {
             std::lock_guard<std::mutex> lock(g_mcStateMutex);
             hadPending = g_mcCommandPending;
-            g_mcCommandPending = false;
+            if (hadPending && mode != 0 && g_mcPendingBusyPolls > 0)
+            {
+                --g_mcPendingBusyPolls;
+                stillBusy = true;
+            }
+            else if (hadPending)
+            {
+                g_mcCommandPending = false;
+                g_mcPendingBusyPolls = 0;
+            }
             cmd = g_mcLastCmd;
             result = g_mcLastResult;
         }
@@ -1210,6 +1220,12 @@ namespace ps2_stubs
         if (!hadPending)
         {
             setReturnS32(ctx, -1);
+            return;
+        }
+
+        if (stillBusy)
+        {
+            setReturnS32(ctx, 0);
             return;
         }
 

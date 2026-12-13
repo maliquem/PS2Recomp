@@ -225,6 +225,14 @@ namespace ps2x::iop
         m_impl->emulator.onSifTransfer(transfer);
     }
 
+    void IopSubsystem::completeEeRpc(uint32_t completionToken,
+                                     uint32_t endFunction,
+                                     uint32_t endParameter,
+                                     uint32_t endGp)
+    {
+        m_impl->emulator.completeEeRpc(completionToken, endFunction, endParameter, endGp);
+    }
+
     uint32_t IopSubsystem::allocateMemory(uint32_t size, uint32_t alignment)
     {
         return m_impl->emulator.allocateMemory(size, alignment);

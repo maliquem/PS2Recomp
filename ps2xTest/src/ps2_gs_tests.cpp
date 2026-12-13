@@ -7871,5 +7871,290 @@ void register_ps2_gs_tests()
                 }
             }
         });
+
+        tc.Run("Vulkan HW deferred LoadClut flushes before 1x fallback draw and before VRAM overwrite", [](TestCase &t)
+        {
+            auto vk = GSVulkanBackend::CreateIfAvailable();
+            if (!vk || !vk->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            vk->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            vk->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            constexpr uint32_t kFbp = 0u;
+            constexpr uint32_t kClutAPage = 10u; // block 320
+            constexpr uint32_t kClutBPage = 11u; // block 352
+            constexpr uint32_t kTexPage = 12u;   // block 384
+
+            auto uploadClut = [&](uint32_t cbp, uint32_t colorRgba)
+            {
+                std::vector<uint32_t> entries(16u, colorRgba);
+                GSTransferCommand tr{};
+                tr.direction = 0u;
+                tr.bitbltbuf = {0u, 0u, 0u, cbp, 1u, GS_PSM_CT32};
+                tr.trxpos = {0u, 0u, 0u, 0u, 0u};
+                tr.trxreg = {8u, 2u};
+                vk->BeginTransfer(tr);
+                vk->UploadImage(reinterpret_cast<const uint8_t *>(entries.data()),
+                                static_cast<uint32_t>(entries.size() * sizeof(uint32_t)));
+            };
+
+            // Upload 16x16 PSMT4 texture where every pixel has index 1 (0x11 per byte).
+            {
+                std::vector<uint8_t> tex(16u * 16u / 2u, 0x11u);
+                GSTransferCommand tr{};
+                tr.direction = 0u;
+                tr.bitbltbuf = {0u, 0u, 0u, kTexPage * 32u, 1u, GS_PSM_T4};
+                tr.trxpos = {0u, 0u, 0u, 0u, 0u};
+                tr.trxreg = {16u, 16u};
+                vk->BeginTransfer(tr);
+                vk->UploadImage(tex.data(), static_cast<uint32_t>(tex.size()));
+            }
+
+            const uint32_t kRed = 0x800000F0u;
+            const uint32_t kGreen = 0x8000F000u;
+            const uint32_t kBlue = 0x80F00000u;
+            uploadClut(kClutAPage * 32u, kRed);
+            uploadClut(kClutBPage * 32u, kGreen);
+
+            auto makeIndexedSprite = [&](uint32_t fbp, float x0, float y0, float x1, float y1,
+                                         uint32_t cbp, uint32_t cld, uint64_t colclamp)
+            {
+                GSPrimitiveBatch b{};
+                b.vertexCount = 2u;
+                b.state.prim.type = GS_PRIM_SPRITE;
+                b.state.prim.tme = true;
+                b.state.prim.fst = true;
+                b.state.colclamp = colclamp;
+                b.state.context.frame = {fbp, 1u, GS_PSM_CT32, 0u};
+                b.state.context.zbuf = {100u, GS_PSM_Z16S, true};
+                b.state.context.scissor = {0u, 63u, 0u, 63u};
+                b.state.context.test = (1ull << 17u);
+                b.state.context.tex0.tbp0 = kTexPage * 32u;
+                b.state.context.tex0.tbw = 1u;
+                b.state.context.tex0.psm = GS_PSM_T4;
+                b.state.context.tex0.tw = 4u;
+                b.state.context.tex0.th = 4u;
+                b.state.context.tex0.tcc = 1u;
+                b.state.context.tex0.tfx = 1u; // decal
+                b.state.context.tex0.cbp = cbp;
+                b.state.context.tex0.cpsm = GS_PSM_CT32;
+                b.state.context.tex0.csm = 0u;
+                b.state.context.tex0.csa = 0u;
+                b.state.context.tex0.cld = cld;
+                b.state.textureWidth = 16u;
+                b.state.textureHeight = 16u;
+                b.vertices[0] = {x0, y0, 0.0, 0x80, 0x80, 0x80, 0x80, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                b.vertices[1] = {x1, y1, 0.0, 0x80, 0x80, 0x80, 0x80, 1.0f, 0.0f, 0.0f, 16u * 16u, 16u * 16u, 0};
+                return b;
+            };
+
+            // (1) Load CLUT A (red) and draw a normal HW sprite at x=[0,16).
+            GSTex0Reg tex0A{};
+            tex0A.psm = GS_PSM_T4;
+            tex0A.cbp = kClutAPage * 32u;
+            tex0A.cpsm = GS_PSM_CT32;
+            tex0A.cld = 1u;
+            vk->LoadClut(tex0A, GSTexClutReg{});
+            vk->Submit(makeIndexedSprite(kFbp, 0.0f, 0.0f, 16.0f, 16.0f, kClutAPage * 32u, 1u, 1u));
+
+            // Now defer LoadClut B (green) and immediately draw an indexed sprite via 1x compute fallback (colclamp=0).
+            GSTex0Reg tex0B = tex0A;
+            tex0B.cbp = kClutBPage * 32u;
+            vk->LoadClut(tex0B, GSTexClutReg{});
+            vk->Submit(makeIndexedSprite(kFbp, 16.0f, 0.0f, 32.0f, 16.0f, kClutBPage * 32u, 0u, 0u));
+
+            GSPresentationRequest req{};
+            req.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0x80u);
+            req.smode2 = 1ull;
+            req.dispfb2 = makeDispFb(kFbp, 1u, GS_PSM_CT32, 0u, 0u);
+            req.display2 = makeDisplay(0u, 0u, 0u, 0u, 63u, 63u);
+
+            const PresentationFrame f1 = vk->Present(req);
+            t.IsTrue(f1.width >= 64u && f1.height >= 64u, "deferred LoadClut 1x-fallback frame valid");
+            const uint32_t s1 = f1.width / 64u;
+            const uint8_t *pxA = &f1.pixels[(size_t(8u * s1) * f1.width + 8u * s1) * 4u];
+            const uint8_t *pxB = &f1.pixels[(size_t(8u * s1) * f1.width + 24u * s1) * 4u];
+            t.IsTrue(pxA[0] > 200u && pxA[1] < 32u, "first HW sprite uses CLUT A (red)");
+            t.IsTrue(pxB[1] > 200u && pxB[0] < 32u, "1x fallback sprite sees deferred CLUT B (green), not stale CLUT A");
+
+            // (2) Upload CLUT C (blue) at page 11, defer LoadClut C, then overwrite page 11 via a solid draw BEFORE
+            // any indexed draw consumes CLUT C; the subsequent indexed draw must still see blue.
+            uploadClut(kClutBPage * 32u, kBlue);
+            vk->LoadClut(tex0B, GSTexClutReg{});
+
+            GSPrimitiveBatch overwriteClut{};
+            overwriteClut.vertexCount = 2u;
+            overwriteClut.state.prim.type = GS_PRIM_SPRITE;
+            overwriteClut.state.colclamp = 1u;
+            overwriteClut.state.context.frame = {kClutBPage, 1u, GS_PSM_CT32, 0u};
+            overwriteClut.state.context.zbuf = {100u, GS_PSM_Z16S, true};
+            overwriteClut.state.context.scissor = {0u, 63u, 0u, 63u};
+            overwriteClut.state.context.test = (1ull << 17u);
+            overwriteClut.vertices[0] = {0.0f, 0.0f, 0.0, 0, 0, 0, 0x80, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+            overwriteClut.vertices[1] = {64.0f, 32.0f, 0.0, 0, 0, 0, 0x80, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+            vk->Submit(overwriteClut);
+
+            vk->Submit(makeIndexedSprite(kFbp, 32.0f, 0.0f, 48.0f, 16.0f, kClutBPage * 32u, 0u, 1u));
+            const PresentationFrame f2 = vk->Present(req);
+            const uint32_t s2 = f2.width / 64u;
+            const uint8_t *pxC = &f2.pixels[(size_t(8u * s2) * f2.width + 40u * s2) * 4u];
+            t.IsTrue(pxC[2] > 200u && pxC[0] < 32u && pxC[1] < 32u,
+                     "deferred LoadClut flushes before a batch overwrites CLUT VRAM pages");
+
+            // (3) Savestate load clears m_fbpSceneState / m_zOwners; verify 1-slot caches are invalidated
+            //     so a subsequent draw to the same fbpBlock/zbp does not dereference freed map nodes.
+            std::vector<uint8_t> vkState;
+            {
+                ps2x::state::Archive saveAr(vkState);
+                vk->stateIo(saveAr);
+            }
+            {
+                ps2x::state::Archive loadAr(vkState.data(), vkState.size());
+                vk->stateIo(loadAr);
+            }
+            vk->Submit(makeIndexedSprite(kFbp, 0.0f, 16.0f, 16.0f, 32.0f, kClutBPage * 32u, 0u, 1u));
+            const PresentationFrame f3 = vk->Present(req);
+            t.IsTrue(f3.width >= 64u && f3.height >= 64u,
+                     "draw to same FBP/ZBP after GSVulkanBackend::stateIo load succeeds safely");
+        });
+
+        tc.Run("GS MTGS async GIF/SIGNAL parity and non-Vulkan HostGpuContext destructor safety", [](TestCase &t)
+        {
+            struct FakeGpuBackend final : GSRasterBackend
+            {
+                GSCpuBackend m_inner;
+                const GSHostGpuContext *HostGpuContext() const override
+                {
+                    static const GSHostGpuContext kDummy{};
+                    return &kDummy;
+                }
+                void Initialize(uint8_t *vram, uint32_t vramSize) override { m_inner.Initialize(vram, vramSize); }
+                void Reset() override { m_inner.Reset(); }
+                void Submit(const GSPrimitiveBatch &batch) override { m_inner.Submit(batch); }
+                void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override { m_inner.LoadClut(tex0, texclut); }
+                void BeginTransfer(const GSTransferCommand &command) override { m_inner.BeginTransfer(command); }
+                void UploadImage(const uint8_t *data, uint32_t sizeBytes) override { m_inner.UploadImage(data, sizeBytes); }
+                void Flush() override { m_inner.Flush(); }
+                void TextureFlush() override { m_inner.TextureFlush(); }
+                void Sync(GSSyncReason reason) override { m_inner.Sync(reason); }
+                PresentationFrame Present(const GSPresentationRequest &request) override { return m_inner.Present(request); }
+                bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override { return m_inner.ClearFramebuffer(context, rgba); }
+                uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override { return m_inner.ConsumeLocalToHostBytes(dst, maxBytes); }
+                uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override { return m_inner.ReadVram(psm, base, bw, x, y); }
+                void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override { m_inner.WriteVram(psm, base, bw, x, y, value); }
+                void SnapshotVram(std::vector<uint8_t> &out) const override { m_inner.SnapshotVram(out); }
+                GSTransferSnapshot GetTransferSnapshot() const override { return m_inner.GetTransferSnapshot(); }
+            };
+
+            std::vector<uint8_t> vramSync(PS2_GS_VRAM_SIZE, 0u);
+            std::vector<uint8_t> vramAsync(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regsSync{};
+            GSRegisters regsAsync{};
+            std::mutex mtxSync;
+            std::mutex mtxAsync;
+
+            GS gsSync;
+            gsSync.init(vramSync.data(), static_cast<uint32_t>(vramSync.size()), &regsSync, &mtxSync);
+
+            // Build a packed A+D GIF packet setting SIGNAL, FINISH, LABEL.
+            std::vector<uint8_t> sigPkt;
+            appendU64(sigPkt, makeGifTag(3u, GIF_FMT_PACKED, 1u, true));
+            appendU64(sigPkt, 0x0Eull);
+            appendGifAd(sigPkt, (0xFFFFFFFFull << 32) | 0x12345678ull, GS_REG_SIGNAL);
+            appendGifAd(sigPkt, 1ull, GS_REG_FINISH);
+            appendGifAd(sigPkt, (0xFFFFFFFFull << 32) | 0xCAFEBABEull, GS_REG_LABEL);
+
+            const uint64_t bitblt = (1ull << 16) | (1ull << 48);
+            const uint64_t trxpos = 0ull;
+            const uint64_t trxreg = (2ull << 0) | (2ull << 32);
+            const uint64_t trxdir = 0ull;
+            const uint8_t pixels[16] = {
+                0x11, 0x22, 0x33, 0x80, 0x44, 0x55, 0x66, 0x80,
+                0x77, 0x88, 0x99, 0x80, 0xAA, 0xBB, 0xCC, 0x80,
+            };
+
+            gsSync.processGIFPacket(sigPkt.data(), static_cast<uint32_t>(sigPkt.size()));
+            gsSync.uploadImageNative(bitblt, trxpos, trxreg, trxdir, pixels, sizeof(pixels));
+            t.IsTrue(gsSync.processNativePackedGIFPacket(sigPkt.data(), static_cast<uint32_t>(sigPkt.size())),
+                     "sync processNativePackedGIFPacket succeeds");
+
+            {
+                // Intentionally destroy gsAsync without calling setRasterBackend(nullptr):
+                // ~GS() must stop and join GsAsyncWorker before m_backend is destroyed.
+                GS gsAsync;
+                gsAsync.init(vramAsync.data(), static_cast<uint32_t>(vramAsync.size()), &regsAsync, &mtxAsync);
+                gsAsync.setRasterBackend(std::make_unique<FakeGpuBackend>());
+
+                gsAsync.processGIFPacket(sigPkt.data(), static_cast<uint32_t>(sigPkt.size()));
+                // SIGNAL/FINISH/LABEL must be immediately visible on GameThread even before draining the worker.
+                t.Equals(regsAsync.siglblid, regsSync.siglblid, "MTGS async SIGNAL/LABEL updates privRegs synchronously");
+                t.Equals(regsAsync.csr & 0x3ull, regsSync.csr & 0x3ull, "MTGS async SIGNAL/FINISH sets CSR bits synchronously");
+
+                gsAsync.uploadImageNative(bitblt, trxpos, trxreg, trxdir, pixels, sizeof(pixels));
+                t.IsTrue(gsAsync.processNativePackedGIFPacket(sigPkt.data(), static_cast<uint32_t>(sigPkt.size())),
+                         "MTGS async processNativePackedGIFPacket validates and enqueues");
+                t.IsFalse(gsAsync.processNativePackedGIFPacket(pixels, 4u),
+                          "MTGS async processNativePackedGIFPacket rejects short packet synchronously");
+
+                // Drain via ReadVram and verify uploaded pixels match sync exactly.
+                for (uint32_t y = 0u; y < 2u; ++y)
+                    for (uint32_t x = 0u; x < 2u; ++x)
+                        t.Equals(gsAsync.ReadVram(GS_PSM_CT32, 0u, 1u, x, y),
+                                 gsSync.ReadVram(GS_PSM_CT32, 0u, 1u, x, y),
+                                 "MTGS async uploadImageNative matches sync VRAM");
+            }
+
+            // Verify FIFO-ordered committed display state prevents presenting an uncommitted DISPFB flip:
+            // Frame 1 committed on FBP 0 (green); GameThread then mutates live dispfb2 to FBP 70 (black)
+            // WITHOUT calling notifyDisplayFbp(70*32) yet -> Present must still show committed FBP 0 (green).
+            {
+                std::vector<uint8_t> vramC(PS2_GS_VRAM_SIZE, 0u);
+                GSRegisters regsC{};
+                std::mutex mtxC;
+                regsC.pmode = makePmode(0u, 1u, 1u, 0u, 0u, 0x80u);
+                regsC.smode2 = 1ull;
+                regsC.dispfb2 = makeDispFb(0u, 10u, GS_PSM_CT32, 0u, 0u);
+                regsC.display2 = makeDisplay(0u, 0u, 0u, 0u, 63u, 63u);
+
+                GS gsC;
+                gsC.init(vramC.data(), static_cast<uint32_t>(vramC.size()), &regsC, &mtxC);
+                gsC.setRasterBackend(std::make_unique<FakeGpuBackend>());
+                gsC.writeRegister(GS_REG_SCISSOR_1, (63ull << 16u) | (63ull << 48u));
+                gsC.writeRegister(GS_REG_FRAME_1, makeFrame(0u, 10u, GS_PSM_CT32, 0u));
+                t.IsTrue(gsC.clearFramebufferContext(0u, 0x8000E000u), "clear FBP 0 green");
+                gsC.writeRegister(GS_REG_FRAME_1, makeFrame(70u, 10u, GS_PSM_CT32, 0u));
+                t.IsTrue(gsC.clearFramebufferContext(0u, 0x800000E0u), "clear FBP 70 red");
+
+                // Commit FBP 0 via notifyDisplayFbp and drain so committedDisp points to FBP 0.
+                gsC.notifyDisplayFbp(0u);
+                (void)gsC.ReadVram(GS_PSM_CT32, 0u, 10u, 0u, 0u); // drains worker
+
+                // Simulate GameThread flipping live dispfb2 to FBP 70 before worker processes FBP 70's commit.
+                {
+                    std::lock_guard<std::mutex> lk(mtxC);
+                    regsC.dispfb2 = makeDispFb(70u, 10u, GS_PSM_CT32, 0u, 0u);
+                }
+                gsC.latchHostPresentationFrame(0u, false, 1u);
+                std::vector<uint8_t> px;
+                uint32_t w = 0u, h = 0u;
+                t.IsTrue(gsC.copyLatchedHostPresentationFrame(px, w, h) && w >= 64u && h >= 64u,
+                         "MTGS committed display latch succeeds");
+                const uint8_t *p1 = &px[(size_t(8u) * w + 8u) * 4u];
+                t.IsTrue(p1[1] > 180u && p1[0] < 32u,
+                         "MTGS Present stays on committed FBP 0 (green) until FBP 70 notifyDisplayFbp completes");
+
+                // Now commit FBP 70 via notifyDisplayFbp, drain, and verify Present flips to FBP 70 (red).
+                gsC.notifyDisplayFbp(70u * 32u);
+                (void)gsC.ReadVram(GS_PSM_CT32, 70u * 32u, 10u, 0u, 0u);
+                gsC.latchHostPresentationFrame(0u, false, 2u);
+                t.IsTrue(gsC.copyLatchedHostPresentationFrame(px, w, h) && w >= 64u && h >= 64u,
+                         "MTGS committed display latch after FBP 70 commit succeeds");
+                const uint8_t *p2 = &px[(size_t(8u) * w + 8u) * 4u];
+                t.IsTrue(p2[0] > 180u && p2[1] < 32u,
+                         "MTGS Present advances to FBP 70 (red) once notifyDisplayFbp completes in order");
+            }
+        });
     });
 }

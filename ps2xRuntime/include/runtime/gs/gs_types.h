@@ -473,6 +473,8 @@ struct GSRedrawDraw
     uint32_t frameEpoch = 0u;
     uint32_t texWriteGen = 0u;
     uint64_t clutWriteGen = 0u;
+    uint64_t clutSnapId = 0u;
+    uint32_t clutSnapSlot = 0u;
     bool usesVramTex = false;
     std::array<GSVertexSource, 3> sources{};
     float origX[3]{};
@@ -499,6 +501,7 @@ struct GSRedrawSnapshot
     bool hasTruncatedDraws = false;
     uint64_t vramBuffer = 0u;
     uint64_t clutBuffer = 0u;
+    uint32_t clutSlotCount = 1u;
     std::shared_ptr<const void> memoryLease;
     std::string hdPackDir;
     std::string hdGameId;

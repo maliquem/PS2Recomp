@@ -27,6 +27,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,50 @@ namespace
     ps2host::SmoothMotionPacer g_smoothPacer;
     bool g_smoothWasActive = false;
     float g_lastContentAspect = 0.0f;
+
+    std::mutex g_viewportMutex;
+    ps2host::ViewportInfo g_viewportInfo{};
+    std::atomic<bool> g_wantRelativeMouse{false};
+    bool g_appliedRelativeMouse = false;
+    std::atomic<bool> g_wantSystemCursor{true};
+    bool g_appliedSystemCursor = true;
+    bool g_windowFocused = true;
+    bool g_hiddenWindow = false;
+
+    std::mutex g_pointerMutex;
+    ps2host::PointerOverlayState g_pointerState{};
+    ps2host::PointerOverlayDrawFn g_pointerDrawFn = nullptr;
+    void *g_pointerUserData = nullptr;
+
+    void publishViewportInfo(float contentAspect)
+    {
+        if (!g_window)
+            return;
+        int winW = 1280, winH = 720, fbW = 1280, fbH = 720;
+        SDL_GetWindowSize(g_window, &winW, &winH);
+        SDL_GetWindowSizeInPixels(g_window, &fbW, &fbH);
+        winW = std::max(1, winW);
+        winH = std::max(1, winH);
+        fbW = std::max(1, fbW);
+        fbH = std::max(1, fbH);
+        const float activeAspect = (contentAspect > 0.1f)
+                                       ? contentAspect
+                                       : (g_presenter ? ps2post::resolveTargetAspect() : (4.0f / 3.0f));
+        const OutputRect vp = letterboxAspect(static_cast<float>(fbW), static_cast<float>(fbH), activeAspect);
+        ps2host::ViewportInfo info;
+        info.winW = static_cast<float>(winW);
+        info.winH = static_cast<float>(winH);
+        info.fbW = static_cast<float>(fbW);
+        info.fbH = static_cast<float>(fbH);
+        info.vpX = vp.x;
+        info.vpY = vp.y;
+        info.vpW = vp.w;
+        info.vpH = vp.h;
+        info.contentAspect = activeAspect;
+        info.separateUi = ps2post::isUiSeparationActive();
+        std::lock_guard<std::mutex> lock(g_viewportMutex);
+        g_viewportInfo = info;
+    }
 
     double queryDisplayRefreshHz()
     {
@@ -180,6 +225,10 @@ namespace ps2host
     bool openWindow(const char *title, int width, int height, GS &gs)
     {
         const bool hidden = envFlag("PS2X_HIDDEN_WINDOW");
+        g_hiddenWindow = hidden;
+        g_windowFocused = !hidden;
+        g_appliedRelativeMouse = false;
+        g_appliedSystemCursor = true;
         if (!hidden)
             ps2cfg::writeTemplateIfMissing(); // test runs leave the player's folder alone
         // Visible windows follow the player file (default on); hidden runs are measurements and do not sync.
@@ -289,6 +338,7 @@ namespace ps2host
         }
 
         g_windowReady.store(true, std::memory_order_relaxed);
+        publishViewportInfo(0.0f);
         g_nextFrameNs = SDL_GetTicksNS();
         return true;
     }
@@ -297,6 +347,12 @@ namespace ps2host
     {
         g_windowReady.store(false, std::memory_order_relaxed);
         g_lastContentAspect = 0.0f;
+        if (g_window && g_appliedRelativeMouse)
+            SDL_SetWindowRelativeMouseMode(g_window, false);
+        g_appliedRelativeMouse = false;
+        if (!g_appliedSystemCursor)
+            SDL_ShowCursor();
+        g_appliedSystemCursor = true;
         ps2menu::host::shutdown();
         ps2gameui::shutdown();
         ps2gameui::prepareShutdownTextures();
@@ -344,6 +400,12 @@ namespace ps2host
         SDL_Event e;
         while (SDL_PollEvent(&e))
         {
+            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat &&
+                e.key.scancode == SDL_SCANCODE_RETURN && (e.key.mod & SDL_KMOD_ALT))
+            {
+                toggleFullscreen(true);
+                continue; // Enter is Start/Confirm: Alt+Enter must never reach game or menu
+            }
             ps2input::handleEvent(e);
             switch (e.type)
             {
@@ -370,18 +432,17 @@ namespace ps2host
                 if (g_presenter)
                     g_presenter->requestResize();
                 break;
+            case SDL_EVENT_WINDOW_FOCUS_GAINED:
+                g_windowFocused = true;
+                break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
+                g_windowFocused = false;
                 for (auto &k : g_keys)
                     k.store(0, std::memory_order_relaxed);
                 break;
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.repeat)
                     break;
-                if (e.key.scancode == SDL_SCANCODE_RETURN && (e.key.mod & SDL_KMOD_ALT))
-                {
-                    toggleFullscreen(true);
-                    continue; // Enter is Start: Alt+Enter must not reach the game or the menu
-                }
                 if (ps2menu::isOpen())
                     break; // F3/F11 are bindable: the menu (key capture) gets them
                 if (e.key.scancode == SDL_SCANCODE_F11)
@@ -392,6 +453,8 @@ namespace ps2host
             default:
                 break;
             }
+            if (!ps2menu::isOpen() && ps2input::handleCaptureEvent(e))
+                continue; // in-game native remapping capture owns this event
             if (ps2menu::host::handleEvent(e))
                 continue; // the menu took it (open, or its shortcut)
             if (ps2gameui::handleEvent(e))
@@ -406,6 +469,27 @@ namespace ps2host
             }
         }
         const bool menuOpen = ps2menu::isOpen();
+        if (g_window)
+        {
+            const bool effRel = !menuOpen && g_windowFocused && !g_hiddenWindow &&
+                                !ps2input::isCaptureActive() &&
+                                g_wantRelativeMouse.load(std::memory_order_relaxed);
+            if (effRel != g_appliedRelativeMouse)
+            {
+                SDL_SetWindowRelativeMouseMode(g_window, effRel);
+                g_appliedRelativeMouse = effRel;
+            }
+            const bool effSysCursor = menuOpen || g_hiddenWindow || !g_windowFocused ||
+                                      (!effRel && g_wantSystemCursor.load(std::memory_order_relaxed));
+            if (effSysCursor != g_appliedSystemCursor)
+            {
+                if (effSysCursor)
+                    SDL_ShowCursor();
+                else
+                    SDL_HideCursor();
+                g_appliedSystemCursor = effSysCursor;
+            }
+        }
         if (menuOpen)
             for (auto &k : g_keys)
                 k.store(0, std::memory_order_relaxed);
@@ -659,6 +743,7 @@ namespace ps2host
         const float activeAspect = (g_lastContentAspect > 0.1f)
                                        ? g_lastContentAspect
                                        : (g_presenter ? ps2post::resolveTargetAspect() : (4.0f / 3.0f));
+        publishViewportInfo(activeAspect);
         const OutputRect hudVp = letterboxAspect(static_cast<float>(std::max(1, hudW)),
                                                  static_cast<float>(std::max(1, hudH)),
                                                  activeAspect);
@@ -670,8 +755,18 @@ namespace ps2host
                                hudVp.w,
                                hudVp.h);
 
+        PointerOverlayState ptrState{};
+        PointerOverlayDrawFn ptrDraw = nullptr;
+        void *ptrUser = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(g_pointerMutex);
+            ptrState = g_pointerState;
+            ptrDraw = g_pointerDrawFn;
+            ptrUser = g_pointerUserData;
+        }
         const bool menu = ps2menu::isOpen();
-        if (g_imguiFrameBegun || g_showRate || menu)
+        const bool drawPointer = !menu && ptrState.visible;
+        if (g_imguiFrameBegun || g_showRate || menu || drawPointer)
         {
             if (imguiBeginFrame())
             {
@@ -684,6 +779,32 @@ namespace ps2host
                                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
                     ImGui::Text("%.0f FPS  %.0f VPS", g_fps, g_vps);
                     ImGui::End();
+                }
+                if (drawPointer)
+                {
+                    ImDrawList *fg = ImGui::GetForegroundDrawList();
+                    if (ptrDraw)
+                    {
+                        ptrDraw(ptrState, viewportInfo(), fg, ptrUser);
+                    }
+                    else if (fg)
+                    {
+                        // Base placeholder pointer until custom game artwork is configured via setPointerOverlayDrawCallback.
+                        const float s = ptrState.pressed ? 0.94f : 1.0f;
+                        const ImVec2 p0(ptrState.x, ptrState.y);
+                        const ImVec2 p1(ptrState.x + 15.0f * s, ptrState.y + 11.0f * s);
+                        const ImVec2 p2(ptrState.x + 7.5f * s, ptrState.y + 12.0f * s);
+                        const ImVec2 p3(ptrState.x + 4.5f * s, ptrState.y + 19.0f * s);
+                        const ImU32 shadow = IM_COL32(10, 8, 6, 200);
+                        const ImU32 fill = ptrState.hoveredInteractive ? IM_COL32(250, 238, 198, 248) : IM_COL32(236, 232, 224, 242);
+                        const ImU32 outline = IM_COL32(28, 22, 16, 255);
+                        const ImVec2 sh[4] = {ImVec2(p0.x + 1.5f, p0.y + 1.5f), ImVec2(p1.x + 1.5f, p1.y + 1.5f),
+                                              ImVec2(p2.x + 1.5f, p2.y + 1.5f), ImVec2(p3.x + 1.5f, p3.y + 1.5f)};
+                        const ImVec2 pts[4] = {p0, p1, p2, p3};
+                        fg->AddConvexPolyFilled(sh, 4, shadow);
+                        fg->AddConvexPolyFilled(pts, 4, fill);
+                        fg->AddPolyline(pts, 4, outline, ImDrawFlags_Closed, 1.5f);
+                    }
                 }
                 ps2menu::host::render();
                 ImGui::Render();
@@ -717,5 +838,39 @@ namespace ps2host
             g_presenter->setVsync(on);
         else if (g_renderer)
             SDL_SetRenderVSync(g_renderer, on ? 1 : 0);
+    }
+
+    ViewportInfo viewportInfo()
+    {
+        std::lock_guard<std::mutex> lock(g_viewportMutex);
+        return g_viewportInfo;
+    }
+
+    void setRelativeMouseMode(bool enabled)
+    {
+        g_wantRelativeMouse.store(enabled, std::memory_order_relaxed);
+    }
+
+    bool relativeMouseMode()
+    {
+        return g_wantRelativeMouse.load(std::memory_order_relaxed);
+    }
+
+    void setSystemCursorVisible(bool visible)
+    {
+        g_wantSystemCursor.store(visible, std::memory_order_relaxed);
+    }
+
+    void setPointerOverlayState(const PointerOverlayState &state)
+    {
+        std::lock_guard<std::mutex> lock(g_pointerMutex);
+        g_pointerState = state;
+    }
+
+    void setPointerOverlayDrawCallback(PointerOverlayDrawFn fn, void *userData)
+    {
+        std::lock_guard<std::mutex> lock(g_pointerMutex);
+        g_pointerDrawFn = fn;
+        g_pointerUserData = userData;
     }
 }

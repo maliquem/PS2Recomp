@@ -154,7 +154,9 @@ struct alignas(16) R5900Context
         std::memset(this, 0, sizeof(*this));
 
         // Initialize VU0 registers
+        vu0_vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
         vu0_q = 1.0f; // Q register usually initialized to 1.0
+        vu0_r = _mm_castsi128_ps(_mm_set1_epi32(0x3F800000));
 
         // Reset COP0 registers
         cop0_random = 47; // Start at maximum value
@@ -381,6 +383,8 @@ public:
     RecompiledFunction lookupFunction(uint32_t address);
     bool hasFunction(uint32_t address) const;
     bool isGuestUnwinding() const { return m_guestUnwinding; }
+    // Run a short guest helper synchronously from a C++ hook without triggering EE unwind checkpoints.
+    void callGuestSynchronously(uint32_t address, uint8_t *rdram, R5900Context *ctx, RecompiledFunction directFn = nullptr);
     bool enterGuestDrawTag(uint32_t entryPc,
                            uint32_t currentPc,
                            uint32_t returnPc,
@@ -533,6 +537,10 @@ private:
     [[nodiscard]] bool canBindIopRpc(uint32_t sid) const noexcept;
     [[nodiscard]] ps2x::iop::RpcResult handleIopRpc(uint8_t *rdram, R5900Context *ctx, ps2x::iop::RpcRequest request);
     void notifyIopSifTransfer(uint8_t *rdram, const ps2x::iop::SifTransfer &transfer);
+    void completeIopEeRpc(uint32_t completionToken,
+                          uint32_t endFunction,
+                          uint32_t endParameter,
+                          uint32_t endGp);
     void advanceIopEeCycles(uint64_t eeCycles) noexcept;
     [[nodiscard]] uint64_t iopIdleEeCycleHorizon() const noexcept;
     void resetIop();
@@ -565,6 +573,7 @@ private:
     std::unique_ptr<EeScheduler> m_eeScheduler;
     // Set while generated code returns to the scheduler without having finished (EE executor only).
     bool m_guestUnwinding = false;
+    bool m_suppressUnwind = false;
     mutable std::mutex m_eeKernelStateMutex;
     std::unordered_map<int, std::vector<EeExitHandlerRegistration>> m_eeExitHandlers;
     std::unordered_map<uint32_t, uint32_t> m_eeSyscallOverrides;

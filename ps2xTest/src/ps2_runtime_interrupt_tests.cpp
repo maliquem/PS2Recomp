@@ -587,25 +587,31 @@ void register_ps2_runtime_interrupt_tests()
             setRegU32(disableIntcCtx, 4, 2u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1B), env.rdram.data(), &disableIntcCtx, &env.runtime),
                      "negative iDisableIntc syscall id should dispatch");
-            t.Equals(getRegS32(disableIntcCtx, 2), KE_OK, "negative iDisableIntc should return KE_OK");
+            t.Equals(getRegS32(disableIntcCtx, 2), 1, "negative iDisableIntc should return 1 when state changes");
 
             R5900Context enableIntcCtx{};
             setRegU32(enableIntcCtx, 4, 2u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1A), env.rdram.data(), &enableIntcCtx, &env.runtime),
                      "negative iEnableIntc syscall id should dispatch");
-            t.Equals(getRegS32(enableIntcCtx, 2), KE_OK, "negative iEnableIntc should return KE_OK");
+            t.Equals(getRegS32(enableIntcCtx, 2), 1, "negative iEnableIntc should return 1 when state changes");
+
+            R5900Context redundantEnableIntcCtx{};
+            setRegU32(redundantEnableIntcCtx, 4, 2u);
+            t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1A), env.rdram.data(), &redundantEnableIntcCtx, &env.runtime),
+                     "redundant negative iEnableIntc syscall id should dispatch");
+            t.Equals(getRegS32(redundantEnableIntcCtx, 2), 0, "negative iEnableIntc should return 0 when already enabled");
 
             R5900Context disableDmacCtx{};
             setRegU32(disableDmacCtx, 4, 5u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1D), env.rdram.data(), &disableDmacCtx, &env.runtime),
                      "negative iDisableDmac syscall id should dispatch");
-            t.Equals(getRegS32(disableDmacCtx, 2), KE_OK, "negative iDisableDmac should return KE_OK");
+            t.Equals(getRegS32(disableDmacCtx, 2), 1, "negative iDisableDmac should return 1 when state changes");
 
             R5900Context enableDmacCtx{};
             setRegU32(enableDmacCtx, 4, 5u);
             t.IsTrue(callSyscall(static_cast<uint32_t>(-0x1C), env.rdram.data(), &enableDmacCtx, &env.runtime),
                      "negative iEnableDmac syscall id should dispatch");
-            t.Equals(getRegS32(enableDmacCtx, 2), KE_OK, "negative iEnableDmac should return KE_OK");
+            t.Equals(getRegS32(enableDmacCtx, 2), 1, "negative iEnableDmac should return 1 when state changes");
 
             R5900Context setEventFlagCtx{};
             setRegU32(setEventFlagCtx, 4, static_cast<uint32_t>(eid));

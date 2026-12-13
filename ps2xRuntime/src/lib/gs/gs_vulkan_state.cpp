@@ -91,6 +91,10 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_hdrLights.clear();
         m_fbpSceneState.clear();
         m_zOwners.clear();
+        m_lastFbpStateKey = UINT32_MAX;
+        m_lastFbpStatePtr = nullptr;
+        m_lastZOwnerKey = UINT32_MAX;
+        m_lastZOwnerPtr = nullptr;
         m_zSnapCmds.clear();
         invalidateDepthSnapsUnlocked(false);
         m_sceneZTarget = {};
@@ -102,6 +106,8 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
         m_redrawDraws.clear();
         m_redrawUnsupported = false;
         m_redrawClutGen.fill(0u);
+        m_redrawClutDirty = true;
+        m_redrawClutCurrentId = 0u;
         m_drawTagHashCache.clear();
         m_drawTagGpuWrittenPages.fill(0ull);
         m_gpuVramDirtyForCpu = false;
@@ -114,8 +120,14 @@ void GSVulkanBackend::stateIo(ps2x::state::Archive &ar)
     }
 }
 
+namespace ps2gs_internal
+{
+    void drainAsyncForBackend(const GSRasterBackend *backend);
+}
+
 void GSVulkanBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, uint32_t cbp1)
 {
+    ps2gs_internal::drainAsyncForBackend(this);
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_cmds.empty() || !m_batchDraws.empty() || m_batchHw == 2 || !m_deferredUploads.empty() ||
         m_activeTransferContiguous)
@@ -131,6 +143,7 @@ void GSVulkanBackend::SetClutStateForTests(const uint8_t *clut, uint32_t cbp0, u
 
 void GSVulkanBackend::SyncVramForTests(uint8_t *clutOut)
 {
+    ps2gs_internal::drainAsyncForBackend(this);
     std::lock_guard<std::mutex> lock(m_mutex);
     syncGpuToCpuUnlocked();
     waitForInFlightUnlocked();

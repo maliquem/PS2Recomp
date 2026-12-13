@@ -899,8 +899,10 @@ void SmoothMotionMatcher::place(const GSRedrawSnapshot &newer, const GSCameraDat
                 anyWorld = true;
                 const Vec3 pNew{d.sources[i].pos[0], d.sources[i].pos[1], d.sources[i].pos[2]};
                 const Vec3 pOldEst = applyMatT(fitResult.R, pNew - Vec3{fitResult.t[0], fitResult.t[1], fitResult.t[2]});
+                GSCameraData camProjOnly = olderCam;
+                camProjOnly.clipSpace = false;
                 float ox = 0.0f, oy = 0.0f, oq = 1.0f;
-                if (!projectWorld(olderCam, pOldEst, ox, oy, oq))
+                if (!projectWorld(camProjOnly, pOldEst, ox, oy, oq))
                 {
                     allOk = false;
                     break;

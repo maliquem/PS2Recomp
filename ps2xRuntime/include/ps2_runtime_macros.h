@@ -394,7 +394,7 @@ static inline uint8_t Ps2FastRead8(const uint8_t *rdram, uint32_t addr)
 static inline uint16_t Ps2FastRead16(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint16_t)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint16_t))) [[unlikely]]
     {
         uint8_t wrapped[sizeof(uint16_t)];
         for (uint32_t i = 0; i < sizeof(uint16_t); ++i)
@@ -414,7 +414,7 @@ static inline uint16_t Ps2FastRead16(const uint8_t *rdram, uint32_t addr)
 static inline uint32_t Ps2FastRead32(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint32_t)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint32_t))) [[unlikely]]
     {
         uint8_t wrapped[sizeof(uint32_t)];
         for (uint32_t i = 0; i < sizeof(uint32_t); ++i)
@@ -434,7 +434,7 @@ static inline uint32_t Ps2FastRead32(const uint8_t *rdram, uint32_t addr)
 static inline uint64_t Ps2FastRead64(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint64_t)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint64_t))) [[unlikely]]
     {
         uint8_t wrapped[sizeof(uint64_t)];
         for (uint32_t i = 0; i < sizeof(uint64_t); ++i)
@@ -454,7 +454,7 @@ static inline uint64_t Ps2FastRead64(const uint8_t *rdram, uint32_t addr)
 static inline __m128i Ps2FastRead128(const uint8_t *rdram, uint32_t addr)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i))) [[unlikely]]
     {
         alignas(16) uint8_t wrapped[sizeof(__m128i)];
         for (uint32_t i = 0; i < sizeof(__m128i); ++i)
@@ -479,7 +479,7 @@ static inline void Ps2FastWrite8(uint8_t *rdram, uint32_t addr, uint8_t value)
 static inline void Ps2FastWrite16(uint8_t *rdram, uint32_t addr, uint16_t value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint16_t)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint16_t))) [[unlikely]]
     {
         uint8_t wrapped[sizeof(uint16_t)];
         std::memcpy(wrapped, &value, sizeof(value));
@@ -495,7 +495,7 @@ static inline void Ps2FastWrite16(uint8_t *rdram, uint32_t addr, uint16_t value)
 static inline void Ps2FastWrite32(uint8_t *rdram, uint32_t addr, uint32_t value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint32_t)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint32_t))) [[unlikely]]
     {
         uint8_t wrapped[sizeof(uint32_t)];
         std::memcpy(wrapped, &value, sizeof(value));
@@ -511,7 +511,7 @@ static inline void Ps2FastWrite32(uint8_t *rdram, uint32_t addr, uint32_t value)
 static inline void Ps2FastWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint64_t)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(uint64_t))) [[unlikely]]
     {
         uint8_t wrapped[sizeof(uint64_t)];
         std::memcpy(wrapped, &value, sizeof(value));
@@ -527,7 +527,7 @@ static inline void Ps2FastWrite64(uint8_t *rdram, uint32_t addr, uint64_t value)
 static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 {
     const uint32_t offset = addr & PS2_RAM_MASK;
-    if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i)))
+    if (!Ps2FastRangeIsContiguous(offset, sizeof(__m128i))) [[unlikely]]
     {
         alignas(16) uint8_t wrapped[sizeof(__m128i)];
         std::memcpy(wrapped, &value, sizeof(value));
@@ -554,39 +554,39 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
 
 #define READ8(addr) ([&]() -> uint8_t {                       \
     uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load8(rdram, ctx, _addr)                   \
-        : FAST_READ8(_addr); }())
+    if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]     \
+        return runtime->Load8(rdram, ctx, _addr);             \
+    return FAST_READ8(_addr); }())
 
 #define READ16(addr) ([&]() -> uint16_t {                     \
     uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load16(rdram, ctx, _addr)                  \
-        : FAST_READ16(_addr); }())
+    if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]     \
+        return runtime->Load16(rdram, ctx, _addr);            \
+    return FAST_READ16(_addr); }())
 
 #define READ32(addr) ([&]() -> uint32_t {                     \
     uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load32(rdram, ctx, _addr)                  \
-        : FAST_READ32(_addr); }())
+    if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]     \
+        return runtime->Load32(rdram, ctx, _addr);            \
+    return FAST_READ32(_addr); }())
 
 #define READ64(addr) ([&]() -> uint64_t {                     \
     uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load64(rdram, ctx, _addr)                  \
-        : FAST_READ64(_addr); }())
+    if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]     \
+        return runtime->Load64(rdram, ctx, _addr);            \
+    return FAST_READ64(_addr); }())
 
 #define READ128(addr) ([&]() -> __m128i {                     \
     uint32_t _addr = (uint32_t)(addr);                        \
-    return PS2Runtime::isSpecialAddress(_addr)                \
-        ? runtime->Load128(rdram, ctx, _addr)                 \
-        : FAST_READ128(_addr); }())
+    if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]     \
+        return runtime->Load128(rdram, ctx, _addr);           \
+    return FAST_READ128(_addr); }())
 
 #define WRITE8(addr, val)                                                            \
     do                                                                               \
     {                                                                                \
         uint32_t _addr = (addr);                                                     \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
+        if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]                        \
             runtime->Store8(rdram, ctx, _addr, (val));                               \
         else                                                                         \
         {                                                                            \
@@ -599,7 +599,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
     do                                                                                 \
     {                                                                                  \
         uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
+        if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]                          \
             runtime->Store16(rdram, ctx, _addr, (val));                                \
         else                                                                           \
         {                                                                              \
@@ -612,7 +612,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
     do                                                                                 \
     {                                                                                  \
         uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
+        if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]                          \
             runtime->Store32(rdram, ctx, _addr, (val));                                \
         else                                                                           \
         {                                                                              \
@@ -625,7 +625,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
     do                                                                                 \
     {                                                                                  \
         uint32_t _addr = (addr);                                                       \
-        if (PS2Runtime::isSpecialAddress(_addr))                                       \
+        if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]                          \
             runtime->Store64(rdram, ctx, _addr, (val));                                \
         else                                                                           \
         {                                                                              \
@@ -639,7 +639,7 @@ static inline void Ps2FastWrite128(uint8_t *rdram, uint32_t addr, __m128i value)
     {                                                                                \
         uint32_t _addr = (addr);                                                     \
         __m128i _value = (val);                                                      \
-        if (PS2Runtime::isSpecialAddress(_addr))                                     \
+        if (PS2Runtime::isSpecialAddress(_addr)) [[unlikely]]                        \
             runtime->Store128(rdram, ctx, _addr, _value);                            \
         else                                                                         \
         {                                                                            \

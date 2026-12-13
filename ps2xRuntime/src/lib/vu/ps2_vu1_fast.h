@@ -102,6 +102,7 @@ namespace ps2x::vu1fast
         FL_FCAND,
         FL_FCOR,
         FL_B,
+        FL_JALR,
         FL_IBEQ,
         FL_IBNE,
         FL_IBLTZ,
@@ -112,9 +113,18 @@ namespace ps2x::vu1fast
         FL_XITOP,
         FL_XGKICK,
         FL_FCSET,
+        FL_FCGET,
+        FL_FSSET,
+        FL_FSAND,
         FL_FMEQ,
         FL_FMAND,
-        FL_FMOR
+        FL_FMOR,
+        FL_MFP,
+        FL_ERSQRT,
+        FL_ESQRT,
+        FL_ESIN,
+        FL_ERCPR,
+        FL_WAITP
     };
 
     constexpr uint8_t kFastFlagEBit = 1u << 0;
@@ -123,6 +133,27 @@ namespace ps2x::vu1fast
     constexpr uint8_t kFastFlagUncondBranch = 1u << 3;
     constexpr uint8_t kFastFlagReadsQ = 1u << 4;
     constexpr uint8_t kFastFlagIsStore = 1u << 5;
+    constexpr uint8_t kFastFlagReadsP = 1u << 6;
+    constexpr uint8_t kFastFlagPipelinedClip = 1u << 7;
+
+    // Power-of-two sized status ring shared between runFastDirect (ps2_vu1_core.cpp) and the JIT (ps2_vu1_jit.cpp).
+    struct FastStatusEvent
+    {
+        uint64_t issueCycle = 0u;
+        uint16_t status = 0u;
+        uint16_t extraSticky = 0u;
+        uint8_t writesStatus = 0u;
+        uint8_t writesSticky = 0u;
+        uint8_t pad[2]{};
+    };
+    static_assert(sizeof(FastStatusEvent) == 16u);
+
+    struct FastStatusRing
+    {
+        uint32_t count = 0u;
+        uint32_t base = 0u;
+        FastStatusEvent ev[32]{};
+    };
 }
 
 #endif

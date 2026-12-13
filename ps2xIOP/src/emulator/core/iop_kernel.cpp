@@ -33,6 +33,7 @@ namespace ps2x::iop::detail
         m_nextSemaphoreId = 1;
         m_nextEventFlagId = 1;
         m_currentThread = nullptr;
+        m_hasDeadThreads = false;
     }
 
     bool IopKernel::dispatchThreadImport(uint16_t ordinal, IopCpuState &cpu, uint64_t currentCycle)
@@ -110,6 +111,8 @@ namespace ps2x::iop::detail
             if (m_currentThread != nullptr)
             {
                 m_currentThread->state = ordinal == 9 ? IopThreadState::Dead : IopThreadState::Dormant;
+                if (ordinal == 9)
+                    m_hasDeadThreads = true;
                 cpu.stopped = true;
                 cpu.yielded = true;
             }
@@ -325,6 +328,7 @@ namespace ps2x::iop::detail
         case IopThreadState::Delay:
         case IopThreadState::Semaphore:
         case IopThreadState::EventFlag:
+        case IopThreadState::External:
             status = 0x04u;
             break;
         case IopThreadState::Suspended:
@@ -672,17 +676,75 @@ namespace ps2x::iop::detail
         cpu.yielded = true;
     }
 
+    bool IopKernel::blockCurrentExternal(uint32_t token, IopCpuState &cpu)
+    {
+        if (m_currentThread == nullptr || token == 0u)
+            return false;
+        m_currentThread->waitId = static_cast<int>(token);
+        m_currentThread->state = IopThreadState::External;
+        cpu.yielded = true;
+        return true;
+    }
+
+    bool IopKernel::wakeExternal(uint32_t token)
+    {
+        if (token == 0u)
+            return false;
+        const int waitToken = static_cast<int>(token);
+        for (auto &[id, thread] : m_threads)
+        {
+            if (thread.state == IopThreadState::External && thread.waitId == waitToken)
+            {
+                thread.waitId = 0;
+                if (m_currentThread == &thread)
+                {
+                    thread.state = IopThreadState::Running;
+                    thread.cpu.yielded = false;
+                }
+                else
+                {
+                    thread.state = IopThreadState::Ready;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    IopThread *IopKernel::findThread(int id) noexcept
+    {
+        const auto it = m_threads.find(id);
+        return it != m_threads.end() ? &it->second : nullptr;
+    }
+
+    IopThread &IopKernel::createTransientThread(int id, uint32_t priority)
+    {
+        IopThread &thread = m_threads[id];
+        thread = {};
+        thread.id = id;
+        thread.priority = std::clamp<uint32_t>(priority, 1u, 126u);
+        thread.initialPriority = thread.priority;
+        thread.state = IopThreadState::Ready;
+        return thread;
+    }
+
+    void IopKernel::removeTransientThread(int id)
+    {
+        const auto it = m_threads.find(id);
+        if (it == m_threads.end())
+            return;
+        if (m_currentThread == &it->second)
+            m_currentThread = nullptr;
+        m_threads.erase(it);
+    }
+
     IopThread *IopKernel::beginNextReady(uint64_t currentCycle)
     {
+        IopThread *next = nullptr;
         for (auto &[id, thread] : m_threads)
         {
             if (thread.state == IopThreadState::Delay && thread.wakeCycle <= currentCycle)
                 thread.state = IopThreadState::Ready;
-        }
-
-        IopThread *next = nullptr;
-        for (auto &[id, thread] : m_threads)
-        {
             if (thread.state != IopThreadState::Ready)
                 continue;
             if (next == nullptr || thread.priority < next->priority ||
@@ -722,6 +784,8 @@ namespace ps2x::iop::detail
 
     void IopKernel::cleanupDeadThreads()
     {
+        if (!m_hasDeadThreads)
+            return;
         for (auto thread = m_threads.begin(); thread != m_threads.end();)
         {
             if (thread->second.state != IopThreadState::Dead)
@@ -733,6 +797,7 @@ namespace ps2x::iop::detail
                 (void)m_memory.freeAllocation(thread->second.stackBase);
             thread = m_threads.erase(thread);
         }
+        m_hasDeadThreads = false;
     }
 
     void IopKernel::terminateThreadsInRange(uint32_t base, uint32_t size)
@@ -741,7 +806,10 @@ namespace ps2x::iop::detail
         {
             const uint32_t pc = IopMemory::physicalAddress(thread.cpu.pc);
             if (pc >= base && pc < base + size)
+            {
                 thread.state = IopThreadState::Dead;
+                m_hasDeadThreads = true;
+            }
         }
     }
 
@@ -752,5 +820,7 @@ namespace ps2x::iop::detail
             throw std::runtime_error("IOP thread is running");
         ar(m_threads, m_semaphores, m_eventFlags, m_nextThreadId, m_nextSemaphoreId, m_nextEventFlagId);
         m_currentThread = nullptr;
+        if (ar.loading())
+            m_hasDeadThreads = true;
     }
 }

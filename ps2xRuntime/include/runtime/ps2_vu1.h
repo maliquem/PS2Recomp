@@ -304,13 +304,14 @@ public:
         uint64_t cycles;
         uint64_t issueCycle;
         uint64_t profPairs;
-        uint64_t xgkickIssueCycle;
+        uint64_t xgkickDoneCycle;
+        uint64_t xgkickHash;
         uint64_t macIssue[8];
         uint32_t macValue[8];
         uint32_t macCount;
-        uint32_t xgkickIssued;
-        uint32_t xgkickSourceQword;
+        uint32_t xgkickCount;
         float q;
+        float p;
         float iReg;
         uint32_t clip;
         uint32_t exitKind;
@@ -325,6 +326,7 @@ public:
         uint8_t *vuData;
         uint64_t budgetEnd;
         uint32_t dataMask;
+        uint32_t xgkickSubmit;
     };
 
 private:

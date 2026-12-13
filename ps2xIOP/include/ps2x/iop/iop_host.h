@@ -151,6 +151,44 @@ namespace ps2x::iop
             return false;
         }
 
+        virtual bool bindEeRpc(uint32_t sid,
+                               uint32_t &serverAddress,
+                               uint32_t &serverBuffer,
+                               uint32_t &serverCallbackBuffer)
+        {
+            (void)sid;
+            serverAddress = 0u;
+            serverBuffer = 0u;
+            serverCallbackBuffer = 0u;
+            return false;
+        }
+
+        virtual bool callEeRpc(uint32_t serverAddress,
+                               uint32_t function,
+                               uint32_t mode,
+                               const void *sendData,
+                               uint32_t sendSize,
+                               uint32_t receiveIopAddress,
+                               uint32_t receiveSize,
+                               uint32_t completionToken,
+                               uint32_t endFunction,
+                               uint32_t endParameter,
+                               uint32_t endGp)
+        {
+            (void)serverAddress;
+            (void)function;
+            (void)mode;
+            (void)sendData;
+            (void)sendSize;
+            (void)receiveIopAddress;
+            (void)receiveSize;
+            (void)completionToken;
+            (void)endFunction;
+            (void)endParameter;
+            (void)endGp;
+            return false;
+        }
+
         virtual void log(LogLevel level, std::string_view message) = 0;
     };
 }

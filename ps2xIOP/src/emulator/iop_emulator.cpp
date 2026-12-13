@@ -202,19 +202,22 @@ namespace ps2x::iop::detail
         void write8(uint32_t address, uint8_t value)
         {
             memory.write8(address, value);
-            schedulePendingDma();
+            if (memory.hasPendingDmaStart())
+                schedulePendingDma();
         }
 
         void write16(uint32_t address, uint16_t value)
         {
             memory.write16(address, value);
-            schedulePendingDma();
+            if (memory.hasPendingDmaStart())
+                schedulePendingDma();
         }
 
         void write32(uint32_t address, uint32_t value)
         {
             memory.write32(address, value);
-            schedulePendingDma();
+            if (memory.hasPendingDmaStart())
+                schedulePendingDma();
         }
 
         void schedulePendingDma()
@@ -267,15 +270,74 @@ namespace ps2x::iop::detail
         void advanceSpu2Audio()
         {
             Spu2Synth &spu2 = memory.spu2();
+            auto feedAutoDma = [&](int c)
+            {
+                AutoDmaState &state = autoDma[static_cast<size_t>(c)];
+                if (!state.active)
+                    return;
+
+                if (!spu2.isAutoDmaEnabled(c))
+                {
+                    state.active = false;
+                    return;
+                }
+                if (spu2.hasPendingInput(c))
+                    return;
+
+                // The block goes through the core's input area: it plays over the next chunk of its bus.
+                uint8_t raw[1024]{};
+                if (memory.readRam(state.currentMadr, raw, sizeof(raw)))
+                {
+                    spu2.setInputBlock(c, raw);
+                    audioStreamActive = true;
+                }
+
+                state.currentMadr += 1024u;
+                state.bytesRemaining = (state.bytesRemaining > 1024u) ? (state.bytesRemaining - 1024u) : 0u;
+                const uint32_t madrReg = (c == 0) ? 0x1F8010C0u : 0x1F801500u;
+                if (state.bytesRemaining == 0u)
+                {
+                    if (state.continuous)
+                    {
+                        state.currentMadr = state.startMadr;
+                        state.bytesRemaining = state.totalBytes;
+                    }
+                    else
+                    {
+                        state.active = false;
+                    }
+                    memory.setHardwareRegister32(madrReg, state.currentMadr);
+                    pendingDmaInterrupts[state.irq] = totalCycles;
+                }
+                else
+                {
+                    memory.setHardwareRegister32(madrReg, state.currentMadr);
+                }
+            };
+
             while (totalCycles >= nextSampleCycle())
             {
-                const uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(
-                    kAudioChunkFrames - audioChunkFrames, (totalCycles - nextSampleCycle()) / kAudioFrameCycles + 1u));
+                uint32_t frames = static_cast<uint32_t>(std::min<uint64_t>(
+                    kAudioChunkFrames - audioChunkFrames,
+                    (totalCycles - nextSampleCycle()) / kAudioFrameCycles + 1u));
+                bool admaPending[2] = {};
+                for (int c = 0; c < 2; ++c)
+                {
+                    const uint32_t pending = autoDma[c].active ? spu2.pendingInputFrames(c) : 0u;
+                    if (pending != 0u)
+                    {
+                        admaPending[c] = true;
+                        frames = std::min(frames, pending);
+                    }
+                }
                 audioChunkFrames += frames;
                 if (spu2.render(frames))
                     audioStreamActive = true;
                 if (spu2.takeIrq())
                     pendingDmaInterrupts[9] = totalCycles; // SPU2 interrupt
+                for (int c = 0; c < 2; ++c)
+                    if (admaPending[c] && !spu2.hasPendingInput(c))
+                        feedAutoDma(c);
                 if (audioChunkFrames < kAudioChunkFrames)
                     continue;
                 audioChunkFrames = 0u;
@@ -284,47 +346,7 @@ namespace ps2x::iop::detail
                 spu2.setMusicRatio(static_cast<uint32_t>(std::lround(std::clamp(host.spu2MusicRatio(), 0.0, 1.0) * 65536.0)));
 
                 for (int c = 0; c < 2; ++c)
-                {
-                    AutoDmaState &state = autoDma[static_cast<size_t>(c)];
-                    if (!state.active)
-                        continue;
-
-                    if (!spu2.isAutoDmaEnabled(c))
-                    {
-                        state.active = false;
-                        continue;
-                    }
-
-                    // The block goes through the core's input area: it plays over the next chunk.
-                    uint8_t raw[1024]{};
-                    if (memory.readRam(state.currentMadr, raw, sizeof(raw)))
-                    {
-                        spu2.setInputBlock(c, raw);
-                        audioStreamActive = true;
-                    }
-
-                    state.currentMadr += 1024u;
-                    state.bytesRemaining = (state.bytesRemaining > 1024u) ? (state.bytesRemaining - 1024u) : 0u;
-                    const uint32_t madrReg = (c == 0) ? 0x1F8010C0u : 0x1F801500u;
-                    if (state.bytesRemaining == 0u)
-                    {
-                        if (state.continuous)
-                        {
-                            state.currentMadr = state.startMadr;
-                            state.bytesRemaining = state.totalBytes;
-                        }
-                        else
-                        {
-                            state.active = false;
-                        }
-                        memory.setHardwareRegister32(madrReg, state.currentMadr);
-                        pendingDmaInterrupts[state.irq] = totalCycles;
-                    }
-                    else
-                    {
-                        memory.setHardwareRegister32(madrReg, state.currentMadr);
-                    }
-                }
+                    feedAutoDma(c);
 
                 if (audioStreamActive)
                     for (int bus = 0; bus < Spu2Synth::kBusCount; ++bus)
@@ -548,7 +570,8 @@ namespace ps2x::iop::detail
             }
 
             const bool running = cpuCore.executeInstruction(cpu);
-            schedulePendingDma();
+            if (memory.hasPendingDmaStart())
+                schedulePendingDma();
             ++totalInstructions;
             ++totalCycles;
             if (totalCycles >= nextSampleCycle())
@@ -679,6 +702,149 @@ namespace ps2x::iop::detail
                                                 uint32_t instructionBudget) override
         {
             return callFunction(address, a0, a1, a2, a3, gp, instructionBudget);
+        }
+
+        uint32_t executeRpcFunction(uint32_t address,
+                                    uint32_t a0,
+                                    uint32_t a1,
+                                    uint32_t a2,
+                                    uint32_t a3,
+                                    uint32_t gp,
+                                    int32_t queueThreadId) override
+        {
+            // Nested inside an already running IOP thread: stay on direct call stack.
+            if (kernel.currentThread() != nullptr)
+                return callFunction(address, a0, a1, a2, a3, gp);
+
+            idleUntil = 0;
+            struct CallDepthGuard
+            {
+                uint32_t &depth;
+                ~CallDepthGuard() { --depth; }
+            };
+            const uint32_t depth = callDepth++;
+            const CallDepthGuard depthGuard{callDepth};
+
+            uint32_t sp = kCallStackBase - 32u;
+            if (depth < kCallStackCapacity)
+                sp = (kCallStackLimit - depth * kCallStackSize) - 32u;
+            else if (activeCpu && activeCpu->gpr[29] > kCallStackBase + kStackGuardBytes)
+                sp = (activeCpu->gpr[29] - kStackGuardBytes) & ~15u;
+
+            // On real IOP, RPC handlers execute in their sceSifRpcLoop thread so WaitSema/WaitEventFlag/DelayThread work.
+            IopThread *rpcThread = nullptr;
+            IopThread savedQueueThread{};
+            bool reusedQueueThread = false;
+            int transientId = 0;
+            if (queueThreadId > 0)
+            {
+                if (IopThread *candidate = kernel.findThread(queueThreadId);
+                    candidate && candidate->state == IopThreadState::Sleep)
+                {
+                    savedQueueThread = *candidate;
+                    rpcThread = candidate;
+                    reusedQueueThread = true;
+                }
+            }
+            if (!rpcThread)
+            {
+                transientId = -1 - static_cast<int>(depth);
+                rpcThread = &kernel.createTransientThread(transientId, 0x20u);
+            }
+            const int rpcThreadId = reusedQueueThread ? queueThreadId : transientId;
+
+            struct RpcThreadGuard
+            {
+                IopKernel &kernel;
+                int threadId;
+                IopThread saved;
+                bool reused;
+                ~RpcThreadGuard()
+                {
+                    IopThread *live = kernel.findThread(threadId);
+                    if (live && kernel.currentThread() == live)
+                        kernel.setCurrentThread(nullptr);
+                    if (reused)
+                    {
+                        if (live)
+                            *live = saved;
+                    }
+                    else
+                    {
+                        kernel.removeTransientThread(threadId);
+                    }
+                }
+            } threadGuard{kernel, rpcThreadId, savedQueueThread, reusedQueueThread};
+
+            rpcThread->cpu = {};
+            rpcThread->cpu.pc = address;
+            rpcThread->cpu.gpr[4] = a0;
+            rpcThread->cpu.gpr[5] = a1;
+            rpcThread->cpu.gpr[6] = a2;
+            rpcThread->cpu.gpr[7] = a3;
+            rpcThread->cpu.gpr[28] = gp;
+            rpcThread->cpu.gpr[29] = sp;
+            rpcThread->cpu.gpr[31] = kCallReturnSentinel;
+            rpcThread->waitId = 0;
+            rpcThread->waitBits = 0u;
+            rpcThread->waitMode = 0u;
+            rpcThread->waitResultAddress = 0u;
+            rpcThread->wakeCycle = 0u;
+            rpcThread->state = IopThreadState::Running;
+
+            const auto rpcDone = [&]() {
+                IopThread *live = kernel.findThread(rpcThreadId);
+                return !live ||
+                       live->cpu.stopped ||
+                       live->cpu.pc == kCallReturnSentinel ||
+                       live->state == IopThreadState::Dormant ||
+                       live->state == IopThreadState::Dead;
+            };
+
+            // Fast path: run handler directly so non-blocking RPCs keep exact instruction timing.
+            const uint64_t startInstructions = totalInstructions;
+            const uint64_t startCycles = totalCycles;
+            kernel.setCurrentThread(rpcThread);
+            runCpu(rpcThread->cpu, kMaxCallInstructions);
+            kernel.endTimeslice(*rpcThread, kCallReturnSentinel);
+
+            // Blocking path: pump other IOP threads/timers/DMAs until the RPC handler resumes and returns.
+            constexpr uint64_t kMaxRpcInstructions = 4'000'000ull;
+            constexpr uint64_t kMaxRpcCycles = 36'864'000ull;
+            while (!rpcDone() &&
+                   totalInstructions - startInstructions < kMaxRpcInstructions &&
+                   totalCycles - startCycles < kMaxRpcCycles)
+            {
+                advanceSpu2Audio();
+                servicePendingDmaInterrupts();
+                servicePendingGuestCallbacks();
+                timrman.serviceDue(totalCycles, *this);
+                IopThread *next = kernel.beginNextReady(totalCycles);
+                if (!next)
+                {
+                    uint64_t nextWake = kernel.nextWakeCycle(UINT64_MAX);
+                    if (nextAudioCycle > totalCycles)
+                        nextWake = std::min(nextWake, nextAudioCycle);
+                    for (const auto &[irq, completionCycle] : pendingDmaInterrupts)
+                        nextWake = std::min(nextWake, completionCycle);
+                    if (!pendingGuestCallbacks.empty())
+                        nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
+                    nextWake = timrman.nextEventCycle(nextWake);
+                    if (nextWake == UINT64_MAX)
+                        break;
+                    totalCycles = std::max(totalCycles + 1u, std::min(startCycles + kMaxRpcCycles, nextWake));
+                    continue;
+                }
+                const uint64_t before = totalCycles;
+                const bool isRpcThread = (next->id == rpcThreadId);
+                runCpu(next->cpu, kDefaultSlice);
+                kernel.endTimeslice(*next, isRpcThread ? kCallReturnSentinel : kThreadReturnSentinel);
+                if (totalCycles == before)
+                    ++totalCycles;
+            }
+
+            IopThread *live = kernel.findThread(rpcThreadId);
+            return live ? live->cpu.gpr[2] : 0u;
         }
 
         // Not that good to use exception handling for control flow but will do for now
@@ -1058,6 +1224,24 @@ namespace ps2x::iop::detail
     {
         m_impl->idleUntil = 0;
         m_impl->rpc.onSifTransfer(transfer);
+    }
+
+    void IopEmulator::completeEeRpc(uint32_t completionToken,
+                                    uint32_t endFunction,
+                                    uint32_t endParameter,
+                                    uint32_t endGp)
+    {
+        m_impl->idleUntil = 0;
+        if (completionToken != 0u)
+        {
+            (void)m_impl->kernel.wakeExternal(completionToken);
+        }
+        if (endFunction != 0u)
+        {
+            m_impl->pendingGuestCallbacks.emplace(
+                m_impl->totalCycles,
+                Impl::ScheduledGuestCallback{endFunction, endGp, endParameter});
+        }
     }
 
     uint32_t IopEmulator::allocateMemory(uint32_t size, uint32_t alignment)

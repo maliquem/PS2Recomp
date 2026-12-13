@@ -45,6 +45,7 @@ namespace ps2x::iop::detail
     void IopImportRegistry::reset()
     {
         m_libraries.clear();
+        m_decodeCache = {};
     }
 
     std::optional<IopImportCall> IopImportRegistry::decode(uint32_t pc) const
@@ -63,7 +64,11 @@ namespace ps2x::iop::detail
         if ((delay & 0xFFFF0000u) != 0x24000000u)
             return std::nullopt;
 
-        const uint32_t physicalPc = IopMemory::physicalAddress(pc);
+        const uint32_t physicalPc = phys;
+        DecodeCacheEntry &cached = m_decodeCache[((physicalPc >> 2u) * 2654435761u >> 24u) & (kDecodeCacheSize - 1u)];
+        if (cached.valid && cached.physPc == physicalPc && cached.delayWord == delay)
+            return cached.isImport ? std::optional<IopImportCall>(cached.call) : std::nullopt;
+
         const uint32_t searchBegin = physicalPc > 0x10000u ? physicalPc - 0x10000u : 0u;
         for (uint32_t candidate = physicalPc & ~3u; candidate >= searchBegin + 20u; candidate -= 4u)
         {
@@ -99,13 +104,24 @@ namespace ps2x::iop::detail
             }
             if (valid)
             {
-                return IopImportCall{
+                IopImportCall result{
                     trimLibraryName(name),
                     static_cast<uint16_t>(delay & 0xFFFFu),
                     m_memory.read16(table + 8u),
                 };
+                cached.valid = true;
+                cached.isImport = true;
+                cached.physPc = physicalPc;
+                cached.delayWord = delay;
+                cached.call = result;
+                return result;
             }
         }
+        cached.valid = true;
+        cached.isImport = false;
+        cached.physPc = physicalPc;
+        cached.delayWord = delay;
+        cached.call = {};
         return std::nullopt;
     }
 
@@ -201,10 +217,13 @@ namespace ps2x::iop::detail
             else
                 ++library;
         }
+        m_decodeCache = {};
     }
 
     void IopImportRegistry::stateIo(ps2x::state::Archive &ar)
     {
         ar(m_libraries);
+        if (ar.loading())
+            m_decodeCache = {};
     }
 }

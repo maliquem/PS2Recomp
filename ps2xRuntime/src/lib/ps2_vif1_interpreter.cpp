@@ -312,12 +312,15 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             if (m_vif1PendingPath2ImageQwc != 0u)
             {
                 const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingPath2ImageQwc, remainingQw);
-                std::vector<uint8_t> imagePacket(16u + static_cast<size_t>(chunkQw) * 16u, 0u);
+                thread_local std::vector<uint8_t> imagePacket;
+                imagePacket.resize(16u + static_cast<size_t>(chunkQw) * 16u);
                 const uint64_t imageTag =
                     static_cast<uint64_t>(chunkQw & 0x7FFFu) |
                     ((m_vif1PendingPath2ImageQwc == chunkQw) ? (1ull << 15) : 0ull) |
                     (static_cast<uint64_t>(kGifFmtImage) << 58);
+                const uint64_t zeroHi = 0u;
                 std::memcpy(imagePacket.data(), &imageTag, sizeof(imageTag));
+                std::memcpy(imagePacket.data() + 8u, &zeroHi, sizeof(zeroHi));
                 std::memcpy(imagePacket.data() + 16u, cursor, static_cast<size_t>(chunkQw) * 16u);
                 submitGifPacket(GifPathId::Path2, imagePacket.data(), static_cast<uint32_t>(imagePacket.size()), true, directHl);
 
@@ -603,42 +606,109 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 !maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl && vl != 3u)
             {
                 // Fast path for the common case (no mask, no row add, no fill-write): every write
-                // consumes one source vector and the lanes past `components` keep their old value,
-                // exactly as the general loop below does.
+                // consumes one source vector and the lanes past `components` keep their old value.
                 const uint8_t *src = data + pos;
-                uint32_t block = vuAddr;
-                uint32_t cyclePos = 0u;
-                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex, src += bytesPerVector)
+                if (cl == wl && components == 4 && vl == 0u)
                 {
-                    uint8_t *dst = m_vu1Data + ((block + cyclePos) & 0x3FFu) * 16u;
-                    if (++cyclePos == wl)
+                    // Bulk V4_32 copy (handles 1024-qword wrap in at most 2 memcpys per 1024 qwords).
+                    uint32_t rem = writeVectorCount;
+                    uint32_t cur = vuAddr;
+                    while (rem > 0u)
                     {
-                        cyclePos = 0u;
-                        block += cl;
+                        const uint32_t chunk = std::min(rem, 1024u - cur);
+                        std::memcpy(m_vu1Data + cur * 16u, src, chunk * 16u);
+                        src += chunk * 16u;
+                        cur = (cur + chunk) & 0x3FFu;
+                        rem -= chunk;
                     }
-                    uint32_t lanes[4];
-                    std::memcpy(lanes, dst, sizeof(lanes));
-                    for (int c = 0; c < components; ++c)
+                }
+                else
+                {
+                    uint32_t block = vuAddr;
+                    uint32_t cyclePos = 0u;
+                    auto nextDst = [&]() -> uint8_t *
                     {
-                        if (vl == 0u)
+                        uint8_t *dst = m_vu1Data + ((block + cyclePos) & 0x3FFu) * 16u;
+                        if (++cyclePos == wl)
                         {
-                            std::memcpy(&lanes[c], src + c * 4, sizeof(uint32_t));
+                            cyclePos = 0u;
+                            block += cl;
                         }
-                        else if (vl == 1u)
+                        return dst;
+                    };
+                    if (vl == 0u)
+                    {
+                        if (components == 4)
                         {
-                            uint16_t raw;
-                            std::memcpy(&raw, src + c * 2, sizeof(raw));
-                            lanes[c] = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                            for (uint32_t i = 0; i < writeVectorCount; ++i, src += 16u)
+                                std::memcpy(nextDst(), src, 16u);
+                        }
+                        else if (components == 3)
+                        {
+                            for (uint32_t i = 0; i < writeVectorCount; ++i, src += 12u)
+                                std::memcpy(nextDst(), src, 12u);
+                        }
+                        else if (components == 2)
+                        {
+                            for (uint32_t i = 0; i < writeVectorCount; ++i, src += 8u)
+                                std::memcpy(nextDst(), src, 8u);
                         }
                         else
                         {
-                            const uint8_t raw = src[c];
-                            lanes[c] = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+                            for (uint32_t i = 0; i < writeVectorCount; ++i, src += 4u)
+                            {
+                                uint32_t v;
+                                std::memcpy(&v, src, 4u);
+                                const uint32_t lanes[4] = {v, v, v, v};
+                                std::memcpy(nextDst(), lanes, 16u);
+                            }
                         }
                     }
-                    if (components == 1)
-                        lanes[1] = lanes[2] = lanes[3] = lanes[0];
-                    std::memcpy(dst, lanes, sizeof(lanes));
+                    else if (vl == 1u)
+                    {
+                        for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
+                        {
+                            uint8_t *dst = nextDst();
+                            uint32_t lanes[4];
+                            for (int c = 0; c < components; ++c)
+                            {
+                                uint16_t raw;
+                                std::memcpy(&raw, src + c * 2, sizeof(raw));
+                                lanes[c] = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(raw)));
+                            }
+                            if (components == 1)
+                            {
+                                lanes[1] = lanes[2] = lanes[3] = lanes[0];
+                                std::memcpy(dst, lanes, 16u);
+                            }
+                            else
+                            {
+                                std::memcpy(dst, lanes, static_cast<size_t>(components) * 4u);
+                            }
+                        }
+                    }
+                    else
+                    {
+                        for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
+                        {
+                            uint8_t *dst = nextDst();
+                            uint32_t lanes[4];
+                            for (int c = 0; c < components; ++c)
+                            {
+                                const uint8_t raw = src[c];
+                                lanes[c] = zeroExtend ? raw : static_cast<uint32_t>(static_cast<int32_t>(static_cast<int8_t>(raw)));
+                            }
+                            if (components == 1)
+                            {
+                                lanes[1] = lanes[2] = lanes[3] = lanes[0];
+                                std::memcpy(dst, lanes, 16u);
+                            }
+                            else
+                            {
+                                std::memcpy(dst, lanes, static_cast<size_t>(components) * 4u);
+                            }
+                        }
+                    }
                 }
             }
             else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)

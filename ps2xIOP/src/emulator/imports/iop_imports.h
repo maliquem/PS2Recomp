@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -55,7 +56,18 @@ namespace ps2x::iop::detail
 
         [[nodiscard]] const ExportLibrary *findLibrary(std::string_view name, std::optional<uint16_t> version) const;
 
+        struct DecodeCacheEntry
+        {
+            bool valid = false;
+            bool isImport = false;
+            uint32_t physPc = 0u;
+            uint32_t delayWord = 0u;
+            IopImportCall call{};
+        };
+        static constexpr size_t kDecodeCacheSize = 256u;
+
         IopMemory &m_memory;
         std::map<uint32_t, ExportLibrary> m_libraries;
+        mutable std::array<DecodeCacheEntry, kDecodeCacheSize> m_decodeCache{};
     };
 }

@@ -44,6 +44,19 @@ public:
         }
     }
 
+    static void completeEeRpc(
+        PS2Runtime *runtime,
+        uint32_t completionToken,
+        uint32_t endFunction,
+        uint32_t endParameter,
+        uint32_t endGp)
+    {
+        if (runtime)
+        {
+            runtime->completeIopEeRpc(completionToken, endFunction, endParameter, endGp);
+        }
+    }
+
     static void reset(PS2Runtime *runtime)
     {
         if (runtime)

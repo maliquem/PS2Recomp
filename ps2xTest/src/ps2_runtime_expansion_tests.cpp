@@ -844,6 +844,96 @@ void register_ps2_runtime_expansion_tests()
                      "only the injected decoder frame should be counted as served");
         });
 
+        tc.Run("sceDmaRecvN preserves Dn_TADR and CHCR.TTE while clearing DIR/MOD/STR", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.initialize(), "runtime should initialize for sceDmaRecvN test");
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            constexpr uint32_t kVif1Chan = 0x10009000u;
+            constexpr uint32_t kSavedTadr = 0x00123450u;
+            constexpr uint32_t kDstAddr = 0x00200000u;
+            runtime.memory().writeIORegister(kVif1Chan + 0x00u, 0x00000145u); // STR|TTE|MOD=1|DIR=1
+            runtime.memory().writeIORegister(kVif1Chan + 0x30u, kSavedTadr);
+
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kVif1Chan);
+            setRegU32(ctx, 5, kDstAddr);
+            setRegU32(ctx, 6, 4u); // 4 qwords = 64 bytes
+            ps2_stubs::sceDmaRecvN(rdram.data(), &ctx, &runtime);
+
+            t.Equals(static_cast<int32_t>(getRegU32(&ctx, 2)), 0, "sceDmaRecvN should return 0");
+            t.Equals(runtime.memory().readIORegister(kVif1Chan + 0x30u), kSavedTadr,
+                     "sceDmaRecvN must preserve Dn_TADR for subsequent chain resume");
+            t.Equals(runtime.memory().readIORegister(kVif1Chan + 0x00u), 0x00000040u,
+                     "sceDmaRecvN must preserve CHCR.TTE while clearing DIR, MOD, and STR");
+            t.Equals(runtime.memory().readIORegister(kVif1Chan + 0x10u), kDstAddr + 64u,
+                     "sceDmaRecvN should advance MADR by qwc * 16");
+            t.Equals(runtime.memory().readIORegister(kVif1Chan + 0x20u), 0u,
+                     "sceDmaRecvN should zero QWC");
+        });
+
+        tc.Run("sceMpegAddBs aligns chunkSize-0x13 safely and ignores stale CD EOF generation", [](TestCase &t)
+        {
+            PS2Runtime runtime;
+            t.IsTrue(runtime.initialize(), "runtime should initialize for MPEG AddBs/nodata test");
+            std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
+            ps2_stubs::resetMpegStubState();
+
+            // Simulate a previous CD stream reaching EOF before a new MPEG handle is created.
+            ps2_stubs::notifyMpegCdStreamStart();
+            ps2_stubs::notifyMpegCdStreamEof();
+            ps2_stubs::notifyMpegCdStreamStart();
+
+            constexpr uint32_t kHandle = 0x00130000u;
+            constexpr uint32_t kBsBuf = 0x00131000u;
+            constexpr uint32_t kNodataPc = 0x00132000u;
+            static std::atomic<uint32_t> sNodataCalls{0u};
+            sNodataCalls.store(0u, std::memory_order_release);
+            runtime.registerFunction(kNodataPc, [](uint8_t *, R5900Context *c, PS2Runtime *) {
+                sNodataCalls.fetch_add(1u, std::memory_order_acq_rel);
+                setRegU32(*c, 2, 0u); // signal EOF to terminate test cleanly
+                c->pc = getRegU32(c, 31);
+            });
+
+            // 1) sceMpegAddBs with rawLen = 0x100 - 0x13 (Busin 0 convention) and INT32_MAX overflow safety.
+            R5900Context ctx{};
+            setRegU32(ctx, 4, kHandle);
+            setRegU32(ctx, 5, kBsBuf);
+            setRegU32(ctx, 6, 0x100u - 0x13u);
+            ps2_stubs::sceMpegAddBs(rdram.data(), &ctx, &runtime);
+            t.Equals(static_cast<int32_t>(getRegU32(&ctx, 2)), 0x100,
+                     "sceMpegAddBs should align (chunkSize - 0x13 + 19) / 16 * 16 to chunkSize");
+
+            setRegU32(ctx, 4, kHandle);
+            setRegU32(ctx, 5, kBsBuf);
+            setRegU32(ctx, 6, 0x7FFFFFFFu); // INT32_MAX: must not trigger signed overflow UB
+            ps2_stubs::sceMpegAddBs(rdram.data(), &ctx, &runtime);
+            t.IsTrue(static_cast<int32_t>(getRegU32(&ctx, 2)) >= 0,
+                     "sceMpegAddBs with INT32_MAX must clamp safely without signed overflow");
+
+            // 2) Register nodataCb and verify GetPicture invokes it despite an earlier stream's EOF.
+            setRegU32(ctx, 4, kHandle);
+            setRegU32(ctx, 5, 1u); // sceMpegCbNodata
+            setRegU32(ctx, 6, kNodataPc);
+            setRegU32(ctx, 7, 0u);
+            ps2_stubs::sceMpegAddCallback(rdram.data(), &ctx, &runtime);
+
+            constexpr uint32_t kMainPc = 0x00132100u;
+            runtime.registerFunction(kMainPc, [](uint8_t *r, R5900Context *c, PS2Runtime *rt) {
+                setRegU32(*c, 4, kHandle);
+                setRegU32(*c, 5, 0x00134000u);
+                setRegU32(*c, 31, 0u);
+                ps2_stubs::sceMpegGetPicture(r, c, rt);
+                rt->requestStop();
+            });
+            R5900Context mainCtx{};
+            mainCtx.pc = kMainPc;
+            runtime.eeScheduler().reset(rdram.data(), mainCtx);
+            runtime.eeScheduler().run();
+            t.Equals(sNodataCalls.load(std::memory_order_acquire), 1u,
+                     "sceMpegGetPicture should invoke nodataCb for a fresh stream generation");
+        });
+
         tc.Run("sceSdRemote isolates voice transfers from block streaming state", [](TestCase &t)
         {
             std::vector<uint8_t> rdram(PS2_RAM_SIZE, 0u);
@@ -2353,6 +2443,28 @@ void register_ps2_runtime_expansion_tests()
                           "disjoint csa=1 draw must stay valid across csa=0 LoadClut");
                 t.IsFalse(snapClut->draws[2].vramTexInvalidated,
                           "post-LoadClut csa=0 draw must stay valid");
+            }
+
+            // A draw carrying a valid captured CLUT slot stays valid across a mid-frame CLUT overwrite,
+            // while a texture VRAM overwrite still invalidates it.
+            submitTexSprite(idxBlock, GS_PSM_T4, GS_PSM_CT16, 0u);
+            clutTex.cbp = 0x3540u;
+            rawVk->LoadClut(clutTex, GSTexClutReg{});
+            auto snapWithClut = rawVk->ConsumeRedrawSnapshotForTests(0u, 0u);
+            if (!snapWithClut->draws.empty())
+            {
+                GSRedrawDraw &d = snapWithClut->draws[0];
+                t.IsTrue(d.clutSnapId != 0u, "captureRedrawTexStateUnlocked must assign a non-zero clutSnapId when ring is ready");
+                t.IsTrue(d.vramTexInvalidated, "without clutSnapSlot, mid-frame LoadClut invalidates draw");
+                d.clutSnapSlot = 1u;
+                d.vramTexInvalidated = false;
+                rawVk->RefreshRedrawHazardsForTests(*snapWithClut);
+                t.IsFalse(d.vramTexInvalidated,
+                          "captured clutSnapSlot keeps draw valid across mid-frame LoadClut");
+                rawVk->NoteRedrawTransferForTests(idxBlock, 1u, GS_PSM_T4, 0u, 0u, 16u, 16u, 0u, 256u, false);
+                rawVk->RefreshRedrawHazardsForTests(*snapWithClut);
+                t.IsTrue(d.vramTexInvalidated,
+                         "VRAM texture overwrite still invalidates draw even when clutSnapSlot != 0");
             }
 
             rawVk->Flush();
