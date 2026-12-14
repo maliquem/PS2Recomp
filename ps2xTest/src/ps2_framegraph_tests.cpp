@@ -1196,6 +1196,74 @@ void register_ps2_framegraph_tests()
             t.IsTrue(vk.runPass(w, h, 96u, 72u, diag, pkt, true, out, ow, oh, proc) && !proc,
                      "Resetting passes off after chained execution must bypass cleanly");
             t.IsTrue(out == diag, "Bypass after chained execution must preserve exact input bytes");
+
+            // 7. Fused tonemap + color_grade parity, non-STORAGE DCC input, and display-resolution supersampled downscale.
+            ps2post::resetDefaults();
+            pkt.smode2 = 0ull;
+            pkt.fieldMode = false;
+            ps2post::tonemap = static_cast<int>(ps2post::TonemapMode::Aces);
+            t.IsFalse(vk.fg.inputNeedsStorage(pkt), "Tonemap alone must sample input without STORAGE_BIT");
+            std::vector<uint8_t> tmOnly, sepOut, fusedOut;
+            t.IsTrue(vk.runPass(w, h, w, h, ramp, pkt, true, tmOnly, ow, oh, proc,
+                                nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, nullptr, false) && proc,
+                     "Tonemap on non-STORAGE input must succeed");
+            ps2post::tonemap = static_cast<int>(ps2post::TonemapMode::Off);
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Warm);
+            t.IsFalse(vk.fg.inputNeedsStorage(pkt), "Color grade alone must sample input without STORAGE_BIT");
+            t.IsTrue(vk.runPass(w, h, w, h, tmOnly, pkt, true, sepOut, ow, oh, proc,
+                                nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, nullptr, false) && proc,
+                     "Separate Warm LUT on tonemapped output must succeed");
+            ps2post::tonemap = static_cast<int>(ps2post::TonemapMode::Aces);
+            t.IsTrue(vk.runPass(w, h, w, h, ramp, pkt, true, fusedOut, ow, oh, proc,
+                                nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, nullptr, false) && proc,
+                     "Fused ACES + Warm LUT on non-STORAGE input must succeed");
+            t.Equals(ow, w, "1:1 fused tonemap+LUT must keep width");
+            t.Equals(oh, h, "1:1 fused tonemap+LUT must keep height");
+            int maxFusedDiff = 0;
+            for (size_t i = 0u; i < sepOut.size(); ++i)
+                maxFusedDiff = std::max(maxFusedDiff, std::abs(int(fusedOut[i]) - int(sepOut[i])));
+            t.IsTrue(maxFusedDiff <= 2,
+                     "Fused ACES+Warm LUT must match separate tonemap->LUT within rounding (maxDiff=" +
+                         std::to_string(maxFusedDiff) + ")");
+
+            // Supersampled downscale (64x64 active inside 96x96 backing -> 16x16 target, >1.5x 2x2 box path):
+            // high-frequency black/white checkerboard inside 64x64 must average cleanly while ignoring red padding in 64..95.
+            std::vector<uint8_t> bigIn(96u * 96u * 4u, 255u);
+            for (uint32_t y = 0u; y < 96u; ++y)
+                for (uint32_t x = 0u; x < 96u; ++x)
+                {
+                    const size_t idx = (size_t(y) * 96u + x) * 4u;
+                    if (x < 64u && y < 64u)
+                    {
+                        const uint8_t v = ((x ^ y) & 1u) ? 220u : 40u;
+                        bigIn[idx + 0] = bigIn[idx + 1] = bigIn[idx + 2] = v;
+                    }
+                    else
+                    {
+                        bigIn[idx + 0] = 255u;
+                        bigIn[idx + 1] = 0u;
+                        bigIn[idx + 2] = 0u;
+                    }
+                }
+            std::vector<uint8_t> dsOut;
+            t.IsTrue(vk.runPass(64u, 64u, 16u, 16u, bigIn, pkt, true, dsOut, ow, oh, proc,
+                                nullptr, 0u, 0u, 96u, 96u, nullptr, nullptr, nullptr, false) && proc,
+                     "Display-resolution fused tonemap+LUT downscale must succeed");
+            t.Equals(ow, 16u, "Fused tonemap+LUT with no later spatial pass must output target width");
+            t.Equals(oh, 16u, "Fused tonemap+LUT with no later spatial pass must output target height");
+            const size_t cornerIdx = (size_t(15u) * 16u + 15u) * 4u;
+            t.IsTrue(dsOut[cornerIdx + 1] > 80u && dsOut[cornerIdx + 2] > 60u,
+                     "Downscale at active corner (15,15) must stay inside 64x64 active region (no red backing bleed)");
+
+            // When CAS follows tonemap, tonemap must NOT downscale early before CAS.
+            ps2post::lut = static_cast<int>(ps2post::LutPreset::Off);
+            ps2post::cas = true;
+            std::vector<uint8_t> casFullOut;
+            t.IsTrue(vk.runPass(64u, 64u, 16u, 16u, bigIn, pkt, true, casFullOut, ow, oh, proc,
+                                nullptr, 0u, 0u, 96u, 96u, nullptr, nullptr, nullptr, false) && proc,
+                     "Tonemap followed by CAS must succeed");
+            t.Equals(ow, 64u, "Tonemap before CAS must stay at full 64x64 width");
+            t.Equals(oh, 64u, "Tonemap before CAS must stay at full 64x64 height");
         });
 
         tc.Run("ui_compose preserves opaque, translucent, and additive UI untouched by scene LUT/CRT", [](TestCase &t)

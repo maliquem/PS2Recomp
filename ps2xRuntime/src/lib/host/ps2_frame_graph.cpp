@@ -94,6 +94,7 @@ namespace
         int32_t w, h;
         uint32_t mode;
         float exposure;
+        int32_t srcW, srcH;
     };
 
     struct FxaaPush
@@ -115,9 +116,12 @@ namespace
     struct LutPush
     {
         int32_t w, h;
-        uint32_t lutSize, pad;
+        uint32_t lutSize, tonemapMode;
         float dMin[4];
         float dMax[4];
+        int32_t srcW, srcH;
+        float exposure;
+        uint32_t pad;
     };
 
     struct UiComposePush
@@ -355,6 +359,7 @@ namespace ps2vk
         float lutDomainMax[3]{1.0f, 1.0f, 1.0f};
         uint64_t uploadedLutGen = 0u;
         int uploadedLutPreset = -1;
+        uint32_t fusedTonemapMode = 0u; // non-zero when execute() fuses adjacent tonemap -> color_grade
 
         // Etapa N HDR resources, allocated on demand when HDR scene grading is active.
         ImageRes hdrLightMask{};
@@ -1697,7 +1702,7 @@ namespace ps2vk
             // 2. Tonemap (Off / ACES / Reinhard / Filmic).
             passes.push_back(FramePass{
                 "tonemap",
-                false,
+                true,
                 [](const FramePacket &pkt) {
                     return !pkt.movie &&
                            static_cast<ps2post::TonemapMode>(ps2post::tonemap.load(std::memory_order_relaxed)) !=
@@ -1705,12 +1710,13 @@ namespace ps2vk
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
-                    if (!ensureComputePass(tonemapPass, ps2vk_shaders::kPpTonemapSpv,
+                    if (!ensureSampler() ||
+                        !ensureComputePass(tonemapPass, ps2vk_shaders::kPpTonemapSpv,
                                            sizeof(ps2vk_shaders::kPpTonemapSpv),
-                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
                                            sizeof(TonemapPush)))
                         return false;
-                    updateTwoImages(tonemapPass, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, src.view, dst.view, VK_NULL_HANDLE);
+                    updateTwoImages(tonemapPass, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, src.view, dst.view, linearSampler);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemapPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemapPass.pipeLayout,
                                                0, 1, &tonemapPass.set, 0, nullptr);
@@ -1719,6 +1725,8 @@ namespace ps2vk
                         static_cast<int32_t>(dst.height),
                         static_cast<uint32_t>(ps2post::tonemap.load(std::memory_order_relaxed)),
                         1.0f,
+                        static_cast<int32_t>(src.width),
+                        static_cast<int32_t>(src.height),
                     };
                     vk.vkCmdPushConstants(ctx.cmd, tonemapPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0, sizeof(push), &push);
@@ -1826,10 +1834,10 @@ namespace ps2vk
                 },
             });
 
-            // 6. Color grading (3D LUT preset or .cube file).
+            // 6. Color grading (3D LUT preset or .cube file; optionally fused with adjacent tonemap).
             passes.push_back(FramePass{
                 "color_grade",
-                false,
+                true,
                 [](const FramePacket &pkt) {
                     if (pkt.movie ||
                         static_cast<ps2post::LutPreset>(ps2post::lut.load(std::memory_order_relaxed)) ==
@@ -1840,32 +1848,35 @@ namespace ps2vk
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
-                    if (!ensureLutUploaded() ||
+                    if (!ensureSampler() || !ensureLutUploaded() ||
                         !ensureComputePass(lutPass, ps2vk_shaders::kPpLutSpv,
                                            sizeof(ps2vk_shaders::kPpLutSpv),
-                                           {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                                             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                            sizeof(LutPush)))
                         return false;
                     if (lutPass.boundGen != resourceGen ||
                         lutPass.boundViews[0] != src.view || lutPass.boundViews[1] != dst.view ||
-                        lutPass.boundBuffer != lutBuf)
+                        lutPass.boundSampler != linearSampler || lutPass.boundBuffer != lutBuf)
                     {
                         const VkDescriptorImageInfo imgs[2] = {
-                            {VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_GENERAL},
+                            {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                             {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL},
                         };
                         const VkDescriptorBufferInfo bufInfo{lutBuf, 0, VK_WHOLE_SIZE};
                         VkWriteDescriptorSet wr[3]{};
-                        for (uint32_t i = 0; i < 2u; ++i)
-                        {
-                            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            wr[i].dstSet = lutPass.set;
-                            wr[i].dstBinding = i;
-                            wr[i].descriptorCount = 1;
-                            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-                            wr[i].pImageInfo = &imgs[i];
-                        }
+                        wr[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        wr[0].dstSet = lutPass.set;
+                        wr[0].dstBinding = 0;
+                        wr[0].descriptorCount = 1;
+                        wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        wr[0].pImageInfo = &imgs[0];
+                        wr[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                        wr[1].dstSet = lutPass.set;
+                        wr[1].dstBinding = 1;
+                        wr[1].descriptorCount = 1;
+                        wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                        wr[1].pImageInfo = &imgs[1];
                         wr[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                         wr[2].dstSet = lutPass.set;
                         wr[2].dstBinding = 2;
@@ -1874,6 +1885,7 @@ namespace ps2vk
                         wr[2].pBufferInfo = &bufInfo;
                         vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
                         lutPass.boundViews = {src.view, dst.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        lutPass.boundSampler = linearSampler;
                         lutPass.boundBuffer = lutBuf;
                         lutPass.boundGen = resourceGen;
                     }
@@ -1885,9 +1897,13 @@ namespace ps2vk
                         static_cast<int32_t>(dst.width),
                         static_cast<int32_t>(dst.height),
                         lutSize,
-                        0u,
+                        fusedTonemapMode,
                         {lutDomainMin[0], lutDomainMin[1], lutDomainMin[2], 0.0f},
                         {lutDomainMax[0], lutDomainMax[1], lutDomainMax[2], 1.0f},
+                        static_cast<int32_t>(src.width),
+                        static_cast<int32_t>(src.height),
+                        1.0f,
+                        0u,
                     };
                     vk.vkCmdPushConstants(ctx.cmd, lutPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0, sizeof(push), &push);
@@ -2542,12 +2558,44 @@ namespace ps2vk
         size_t curIdx = SIZE_MAX;
 
         const FramePassContext ctx{cmd, inWidth, inHeight, targetWidth, targetHeight, *execPacket, fresh, uiView, depthOverride};
-        for (const FramePass *pass : active)
+        m->fusedTonemapMode = 0u;
+        for (size_t ai = 0u; ai < active.size(); ++ai)
         {
+            const FramePass *pass = active[ai];
+            // Fuse adjacent tonemap -> color_grade into a single pp_lut dispatch (zero intermediate bandwidth/quantization).
+            if (pass->name == "tonemap" && ai + 1u < active.size() && active[ai + 1u]->name == "color_grade" &&
+                m->ensureSampler() && m->ensureLutUploaded())
+            {
+                m->fusedTonemapMode = static_cast<uint32_t>(ps2post::tonemap.load(std::memory_order_relaxed));
+                continue;
+            }
+
             uint32_t dstW = cur.width;
             uint32_t dstH = cur.height;
             if (pass->outputExtent)
                 pass->outputExtent(ctx, dstW, dstH);
+            else if ((pass->name == "tonemap" || pass->name == "color_grade") &&
+                     targetWidth > 0u && targetHeight > 0u &&
+                     cur.width >= targetWidth && cur.height >= targetHeight &&
+                     (cur.width > targetWidth || cur.height > targetHeight))
+            {
+                // Downscale directly to display resolution when only ui_compose (or nothing) follows,
+                // avoiding shading 9x-12x excess pixels only to downscale them immediately in the blit.
+                bool onlyUiRemains = true;
+                for (size_t j = ai + 1u; j < active.size(); ++j)
+                {
+                    if (active[j]->name != "ui_compose")
+                    {
+                        onlyUiRemains = false;
+                        break;
+                    }
+                }
+                if (onlyUiRemains)
+                {
+                    dstW = targetWidth;
+                    dstH = targetHeight;
+                }
+            }
             if (dstW == 0u || dstH == 0u)
                 continue;
 
@@ -2623,7 +2671,10 @@ namespace ps2vk
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
             const FrameGraphImageRef dstRef{dstRes.image, dstRes.view, dstRes.w, dstRes.h, dstRes.format};
-            if (!pass->record || !pass->record(ctx, cur, dstRef))
+            const bool ran = pass->record && pass->record(ctx, cur, dstRef);
+            if (pass->name == "color_grade")
+                m->fusedTonemapMode = 0u;
+            if (!ran)
             {
                 dstRes.layout = VK_IMAGE_LAYOUT_GENERAL;
                 continue;
