@@ -1650,21 +1650,26 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
         (m_state.pc / 8u) < pairCount &&
         // The old-VI copy left by a delay-slot write only matters to a first pair that reads that VI.
         (!m_viBranchBackupValid ||
-         (decodedCode[m_state.pc / 8u].lowerUsage.viRead & (1u << m_viBranchBackupReg)) == 0u) &&
-        isFastEntryEligible(m_state.pc / 8u, pairCount))
+         (decodedCode[m_state.pc / 8u].lowerUsage.viRead & (1u << m_viBranchBackupReg)) == 0u))
     {
+        // Fast-check cached entry status inline so hot VU1 calls never enter isFastEntryEligible's >4 KB stack probe.
+        const uint32_t fastEntryPair = m_state.pc / 8u;
+        const uint8_t fastEntryCached = m_fastEntryStatus[fastEntryPair];
+        if (fastEntryCached != 0u ? ((fastEntryCached & 1u) != 0u) : isFastEntryEligible(fastEntryPair, pairCount))
+        {
 #if !defined(__SSE2__) && !defined(_M_X64)
-        const int previousRoundingMode = std::fegetround();
-        const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+            const int previousRoundingMode = std::fegetround();
+            const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
 #endif
-        m_viBranchBackupValid = false;
-        ps2x::prof::count(m_unit == Unit::VU1 ? ps2x::prof::CntVu1FastRuns : ps2x::prof::CntVu0Runs);
-        runFastDirect(vuData, dataSize, pairCount, budgetEnd);
+            m_viBranchBackupValid = false;
+            ps2x::prof::count(m_unit == Unit::VU1 ? ps2x::prof::CntVu1FastRuns : ps2x::prof::CntVu0Runs);
+            runFastDirect(vuData, dataSize, pairCount, budgetEnd);
 #if !defined(__SSE2__) && !defined(_M_X64)
-        if (useVuRounding && previousRoundingMode != -1)
-            std::fesetround(previousRoundingMode);
+            if (useVuRounding && previousRoundingMode != -1)
+                std::fesetround(previousRoundingMode);
 #endif
-        return;
+            return;
+        }
     }
 
     setVuSchedulerClean(this, 0, false);
