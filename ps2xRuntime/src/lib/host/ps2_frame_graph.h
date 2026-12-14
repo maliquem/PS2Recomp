@@ -77,6 +77,8 @@ namespace ps2vk
 
         // Returns ordered names of passes that will run for `packet` under current ps2post settings.
         std::vector<std::string> activePassNames(const FramePacket &packet) const;
+        // True when the first active pass reads the input image as a STORAGE_IMAGE (needs STORAGE_BIT).
+        bool inputNeedsStorage(const FramePacket &packet) const;
 
         // `inputImage` must be in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL; on return both `inputImage`
         // and the returned output image are in VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL.
@@ -90,7 +92,8 @@ namespace ps2vk
                                  const FramePacket &packet,
                                  bool fresh,
                                  VkImageView uiView = VK_NULL_HANDLE,
-                                 VkImageView depthOverride = VK_NULL_HANDLE);
+                                 VkImageView depthOverride = VK_NULL_HANDLE,
+                                 bool inputHasStorage = true);
 
     private:
         struct Impl;

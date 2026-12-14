@@ -2455,6 +2455,16 @@ namespace ps2vk
         return out;
     }
 
+    bool FrameGraph::inputNeedsStorage(const FramePacket &packet) const
+    {
+        if (!m)
+            return false;
+        for (const FramePass &p : m->passes)
+            if (p.isEnabled && p.isEnabled(packet))
+                return !p.readsSampled;
+        return false;
+    }
+
     FrameGraphOutput FrameGraph::execute(VkCommandBuffer cmd,
                                          VkImage inputImage,
                                          VkImageView inputView,
@@ -2465,7 +2475,8 @@ namespace ps2vk
                                          const FramePacket &packet,
                                          bool fresh,
                                          VkImageView uiView,
-                                         VkImageView depthOverride)
+                                         VkImageView depthOverride,
+                                         bool inputHasStorage)
     {
         FrameGraphOutput out{inputImage, inputView, inWidth, inHeight, false};
         if (!m->device || !cmd || !inputImage || !inputView || inWidth == 0u || inHeight == 0u)
@@ -2530,6 +2541,33 @@ namespace ps2vk
         VkImageLayout curLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         size_t curIdx = SIZE_MAX;
 
+        // If inputImage omitted STORAGE_BIT (for DCC) and a storage-image pass was toggled on
+        // without a fresh scene reallocation, stage once into a STORAGE-capable scratch image.
+        if (!inputHasStorage && !active[0]->readsSampled)
+        {
+            const size_t stageIdx = m->acquireScratch(inWidth, inHeight, VK_FORMAT_R8G8B8A8_UNORM, inputImage, inputImage);
+            if (stageIdx == SIZE_MAX)
+                return out;
+            ImageRes &stageRes = m->scratch[stageIdx];
+            const bool stUndef = (stageRes.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+            imageBarrier(m->vk, cmd, stageRes.image, stageRes.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                         stUndef ? 0u : (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT),
+                         VK_ACCESS_TRANSFER_WRITE_BIT,
+                         stUndef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                 : (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                         VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VkImageCopy cp{};
+            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.extent = {inWidth, inHeight, 1};
+            m->vk.vkCmdCopyImage(cmd, inputImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 stageRes.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+            stageRes.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            cur = {stageRes.image, stageRes.view, stageRes.w, stageRes.h, stageRes.format};
+            curLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            curIdx = stageIdx;
+        }
+
         const FramePassContext ctx{cmd, inWidth, inHeight, targetWidth, targetHeight, *execPacket, fresh, uiView, depthOverride};
         for (const FramePass *pass : active)
         {
@@ -2548,12 +2586,14 @@ namespace ps2vk
 
             const VkImageLayout wantSrcLayout =
                 pass->readsSampled ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
-            const VkAccessFlags srcAccess = (curLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            const bool curIsTransfer = (curLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL ||
+                                        curLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            const VkAccessFlags srcAccess = curIsTransfer
                                                 ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT)
                                                 : (curLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
                                                       ? VK_ACCESS_SHADER_READ_BIT
                                                       : VK_ACCESS_SHADER_WRITE_BIT;
-            const VkPipelineStageFlags srcStage = (curLayout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            const VkPipelineStageFlags srcStage = curIsTransfer
                                                       ? VK_PIPELINE_STAGE_TRANSFER_BIT
                                                       : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
             imageBarrier(m->vk, cmd, cur.image, curLayout, wantSrcLayout,

@@ -3250,7 +3250,8 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
                                             uint32_t scale, bool also1x, bool readbackScaled, bool countFrame,
                                             const UiCopyRequest *uiCopy, bool captureRedraw,
                                             const DepthResolveRequest *depthReq,
-                                            const std::vector<uint64_t> *redrawClutIds) const
+                                            const std::vector<uint64_t> *redrawClutIds,
+                                            int directImgSlot, uint64_t *outDirectImg) const
 {
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
@@ -3306,64 +3307,81 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
     }
     if (scale > 1u)
     {
-        PresentPush pushS = presentPush;
-        pushS.scale = scale;
         partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentS);
         const uint32_t outW = width * scale, outH = height * scale;
-        const ps2vk::VkDeviceSize outBytes = static_cast<ps2vk::VkDeviceSize>(outW) * outH * 4u;
-        constexpr ps2vk::VkDeviceSize kNonBlackBytes = 32u * sizeof(uint32_t);
-        // Zero the 128-byte device-local nonBlack tail right after the frame pixels so shader atomics stay in GPU L2.
-        m_vk.vkCmdFillBuffer(m_presentCmdBuf, m_presentScaled.buffer, outBytes, kNonBlackBytes, 0u);
+        if (directImgSlot >= 0 && m_hwRaster)
         {
-            ps2vk::VkMemoryBarrier toShader{};
-            toShader.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            toShader.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
-            toShader.dstAccessMask = ps2vk::VK_ACCESS_SHADER_READ_BIT | ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
-            m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                      0u, 1u, &toShader, 0u, nullptr, 0u, nullptr);
+            const uint64_t img = m_hwRaster->copyColorToPresentImage(
+                m_presentCmdBuf, directImgSlot,
+                presentPush.crt1.originX * scale, presentPush.crt1.originY * scale,
+                outW, outH);
+            if (img == 0u)
+            {
+                m_vk.vkEndCommandBuffer(m_presentCmdBuf);
+                return false;
+            }
+            if (outDirectImg)
+                *outDirectImg = img;
         }
-        // A circuit read from a color image (presentImpl): sets 1-2 are the circuits' images, an unused one the other's.
-        // The raster's batches end in a full barrier, so their image writes are visible here.
-        const bool fromImage = m_presentImageSlot[0] >= 0 || m_presentImageSlot[1] >= 0;
-        const ps2vk::VkPipelineLayout layoutS = fromImage ? m_presentImageLayout : m_presentScaledLayout;
-        m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE,
-                               fromImage ? m_presentImagePipeline : m_presentScaledPipeline);
-        m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layoutS, 0u, 1u, &m_presentScaledDescSet, 0u, nullptr);
-        if (fromImage)
+        else
         {
-            const int s0 = m_presentImageSlot[0] >= 0 ? m_presentImageSlot[0] : m_presentImageSlot[1];
-            const int s1 = m_presentImageSlot[1] >= 0 ? m_presentImageSlot[1] : s0;
-            m_hwRaster->prepareColorRead(m_presentCmdBuf, s0);
-            if (s1 != s0)
-                m_hwRaster->prepareColorRead(m_presentCmdBuf, s1);
-            const ps2vk::VkDescriptorSet imageSets[2] = {reinterpret_cast<ps2vk::VkDescriptorSet>(m_hwRaster->colorSet(s0)),
-                                                         reinterpret_cast<ps2vk::VkDescriptorSet>(m_hwRaster->colorSet(s1))};
-            m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layoutS, 1u, 2u, imageSets, 0u, nullptr);
-        }
-        m_vk.vkCmdPushConstants(m_presentCmdBuf, layoutS, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &pushS);
-        m_vk.vkCmdDispatch(m_presentCmdBuf, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
-        if (m_presentImagePages.buffer || readbackScaled)
-        {
-            ps2vk::VkMemoryBarrier toCopy{};
-            toCopy.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-            toCopy.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
-            toCopy.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT;
-            m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                      0u, 1u, &toCopy, 0u, nullptr, 0u, nullptr);
-        }
-        if (m_presentImagePages.buffer)
-        {
-            const ps2vk::VkBufferCopy nbCopy{outBytes, 32u * sizeof(uint32_t), kNonBlackBytes};
-            m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_presentScaled.buffer, m_presentImagePages.buffer, 1u, &nbCopy);
-            hostBarrier(m_presentImagePages.buffer, m_presentImagePages.size,
-                        ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT);
-        }
-        if (readbackScaled)
-        {
-            partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentCopy);
-            const ps2vk::VkBufferCopy copy{0u, 0u, outBytes};
-            m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_presentScaled.buffer, m_presentScaledReadback.buffer, 1u, &copy);
-            hostBarrier(m_presentScaledReadback.buffer, outBytes, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT);
+            PresentPush pushS = presentPush;
+            pushS.scale = scale;
+            const ps2vk::VkDeviceSize outBytes = static_cast<ps2vk::VkDeviceSize>(outW) * outH * 4u;
+            constexpr ps2vk::VkDeviceSize kNonBlackBytes = 32u * sizeof(uint32_t);
+            // Zero the 128-byte device-local nonBlack tail right after the frame pixels so shader atomics stay in GPU L2.
+            m_vk.vkCmdFillBuffer(m_presentCmdBuf, m_presentScaled.buffer, outBytes, kNonBlackBytes, 0u);
+            {
+                ps2vk::VkMemoryBarrier toShader{};
+                toShader.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                toShader.srcAccessMask = ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT;
+                toShader.dstAccessMask = ps2vk::VK_ACCESS_SHADER_READ_BIT | ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+                m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                          0u, 1u, &toShader, 0u, nullptr, 0u, nullptr);
+            }
+            // A circuit read from a color image (presentImpl): sets 1-2 are the circuits' images, an unused one the other's.
+            // The raster's batches end in a full barrier, so their image writes are visible here.
+            const bool fromImage = m_presentImageSlot[0] >= 0 || m_presentImageSlot[1] >= 0;
+            const ps2vk::VkPipelineLayout layoutS = fromImage ? m_presentImageLayout : m_presentScaledLayout;
+            m_vk.vkCmdBindPipeline(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE,
+                                   fromImage ? m_presentImagePipeline : m_presentScaledPipeline);
+            m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layoutS, 0u, 1u, &m_presentScaledDescSet, 0u, nullptr);
+            if (fromImage)
+            {
+                const int s0 = m_presentImageSlot[0] >= 0 ? m_presentImageSlot[0] : m_presentImageSlot[1];
+                const int s1 = m_presentImageSlot[1] >= 0 ? m_presentImageSlot[1] : s0;
+                m_hwRaster->prepareColorRead(m_presentCmdBuf, s0);
+                if (s1 != s0)
+                    m_hwRaster->prepareColorRead(m_presentCmdBuf, s1);
+                const ps2vk::VkDescriptorSet imageSets[2] = {reinterpret_cast<ps2vk::VkDescriptorSet>(m_hwRaster->colorSet(s0)),
+                                                             reinterpret_cast<ps2vk::VkDescriptorSet>(m_hwRaster->colorSet(s1))};
+                m_vk.vkCmdBindDescriptorSets(m_presentCmdBuf, ps2vk::VK_PIPELINE_BIND_POINT_COMPUTE, layoutS, 1u, 2u, imageSets, 0u, nullptr);
+            }
+            m_vk.vkCmdPushConstants(m_presentCmdBuf, layoutS, ps2vk::VK_SHADER_STAGE_COMPUTE_BIT, 0u, sizeof(PresentPush), &pushS);
+            m_vk.vkCmdDispatch(m_presentCmdBuf, (outW + 15u) / 16u, (outH + 7u) / 8u, 1u);
+            if (m_presentImagePages.buffer || readbackScaled)
+            {
+                ps2vk::VkMemoryBarrier toCopy{};
+                toCopy.sType = ps2vk::VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+                toCopy.srcAccessMask = ps2vk::VK_ACCESS_SHADER_WRITE_BIT;
+                toCopy.dstAccessMask = ps2vk::VK_ACCESS_TRANSFER_READ_BIT;
+                m_vk.vkCmdPipelineBarrier(m_presentCmdBuf, ps2vk::VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                          0u, 1u, &toCopy, 0u, nullptr, 0u, nullptr);
+            }
+            if (m_presentImagePages.buffer)
+            {
+                const ps2vk::VkBufferCopy nbCopy{outBytes, 32u * sizeof(uint32_t), kNonBlackBytes};
+                m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_presentScaled.buffer, m_presentImagePages.buffer, 1u, &nbCopy);
+                hostBarrier(m_presentImagePages.buffer, m_presentImagePages.size,
+                            ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT);
+            }
+            if (readbackScaled)
+            {
+                partSwitchUnlocked(m_presentCmdBuf, m_presentParts, kPPresentCopy);
+                const ps2vk::VkBufferCopy copy{0u, 0u, outBytes};
+                m_vk.vkCmdCopyBuffer(m_presentCmdBuf, m_presentScaled.buffer, m_presentScaledReadback.buffer, 1u, &copy);
+                hostBarrier(m_presentScaledReadback.buffer, outBytes, ps2vk::VK_PIPELINE_STAGE_TRANSFER_BIT, ps2vk::VK_ACCESS_TRANSFER_WRITE_BIT);
+            }
         }
     }
     // Extension point: post-processing passes over the scaled output go here, on this present-only command buffer.
@@ -12040,6 +12058,7 @@ PresentationFrame GSVulkanBackend::presentCpuFallbackUnlocked(const GSPresentati
             return frame;
         expandInto(static_cast<uint8_t *>(m_presentOut.mapped));
         gpuOut->buffer = handleBits(m_presentOut.buffer);
+        gpuOut->image = 0u;
         gpuOut->mapped = static_cast<const uint8_t *>(m_presentOut.mapped);
         gpuOut->rowPixels = bigW;
         gpuOut->width = bigW;
@@ -12653,8 +12672,30 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     m_presentGarbage.clear();
     const ps2vk::VkBuffer oldScaledOut = m_presentScaled.buffer;
     const bool readbackScaled = !gpuOut || scaleCheck;
+    static const bool directImgEnv = []
+    {
+        const char *v = std::getenv("PS2X_GS_PRESENT_DIRECT_IMAGE");
+        return !v || *v != '0';
+    }();
+    bool storePagesZero = true;
+    for (uint64_t w : storePages)
+        if (w != 0ull)
+        {
+            storePagesZero = false;
+            break;
+        }
+    const uint32_t crt1Bw = push.crt1.pitch != 0u ? push.crt1.pitch : 10u;
+    const bool directImgEligible =
+        directImgEnv && gpuOut != nullptr && scale > 1u && !also1x && !readbackScaled && !mayFallback &&
+        !request.movie && useImagePresent && m_hwRaster != nullptr && push.field == 0u &&
+        push.crt1.width == presentWidth && push.crt1.height == presentHeight && push.crt2.width == 0u &&
+        m_presentImageSlot[0] >= 0 && storePagesZero &&
+        m_hwRaster->colorReady(m_presentImageSlot[0]) &&
+        push.crt1.originX + presentWidth <= kHwImageW &&
+        push.crt1.originY + presentHeight <= kHwImageH &&
+        push.crt1.originX + presentWidth <= crt1Bw * 64u;
     bool outputsReady = (scale > 1u && !also1x) || ensurePresentOutUnlocked(bytes1x);
-    if (scale > 1u)
+    if (scale > 1u && !directImgEligible)
     {
         constexpr size_t kNonBlackBytes = 32u * sizeof(uint32_t);
         outputsReady = outputsReady &&
@@ -12783,11 +12824,14 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         depthReq = prepareDepthResolveUnlocked(frameZFbp, presentWidth, presentHeight,
                                                push.crt1.originX, push.crt1.originY,
                                                push.field, push.parity, scale, frameZ, pendingSubmitted);
+    uint64_t directPresentImg = 0u;
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
                                                  true, uiCopy.buffer ? &uiCopy : nullptr, wantRedrawSnap,
                                                  depthReq.valid ? &depthReq : nullptr,
-                                                 wantRedrawSnap ? &snapClutIds : nullptr);
+                                                 wantRedrawSnap ? &snapClutIds : nullptr,
+                                                 directImgEligible ? m_presentImageSlot[0] : -1,
+                                                 directImgEligible ? &directPresentImg : nullptr);
     if (submitted)
         ps2x::prof::count(mayFallback ? ps2x::prof::CntMayFallback : ps2x::prof::CntPresent);
     const bool hold = holdable && submitted;
@@ -13260,8 +13304,18 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         if (frameRedrawSnap)
             gpuOut->redraw = std::move(frameRedrawSnap);
         // Packed rows. The scaled frame stays device-local, so it has no mapped pointer.
-        gpuOut->buffer = handleBits(scale > 1u ? m_presentScaled.buffer : m_presentOut.buffer);
-        gpuOut->mapped = scale > 1u ? nullptr : static_cast<const uint8_t *>(m_presentOut.mapped);
+        if (directPresentImg != 0u)
+        {
+            gpuOut->buffer = 0u;
+            gpuOut->image = directPresentImg;
+            gpuOut->mapped = nullptr;
+        }
+        else
+        {
+            gpuOut->buffer = handleBits(scale > 1u ? m_presentScaled.buffer : m_presentOut.buffer);
+            gpuOut->image = 0u;
+            gpuOut->mapped = scale > 1u ? nullptr : static_cast<const uint8_t *>(m_presentOut.mapped);
+        }
         gpuOut->rowPixels = presentWidth * scale;
         gpuOut->width = presentWidth * scale;
         gpuOut->height = presentHeight * scale;

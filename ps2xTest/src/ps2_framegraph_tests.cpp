@@ -315,7 +315,8 @@ namespace
                      uint32_t backingH = 0u,
                      std::vector<float> *outHdrFloats = nullptr,
                      VkFormat *outFormat = nullptr,
-                     const std::vector<float> *depthNorm = nullptr)
+                     const std::vector<float> *depthNorm = nullptr,
+                     bool inputHasStorage = true)
         {
             const uint32_t imgW = std::max(inW, backingW);
             const uint32_t imgH = std::max(inH, backingH);
@@ -394,7 +395,8 @@ namespace
             ii.samples = VK_SAMPLE_COUNT_1_BIT;
             ii.tiling = VK_IMAGE_TILING_OPTIMAL;
             ii.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                       VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+                       VK_IMAGE_USAGE_SAMPLED_BIT |
+                       (inputHasStorage ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
             ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (vkCreateImage(dev, &ii, nullptr, &img) != VK_SUCCESS)
             {
@@ -563,7 +565,7 @@ namespace
             }
 
             fg.notifyInputRecreated();
-            const ps2vk::FrameGraphOutput fgOut = fg.execute(cmd, img, view, inW, inH, targetW, targetH, packet, fresh, uiView, depthView);
+            const ps2vk::FrameGraphOutput fgOut = fg.execute(cmd, img, view, inW, inH, targetW, targetH, packet, fresh, uiView, depthView, inputHasStorage);
             outW = fgOut.width;
             outH = fgOut.height;
             outProcessed = fgOut.processed;
@@ -1087,6 +1089,13 @@ void register_ps2_framegraph_tests()
             const uint8_t peakHigh = casHigh[(16u * w + 16u) * 4u];
             t.IsTrue(peakLow >= 180u && peakHigh > peakLow,
                      "CAS must sharpen edge proportionally to strength");
+            t.IsTrue(vk.fg.inputNeedsStorage(pkt), "CAS as first active pass must report inputNeedsStorage=true");
+            std::vector<uint8_t> casStaged;
+            t.IsTrue(vk.runPass(w, h, w, h, edge, pkt, true, casStaged, ow, oh, proc,
+                                nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, nullptr, false) && proc,
+                     "CAS must stage cleanly when input image omits STORAGE_BIT");
+            t.IsTrue(casStaged == casHigh,
+                     "Staged non-STORAGE input must match direct STORAGE input byte-for-byte");
 
             // 4. CRT: outputs target letterbox size (64x64) with scanlines aligned to nativeHeight (16 -> 4px period).
             ps2post::resetDefaults();

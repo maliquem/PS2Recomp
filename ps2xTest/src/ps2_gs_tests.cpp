@@ -8794,5 +8794,84 @@ void register_ps2_gs_tests()
             ps2post::resetDefaults();
             gs.setRasterBackend(nullptr);
         });
+
+        tc.Run("GSVulkanBackend direct VkImage present ring and field-mode fallback", [](TestCase &t)
+        {
+            auto hwOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!hwOwned || !hwOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x1ull;
+            regs.dispfb1 = 10ull | (1ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            regs.display1 = (3ull << 23u) | ((64ull * 4ull - 1ull) << 32u) | (63ull << 44u);
+            regs.smode2 = 0x0ull; // progressive (field == 0)
+
+            GSVulkanBackend *hw = static_cast<GSVulkanBackend *>(hwOwned.get());
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.setRasterBackend(std::move(hwOwned));
+            hw->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            auto drawRect = [&](uint8_t r, uint8_t g, uint8_t b) {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.context.frame = {10u, 1u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 63u, 0u, 63u};
+                sp.state.context.test = (1ull << 16u) | (1ull << 17u);
+                sp.vertices[0] = {0.0f, 0.0f, 0.0, r, g, b, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                sp.vertices[1] = {64.0f, 64.0f, 0.0, r, g, b, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                hw->Submit(sp);
+            };
+
+            GSPresentationRequest req{};
+            req.pmode = regs.pmode;
+            req.dispfb1 = regs.dispfb1;
+            req.display1 = regs.display1;
+            req.smode2 = 0ull;
+
+            // Warm target image slot (frame 0 marks slot ready, frame 1+ takes direct VkImage copy ring).
+            drawRect(0x10u, 0xE0u, 0x20u);
+            GSGpuFrame f0{};
+            t.IsTrue(hw->PresentGpu(req, f0) && static_cast<bool>(f0), "First GPU present must succeed");
+
+            drawRect(0x20u, 0xD0u, 0x30u);
+            GSGpuFrame f1{};
+            t.IsTrue(hw->PresentGpu(req, f1) && static_cast<bool>(f1), "Second GPU present must succeed");
+            t.IsTrue(f1.image != 0u && f1.buffer == 0u,
+                     "Progressive single-CRT all-fresh HW present must take direct VkImage fast path");
+            t.Equals(f1.width, 128u, "Direct VkImage present width must be 2x");
+            t.Equals(f1.height, 128u, "Direct VkImage present height must be 2x");
+
+            drawRect(0x30u, 0xC0u, 0x40u);
+            GSGpuFrame f2{};
+            t.IsTrue(hw->PresentGpu(req, f2) && static_cast<bool>(f2), "Third GPU present must succeed");
+            t.IsTrue(f2.image != 0u && f2.buffer == 0u && f2.image != f1.image,
+                     "Consecutive direct VkImage presents must alternate 2-slot ping-pong images");
+
+            // Interlaced field mode (INT=1, FFMD=0 -> push.field=1) must fall back to gs_present.comp buffer.
+            req.smode2 = 1ull;
+            GSGpuFrame fField{};
+            t.IsTrue(hw->PresentGpu(req, fField) && static_cast<bool>(fField), "Field-mode GPU present must succeed");
+            t.IsTrue(fField.image == 0u && fField.buffer != 0u,
+                     "Field-mode present must fall back to gs_present.comp buffer");
+
+            // CPU Present() readback must still work identically and read expected RGB pixels.
+            req.smode2 = 0ull;
+            const PresentationFrame cpuFrame = hw->Present(req);
+            t.IsTrue(static_cast<bool>(cpuFrame) && cpuFrame.width == 128u && cpuFrame.height == 128u,
+                     "CPU Present() after direct VkImage presents must succeed");
+            if (cpuFrame && cpuFrame.pixels.size() >= 128u * 128u * 4u)
+            {
+                const uint8_t *px = cpuFrame.pixels.data() + (32u * 128u + 32u) * 4u;
+                t.Equals(px[0], uint8_t{0x30u}, "CPU readback R must match drawn color");
+                t.Equals(px[1], uint8_t{0xC0u}, "CPU readback G must match drawn color");
+                t.Equals(px[2], uint8_t{0x40u}, "CPU readback B must match drawn color");
+            }
+            gs.setRasterBackend(nullptr);
+        });
     });
 }

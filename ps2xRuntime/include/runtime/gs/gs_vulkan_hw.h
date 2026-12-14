@@ -210,6 +210,14 @@ public:
                                    uint32_t srcY,
                                    uint32_t width,
                                    uint32_t height) = 0;
+    // Copies rect from color slot into an internal DCC-capable optimal VkImage (TRANSFER_SRC_OPTIMAL)
+    // using a 2-slot ring; returns the VkImage handle (0 on failure).
+    virtual uint64_t copyColorToPresentImage(void *cmd,
+                                             int slot,
+                                             uint32_t srcX,
+                                             uint32_t srcY,
+                                             uint32_t width,
+                                             uint32_t height) = 0;
     virtual void copyColorTarget(void *cmd,
                                  int srcSlot,
                                  int dstSlot,

@@ -63,6 +63,7 @@ namespace
     X(vkEndCommandBuffer)         \
     X(vkCmdPipelineBarrier)       \
     X(vkCmdCopyBufferToImage)     \
+    X(vkCmdCopyImage)             \
     X(vkCmdBlitImage)             \
     X(vkCmdClearColorImage)       \
     X(vkCmdBeginRenderPass)       \
@@ -279,6 +280,7 @@ struct VkPresenter::Impl
     uint32_t sceneW = 0, sceneH = 0;
     bool sceneValid = false;
     bool sceneInitialized = false;
+    bool sceneHasStorage = false;
     bool sceneMovie = false; // the scene holds an MPEG movie frame (kept for redraws of the same scene)
     VkImage uiImg = VK_NULL_HANDLE;
     VkDeviceMemory uiMemory = VK_NULL_HANDLE;
@@ -1235,9 +1237,9 @@ struct VkPresenter::Impl
         view = VK_NULL_HANDLE;
     }
 
-    bool ensureScene(uint32_t w, uint32_t h)
+    bool ensureScene(uint32_t w, uint32_t h, bool needStorage)
     {
-        if (scene && w <= sceneCapW && h <= sceneCapH)
+        if (scene && w <= sceneCapW && h <= sceneCapH && sceneHasStorage == needStorage)
             return true;
         destroyImage(scene, sceneMemory, sceneView);
         frameGraph.notifyInputRecreated();
@@ -1246,12 +1248,15 @@ struct VkPresenter::Impl
         sceneCapW = std::max(w, sceneCapW);
         sceneCapH = std::max(h, sceneCapH);
         sceneInitialized = false;
-        if (createImage(sceneCapW, sceneCapH,
-                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                            VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                        scene, sceneMemory, sceneView))
+        sceneHasStorage = needStorage;
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                  VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (needStorage)
+            usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (createImage(sceneCapW, sceneCapH, usage, scene, sceneMemory, sceneView))
             return true;
         destroyImage(scene, sceneMemory, sceneView); // half-built: next call starts over
+        sceneHasStorage = false;
         return false;
     }
 
@@ -1459,12 +1464,24 @@ struct VkPresenter::Impl
         imageBarrier(vk, cmd, scene, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        VkBufferImageCopy region{};
-        region.bufferRowLength = frame.rowPixels;
-        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        region.imageExtent = {frame.width, frame.height, 1};
-        vk.vkCmdCopyBufferToImage(cmd, (VkBuffer)frame.buffer, scene,
-                                  VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        if (frame.image != 0u)
+        {
+            VkImageCopy cp{};
+            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.extent = {frame.width, frame.height, 1};
+            vk.vkCmdCopyImage(cmd, reinterpret_cast<VkImage>(frame.image), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              scene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        }
+        else
+        {
+            VkBufferImageCopy region{};
+            region.bufferRowLength = frame.rowPixels;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {frame.width, frame.height, 1};
+            vk.vkCmdCopyBufferToImage(cmd, (VkBuffer)frame.buffer, scene,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        }
         imageBarrier(vk, cmd, scene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                      VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -1765,9 +1782,11 @@ struct VkPresenter::Impl
         }
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h)));
+        const bool inHasStorage = (fmvImg != VK_NULL_HANDLE) || sceneHasStorage;
         return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
                                   uiValid ? uiView : VK_NULL_HANDLE,
-                                  (!sceneMovie && sceneDepthValid) ? sceneDepthView : VK_NULL_HANDLE);
+                                  (!sceneMovie && sceneDepthValid) ? sceneDepthView : VK_NULL_HANDLE,
+                                  inHasStorage);
     }
 
     void destroyHostBuf(HostBuf &hb)
@@ -2545,7 +2564,7 @@ struct VkPresenter::Impl
     {
         const int filter = ps2fmv::scaleFilter();
         const float sharpen = ps2fmv::kSharpenAmounts[ps2fmv::sharpen.load(std::memory_order_relaxed)];
-        const bool on = sceneValid && sceneMovie && filter != ps2fmv::Pixel;
+        const bool on = sceneValid && sceneMovie && sceneHasStorage && filter != ps2fmv::Pixel;
         const uint32_t w = static_cast<uint32_t>(r.w), h = static_cast<uint32_t>(r.h);
         const bool run = on && w && h && ensureFmvPipeline() && ensureFmvTarget(w, h, sharpen > 0.0f);
         if (run != fmvLogged)
@@ -3081,7 +3100,8 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     const bool fresh = packet && *packet;
     if (fresh)
     {
-        if (p.ensureScene(packet->color.width, packet->color.height))
+        const bool needSceneStorage = packet->movie || p.frameGraph.inputNeedsStorage(*packet);
+        if (p.ensureScene(packet->color.width, packet->color.height, needSceneStorage))
             p.recordSceneCopy(*packet);
         if (ps2post::smoothMotion.load(std::memory_order_relaxed) && packet->redraw)
         {

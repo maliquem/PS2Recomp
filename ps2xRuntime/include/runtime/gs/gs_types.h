@@ -601,7 +601,8 @@ struct GSEteDepthMap
 // `mapped` lets a caller read it back on demand (captures, parity); valid until the next latch.
 struct GSGpuFrame
 {
-    uint64_t buffer = 0;        // VkBuffer handle
+    uint64_t buffer = 0;        // VkBuffer handle (0 when image != 0 on direct image present)
+    uint64_t image = 0;         // Optional optimal VkImage handle (TRANSFER_SRC_OPTIMAL)
     const uint8_t *mapped = nullptr;
     uint32_t rowPixels = 0;
     uint32_t width = 0;
@@ -645,7 +646,7 @@ struct GSGpuFrame
     std::shared_ptr<const GSEteDepthMap> eteDepth;
     std::vector<GSSceneLight> sceneLights;
 
-    explicit operator bool() const { return buffer != 0u && width != 0u && height != 0u; }
+    explicit operator bool() const { return (buffer != 0u || image != 0u) && width != 0u && height != 0u; }
 };
 
 // Extensible frame payload between the GS core and VkPresenter (plan §2.1 / study 02 §7.2).

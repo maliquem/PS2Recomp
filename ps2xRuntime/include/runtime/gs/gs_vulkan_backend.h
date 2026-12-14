@@ -352,7 +352,8 @@ private:
                                bool also1x, bool readbackScaled, bool countFrame = true,
                                const UiCopyRequest *uiCopy = nullptr, bool captureRedraw = false,
                                const DepthResolveRequest *depthReq = nullptr,
-                               const std::vector<uint64_t> *redrawClutIds = nullptr) const;
+                               const std::vector<uint64_t> *redrawClutIds = nullptr,
+                               int directImgSlot = -1, uint64_t *outDirectImg = nullptr) const;
     bool ensureDepthResolveUnlocked(uint32_t scale, bool wantImage);
     DepthResolveRequest prepareDepthResolveUnlocked(uint32_t fbpBlock, uint32_t width, uint32_t height,
                                                     uint32_t originX, uint32_t originY, uint32_t field,

@@ -273,6 +273,17 @@ public:
     std::vector<SetEntry> sets;
     bool atlasReady = false;
     bool unsettled = false; // a record()'s closing barrier, left for settle()
+    struct PresentImgSlot
+    {
+        Img img{};
+        uint32_t capW = 0u;
+        uint32_t capH = 0u;
+        bool initialized = false;
+    };
+    PresentImgSlot presentImgs[2]{};
+    uint32_t presentImgIdx = 0u;
+    std::vector<Img> presentImgGarbage;
+    std::vector<Img> presentImgGarbagePrev;
 
     void savePipeCache()
     {
@@ -371,13 +382,20 @@ public:
         for (HdBuf &st : hdStage)
             destroyBuffer(st);
         hdMetaMapped = nullptr;
-        std::vector<Img *> imgs{&atlas, &hdDummy, &hdRgba.img, &hdBc7.img};
+        std::vector<Img *> imgs{&atlas, &hdDummy, &hdRgba.img, &hdBc7.img,
+                                &presentImgs[0].img, &presentImgs[1].img};
         for (Slot &t : colors)
             imgs.push_back(&t.img);
         for (Slot &t : depths)
             imgs.push_back(&t.img);
         for (Img *i : imgs)
             destroyImage(*i);
+        for (Img &i : presentImgGarbage)
+            destroyImage(i);
+        for (Img &i : presentImgGarbagePrev)
+            destroyImage(i);
+        presentImgGarbage.clear();
+        presentImgGarbagePrev.clear();
     }
 
     void destroyImage(Img &i)
@@ -2339,6 +2357,84 @@ public:
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+    }
+
+    uint64_t copyColorToPresentImage(void *cmd,
+                                     int slot,
+                                     uint32_t srcX,
+                                     uint32_t srcY,
+                                     uint32_t width,
+                                     uint32_t height) override
+    {
+        for (Img &oldImg : presentImgGarbagePrev)
+            destroyImage(oldImg);
+        presentImgGarbagePrev.swap(presentImgGarbage);
+        presentImgGarbage.clear();
+
+        if (!cmd || slot < 0 || slot >= kTotalTargets || !colors[slot].made || !colors[slot].ready ||
+            width == 0u || height == 0u || srcX >= W || srcY >= H || width > W - srcX || height > H - srcY)
+            return 0u;
+
+        PresentImgSlot &dst = presentImgs[presentImgIdx & 1u];
+        if (!dst.img.image || width > dst.capW || height > dst.capH)
+        {
+            if (dst.img.image)
+            {
+                presentImgGarbage.push_back(dst.img);
+                dst.img = {};
+            }
+            const uint32_t newW = std::max(width, dst.capW);
+            const uint32_t newH = std::max(height, dst.capH);
+            if (!imageEx(dst.img, newW, newH, 1u, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
+                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                         VK_IMAGE_ASPECT_COLOR_BIT))
+                return 0u;
+            dst.capW = newW;
+            dst.capH = newH;
+            dst.initialized = false;
+        }
+        presentImgIdx ^= 1u;
+
+        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
+        settle(cb);
+        transitionSlot(cb, colors[slot], false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+
+        VkImageMemoryBarrier toDst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toDst.srcAccessMask = dst.initialized ? VK_ACCESS_TRANSFER_READ_BIT : 0u;
+        toDst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toDst.oldLayout = dst.initialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toDst.image = dst.img.image;
+        toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        vkCmdPipelineBarrier(cb,
+                             dst.initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0u, 0u, nullptr, 0u, nullptr, 1u, &toDst);
+
+        VkImageCopy region{};
+        region.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        region.srcOffset = {static_cast<int32_t>(srcX), static_cast<int32_t>(srcY), 0};
+        region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+        region.dstOffset = {0, 0, 0};
+        region.extent = {width, height, 1u};
+        vkCmdCopyImage(cb, colors[slot].img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                       dst.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+
+        VkImageMemoryBarrier toSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toSrc.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        toSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toSrc.image = dst.img.image;
+        toSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             0u, 0u, nullptr, 0u, nullptr, 1u, &toSrc);
+        dst.initialized = true;
+        return reinterpret_cast<uint64_t>(dst.img.image);
     }
 
     void copyColorTarget(void *cmd,
