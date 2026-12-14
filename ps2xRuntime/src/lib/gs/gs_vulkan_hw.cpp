@@ -170,6 +170,7 @@ public:
     PFN_vkCmdSetColorWriteMaskEXT cmdSetColorWriteMaskEXT = nullptr;
     uint32_t curTexFilter = 0u;
     uint32_t curAnisoIdx = 0u;
+    bool exactZMode = false;
     // A persistent target image (ficha gs-hibrido-c passo 1), color or depth, and its store set.
     struct Slot
     {
@@ -528,7 +529,7 @@ public:
         VkColorComponentFlags colorMask = 0xFu;
     };
 
-    static DynPipeState computeDynPipeState(int key)
+    DynPipeState computeDynPipeState(int key) const
     {
         DynPipeState s{};
         s.load = key < 0;
@@ -547,15 +548,9 @@ public:
         const bool noAlphaWrite = !s.load && (s.colorMask & 8) == 0;
         s.single = s.isUi || (!s.load && ((key & kKeySingle) != 0 || (s.blend == 1 && (noAlphaWrite || (skipBits() & 256u)))));
         s.useSingleMod = s.isUi || (!s.load && (s.blend != 1 || s.single));
-        static const bool forceExactZ = [] {
-            if (const char *e = std::getenv("PS2X_GS_EXACT_Z"); e && *e)
-                return *e != '0';
-            const char *c = std::getenv("PS2X_GS_SCALE_CHECK");
-            return c && *c == '1';
-        }();
         // gl_Position.w == 1.0 keeps hardware D32_SFLOAT depth linear and matching between two-pass AFAIL draws
         // while keeping Early-Z test active; opt into exactZ only when PS2X_GS_SCALE_CHECK or PS2X_GS_EXACT_Z asks.
-        s.exactZ = !s.load && ((key >> 12) & 3) != 0 && forceExactZ && !(skipBits() & 64u);
+        s.exactZ = !s.load && ((key >> 12) & 3) != 0 && exactZMode && !(skipBits() & 64u);
         if (s.load)
         {
             s.depthTestEnable = s.depthWriteEnable = key == -2 ? VK_TRUE : VK_FALSE;
@@ -988,6 +983,10 @@ public:
 
     bool init()
     {
+        if (const char *e = std::getenv("PS2X_GS_EXACT_Z"); e && *e)
+            exactZMode = (*e != '0');
+        else if (const char *c = std::getenv("PS2X_GS_SCALE_CHECK"); c && *c == '1')
+            exactZMode = true;
         W = std::max(W, 1u);
         H = std::max(H, 1u);
         while (VW < W)

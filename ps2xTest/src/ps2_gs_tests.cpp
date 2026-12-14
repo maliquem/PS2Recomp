@@ -6617,6 +6617,21 @@ void register_ps2_gs_tests()
 
         tc.Run("GSVulkanBackend Estudo 19 single-source blend, exact-Z triangles, and 256B block dirty filter", [](TestCase &t)
         {
+            auto setEnv = [](const char *k, const char *v) {
+#ifdef _WIN32
+                _putenv_s(k, v ? v : "");
+#else
+                if (v) setenv(k, v, 1); else unsetenv(k);
+#endif
+            };
+            const char *oldExactZ = std::getenv("PS2X_GS_EXACT_Z");
+            const std::string savedExactZ = oldExactZ ? oldExactZ : "";
+            struct ExactZGuard {
+                decltype(setEnv) fn; bool had; std::string prev;
+                ~ExactZGuard() { fn("PS2X_GS_EXACT_Z", had ? prev.c_str() : nullptr); }
+            } exactZGuard{setEnv, oldExactZ != nullptr, savedExactZ};
+            setEnv("PS2X_GS_EXACT_Z", "1");
+
             auto vkHw = GSVulkanBackend::CreateIfAvailable();
             if (!vkHw || !vkHw->HardwareRasterAvailable())
                 return;

@@ -961,12 +961,14 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
                               wrapV == 2u ? int(round(float(maxV + 1u) * scale2.y)) - 1 : int(hdSize.y) - 1);
             loI = clamp(loI, ivec2(0), ivec2(hdSize) - 1);
             hiI = clamp(hiI, loI, ivec2(hdSize) - 1);
-            vec2 gatherCoord = clamp(wrapped * scale2, vec2(loI) + 0.5, vec2(hiI) + 0.5);
+            vec2 gatherLo = vec2(loI) + 0.5;
+            vec2 gatherHi = max(gatherLo, vec2(hiI) + 0.49);
+            vec2 gatherCoord = clamp(wrapped * scale2, gatherLo, gatherHi);
             vec3 gatherUvw = vec3((hdOrigin + gatherCoord) / poolDim, layer);
             vec4 a4 = isBc7 ? textureGather(gsHdBc7Smp, gatherUvw, 3) : textureGather(gsHdRgbaSmp, gatherUvw, 3);
             float gMinA = min(min(a4.x, a4.y), min(a4.z, a4.w));
             float gMaxA = max(max(a4.x, a4.y), max(a4.z, a4.w));
-            if (gMinA < 0.05 && gMaxA - gMinA >= 0.002)
+            if (gMinA < 0.05 && (gMaxA - gMinA >= 0.002 || lod > 0.0))
             {
                 ivec2 p0 = clamp(i0, loI, hiI);
                 ivec2 p1 = clamp(i0 + 1, loI, hiI);
