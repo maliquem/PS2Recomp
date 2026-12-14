@@ -273,17 +273,6 @@ public:
     std::vector<SetEntry> sets;
     bool atlasReady = false;
     bool unsettled = false; // a record()'s closing barrier, left for settle()
-    struct PresentImgSlot
-    {
-        Img img{};
-        uint32_t capW = 0u;
-        uint32_t capH = 0u;
-        bool initialized = false;
-    };
-    PresentImgSlot presentImgs[2]{};
-    uint32_t presentImgIdx = 0u;
-    std::vector<Img> presentImgGarbage;
-    std::vector<Img> presentImgGarbagePrev;
 
     void savePipeCache()
     {
@@ -382,20 +371,13 @@ public:
         for (HdBuf &st : hdStage)
             destroyBuffer(st);
         hdMetaMapped = nullptr;
-        std::vector<Img *> imgs{&atlas, &hdDummy, &hdRgba.img, &hdBc7.img,
-                                &presentImgs[0].img, &presentImgs[1].img};
+        std::vector<Img *> imgs{&atlas, &hdDummy, &hdRgba.img, &hdBc7.img};
         for (Slot &t : colors)
             imgs.push_back(&t.img);
         for (Slot &t : depths)
             imgs.push_back(&t.img);
         for (Img *i : imgs)
             destroyImage(*i);
-        for (Img &i : presentImgGarbage)
-            destroyImage(i);
-        for (Img &i : presentImgGarbagePrev)
-            destroyImage(i);
-        presentImgGarbage.clear();
-        presentImgGarbagePrev.clear();
     }
 
     void destroyImage(Img &i)
@@ -2359,42 +2341,67 @@ public:
                              0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
     }
 
-    uint64_t copyColorToPresentImage(void *cmd,
-                                     int slot,
-                                     uint32_t srcX,
-                                     uint32_t srcY,
-                                     uint32_t width,
-                                     uint32_t height) override
+    bool copyColorToPresentImage(void *cmd,
+                                 int slot,
+                                 PresentImage &dst,
+                                 uint32_t srcX,
+                                 uint32_t srcY,
+                                 uint32_t width,
+                                 uint32_t height,
+                                 std::vector<PresentImage> &retired) override
     {
-        for (Img &oldImg : presentImgGarbagePrev)
-            destroyImage(oldImg);
-        presentImgGarbagePrev.swap(presentImgGarbage);
-        presentImgGarbage.clear();
-
         if (!cmd || slot < 0 || slot >= kTotalTargets || !colors[slot].made || !colors[slot].ready ||
             width == 0u || height == 0u || srcX >= W || srcY >= H || width > W - srcX || height > H - srcY)
-            return 0u;
+            return false;
 
-        PresentImgSlot &dst = presentImgs[presentImgIdx & 1u];
-        if (!dst.img.image || width > dst.capW || height > dst.capH)
+        if (!dst.image || width > dst.capW || height > dst.capH)
         {
-            if (dst.img.image)
-            {
-                presentImgGarbage.push_back(dst.img);
-                dst.img = {};
-            }
             const uint32_t newW = std::max(width, dst.capW);
             const uint32_t newH = std::max(height, dst.capH);
-            if (!imageEx(dst.img, newW, newH, 1u, 1u, VK_IMAGE_VIEW_TYPE_2D, VK_FORMAT_R8G8B8A8_UNORM,
-                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                         VK_IMAGE_ASPECT_COLOR_BIT))
-                return 0u;
+            VkImage newImg = VK_NULL_HANDLE;
+            VkDeviceMemory newMem = VK_NULL_HANDLE;
+            VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+            ci.imageType = VK_IMAGE_TYPE_2D;
+            ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ci.extent = {newW, newH, 1u};
+            ci.mipLevels = 1u;
+            ci.arrayLayers = 1u;
+            ci.samples = VK_SAMPLE_COUNT_1_BIT;
+            ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+            // Omit STORAGE_BIT so GPU color compression (DCC) remains active during copy.
+            ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(dev, &ci, nullptr, &newImg) != VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(dev, newImg, &req);
+            uint32_t type = UINT32_MAX;
+            for (uint32_t i = 0u; i < mem.memoryTypeCount && type == UINT32_MAX; ++i)
+                if ((req.memoryTypeBits & (1u << i)) &&
+                    (mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+                    type = i;
+            VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            ai.allocationSize = req.size;
+            ai.memoryTypeIndex = type;
+            if (type == UINT32_MAX || vkAllocateMemory(dev, &ai, nullptr, &newMem) != VK_SUCCESS ||
+                vkBindImageMemory(dev, newImg, newMem, 0u) != VK_SUCCESS)
+            {
+                if (newImg)
+                    vkDestroyImage(dev, newImg, nullptr);
+                if (newMem)
+                    vkFreeMemory(dev, newMem, nullptr);
+                return false;
+            }
+            if (dst.image)
+                retired.push_back(dst);
+            dst.image = reinterpret_cast<uint64_t>(newImg);
+            dst.memory = reinterpret_cast<uint64_t>(newMem);
             dst.capW = newW;
             dst.capH = newH;
             dst.initialized = false;
         }
-        presentImgIdx ^= 1u;
 
+        const VkImage dstVkImg = reinterpret_cast<VkImage>(dst.image);
         const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
         settle(cb);
         transitionSlot(cb, colors[slot], false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -2406,7 +2413,7 @@ public:
         toDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         toDst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toDst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toDst.image = dst.img.image;
+        toDst.image = dstVkImg;
         toDst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
         vkCmdPipelineBarrier(cb,
                              dst.initialized ? VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
@@ -2420,7 +2427,7 @@ public:
         region.dstOffset = {0, 0, 0};
         region.extent = {width, height, 1u};
         vkCmdCopyImage(cb, colors[slot].img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       dst.img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
+                       dstVkImg, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1u, &region);
 
         VkImageMemoryBarrier toSrc{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         toSrc.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2429,12 +2436,12 @@ public:
         toSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         toSrc.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         toSrc.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        toSrc.image = dst.img.image;
+        toSrc.image = dstVkImg;
         toSrc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              0u, 0u, nullptr, 0u, nullptr, 1u, &toSrc);
         dst.initialized = true;
-        return reinterpret_cast<uint64_t>(dst.img.image);
+        return true;
     }
 
     void copyColorTarget(void *cmd,
@@ -2553,6 +2560,35 @@ public:
     }
 };
 } // namespace
+
+void destroyPresentImage(void *getInstanceProcAddr, void *instance, void *device, PresentImage &img)
+{
+    if (!img.image && !img.memory)
+    {
+        img = {};
+        return;
+    }
+    if (getInstanceProcAddr && instance && device)
+    {
+        const auto gipa = reinterpret_cast<PFN_vkGetInstanceProcAddr>(getInstanceProcAddr);
+        const auto gdpa = reinterpret_cast<PFN_vkGetDeviceProcAddr>(gipa(static_cast<VkInstance>(instance), "vkGetDeviceProcAddr"));
+        if (gdpa)
+        {
+            const VkDevice dev = static_cast<VkDevice>(device);
+            if (img.image)
+            {
+                if (const auto destroyImg = reinterpret_cast<PFN_vkDestroyImage>(gdpa(dev, "vkDestroyImage")))
+                    destroyImg(dev, reinterpret_cast<VkImage>(img.image), nullptr);
+            }
+            if (img.memory)
+            {
+                if (const auto freeMem = reinterpret_cast<PFN_vkFreeMemory>(gdpa(dev, "vkFreeMemory")))
+                    freeMem(dev, reinterpret_cast<VkDeviceMemory>(img.memory), nullptr);
+            }
+        }
+    }
+    img = {};
+}
 
 DynamicStateSupport queryDynamicStateSupport(void *vkGetInstanceProcAddr, void *instance, void *physDev)
 {

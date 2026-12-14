@@ -2541,33 +2541,6 @@ namespace ps2vk
         VkImageLayout curLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         size_t curIdx = SIZE_MAX;
 
-        // If inputImage omitted STORAGE_BIT (for DCC) and a storage-image pass was toggled on
-        // without a fresh scene reallocation, stage once into a STORAGE-capable scratch image.
-        if (!inputHasStorage && !active[0]->readsSampled)
-        {
-            const size_t stageIdx = m->acquireScratch(inWidth, inHeight, VK_FORMAT_R8G8B8A8_UNORM, inputImage, inputImage);
-            if (stageIdx == SIZE_MAX)
-                return out;
-            ImageRes &stageRes = m->scratch[stageIdx];
-            const bool stUndef = (stageRes.layout == VK_IMAGE_LAYOUT_UNDEFINED);
-            imageBarrier(m->vk, cmd, stageRes.image, stageRes.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                         stUndef ? 0u : (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT),
-                         VK_ACCESS_TRANSFER_WRITE_BIT,
-                         stUndef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-                                 : (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
-                         VK_PIPELINE_STAGE_TRANSFER_BIT);
-            VkImageCopy cp{};
-            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            cp.extent = {inWidth, inHeight, 1};
-            m->vk.vkCmdCopyImage(cmd, inputImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                                 stageRes.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-            stageRes.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            cur = {stageRes.image, stageRes.view, stageRes.w, stageRes.h, stageRes.format};
-            curLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            curIdx = stageIdx;
-        }
-
         const FramePassContext ctx{cmd, inWidth, inHeight, targetWidth, targetHeight, *execPacket, fresh, uiView, depthOverride};
         for (const FramePass *pass : active)
         {
@@ -2577,6 +2550,42 @@ namespace ps2vk
                 pass->outputExtent(ctx, dstW, dstH);
             if (dstW == 0u || dstH == 0u)
                 continue;
+
+            // If inputImage omitted STORAGE_BIT (for DCC) and we reach a storage-image pass while
+            // still reading inputImage (including after an earlier readsSampled pass skipped/failed),
+            // stage once into a STORAGE-capable scratch image.
+            if (!inputHasStorage && cur.image == inputImage && !pass->readsSampled)
+            {
+                const size_t stageIdx = m->acquireScratch(cur.width, cur.height, cur.format, inputImage, inputImage);
+                if (stageIdx == SIZE_MAX)
+                    break;
+                ImageRes &stageRes = m->scratch[stageIdx];
+                if (curLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+                {
+                    imageBarrier(m->vk, cmd, inputImage, curLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                 VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                    inputLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                    curLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                }
+                const bool stUndef = (stageRes.layout == VK_IMAGE_LAYOUT_UNDEFINED);
+                imageBarrier(m->vk, cmd, stageRes.image, stageRes.layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                             stUndef ? 0u : (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT),
+                             VK_ACCESS_TRANSFER_WRITE_BIT,
+                             stUndef ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
+                                     : (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT),
+                             VK_PIPELINE_STAGE_TRANSFER_BIT);
+                VkImageCopy cp{};
+                cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                cp.extent = {cur.width, cur.height, 1};
+                m->vk.vkCmdCopyImage(cmd, inputImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                     stageRes.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+                stageRes.layout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                cur = {stageRes.image, stageRes.view, stageRes.w, stageRes.h, stageRes.format};
+                curLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                curIdx = stageIdx;
+            }
 
             const VkFormat dstFmt = pass->outputFormat ? pass->outputFormat(ctx, cur.format) : cur.format;
             const size_t dstIdx = m->acquireScratch(dstW, dstH, dstFmt, cur.image, inputImage);

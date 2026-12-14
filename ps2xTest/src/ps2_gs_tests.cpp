@@ -8858,6 +8858,31 @@ void register_ps2_gs_tests()
             t.IsTrue(hw->PresentGpu(req, fField) && static_cast<bool>(fField), "Field-mode GPU present must succeed");
             t.IsTrue(fField.image == 0u && fField.buffer != 0u,
                      "Field-mode present must fall back to gs_present.comp buffer");
+            req.smode2 = 0ull;
+
+            // Non-opaque SDR swapchain must fall back to gs_present.comp (forces A=0xFF).
+            ps2post::swapchainOpaqueAlpha.store(false, std::memory_order_relaxed);
+            GSGpuFrame fNonOpaque{};
+            t.IsTrue(hw->PresentGpu(req, fNonOpaque) && static_cast<bool>(fNonOpaque), "Non-opaque SDR GPU present must succeed");
+            t.IsTrue(fNonOpaque.image == 0u && fNonOpaque.buffer != 0u,
+                     "Non-opaque SDR swapchain must fall back to gs_present.comp buffer");
+            ps2post::swapchainOpaqueAlpha.store(true, std::memory_order_relaxed);
+
+            // SetRenderScale mid-loop must retire presentImgs via deferred garbage (not destroy synchronously in m_hwRaster)
+            // and cleanly re-establish direct VkImage present once scaled back up.
+            hw->SetRenderScale(1u, GSScaleMode::Hardware);
+            GSGpuFrame f1x{};
+            t.IsTrue(hw->PresentGpu(req, f1x) && static_cast<bool>(f1x), "1x GPU present after scale drop must succeed");
+            t.IsTrue(f1x.image == 0u && f1x.buffer != 0u, "1x present must use buffer output");
+            hw->SetRenderScale(2u, GSScaleMode::Hardware);
+            drawRect(0x30u, 0xC0u, 0x40u);
+            GSGpuFrame fWarm{};
+            t.IsTrue(hw->PresentGpu(req, fWarm) && static_cast<bool>(fWarm), "Warm present after scale restore must succeed");
+            drawRect(0x30u, 0xC0u, 0x40u);
+            GSGpuFrame fResumed{};
+            t.IsTrue(hw->PresentGpu(req, fResumed) && static_cast<bool>(fResumed), "Direct image present after scale restore must succeed");
+            t.IsTrue(fResumed.image != 0u && fResumed.buffer == 0u,
+                     "Direct VkImage present must resume cleanly after SetRenderScale round-trip");
 
             // CPU Present() readback must still work identically and read expected RGB pixels.
             req.smode2 = 0ull;

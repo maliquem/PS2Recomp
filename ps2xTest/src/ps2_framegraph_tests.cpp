@@ -1097,6 +1097,24 @@ void register_ps2_framegraph_tests()
             t.IsTrue(casStaged == casHigh,
                      "Staged non-STORAGE input must match direct STORAGE input byte-for-byte");
 
+            // Failing readsSampled pass (j_depth_prepare with depth.valid=true but null depthView) before
+            // a STORAGE_IMAGE pass (cas) on a non-STORAGE input image must still stage on demand.
+            ps2post::ao = static_cast<int>(ps2post::AoMode::Medium);
+            FramePacket failDepthPkt = pkt;
+            failDepthPkt.depth.valid = true;
+            failDepthPkt.depth.width = w;
+            failDepthPkt.depth.height = h;
+            failDepthPkt.depth.zpsm = 49u;
+            t.IsFalse(vk.fg.inputNeedsStorage(failDepthPkt),
+                      "j_depth_prepare (readsSampled) first must report inputNeedsStorage=false");
+            std::vector<uint8_t> casAfterFail;
+            t.IsTrue(vk.runPass(w, h, w, h, edge, failDepthPkt, true, casAfterFail, ow, oh, proc,
+                                nullptr, 0u, 0u, 0u, 0u, nullptr, nullptr, nullptr, false) && proc,
+                     "CAS after failing readsSampled pass on non-STORAGE input must stage cleanly");
+            t.IsTrue(casAfterFail == casHigh,
+                     "On-demand staged CAS after failed readsSampled pass must match direct CAS byte-for-byte");
+            ps2post::ao = static_cast<int>(ps2post::AoMode::Off);
+
             // 4. CRT: outputs target letterbox size (64x64) with scanlines aligned to nativeHeight (16 -> 4px period).
             ps2post::resetDefaults();
             ps2post::crt = true;

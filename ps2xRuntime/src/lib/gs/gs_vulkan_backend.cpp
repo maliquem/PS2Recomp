@@ -2039,6 +2039,14 @@ void GSVulkanBackend::destroyVulkan()
                 destroyBuffer(b);
             list->clear();
         }
+        for (gshw::PresentImage &img : m_presentImgs)
+            gshw::destroyPresentImage(m_hostContext.getInstanceProcAddr, m_instance, m_device, img);
+        for (std::vector<gshw::PresentImage> *list : {&m_presentImgGarbage, &m_presentImgGarbagePrev})
+        {
+            for (gshw::PresentImage &img : *list)
+                gshw::destroyPresentImage(m_hostContext.getInstanceProcAddr, m_instance, m_device, img);
+            list->clear();
+        }
         if (m_descPool) m_vk.vkDestroyDescriptorPool(m_device, m_descPool, nullptr);
         if (m_presentPipeline) m_vk.vkDestroyPipeline(m_device, m_presentPipeline, nullptr);
         if (m_presentLayout) m_vk.vkDestroyPipelineLayout(m_device, m_presentLayout, nullptr);
@@ -3311,17 +3319,18 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
         const uint32_t outW = width * scale, outH = height * scale;
         if (directImgSlot >= 0 && m_hwRaster)
         {
-            const uint64_t img = m_hwRaster->copyColorToPresentImage(
-                m_presentCmdBuf, directImgSlot,
-                presentPush.crt1.originX * scale, presentPush.crt1.originY * scale,
-                outW, outH);
-            if (img == 0u)
+            gshw::PresentImage &dstImg = m_presentImgs[m_presentImgIdx & 1u];
+            if (!m_hwRaster->copyColorToPresentImage(
+                    m_presentCmdBuf, directImgSlot, dstImg,
+                    presentPush.crt1.originX * scale, presentPush.crt1.originY * scale,
+                    outW, outH, m_presentImgGarbage))
             {
                 m_vk.vkEndCommandBuffer(m_presentCmdBuf);
                 return false;
             }
+            m_presentImgIdx ^= 1u;
             if (outDirectImg)
-                *outDirectImg = img;
+                *outDirectImg = dstImg.image;
         }
         else
         {
@@ -4866,6 +4875,12 @@ void GSVulkanBackend::releaseScaleResourcesUnlocked()
     for (GpuBuffer *b : {&m_presentScaled, &m_presentScaledReadback, &m_presentUi, &m_presentDepth, &m_depthImagePages})
         if (b->buffer)
             m_presentGarbage.push_back(*b);
+    for (gshw::PresentImage &img : m_presentImgs)
+    {
+        if (img.image)
+            m_presentImgGarbage.push_back(img);
+        img = {};
+    }
     m_presentScaled = {};
     m_presentScaledReadback = {};
     m_presentUi = {};
@@ -12670,6 +12685,10 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         destroyBuffer(b);
     m_presentGarbagePrev.swap(m_presentGarbage);
     m_presentGarbage.clear();
+    for (gshw::PresentImage &img : m_presentImgGarbagePrev)
+        gshw::destroyPresentImage(m_hostContext.getInstanceProcAddr, m_instance, m_device, img);
+    m_presentImgGarbagePrev.swap(m_presentImgGarbage);
+    m_presentImgGarbage.clear();
     const ps2vk::VkBuffer oldScaledOut = m_presentScaled.buffer;
     const bool readbackScaled = !gpuOut || scaleCheck;
     static const bool directImgEnv = []
@@ -12685,8 +12704,11 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
             break;
         }
     const uint32_t crt1Bw = push.crt1.pitch != 0u ? push.crt1.pitch : 10u;
+    const bool swapchainAlphaSafe =
+        ps2post::swapchainOpaqueAlpha.load(std::memory_order_relaxed) ||
+        ps2post::hdrActive.load(std::memory_order_relaxed);
     const bool directImgEligible =
-        directImgEnv && gpuOut != nullptr && scale > 1u && !also1x && !readbackScaled && !mayFallback &&
+        directImgEnv && swapchainAlphaSafe && gpuOut != nullptr && scale > 1u && !also1x && !readbackScaled && !mayFallback &&
         !request.movie && useImagePresent && m_hwRaster != nullptr && push.field == 0u &&
         push.crt1.width == presentWidth && push.crt1.height == presentHeight && push.crt2.width == 0u &&
         m_presentImageSlot[0] >= 0 && storePagesZero &&

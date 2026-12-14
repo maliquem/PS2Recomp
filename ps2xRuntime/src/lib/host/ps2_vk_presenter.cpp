@@ -1083,6 +1083,7 @@ struct VkPresenter::Impl
         VkCompositeAlphaFlagBitsKHR alpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
         if (!(caps.supportedCompositeAlpha & alpha))
             alpha = static_cast<VkCompositeAlphaFlagBitsKHR>(caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha + 1u));
+        ps2post::swapchainOpaqueAlpha.store(alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, std::memory_order_relaxed);
 
         if (dumpAt && !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
         {
@@ -3053,6 +3054,7 @@ void VkPresenter::shutdown()
         p.vk.vkDestroyRenderPass(p.device, p.renderPass, nullptr);
     ps2post::hdrActive.store(false, std::memory_order_relaxed);
     ps2post::hdrActiveFormat.store(0, std::memory_order_relaxed);
+    ps2post::swapchainOpaqueAlpha.store(true, std::memory_order_relaxed);
     if (p.fence)
         p.vk.vkDestroyFence(p.device, p.fence, nullptr);
     if (p.acquired)

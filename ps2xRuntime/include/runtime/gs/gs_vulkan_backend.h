@@ -758,6 +758,10 @@ private:
     mutable uint64_t m_scaleGarbageSerial = 0u;
     std::vector<GpuBuffer> m_presentGarbage;
     std::vector<GpuBuffer> m_presentGarbagePrev;
+    mutable gshw::PresentImage m_presentImgs[2]{};
+    mutable uint32_t m_presentImgIdx = 0u;
+    mutable std::vector<gshw::PresentImage> m_presentImgGarbage;
+    mutable std::vector<gshw::PresentImage> m_presentImgGarbagePrev;
     mutable std::array<ScalePage, 512> m_scalePages{};
     mutable PageMask m_batchScaleExpand{};
     struct BatchBlockBox
