@@ -691,6 +691,23 @@ namespace
                 // Evaluates 2 lanes in binary64 into: ecx = exactZeroMask, r10d = normalNearMask (|exact|>=2^-125),
                 // r11d = exactSignMask. Preserves r8d, r9d, xmm2, xmm4, xmm5.
                 auto evalTwoLanes = [&](bool isHi) {
+                    auto collectPdMask = [&](uint32_t dstReg, uint32_t xmm) {
+                        if (!isHi)
+                        {
+                            e.u8(0x66);
+                            if (dstReg >= 8u)
+                                e.u8(0x44);
+                            e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | ((dstReg & 7u) << 3) | xmm);
+                        }
+                        else
+                        {
+                            e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | xmm); // movmskpd eax, xmm
+                            e.u8(0xC1); e.u8(0xE0); e.u8(0x02);                    // shl eax, 2
+                            if (dstReg >= 8u)
+                                e.u8(0x41);
+                            e.u8(0x09); e.u8(0xC0u | (dstReg & 7u));               // or dstReg, eax
+                        }
+                    };
                     loadFsFt();
                     if (isHi)
                     {
@@ -705,42 +722,15 @@ namespace
                         e.sseR(0, 0x12, 3, 3); // movhlps xmm3, xmm3
                     e.sseR(0, 0x5A, 3, 3);    // cvtps2pd xmm3, xmm3
                     e.sseR(0x66, dpOp, 3, 0); // addpd/subpd xmm3, xmm0
-                    if (!isHi)
-                    {
-                        e.u8(0x66); e.u8(0x44); e.u8(0x0F); e.u8(0x50); e.u8(0xDB); // movmskpd r11d, xmm3
-                    }
-                    else
-                    {
-                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC3); // movmskpd eax, xmm3
-                        e.u8(0xC1); e.u8(0xE0); e.u8(0x02);             // shl eax, 2
-                        e.u8(0x41); e.u8(0x09); e.u8(0xC3);             // or r11d, eax
-                    }
-                    e.sseR(0x66, 0x57, 0, 0);               // xorpd xmm0, xmm0
+                    collectPdMask(11u, 3u);   // r11d = exactSignMask
+                    e.sseR(0x66, 0x57, 0, 0); // xorpd xmm0, xmm0
                     e.movapsRR(1, 3);
-                    e.sseR(0x66, 0xC2, 1, 0); e.u8(0x00);   // cmpeqpd xmm1, xmm0
-                    if (!isHi)
-                    {
-                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC9); // movmskpd ecx, xmm1
-                    }
-                    else
-                    {
-                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC1); // movmskpd eax, xmm1
-                        e.u8(0xC1); e.u8(0xE0); e.u8(0x02);             // shl eax, 2
-                        e.u8(0x09); e.u8(0xC1);                         // or ecx, eax
-                    }
-                    e.sseR(0x66, 0x54, 3, 4);               // andpd xmm3, xmm4 (|exact|)
+                    e.sseR(0x66, 0xC2, 1, 0); e.u8(0x00); // cmpeqpd xmm1, xmm0
+                    collectPdMask(1u, 1u);    // ecx = exactZeroMask
+                    e.sseR(0x66, 0x54, 3, 4); // andpd xmm3, xmm4 (|exact|)
                     e.broadcastImm64(0, 0x3820000000000000ull); // 2^-125 in binary64
-                    e.sseR(0x66, 0xC2, 0, 3); e.u8(0x02);   // cmplepd xmm0, xmm3 (2^-125 <= |exact|)
-                    if (!isHi)
-                    {
-                        e.u8(0x66); e.u8(0x44); e.u8(0x0F); e.u8(0x50); e.u8(0xD0); // movmskpd r10d, xmm0
-                    }
-                    else
-                    {
-                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC0); // movmskpd eax, xmm0
-                        e.u8(0xC1); e.u8(0xE0); e.u8(0x02);             // shl eax, 2
-                        e.u8(0x41); e.u8(0x09); e.u8(0xC2);             // or r10d, eax
-                    }
+                    e.sseR(0x66, 0xC2, 0, 3); e.u8(0x02); // cmplepd xmm0, xmm3 (2^-125 <= |exact|)
+                    collectPdMask(10u, 0u);   // r10d = normalNearMask
                 };
                 evalTwoLanes(false);
                 if ((laneMask & 0xCu) != 0u)

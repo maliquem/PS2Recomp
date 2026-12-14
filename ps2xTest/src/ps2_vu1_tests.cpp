@@ -2867,11 +2867,11 @@ void register_ps2_vu1_tests()
                 const float d3[4] = {std::bit_cast<float>(0x3F800001u), std::bit_cast<float>(0x3F800001u), 2.0f, 1.0f};
                 const float d4[4] = {std::bit_cast<float>(0x3F800002u), -std::bit_cast<float>(0x3F800002u), -2.0f, -6.0f};
                 // qw 5..7: subnormal boundary & true underflow (both must fall back to C++):
-                //   x: fs=ft=0x25B504F4 (sqrt(2)*2^-52+eps) -> prod_f32=2^-103, exact=2^-103+0.803*2^-126;
-                //      acc=2^-103-2^-127 (0x0BFFFFFF) -> acc-prod_f32=-2^-127 (subnormal!), |exact|=1.803*2^-126 (< 2^-125).
+                //   x: fs=0x25C00001, ft=0x25AAAAAB -> prod_f32=2^-103 (0x0C000000), exact=2^-103+0.9167*2^-126;
+                //      acc=2^-103-2^-127 (0x0BFFFFFF) -> acc-prod_f32=-2^-127 (0x80400000 subnormal!), |exact|=1.4167*2^-126 in [2^-126, 2^-125).
                 //   y: true underflow (0 < |exact| < FLT_MIN): acc=2^-126, fs=2^-126*(1+2^-23), ft=1.0f -> U+Z+S.
-                const float d5[4] = {std::bit_cast<float>(0x25B504F4u), std::bit_cast<float>(0x00800001u), 1.0f, 1.0f};
-                const float d6[4] = {std::bit_cast<float>(0x25B504F4u), 1.0f, 1.0f, 1.0f};
+                const float d5[4] = {std::bit_cast<float>(0x25C00001u), std::bit_cast<float>(0x00800001u), 1.0f, 1.0f};
+                const float d6[4] = {std::bit_cast<float>(0x25AAAAABu), 1.0f, 1.0f, 1.0f};
                 const float d7[4] = {std::bit_cast<float>(0x0BFFFFFFu), std::bit_cast<float>(0x00800000u), -1.0f, 2.0f};
                 std::memcpy(fx.data + 16u, d1, 16u);
                 std::memcpy(fx.data + 32u, d2, 16u);
@@ -2954,7 +2954,11 @@ void register_ps2_vu1_tests()
             t.Equals(refVu.state().vi[1], 0xE0, "ref OPMSUB self-cross should set S_xyz and clear Z");
             // vi3 (mixed MADD): x=S (0x80), y=none, z=Z (0x02), w=S (0x10) -> 0x92
             t.Equals(refVu.state().vi[3], 0x92, "ref mixed MADD should report x=S, y=0, z=Z, w=S (0x92)");
-            // vi5 (subnormal boundary x + true underflow y): y sets U+S+Z (0x0444), x sets S (0x80)
+            // vi5 (subnormal boundary x + true underflow y): x preserves subnormal -2^-127 (0x80400000) with S_x=1/Z_x=0/U_x=0; y sets U_y.
+            t.Equals(std::bit_cast<uint32_t>(refVu.state().vf[10][0]), 0x80400000u,
+                     "ref MSUB x lane must produce subnormal -2^-127 (0x80400000) to guard [2^-126, 2^-125) threshold");
+            t.Equals(refVu.state().vi[5] & 0x0888, 0x0080,
+                     "ref MSUB x lane must report S_x=1, Z_x=0, U_x=0 (0x0080)");
             t.IsTrue((refVu.state().vi[5] & 0x0400) != 0, "ref MSUB y lane should set underflow U_y (0x0400)");
             for (int i = 1; i <= 6; ++i)
                 t.Equals(fastVu.state().vi[i], refVu.state().vi[i],
