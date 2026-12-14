@@ -427,8 +427,18 @@ namespace
                 e.sseR(0x66, 0x76, 3, 5); // pcmpeqd xmm3, 0
             };
             const UpperForm f = upperForm(p.upperOp);
-            if (f.valid && f.arith != A_MAX && f.arith != A_MIN)
-            {
+            const bool isFmacAccOp = (f.valid && (f.arith == A_MADD || f.arith == A_MSUB)) ||
+                                     (p.upperOp == FU_OPMSUB && (p.uDest & 1u) == 0u);
+            const bool isAccSub = (f.valid && f.arith == A_MSUB) || (p.upperOp == FU_OPMSUB);
+            auto loadFsFt = [&]() {
+                if (p.upperOp == FU_OPMSUB)
+                {
+                    e.movapsLoad(0, vfOff(p.uFs));
+                    e.shufps(0, 0, 0xC9);
+                    e.movapsLoad(1, vfOff(p.uFt));
+                    e.shufps(1, 1, 0xD2);
+                    return;
+                }
                 e.movapsLoad(0, vfOff(p.uFs));
                 switch (f.t)
                 {
@@ -448,6 +458,10 @@ namespace
                     e.movapsLoad(1, vfOff(p.uFt));
                     break;
                 }
+            };
+            if (f.valid && f.arith != A_MAX && f.arith != A_MIN)
+            {
+                loadFsFt();
                 switch (f.arith)
                 {
                 case A_ADD:
@@ -556,6 +570,7 @@ namespace
             const size_t jFallback = e.jcc32(kCcNe);
 
             // Fast path: compute sign + exact-zero MAC flags BEFORE storeMasked (which clobbers xmm5), then write dst and push ring.
+            const size_t fastWriteLabel = e.b.size();
             e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | r);               // movmskps eax, xmmR
             e.u8(0xC1); e.u8(0xE0); e.u8(0x02);                    // shl eax, 2
             e.u8(0x89); e.u8(0xC1);                                // mov ecx, eax
@@ -635,6 +650,70 @@ namespace
             const size_t jDone = e.jmp32();
 
             e.patch(jFallback, e.b.size());
+            if (isFmacAccOp)
+            {
+                // Cold SSE2 double check for exact-zero cancellation (|acc| == |fs*ft| != 0) without calling C++/x87.
+                // Preserves xmm2 (r), xmm5 (exp(r)==0), and r9d (extraSticky) on return to fastWriteLabel.
+                e.movapsRR(3, 5);
+                e.sseR(0x66, 0xDF, 3, 4); // pandn xmm3, xmm4 (~exp0 & failMask)
+                if (hasSubnormProdMask)
+                    e.sseR(0x66, 0xEB, 3, 1); // por xmm3, xmm1 (subnorm/overflow prod)
+                e.u8(0x0F); e.u8(0x50); e.u8(0xC3); // movmskps eax, xmm3
+                e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
+                const size_t jRealFb1 = e.jcc32(kCcNe);
+
+                // Reject if any failing lane has exp(acc)==0 (rules out subnormal acc/fs/ft under DAZ=1).
+                e.movapsLoad(3, kOffAcc);
+                e.broadcastImm(0, 0x7F800000u);
+                e.movapsRR(1, 3);
+                e.sseR(0x66, 0xDB, 1, 0); // pand xmm1, 0x7F800000
+                e.sseR(0x66, 0xEF, 0, 0); // pxor xmm0, xmm0
+                e.sseR(0x66, 0x76, 1, 0); // pcmpeqd xmm1, 0
+                e.sseR(0x66, 0xDB, 1, 4); // pand xmm1, xmm4
+                e.u8(0x0F); e.u8(0x50); e.u8(0xC1); // movmskps eax, xmm1
+                e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
+                const size_t jRealFb2 = e.jcc32(kCcNe);
+
+                const uint32_t dpOp = isAccSub ? 0x5Cu : 0x58u; // subpd / addpd
+                // Lo 2 lanes (x, y) in binary64: exact product + exact cancellation check.
+                loadFsFt();
+                e.sseR(0, 0x5A, 0, 0);    // cvtps2pd xmm0, xmm0
+                e.sseR(0, 0x5A, 1, 1);    // cvtps2pd xmm1, xmm1
+                e.sseR(0x66, 0x59, 0, 1); // mulpd xmm0, xmm1
+                e.movapsLoad(3, kOffAcc);
+                e.sseR(0, 0x5A, 3, 3);    // cvtps2pd xmm3, xmm3
+                e.sseR(0x66, dpOp, 3, 0); // addpd/subpd xmm3, xmm0
+                e.sseR(0x66, 0x57, 0, 0); // xorpd xmm0, xmm0
+                e.sseR(0x66, 0xC2, 3, 0); e.u8(0x00); // cmpeqpd xmm3, xmm0
+                e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xCB); // movmskpd ecx, xmm3
+
+                if ((laneMask & 0xCu) != 0u)
+                {
+                    loadFsFt();
+                    e.sseR(0, 0x12, 0, 0);    // movhlps xmm0, xmm0
+                    e.sseR(0, 0x12, 1, 1);    // movhlps xmm1, xmm1
+                    e.sseR(0, 0x5A, 0, 0);    // cvtps2pd xmm0, xmm0
+                    e.sseR(0, 0x5A, 1, 1);    // cvtps2pd xmm1, xmm1
+                    e.sseR(0x66, 0x59, 0, 1); // mulpd xmm0, xmm1
+                    e.movapsLoad(3, kOffAcc);
+                    e.sseR(0, 0x12, 3, 3);    // movhlps xmm3, xmm3
+                    e.sseR(0, 0x5A, 3, 3);    // cvtps2pd xmm3, xmm3
+                    e.sseR(0x66, dpOp, 3, 0); // addpd/subpd xmm3, xmm0
+                    e.sseR(0x66, 0x57, 0, 0); // xorpd xmm0, xmm0
+                    e.sseR(0x66, 0xC2, 3, 0); e.u8(0x00); // cmpeqpd xmm3, xmm0
+                    e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC3); // movmskpd eax, xmm3
+                    e.u8(0xC1); e.u8(0xE0); e.u8(0x02); // shl eax, 2
+                    e.u8(0x09); e.u8(0xC1);             // or ecx, eax
+                }
+                e.u8(0x0F); e.u8(0x50); e.u8(0xC4); // movmskps eax, xmm4
+                e.u8(0xF7); e.u8(0xD1);             // not ecx
+                e.u8(0x21); e.u8(0xC8);             // and eax, ecx
+                e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
+                e.patch(e.jcc32(kCcE), fastWriteLabel);
+
+                e.patch(jRealFb1, e.b.size());
+                e.patch(jRealFb2, e.b.size());
+            }
             callProducer(pairIdx);
             e.patch(jDone, e.b.size());
         }

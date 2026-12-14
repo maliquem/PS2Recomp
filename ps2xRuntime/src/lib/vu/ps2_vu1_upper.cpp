@@ -94,7 +94,7 @@ void VU1Interpreter::execUpper(uint32_t instr)
             else if (left == 0.0f || multiplier == 0.0f)
                 laneFlags[component] = sign | 1u;
             else
-                laneFlags[component] = vuNormalizeFmacExactResult(result[component], static_cast<long double>(left) * multiplier);
+                laneFlags[component] = vuNormalizeFmacExactResult(result[component], static_cast<double>(left) * multiplier);
         }
         updateFmacFlags(laneFlags, dest, 0u);
         applyDest(dst, result, dest);
@@ -126,8 +126,8 @@ void VU1Interpreter::execUpper(uint32_t instr)
                 continue;
             }
 
-            const long double exactProduct = static_cast<long double>(left) * multiplier;
-            const long double exactResult = static_cast<long double>(acc[component]) + exactProduct;
+            const double exactProduct = static_cast<double>(left) * multiplier;
+            const double exactResult = static_cast<double>(acc[component]) + exactProduct;
             // The product contributes sticky flags, and only the sum supplies the current flags.
             float discardedProduct = 0.0f;
             extraSticky |= vuNormalizeFmacExactResult(discardedProduct, exactProduct);

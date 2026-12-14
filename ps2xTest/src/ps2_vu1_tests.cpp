@@ -2646,5 +2646,113 @@ void register_ps2_vu1_tests()
             t.Equals(vu1.state().vi[1], 0,
                      "instruction following a reserved opcode must not execute");
         });
+
+        tc.Run("VU1 JIT exact-zero OPMSUB/MADD/MSUB cancellation and VF dirty masks match reference", [](TestCase &t)
+        {
+            auto runProg = [&](uint32_t maxCycles, VU1Interpreter &vuOut)
+            {
+                Vu1Fixture fx;
+                t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+                // Data layout:
+                // qw 1: vf1 = {2.0, 3.0, 4.0, 1.0}
+                // qw 2: vf2 = {2.0, 3.0, 4.0, 1.0} (parallel -> OPMULA+OPMSUB cancels exact zero on x,y,z!)
+                // qw 3: vf3 = {1.0+2^-23, -2.0, 0.5, 1.0}
+                // qw 4: vf4 = {1.0-2^-23,  1.0, 2.0, 1.0} (x: float(vf3.x*vf4.x)==1.0 under RZ, exact 1.0-2^-46 != 1.0!)
+                // qw 5: vf5 = {1.0,        2.0, -1.0, 1.0} (for MADD/MSUB exact cancellation vs near-cancellation)
+                const float d1[4] = {2.0f, 3.0f, 4.0f, 1.0f};
+                const float d2[4] = {2.0f, 3.0f, 4.0f, 1.0f};
+                const float d3[4] = {std::bit_cast<float>(0x3F800001u), -2.0f, 0.5f, 1.0f};
+                const float d4[4] = {std::bit_cast<float>(0x3F7FFFFFu), 1.0f, 2.0f, 1.0f};
+                const float d5[4] = {1.0f, 2.0f, -1.0f, 1.0f};
+                std::memcpy(fx.data + 16u, d1, 16u);
+                std::memcpy(fx.data + 32u, d2, 16u);
+                std::memcpy(fx.data + 48u, d3, 16u);
+                std::memcpy(fx.data + 64u, d4, 16u);
+                std::memcpy(fx.data + 80u, d5, 16u);
+
+                uint32_t pc = 0u;
+                auto emit = [&](uint32_t lower, uint32_t upper) {
+                    writeVuInstructionPair(fx.code, pc, lower, upper);
+                    pc += 8u;
+                };
+                auto nops = [&](int n) { for (int i = 0; i < n; ++i) emit(0u, kVuUpperNop); };
+
+                // Pre-seed VF registers (including untouched vf20 and partial/untaken vf10, vf12).
+                for (int r = 1; r < 32; ++r)
+                    for (int c = 0; c < 4; ++c)
+                        vuOut.state().vf[r][c] = static_cast<float>(r * 10 + c);
+
+                emit(makeVuFlagImmediate(0x15u, 0u, 0u), kVuUpperNop); // FSSET 0 (clear sticky status for fast path)
+                nops(4);
+                emit(makeVuIaddiu(9u, 0u, 0xFF), kVuUpperNop);
+                emit(makeVuLq(0xFu, 1u, 0u, 1), kVuUpperNop);
+                emit(makeVuLq(0xFu, 2u, 0u, 2), kVuUpperNop);
+                emit(makeVuLq(0xFu, 3u, 0u, 3), kVuUpperNop);
+                emit(makeVuLq(0xFu, 4u, 0u, 4), kVuUpperNop);
+                emit(makeVuLq(0xFu, 5u, 0u, 5), kVuUpperNop);
+                nops(3);
+                // 1) OPMSUB exact-zero cancellation on x, y, z with FMAND + FSAND status checks.
+                emit(0u, makeVuUpperSpecial(0x2Eu, 0xEu, 2u, 1u));   // OPMULA.xyz ACC, vf1, vf2
+                nops(3);
+                emit(0u, makeVuUpper(0x2Eu, 0xEu, 1u, 2u, 6u));      // OPMSUB.xyz vf6, vf2, vf1 -> exact +0
+                nops(4);
+                emit(makeVuFlagRegister(0x1Au, 1u, 9u), kVuUpperNop);    // FMAND vi1, vi9
+                emit(makeVuFlagImmediate(0x16u, 6u, 0x3C0u), kVuUpperNop); // FSAND vi6, 0x3C0
+                // 2) MADD exact-zero on y (2 + (-2)*1 = 0) & z (-1 + 0.5*2 = 0), near-cancel on x (MSUB 1 - (1+2^-23)*(1-2^-23)).
+                emit(0u, makeVuUpperSpecial(0x28u, 0xFu, 0u, 5u));   // ADDA.xyzw ACC, vf5, vf0
+                nops(3);
+                emit(0u, makeVuUpper(0x29u, 0xFu, 4u, 3u, 7u));      // MADD.xyzw vf7, vf3, vf4 (y=0, z=0 exact)
+                nops(4);
+                emit(makeVuFlagRegister(0x1Au, 2u, 9u), kVuUpperNop);    // FMAND vi2, vi9
+                emit(makeVuFlagImmediate(0x16u, 3u, 0x3C0u), kVuUpperNop); // FSAND vi3, 0x3C0
+                emit(0u, makeVuUpper(0x2Du, 0xFu, 4u, 3u, 8u));      // MSUB.xyzw vf8, vf3, vf4 (x near-cancel: 1 - (1-2^-46) != 0!)
+                nops(4);
+                emit(makeVuFlagRegister(0x1Au, 4u, 9u), kVuUpperNop);    // FMAND vi4, vi9
+                emit(makeVuFlagImmediate(0x16u, 5u, 0x3C0u), kVuUpperNop); // FSAND vi5, 0x3C0
+                // 3) Partial write to vf10.xy (must preserve .zw) + skipped branch over write to vf12 (must preserve vf12).
+                emit(0u, makeVuUpper(0x28u, 0xCu, 2u, 1u, 10u));     // ADD.xy vf10, vf1, vf2
+                emit((0x28u << 25) | 2u, kVuUpperNop);               // IBEQ vi0, vi0, +2 (always taken, skips next pair!)
+                emit(0u, kVuUpperNop);
+                emit(0u, makeVuUpper(0x28u, 0xFu, 2u, 1u, 12u));     // SKIPPED write to vf12!
+                nops(4);
+                emit(0u, kVuUpperNop | 0x40000000u);                 // [E]
+                emit(0u, kVuUpperNop);
+
+                vuOut.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                              fx.gs, &fx.mem, 0u, 0u, 0u, maxCycles);
+            };
+
+            VU1Interpreter refVu, fastVu;
+            runProg(16383u, refVu);
+            const uint64_t jitRuns0 = ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load();
+            runProg(16384u, fastVu);
+#if defined(_WIN64)
+            t.IsTrue(ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load() > jitRuns0,
+                     "exact-zero cancellation test must execute via VU1 JIT");
+#else
+            (void)jitRuns0;
+#endif
+            for (int r = 1; r < 32; ++r)
+            {
+                for (int c = 0; c < 4; ++c)
+                {
+                    t.Equals(std::bit_cast<uint32_t>(fastVu.state().vf[r][c]),
+                             std::bit_cast<uint32_t>(refVu.state().vf[r][c]),
+                             "VF[" + std::to_string(r) + "][" + std::to_string(c) + "] matches reference");
+                }
+            }
+            for (int i = 1; i <= 6; ++i)
+                t.Equals(fastVu.state().vi[i], refVu.state().vi[i],
+                         "MAC/STATUS vi[" + std::to_string(i) + "] matches reference");
+            t.Equals(std::bit_cast<uint32_t>(fastVu.state().vf[10][2]),
+                     std::bit_cast<uint32_t>(102.0f),
+                     "partial-dest VF10.z preserved across VF read/write mask");
+            t.Equals(std::bit_cast<uint32_t>(fastVu.state().vf[12][0]),
+                     std::bit_cast<uint32_t>(120.0f),
+                     "skipped-branch VF12 preserved across VF read/write mask");
+            t.Equals(std::bit_cast<uint32_t>(fastVu.state().vf[20][3]),
+                     std::bit_cast<uint32_t>(203.0f),
+                     "untouched VF20 preserved across VF read/write mask");
+        });
     });
 }

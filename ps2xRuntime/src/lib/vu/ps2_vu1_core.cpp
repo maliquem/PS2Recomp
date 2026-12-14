@@ -285,7 +285,7 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
             }
         }
 
-        long double exactResult = 0.0L;
+        double exactResult = 0.0;
         if (calculateFmacExactResult(component, exactResult))
         {
             laneFlags[component] = normalizeFmacExactResult(result[component], exactResult);
@@ -299,7 +299,7 @@ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
 }
 
 bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
-                                               long double &result) const
+                                               double &result) const
 {
     const uint32_t upper = m_currentUpperInstruction;
     const uint8_t op = static_cast<uint8_t>(upper & 0x3Fu);
@@ -311,7 +311,7 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
 
     const auto operand = [this](float value)
     {
-        return static_cast<long double>(normalizeOperand(value));
+        return static_cast<double>(normalizeOperand(value));
     };
     const auto vs = [&](uint32_t lane)
     {
@@ -326,8 +326,8 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
         return operand(m_state.acc[lane]);
     };
 
-    const long double q = operand(m_state.q);
-    const long double i = operand(m_state.i);
+    const double q = operand(m_state.q);
+    const double i = operand(m_state.i);
 
     if (op < 0x3Cu)
     {
@@ -395,7 +395,7 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
                 static constexpr uint8_t left[4] = {1u, 2u, 0u, 3u};
                 static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
                 result = component == 3u
-                             ? 0.0L
+                             ? 0.0
                              : acc(component) - vs(left[component]) * vt(right[component]);
                 break;
             }
@@ -470,7 +470,7 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
             static constexpr uint8_t left[4] = {1u, 2u, 0u, 3u};
             static constexpr uint8_t right[4] = {2u, 0u, 1u, 3u};
             result = component == 3u
-                         ? 0.0L
+                         ? 0.0
                          : vs(left[component]) * vt(right[component]);
             break;
         }
@@ -482,7 +482,7 @@ bool VU1Interpreter::calculateFmacExactResult(uint32_t component,
 }
 
 uint8_t VU1Interpreter::normalizeFmacExactResult(float &value,
-                                                  long double exactResult) const
+                                                  double exactResult) const
 {
     return vuNormalizeFmacExactResult(value, exactResult);
 }
@@ -536,7 +536,7 @@ uint32_t VU1Interpreter::calculateFmacProductSticky(uint8_t dest) const
         }
 
         float product = left * right;
-        const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
+        const double exactProduct = static_cast<double>(left) * static_cast<double>(right);
         const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
         // Product-sum instructions report Z/S/U/O from the add/subtract result
         // as current flags, while every product condition accumulates into the
@@ -1510,6 +1510,8 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
         m_fastCodeCache = prog->fast.data();
         m_fastEntryStatus = prog->entryStatus.data();
         m_fastEntryNode = prog->entryNode.data();
+        m_fastEntryVfRead = prog->entryVfRead.data();
+        m_fastEntryVfWrite = prog->entryVfWrite.data();
         m_fastNodes = &prog->nodes;
         m_cachedVuCode = vuCode;
         m_cachedMemory = memory;
@@ -1534,6 +1536,8 @@ void VU1Interpreter::rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t cod
     m_fastCodeCache = prog->fast.data();
     m_fastEntryStatus = prog->entryStatus.data();
     m_fastEntryNode = prog->entryNode.data();
+    m_fastEntryVfRead = prog->entryVfRead.data();
+    m_fastEntryVfWrite = prog->entryVfWrite.data();
     m_fastNodes = &prog->nodes;
 
     const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
@@ -3086,15 +3090,39 @@ bool VU1Interpreter::isFastEntryEligible(uint32_t entryPair, uint32_t pairCount)
             node.nextTaken += base;
         m_fastNodes->push_back(node);
     }
+    uint32_t vfReadMask = 0u;
+    uint32_t vfWriteMask = 0u;
     for (uint32_t r = 0u; r < reachableCount; ++r)
     {
         const uint32_t idx = reachableList[r];
         const uint8_t prevClipFlag = m_fastCodeCache[idx].flags & kFastFlagPipelinedClip;
         m_fastCodeCache[idx] = staged[idx];
         m_fastCodeCache[idx].flags |= prevClipFlag;
+        const DecodedInstructionPair &dec = m_decodedCodeCache[idx];
+        for (uint32_t k = 0u; k < dec.upperUsage.vfReadCount; ++k)
+            vfReadMask |= 1u << dec.upperUsage.vfRead[k].reg;
+        for (uint32_t k = 0u; k < dec.lowerUsage.vfReadCount; ++k)
+            vfReadMask |= 1u << dec.lowerUsage.vfRead[k].reg;
+        if (dec.upperUsage.vfWrite.reg != 0u)
+            vfWriteMask |= 1u << dec.upperUsage.vfWrite.reg;
+        if (dec.lowerUsage.vfWrite.reg != 0u)
+            vfWriteMask |= 1u << dec.lowerUsage.vfWrite.reg;
     }
+    for (const FastNode &node : nodes)
+    {
+        if (node.macProducer)
+        {
+            const uint32_t upper = m_decodedCodeCache[node.pair].upper;
+            vfReadMask |= (1u << FS(upper)) | (1u << FT(upper));
+        }
+    }
+    // Load every written VF so partial-dest writes, untaken branches, and early budget exits keep prior values intact.
+    vfWriteMask &= ~1u;
+    vfReadMask = (vfReadMask | vfWriteMask) & ~1u;
 
     m_fastEntryNode[entryPair] = base;
+    m_fastEntryVfRead[entryPair] = vfReadMask;
+    m_fastEntryVfWrite[entryPair] = vfWriteMask;
     m_fastEntryStatus[entryPair] = readsStatus ? 3u : 1u;
     ps2x::prof::count(ps2x::prof::CntVu1EntryBuild);
     return true;
@@ -3110,6 +3138,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     static const bool checkOn = [] { const char *v = std::getenv("PS2X_VU1_CHECK"); return v && *v == '1'; }();
     if (checkBudget != 0u)
         budgetEnd = std::min(budgetEnd, m_cycle + checkBudget);
+    uint32_t pcIdx = m_state.pc / 8u;
 #if defined(__SSE2__) || defined(_M_X64)
     ScopedVuMxcsr mxcsrGuard;
     FastCtx c;
@@ -3124,10 +3153,15 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         c.exitTaken = 0u;
         c.delayOldVi = 0;
     }
+    const uint32_t vfReadMask = checkOn ? 0xFFFFFFFEu : m_fastEntryVfRead[pcIdx];
+    const uint32_t vfWriteMask = checkOn ? 0xFFFFFFFEu : m_fastEntryVfWrite[pcIdx];
     auto &vf = c.vf;
     auto &acc = c.acc;
-    for (uint32_t r = 1u; r < 32u; ++r)
+    for (uint32_t m = vfReadMask; m; m &= m - 1u)
+    {
+        const uint32_t r = static_cast<uint32_t>(std::countr_zero(m));
         vf[r] = _mm_loadu_ps(m_state.vf[r]);
+    }
     vf[0] = _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f);
     acc = _mm_loadu_ps(m_state.acc);
 
@@ -3174,7 +3208,6 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     c.budgetEnd = budgetEnd;
     uint64_t &cycles = c.cycles;
     cycles = m_cycle;
-    uint32_t pcIdx = m_state.pc / 8u;
     const bool entryReadsStatus = (m_fastEntryStatus[pcIdx] == 3u);
     const FastPair *fast = m_fastCodeCache;
     const FastNode *nodes = m_fastNodes->data();
@@ -4393,8 +4426,11 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     ps2x::prof::g_counters[m_unit == Unit::VU1 ? ps2x::prof::CntVu1FastPairs : ps2x::prof::CntVu0Pairs].fetch_add(c.profPairs, std::memory_order_relaxed);
     // Write back local register state.
 #if defined(__SSE2__) || defined(_M_X64)
-    for (uint32_t r = 1u; r < 32u; ++r)
+    for (uint32_t m = vfWriteMask; m; m &= m - 1u)
+    {
+        const uint32_t r = static_cast<uint32_t>(std::countr_zero(m));
         _mm_storeu_ps(m_state.vf[r], vf[r]);
+    }
     _mm_storeu_ps(m_state.acc, acc);
 #else
     std::memcpy(m_state.vf + 1, vf + 1, sizeof(m_state.vf) - sizeof(m_state.vf[0]));

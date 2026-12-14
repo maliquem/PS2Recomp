@@ -350,6 +350,8 @@ private:
         std::array<FastPair, kMaxDecodedPairs> fast{};
         std::array<uint8_t, kMaxDecodedPairs> entryStatus{};
         std::array<uint32_t, kMaxDecodedPairs> entryNode{};
+        std::array<uint32_t, kMaxDecodedPairs> entryVfRead{};
+        std::array<uint32_t, kMaxDecodedPairs> entryVfWrite{};
         std::vector<FastNode> nodes;
         std::array<void *, kMaxDecodedPairs> jitBody{}; // native code of an entry's graph (ps2_vu1_jit.cpp)
         std::array<uint8_t, kMaxDecodedPairs> jitStatus{}; // 0 not tried, 1 compiled, 2 failed
@@ -369,6 +371,8 @@ private:
     FastPair *m_fastCodeCache = nullptr;
     uint8_t *m_fastEntryStatus = nullptr;
     uint32_t *m_fastEntryNode = nullptr;
+    uint32_t *m_fastEntryVfRead = nullptr;
+    uint32_t *m_fastEntryVfWrite = nullptr;
     std::vector<FastNode> *m_fastNodes = nullptr;
     const uint8_t *m_cachedVuCode = nullptr;
     const PS2Memory *m_cachedMemory = nullptr;
@@ -431,8 +435,8 @@ private:
     void applyFmacDest(float *dst, float *result, uint8_t dest);
     void applyFmacDestAcc(float *result, uint8_t dest);
     void normalizeFmacResult(float *result, uint8_t dest, uint8_t laneFlags[4]);
-    bool calculateFmacExactResult(uint32_t component, long double &result) const;
-    uint8_t normalizeFmacExactResult(float &value, long double exactResult) const;
+    bool calculateFmacExactResult(uint32_t component, double &result) const;
+    uint8_t normalizeFmacExactResult(float &value, double exactResult) const;
     uint32_t calculateFmacProductSticky(uint8_t dest) const;
     void updateFmacFlags(const uint8_t laneFlags[4], uint8_t dest, uint32_t extraSticky);
     void queueFsset(uint16_t immediate);
