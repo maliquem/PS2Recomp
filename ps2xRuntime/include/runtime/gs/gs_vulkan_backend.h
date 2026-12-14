@@ -854,6 +854,16 @@ private:
     };
     mutable uint64_t m_hdShadowVramGen = 1u;
     mutable std::array<uint64_t, 512> m_hdShadowPageGen{};
+    struct HdMirrorUploadMemo
+    {
+        uint64_t descKey = 0u;
+        uint64_t dataHash = 0u;
+        uint64_t shadowGen = 0u;
+        uint16_t firstPage = 0u;
+        uint16_t lastPage = 0u;
+    };
+    mutable std::array<HdMirrorUploadMemo, 16> m_hdMirrorUploadMemo{};
+    mutable uint32_t m_hdMirrorUploadMemoNext = 0u;
     mutable std::array<uint64_t, 32> m_hdShadowClutGroupHash{};
     mutable std::array<uint64_t, 32> m_hdShadowClutGroupSrcSig{};
     mutable std::unordered_map<HdKeyCacheKey, HdKeyCacheEntry, HdKeyCacheKeyHash> m_hdKeyCache;
@@ -888,7 +898,11 @@ private:
         int32_t hdId = -1;                 // -1 none, 0 pending async decode, >0 resident hdId
         uint64_t canonicalKey = 0u;
         uint8_t hdLayerTag = 0u;           // bit 7: valid, bit 6: isBc7, bits 3..0: layer
+        uint16_t decW = 0u;                // allocated atlas slot width (for safe in-place reuse)
+        uint16_t decH = 0u;                // allocated atlas slot height (for safe in-place reuse)
+        uint64_t lastBatchId = 0u;         // open batch id that last referenced this atlas slot
     };
+    mutable uint64_t m_hwBatchId = 0u;
     struct DeferredClutCmd
     {
         PendingCmd cmd{};

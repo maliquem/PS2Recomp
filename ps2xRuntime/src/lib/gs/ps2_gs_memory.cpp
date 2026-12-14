@@ -1,4 +1,6 @@
+#include <algorithm>
 #include <array>
+#include <cstring>
 
 #include "runtime/gs/ps2_gs_memory.h"
 
@@ -433,6 +435,392 @@ namespace GSMem
     u32 ReadNull(u8* data, u32 bp, u32 bw, u32 x, u32 y)
     {
         return 0;
+    }
+
+    namespace
+    {
+        inline u32 rgba5551ToCanonicalRgba32(u16 c)
+        {
+            const u32 r = ((c >> 0u) & 0x1Fu) << 3u;
+            const u32 g = ((c >> 5u) & 0x1Fu) << 3u;
+            const u32 b = ((c >> 10u) & 0x1Fu) << 3u;
+            const u32 a = ((c >> 15u) & 0x01u) << 7u;
+            return r | (g << 8u) | (b << 16u) | (a << 24u);
+        }
+
+        template <PixelStorageMode psm, typename TableT>
+        bool writeUploadRectImpl(const TableT& table, u8* vram, u32 bp, u32 bw,
+                                 u32 dsax, u32 dsay, u32 rrw, u32 startPixel, u32 pixelCount,
+                                 const u8* bytes, u32* outChangedPx)
+        {
+            using Traits = PixelStorageTraits<psm>;
+            constexpr u32 kPageW = Traits::PageExtent().x;
+            constexpr u32 kPageH = Traits::PageExtent().y;
+            constexpr u32 kPageWMask = kPageW - 1u;
+            constexpr u32 kPageHMask = kPageH - 1u;
+            constexpr u32 kPageShiftX = (kPageW == 128u) ? 7u : 6u;
+            constexpr u32 kPageShiftY = (kPageH == 128u) ? 7u : ((kPageH == 64u) ? 6u : 5u);
+            constexpr u32 kPixelsPerPage = static_cast<u32>(Traits::PixelsPerPage());
+
+            const u32 basePage = bp >> 5u;
+            const u32 blockMod = bp & 31u;
+            const u32 pageStride = (bw * 64u) / kPageW;
+
+            u32 col = startPixel % rrw;
+            u32 y = dsay + (startPixel / rrw);
+            u32 i = 0u;
+            u32 changed = 0u;
+            u32 diffAcc = 0u;
+            const bool countChanged = (outChangedPx != nullptr);
+
+            while (i < pixelCount)
+            {
+                const u32 x0 = dsax + col;
+                const u32 lx0 = x0 & kPageWMask;
+                const u32 span = std::min(std::min(rrw - col, pixelCount - i), kPageW - lx0);
+                const u32 page = basePage + (y >> kPageShiftY) * pageStride + (x0 >> kPageShiftX);
+                const u32 pageBasePx = page * kPixelsPerPage;
+                const u16* rowTbl = &table[blockMod][y & kPageHMask][lx0];
+
+                if constexpr (psm == C32 || psm == Z32)
+                {
+                    const u8* src = bytes + static_cast<usz>(i) * 4u;
+                    for (u32 k = 0u; k < span; ++k)
+                    {
+                        const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u) & (MEMORY_SIZE - 4u);
+                        u32 v = 0u, old = 0u;
+                        std::memcpy(&v, src + k * 4u, 4u);
+                        std::memcpy(&old, vram + byteAddr, 4u);
+                        const u32 diff = old ^ v;
+                        diffAcc |= diff;
+                        if (countChanged)
+                            changed += (diff != 0u) ? 1u : 0u;
+                        std::memcpy(vram + byteAddr, &v, 4u);
+                    }
+                }
+                else if constexpr (psm == C24 || psm == Z24)
+                {
+                    const u8* src = bytes + static_cast<usz>(i) * 3u;
+                    for (u32 k = 0u; k < span; ++k)
+                    {
+                        const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u) & (MEMORY_SIZE - 4u);
+                        const u32 v = static_cast<u32>(src[k * 3u + 0u]) |
+                                      (static_cast<u32>(src[k * 3u + 1u]) << 8u) |
+                                      (static_cast<u32>(src[k * 3u + 2u]) << 16u);
+                        u32 old = 0u;
+                        std::memcpy(&old, vram + byteAddr, 4u);
+                        const u32 next = (old & 0xFF000000u) | v;
+                        const u32 diff = old ^ next;
+                        diffAcc |= diff;
+                        if (countChanged)
+                            changed += (diff != 0u) ? 1u : 0u;
+                        std::memcpy(vram + byteAddr, &next, 4u);
+                    }
+                }
+                else if constexpr (psm == C16 || psm == C16S || psm == Z16 || psm == Z16S)
+                {
+                    const u8* src = bytes + static_cast<usz>(i) * 2u;
+                    for (u32 k = 0u; k < span; ++k)
+                    {
+                        const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 2u) & (MEMORY_SIZE - 2u);
+                        u16 v = 0u, old = 0u;
+                        std::memcpy(&v, src + k * 2u, 2u);
+                        std::memcpy(&old, vram + byteAddr, 2u);
+                        const u32 diff = static_cast<u32>(old ^ v);
+                        diffAcc |= diff;
+                        if (countChanged)
+                            changed += (diff != 0u) ? 1u : 0u;
+                        std::memcpy(vram + byteAddr, &v, 2u);
+                    }
+                }
+                else if constexpr (psm == P8)
+                {
+                    const u8* src = bytes + i;
+                    for (u32 k = 0u; k < span; ++k)
+                    {
+                        const u32 byteAddr = (pageBasePx + rowTbl[k]) & (MEMORY_SIZE - 1u);
+                        const u8 v = src[k];
+                        const u8 old = vram[byteAddr];
+                        const u32 diff = static_cast<u32>(old ^ v);
+                        diffAcc |= diff;
+                        if (countChanged)
+                            changed += (diff != 0u) ? 1u : 0u;
+                        vram[byteAddr] = v;
+                    }
+                }
+                else if constexpr (psm == P8H)
+                {
+                    const u8* src = bytes + i;
+                    for (u32 k = 0u; k < span; ++k)
+                    {
+                        const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u + 3u) & (MEMORY_SIZE - 1u);
+                        const u8 v = src[k];
+                        const u8 old = vram[byteAddr];
+                        const u32 diff = static_cast<u32>(old ^ v);
+                        diffAcc |= diff;
+                        if (countChanged)
+                            changed += (diff != 0u) ? 1u : 0u;
+                        vram[byteAddr] = v;
+                    }
+                }
+                else if constexpr (psm == P4)
+                {
+                    u32 k = 0u;
+                    if (!countChanged && (i & 1u) == 0u)
+                    {
+                        const u8* srcPair = bytes + (i >> 1u);
+                        for (; k + 1u < span; k += 2u)
+                        {
+                            const u8 pair = *srcPair++;
+                            const u32 px0 = pageBasePx + rowTbl[k];
+                            const u32 ba0 = (px0 >> 1u) & (MEMORY_SIZE - 1u);
+                            const u32 sh0 = (px0 & 1u) << 2u;
+                            const u8 ob0 = vram[ba0];
+                            const u8 nb0 = static_cast<u8>((ob0 & ~(0x0Fu << sh0)) | ((pair & 0x0Fu) << sh0));
+                            diffAcc |= static_cast<u32>(ob0 ^ nb0);
+                            vram[ba0] = nb0;
+
+                            const u32 px1 = pageBasePx + rowTbl[k + 1u];
+                            const u32 ba1 = (px1 >> 1u) & (MEMORY_SIZE - 1u);
+                            const u32 sh1 = (px1 & 1u) << 2u;
+                            const u8 ob1 = vram[ba1];
+                            const u8 nb1 = static_cast<u8>((ob1 & ~(0x0Fu << sh1)) | (((pair >> 4u) & 0x0Fu) << sh1));
+                            diffAcc |= static_cast<u32>(ob1 ^ nb1);
+                            vram[ba1] = nb1;
+                        }
+                    }
+                    for (; k < span; ++k)
+                    {
+                        const u32 idx = i + k;
+                        const u8 b = bytes[idx >> 1u];
+                        const u8 val = ((idx & 1u) != 0u) ? ((b >> 4u) & 0x0Fu) : (b & 0x0Fu);
+                        const u32 pxAddr = pageBasePx + rowTbl[k];
+                        const u32 byteAddr = (pxAddr >> 1u) & (MEMORY_SIZE - 1u);
+                        const u32 shift = (pxAddr & 1u) << 2u;
+                        const u8 oldByte = vram[byteAddr];
+                        const u8 nextByte = static_cast<u8>((oldByte & ~(0x0Fu << shift)) | (val << shift));
+                        const u32 diff = static_cast<u32>(oldByte ^ nextByte);
+                        diffAcc |= diff;
+                        if (countChanged)
+                            changed += (diff != 0u) ? 1u : 0u;
+                        vram[byteAddr] = nextByte;
+                    }
+                }
+                else if constexpr (psm == P4HL || psm == P4HH)
+                {
+                    constexpr u32 shift = (psm == P4HH) ? 4u : 0u;
+                    constexpr u8 keepMask = static_cast<u8>(~(0x0Fu << shift));
+                    for (u32 k = 0u; k < span; ++k)
+                    {
+                        const u32 idx = i + k;
+                        const u8 b = bytes[idx >> 1u];
+                        const u8 val = ((idx & 1u) != 0u) ? ((b >> 4u) & 0x0Fu) : (b & 0x0Fu);
+                        const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u + 3u) & (MEMORY_SIZE - 1u);
+                        const u8 oldByte = vram[byteAddr];
+                        const u8 nextByte = static_cast<u8>((oldByte & keepMask) | (val << shift));
+                        const u32 diff = static_cast<u32>(oldByte ^ nextByte);
+                        diffAcc |= diff;
+                        if (countChanged)
+                            changed += (diff != 0u) ? 1u : 0u;
+                        vram[byteAddr] = nextByte;
+                    }
+                }
+
+                i += span;
+                col += span;
+                if (col == rrw)
+                {
+                    col = 0u;
+                    ++y;
+                }
+            }
+
+            if (outChangedPx)
+                *outChangedPx = changed;
+            return diffAcc != 0u;
+        }
+
+        template <PixelStorageMode psm, typename TableT>
+        void decodeRectToRgba32Impl(const TableT& table, const u8* vram, u32 bp, u32 bw,
+                                    u32 srcX, u32 srcY, u32 width, u32 height,
+                                    const u32* palette256, u8* outRgba32)
+        {
+            using Traits = PixelStorageTraits<psm>;
+            constexpr u32 kPageW = Traits::PageExtent().x;
+            constexpr u32 kPageH = Traits::PageExtent().y;
+            constexpr u32 kPageWMask = kPageW - 1u;
+            constexpr u32 kPageHMask = kPageH - 1u;
+            constexpr u32 kPageShiftX = (kPageW == 128u) ? 7u : 6u;
+            constexpr u32 kPageShiftY = (kPageH == 128u) ? 7u : ((kPageH == 64u) ? 6u : 5u);
+            constexpr u32 kPixelsPerPage = static_cast<u32>(Traits::PixelsPerPage());
+
+            const u32 basePage = bp >> 5u;
+            const u32 blockMod = bp & 31u;
+            const u32 pageStride = (bw * 64u) / kPageW;
+
+            for (u32 dy = 0u; dy < height; ++dy)
+            {
+                const u32 y = srcY + dy;
+                const u32 pageRow = basePage + (y >> kPageShiftY) * pageStride;
+                const u16* pageRowTbl = table[blockMod][y & kPageHMask].data();
+                u8* dstRow = outRgba32 + static_cast<usz>(dy) * width * 4u;
+
+                u32 dx = 0u;
+                while (dx < width)
+                {
+                    const u32 x0 = srcX + dx;
+                    const u32 lx0 = x0 & kPageWMask;
+                    const u32 span = std::min(width - dx, kPageW - lx0);
+                    const u32 pageBasePx = (pageRow + (x0 >> kPageShiftX)) * kPixelsPerPage;
+                    const u16* rowTbl = pageRowTbl + lx0;
+                    u8* dst = dstRow + static_cast<usz>(dx) * 4u;
+
+                    if constexpr (psm == P4)
+                    {
+                        for (u32 k = 0u; k < span; ++k)
+                        {
+                            const u32 pxAddr = pageBasePx + rowTbl[k];
+                            const u32 byteAddr = (pxAddr >> 1u) & (MEMORY_SIZE - 1u);
+                            const u32 nib = (vram[byteAddr] >> ((pxAddr & 1u) << 2u)) & 0x0Fu;
+                            const u32 rgba = palette256[nib];
+                            std::memcpy(dst + k * 4u, &rgba, 4u);
+                        }
+                    }
+                    else if constexpr (psm == P8)
+                    {
+                        for (u32 k = 0u; k < span; ++k)
+                        {
+                            const u32 byteAddr = (pageBasePx + rowTbl[k]) & (MEMORY_SIZE - 1u);
+                            const u32 rgba = palette256[vram[byteAddr]];
+                            std::memcpy(dst + k * 4u, &rgba, 4u);
+                        }
+                    }
+                    else if constexpr (psm == P8H)
+                    {
+                        for (u32 k = 0u; k < span; ++k)
+                        {
+                            const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u + 3u) & (MEMORY_SIZE - 1u);
+                            const u32 rgba = palette256[vram[byteAddr]];
+                            std::memcpy(dst + k * 4u, &rgba, 4u);
+                        }
+                    }
+                    else if constexpr (psm == P4HL || psm == P4HH)
+                    {
+                        constexpr u32 shift = (psm == P4HH) ? 4u : 0u;
+                        for (u32 k = 0u; k < span; ++k)
+                        {
+                            const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u + 3u) & (MEMORY_SIZE - 1u);
+                            const u32 nib = (vram[byteAddr] >> shift) & 0x0Fu;
+                            const u32 rgba = palette256[nib];
+                            std::memcpy(dst + k * 4u, &rgba, 4u);
+                        }
+                    }
+                    else if constexpr (psm == C32 || psm == Z32)
+                    {
+                        for (u32 k = 0u; k < span; ++k)
+                        {
+                            const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u) & (MEMORY_SIZE - 4u);
+                            std::memcpy(dst + k * 4u, vram + byteAddr, 4u);
+                        }
+                    }
+                    else if constexpr (psm == C24 || psm == Z24)
+                    {
+                        for (u32 k = 0u; k < span; ++k)
+                        {
+                            const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 4u) & (MEMORY_SIZE - 4u);
+                            u32 raw = 0u;
+                            std::memcpy(&raw, vram + byteAddr, 4u);
+                            raw &= 0x00FFFFFFu;
+                            std::memcpy(dst + k * 4u, &raw, 4u);
+                        }
+                    }
+                    else if constexpr (psm == C16 || psm == C16S || psm == Z16 || psm == Z16S)
+                    {
+                        for (u32 k = 0u; k < span; ++k)
+                        {
+                            const u32 byteAddr = ((pageBasePx + rowTbl[k]) * 2u) & (MEMORY_SIZE - 2u);
+                            u16 raw = 0u;
+                            std::memcpy(&raw, vram + byteAddr, 2u);
+                            const u32 rgba = rgba5551ToCanonicalRgba32(raw);
+                            std::memcpy(dst + k * 4u, &rgba, 4u);
+                        }
+                    }
+
+                    dx += span;
+                }
+            }
+        }
+    } // namespace
+
+    bool WriteHostUploadRect(u8* vram, u32 psm, u32 bp, u32 bw,
+                             u32 dsax, u32 dsay, u32 rrw, u32 rrh,
+                             u32 startPixel, u32 pixelCount, const u8* bytes,
+                             u32* outChangedPx)
+    {
+        if (outChangedPx)
+            *outChangedPx = 0u;
+        if (!vram || !bytes || rrw == 0u || rrh == 0u || pixelCount == 0u)
+            return false;
+        const u32 strideBw = bw ? bw : 1u;
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32:  return writeUploadRectImpl<C32>(PageTableC32, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case Z32:  return writeUploadRectImpl<Z32>(PageTableZ32, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case C24:  return writeUploadRectImpl<C24>(PageTableC32, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case Z24:  return writeUploadRectImpl<Z24>(PageTableZ32, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case C16:  return writeUploadRectImpl<C16>(PageTableC16, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case C16S: return writeUploadRectImpl<C16S>(PageTableC16S, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case Z16:  return writeUploadRectImpl<Z16>(PageTableZ16, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case Z16S: return writeUploadRectImpl<Z16S>(PageTableZ16S, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case P8:   return writeUploadRectImpl<P8>(PageTableP8, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case P8H:  return writeUploadRectImpl<P8H>(PageTableC32, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case P4:   return writeUploadRectImpl<P4>(PageTableP4, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case P4HL: return writeUploadRectImpl<P4HL>(PageTableC32, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        case P4HH: return writeUploadRectImpl<P4HH>(PageTableC32, vram, bp, strideBw, dsax, dsay, rrw, startPixel, pixelCount, bytes, outChangedPx);
+        default:   return false;
+        }
+    }
+
+    bool DecodeTextureRectToRgba32(const u8* vram, u32 psm, u32 bp, u32 bw,
+                                   u32 srcX, u32 srcY, u32 width, u32 height,
+                                   const u32* palette256, u8* outRgba32)
+    {
+        if (!vram || !outRgba32 || width == 0u || height == 0u)
+            return false;
+        const u32 strideBw = bw ? bw : 1u;
+        switch (static_cast<PixelStorageMode>(psm & 0x3Fu))
+        {
+        case C32:  decodeRectToRgba32Impl<C32>(PageTableC32, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case Z32:  decodeRectToRgba32Impl<Z32>(PageTableZ32, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case C24:  decodeRectToRgba32Impl<C24>(PageTableC32, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case Z24:  decodeRectToRgba32Impl<Z24>(PageTableZ32, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case C16:  decodeRectToRgba32Impl<C16>(PageTableC16, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case C16S: decodeRectToRgba32Impl<C16S>(PageTableC16S, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case Z16:  decodeRectToRgba32Impl<Z16>(PageTableZ16, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case Z16S: decodeRectToRgba32Impl<Z16S>(PageTableZ16S, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32); return true;
+        case P8:
+            if (!palette256) return false;
+            decodeRectToRgba32Impl<P8>(PageTableP8, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32);
+            return true;
+        case P8H:
+            if (!palette256) return false;
+            decodeRectToRgba32Impl<P8H>(PageTableC32, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32);
+            return true;
+        case P4:
+            if (!palette256) return false;
+            decodeRectToRgba32Impl<P4>(PageTableP4, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32);
+            return true;
+        case P4HL:
+            if (!palette256) return false;
+            decodeRectToRgba32Impl<P4HL>(PageTableC32, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32);
+            return true;
+        case P4HH:
+            if (!palette256) return false;
+            decodeRectToRgba32Impl<P4HH>(PageTableC32, vram, bp, strideBw, srcX, srcY, width, height, palette256, outRgba32);
+            return true;
+        default:
+            return false;
+        }
     }
 }
 

@@ -544,6 +544,18 @@ namespace GSMem
     u32 ReadTexture(TexturePageCache& cache, const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y);
     u32 ReadTextureDirect(const u8* data, u32 psm, u32 bp, u32 bw, u32 x, u32 y);
 
+    // Batch-writes a host upload rectangle into swizzled PS2 VRAM (bit-identical to per-pixel Write*).
+    // Returns true if any pixel differed from existing VRAM contents; optionally counts modified pixels.
+    bool WriteHostUploadRect(u8* vram, u32 psm, u32 bp, u32 bw,
+                             u32 dsax, u32 dsay, u32 rrw, u32 rrh,
+                             u32 startPixel, u32 pixelCount, const u8* bytes,
+                             u32* outChangedPx = nullptr);
+
+    // Batch-decodes a VRAM texture rectangle into linear canonical RGBA32 (pre-TEXA).
+    bool DecodeTextureRectToRgba32(const u8* vram, u32 psm, u32 bp, u32 bw,
+                                   u32 srcX, u32 srcY, u32 width, u32 height,
+                                   const u32* palette256, u8* outRgba32);
+
     // The 256-byte block (0..16383) that holds pixel (x, y) of a buffer at block bp, width bw (64 px units).
     u32 BlockOf(u32 psm, u32 bp, u32 bw, u32 x, u32 y);
 
