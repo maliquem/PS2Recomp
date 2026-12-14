@@ -6,6 +6,7 @@
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_cpu_backend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/gs_vulkan_hw.h"
 #include "runtime/gs/gs_hw_key.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/ps2_gs_common.h"
@@ -8611,6 +8612,187 @@ void register_ps2_gs_tests()
                      "Draw after second sub-rect upload invalidates fast-path and samples green");
             t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0u, 1u, 48u, 48u), kBlue,
                      "Draw after overwriting sub-rect samples updated blue");
+        });
+
+        tc.Run("GSVulkanBackend specialized kTexKind/kPrimKind pipelines, hoisted sprite UV and redraw strip", [](TestCase &t)
+        {
+            auto hwOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!hwOwned || !hwOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.pmode = 0x1ull;
+            regs.dispfb1 = 0ull | (1ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+            regs.display1 = (3ull << 23u) | ((64ull * 4ull - 1ull) << 32u) | (63ull << 44u);
+            regs.smode2 = 0x3ull;
+
+            GSVulkanBackend *hw = static_cast<GSVulkanBackend *>(hwOwned.get());
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+            gs.setRasterBackend(std::move(hwOwned));
+            hw->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            const uint64_t kTestAlways = (1ull << 16u) | (1ull << 17u);
+            constexpr uint32_t kRed = 0x801020E0u;
+            constexpr uint32_t kGreen = 0x8020D010u;
+            constexpr uint32_t kBlue = 0x80E02010u;
+            constexpr uint32_t kYellow = 0x8010E0E0u;
+
+            // 1. Render 4 distinct 32x32 quadrants into color target page 10 (64x64, CT32) -> direct HW target source.
+            auto drawSolid = [&](uint32_t fbp, float x0, float y0, float x1, float y1, uint32_t rgba) {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.context.frame = {fbp, 1u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 63u, 0u, 63u};
+                sp.state.context.test = kTestAlways;
+                const uint8_t r = static_cast<uint8_t>(rgba & 0xFFu);
+                const uint8_t g = static_cast<uint8_t>((rgba >> 8u) & 0xFFu);
+                const uint8_t b = static_cast<uint8_t>((rgba >> 16u) & 0xFFu);
+                const uint8_t a = static_cast<uint8_t>((rgba >> 24u) & 0xFFu);
+                sp.vertices[0] = {x0, y0, 0.0, r, g, b, a, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                sp.vertices[1] = {x1, y1, 0.0, r, g, b, a, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                hw->Submit(sp);
+            };
+            drawSolid(10u, 0.0f, 0.0f, 32.0f, 32.0f, kRed);
+            drawSolid(10u, 32.0f, 0.0f, 64.0f, 32.0f, kGreen);
+            drawSolid(10u, 0.0f, 32.0f, 32.0f, 64.0f, kBlue);
+            drawSolid(10u, 32.0f, 32.0f, 64.0f, 64.0f, kYellow);
+
+            // 2. Sample direct target (kTexKind=3) via scissor-cropped sprite (kPrimKind=2, hoisted vTex.xy)
+            //    and triangle (kPrimKind=1) under both Nearest and Bilinear filters (canonicalPipeKey filter collapse).
+            const GSTexFilter filters[2] = {GSTexFilter::Nearest, GSTexFilter::Bilinear};
+            for (int fi = 0; fi < 2; ++fi)
+            {
+                hw->SetTextureFilter(filters[fi], 1u);
+                const uint32_t dstPage = (fi == 0) ? 20u : 22u;
+                drawSolid(dstPage, 0.0f, 0.0f, 64.0f, 64.0f, 0x80000000u);
+
+                // Cropped sprite spanning x=[-8..56], y=[-8..56] clipped to scissor [8..47]x[8..47]:
+                // unclippedY0=-8 != drawY0=8; pixel (12,12) maps to UV (20,20) -> kRed; (40,40) -> UV (48,48) -> kYellow.
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.prim.tme = true;
+                sp.state.prim.fst = true;
+                sp.state.linearFilter = (fi == 1);
+                sp.state.textureWidth = 64u;
+                sp.state.textureHeight = 64u;
+                sp.state.context.frame = {dstPage, 1u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {8u, 47u, 8u, 47u};
+                sp.state.context.tex0 = {10u * 32u, 1u, GS_PSM_CT32, 6u, 6u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                sp.state.context.clamp = 5ull;
+                sp.state.context.test = kTestAlways;
+                sp.vertices[0] = {-8.0f, -8.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                sp.vertices[1] = {56.0f, 56.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 64u * 16u, 64u * 16u, 0};
+                hw->Submit(sp);
+
+                // Direct target triangle (kTexKind=3, kPrimKind=1) into [48..63]x[0..31] sampling bottom-left kBlue.
+                GSPrimitiveBatch tri{};
+                tri.vertexCount = 3u;
+                tri.state.prim.type = GS_PRIM_TRIANGLE;
+                tri.state.prim.tme = true;
+                tri.state.prim.fst = true;
+                tri.state.linearFilter = (fi == 1);
+                tri.state.textureWidth = 64u;
+                tri.state.textureHeight = 64u;
+                tri.state.context.frame = {dstPage, 1u, GS_PSM_CT32, 0u};
+                tri.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                tri.state.context.scissor = {48u, 63u, 0u, 31u};
+                tri.state.context.tex0 = {10u * 32u, 1u, GS_PSM_CT32, 6u, 6u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                tri.state.context.clamp = 5ull;
+                tri.state.context.test = kTestAlways;
+                tri.vertices[0] = {48.0f, 0.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 4u * 16u, 36u * 16u, 0};
+                tri.vertices[1] = {64.0f, 0.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 24u * 16u, 36u * 16u, 0};
+                tri.vertices[2] = {48.0f, 32.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 4u * 16u, 56u * 16u, 0};
+                hw->Submit(tri);
+
+                std::vector<uint8_t> snap;
+                hw->SnapshotVram(snap);
+                t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, dstPage * 32u, 1u, 12u, 12u), kRed,
+                         "Cropped DirectTarget sprite hoisted vTex.xy must hit top-left red quadrant");
+                t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, dstPage * 32u, 1u, 40u, 12u), kGreen,
+                         "Cropped DirectTarget sprite hoisted vTex.xy must hit top-right green quadrant");
+                t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, dstPage * 32u, 1u, 12u, 40u), kBlue,
+                         "Cropped DirectTarget sprite hoisted vTex.xy must hit bottom-left blue quadrant");
+                t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, dstPage * 32u, 1u, 40u, 40u), kYellow,
+                         "Cropped DirectTarget sprite hoisted vTex.xy must hit bottom-right yellow quadrant");
+                t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, dstPage * 32u, 1u, 52u, 8u), kBlue,
+                         "DirectTarget triangle specialized kTexKind=3/kPrimKind=1 must sample blue quadrant");
+            }
+
+            // 3. PS2 atlas texture (kTexKind=4) captured under SmoothMotion: redraw pipeKey must strip bits 20..24.
+            GSTransferCommand tr{};
+            tr.direction = 0u;
+            tr.bitbltbuf = {0u, 1u, GS_PSM_CT32, 0x1000u, 1u, GS_PSM_CT32};
+            tr.trxpos = {0u, 0u, 0u, 0u, 0u};
+            tr.trxreg = {32u, 32u};
+            hw->BeginTransfer(tr);
+            std::vector<uint32_t> atlasPx(32u * 32u, kGreen);
+            hw->UploadImage(reinterpret_cast<const uint8_t *>(atlasPx.data()), static_cast<uint32_t>(atlasPx.size() * 4u));
+
+            ps2post::resetDefaults();
+            ps2post::smoothMotion.store(true, std::memory_order_relaxed);
+            GSPrimitiveBatch atlasTri{};
+            atlasTri.vertexCount = 3u;
+            atlasTri.state.prim.type = GS_PRIM_TRIANGLE;
+            atlasTri.state.prim.tme = true;
+            atlasTri.state.prim.fst = true;
+            atlasTri.state.linearFilter = true;
+            atlasTri.state.textureWidth = 32u;
+            atlasTri.state.textureHeight = 32u;
+            atlasTri.state.context.frame = {0u, 1u, GS_PSM_CT32, 0u};
+            atlasTri.state.context.zbuf = {140u, GS_PSM_Z24, true};
+            atlasTri.state.context.scissor = {0u, 63u, 0u, 63u};
+            atlasTri.state.context.tex0 = {0x1000u, 1u, GS_PSM_CT32, 5u, 5u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+            atlasTri.state.context.clamp = 5ull;
+            atlasTri.state.context.test = kTestAlways;
+            atlasTri.state.drawTag = GSDrawTag::Scene;
+            atlasTri.state.drawTagExplicit = true;
+            atlasTri.vertices[0] = {4.0f, 4.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+            atlasTri.vertices[1] = {36.0f, 4.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 32u * 16u, 0u, 0};
+            atlasTri.vertices[2] = {4.0f, 36.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, 32u * 16u, 0};
+            hw->Submit(atlasTri);
+
+            GSPrimitiveBatch atlasSp{};
+            atlasSp.vertexCount = 2u;
+            atlasSp.state.prim.type = GS_PRIM_SPRITE;
+            atlasSp.state.prim.tme = true;
+            atlasSp.state.prim.fst = true;
+            atlasSp.state.linearFilter = true;
+            atlasSp.state.textureWidth = 32u;
+            atlasSp.state.textureHeight = 32u;
+            atlasSp.state.context = atlasTri.state.context;
+            atlasSp.state.drawTag = GSDrawTag::Scene;
+            atlasSp.state.drawTagExplicit = true;
+            atlasSp.vertices[0] = {32.0f, 32.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+            atlasSp.vertices[1] = {60.0f, 60.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 32u * 16u, 32u * 16u, 0};
+            hw->Submit(atlasSp);
+
+            FramePacket pkt{};
+            t.IsTrue(gs.latchHostFramePacketGpu(0u, pkt, false, 1ull), "SmoothMotion frame present should succeed");
+            t.IsTrue(pkt.redraw != nullptr && pkt.redraw->draws.size() == 2u,
+                     "Redraw snapshot should capture textured triangle and sprite");
+            if (pkt.redraw)
+            {
+                for (const auto &rd : pkt.redraw->draws)
+                {
+                    t.IsTrue(rd.hwKey >= 0, "Redraw draw hwKey must be valid HW pipeline key");
+                    t.Equals(rd.hwKey & (gshw::kKeyTexKindMask | gshw::kKeyPrimKindMask), 0,
+                             "pushRedrawDrawUnlocked must strip kKeyTexKindMask/kKeyPrimKindMask for generic redraw");
+                }
+            }
+            std::vector<uint8_t> snapAtlas;
+            hw->SnapshotVram(snapAtlas);
+            t.Equals(GSMem::ReadTextureDirect(snapAtlas.data(), GS_PSM_CT32, 0u, 1u, 10u, 10u), kGreen,
+                     "PS2 atlas specialized triangle (kTexKind=4/kPrimKind=1) must render green");
+            t.Equals(GSMem::ReadTextureDirect(snapAtlas.data(), GS_PSM_CT32, 0u, 1u, 44u, 44u), kGreen,
+                     "PS2 atlas specialized sprite (kTexKind=4/kPrimKind=2) must render green");
+            ps2post::resetDefaults();
+            gs.setRasterBackend(nullptr);
         });
     });
 }
