@@ -1677,6 +1677,16 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                         }
                         else if (channelBase == 0x1000A000u)
                         {
+                            const uint32_t observedGifQwc =
+                                static_cast<uint32_t>(std::min<uint64_t>(16u, slices[0].bytes / 16u));
+                            if (observedGifQwc != 0u)
+                            {
+                                constexpr uint32_t kGifStat = 0x10003020u;
+                                constexpr uint32_t kGifFqcMask = 0x1F000000u;
+                                uint32_t &gifStat = m_ioRegisters[kGifStat];
+                                m_gifStatRegister = &gifStat;
+                                gifStat = (gifStat & ~kGifFqcMask) | (observedGifQwc << 24u);
+                            }
                             m_seenGifCopy = true;
                             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
                             submitGifPacket(GifPathId::Path3, slices[0].ptr, slices[0].bytes, false);

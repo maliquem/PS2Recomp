@@ -2684,6 +2684,39 @@ void register_ps2_vu1_tests()
                                 static_cast<uint32_t>(mpgPkt.size() * 4u));
             t.Equals(mem.getVU1CodeGeneration(), genAfterFirst,
                      "Identical VIF_MPG re-upload must not bump vu1CodeGeneration");
+
+            // 6) VIF_DIRECT PACKED split across 2 non-contiguous REF DMA slices + IRQ bit rollback must deliver intact packet.
+            std::vector<std::vector<uint8_t>> capturedGif;
+            mem.setGifPacketCallback([&](const uint8_t *d, uint32_t n) {
+                capturedGif.emplace_back(d, d + n);
+            });
+            const uint32_t dirA = 0x122000u;
+            const uint32_t dirB = 0x123000u;
+            const uint32_t dirTagAddr = 0x124000u;
+            // Slice A: [NOP, NOP, NOP, VIF_DIRECT(irq=1, imm=2)] (16B) + GIFtag PACKED NLOOP=1 (16B) = 32B (2 qwords).
+            const uint32_t sliceA[8] = {
+                0u, 0u, 0u, 0x80000000u | makeVifCmd(0x50u, 0u, 2u),
+                0x00008001u, 0x10000000u, 0x0000000Eu, 0x00000000u
+            };
+            // Slice B: 1 qword A+D payload (16B) at non-contiguous address dirB.
+            const uint32_t sliceB[4] = {0x12345678u, 0x9ABCDEF0u, 0x00000000u, 0x00000000u};
+            std::memcpy(rdram + dirA, sliceA, sizeof(sliceA));
+            std::memcpy(rdram + dirB, sliceB, sizeof(sliceB));
+            const uint64_t dt0Lo = 2ull | (3ull << 28) | (static_cast<uint64_t>(dirA) << 32); // REF 2 qw @ dirA
+            const uint64_t dt1Lo = 1ull | (0ull << 28) | (static_cast<uint64_t>(dirB) << 32); // REFE 1 qw @ dirB
+            const uint64_t zero64 = 0ull;
+            std::memcpy(rdram + dirTagAddr + 0u, &dt0Lo, 8u);
+            std::memcpy(rdram + dirTagAddr + 8u, &zero64, 8u);
+            std::memcpy(rdram + dirTagAddr + 16u, &dt1Lo, 8u);
+            std::memcpy(rdram + dirTagAddr + 24u, &zero64, 8u);
+            mem.writeIORegister(0x10009030u, dirTagAddr);
+            mem.writeIORegister(0x10009020u, 0u);
+            mem.writeIORegister(0x10009000u, 0x105u); // STR=1, TTE=0, MODE=1, DIR=1
+            t.Equals(capturedGif.size(), size_t(1u),
+                     "Split VIF_DIRECT PACKED across 2 non-contiguous DMA slices must emit 1 intact GIF packet");
+            if (capturedGif.size() == 1u)
+                t.Equals(capturedGif[0].size(), size_t(32u), "Split VIF_DIRECT PACKED packet must contain full 32 bytes");
+            t.IsTrue((mem.vif1_regs.stat & (1u << 11)) != 0u, "VIF1 IRQ flag preserved after rollback+tail replay");
         });
 
         tc.Run("reserved opcodes stop before executing or corrupting state", [](TestCase &t)

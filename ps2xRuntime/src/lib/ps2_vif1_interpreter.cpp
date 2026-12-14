@@ -619,11 +619,23 @@ uint32_t PS2Memory::processVIF1DataSpan(const uint8_t *data, uint32_t sizeBytes,
             uint32_t requestedQw = imm;
             if (requestedQw == 0u)
                 requestedQw = 65536u;
-            if (nextData != nullptr && pos < sizeBytes && ((sizeBytes - pos) & 15u) != 0u)
-                return rollbackIncomplete();
+            const bool directHl = (opcode == VIF_DIRECTHL);
+            if (nextData != nullptr)
+            {
+                const uint64_t reqBytes = static_cast<uint64_t>(requestedQw) * 16ull;
+                if (pos == sizeBytes && reqBytes <= nextBytes)
+                {
+                    submitPath2Payload(nextData, requestedQw, directHl);
+                    nextConsumed = static_cast<uint32_t>(reqBytes);
+                    return sizeBytes;
+                }
+                if (pos < sizeBytes && ((sizeBytes - pos) & 15u) != 0u)
+                    return rollbackIncomplete();
+                if ((sizeBytes - pos) / 16u < requestedQw)
+                    return rollbackIncomplete();
+            }
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             const uint32_t consumeQw = std::min<uint32_t>(requestedQw, availableQw);
-            const bool directHl = (opcode == VIF_DIRECTHL);
 
             if (consumeQw > 0u)
                 submitPath2Payload(data + pos, consumeQw, directHl);
