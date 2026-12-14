@@ -3537,6 +3537,8 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 u.isBc7 = isBc7;
                 u.alphaFull255 = (c.image.alphaMode == ps2gs::HdAlphaMode::Full_255);
                 u.isWidescreen = c.isWidescreen;
+                u.rawMinAlpha = c.image.rawMinAlpha;
+                u.rawMaxAlpha = c.image.rawMaxAlpha;
                 u.data = c.image.data.data();
                 u.dataBytes = c.image.data.size();
                 if (isBc7 && !c.image.mips.empty())

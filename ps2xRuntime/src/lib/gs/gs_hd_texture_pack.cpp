@@ -789,6 +789,8 @@ namespace ps2gs
                 out.mipCount = 1u;
                 uint8_t rawMinA = 0u, rawMaxA = 255u;
                 computeRgba8AlphaBounds(out.data.data(), out.data.size(), rawMinA, rawMaxA);
+                out.rawMinAlpha = rawMinA;
+                out.rawMaxAlpha = rawMaxA;
                 convertHdAlphaBoundsToPs2(rawMinA, rawMaxA, alphaMode, out.minPs2Alpha, out.maxPs2Alpha);
                 return true;
             }
@@ -810,6 +812,8 @@ namespace ps2gs
                 m.offset -= kDdsBc7HeaderBytes;
             uint8_t rawMinA = 0u, rawMaxA = 255u;
             computeBc7AlphaBounds(out.data.data(), out.data.size(), rawMinA, rawMaxA);
+            out.rawMinAlpha = rawMinA;
+            out.rawMaxAlpha = rawMaxA;
             convertHdAlphaBoundsToPs2(rawMinA, rawMaxA, alphaMode, out.minPs2Alpha, out.maxPs2Alpha);
             return true;
         }

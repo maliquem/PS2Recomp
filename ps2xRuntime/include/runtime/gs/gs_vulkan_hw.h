@@ -86,6 +86,8 @@ struct HdUpload
     bool isBc7 = false;
     bool alphaFull255 = false;
     bool isWidescreen = false;
+    uint8_t rawMinAlpha = 0u;
+    uint8_t rawMaxAlpha = 255u;
     const uint8_t *data = nullptr;
     size_t dataBytes = 0u;
     const HdMip *mips = nullptr;

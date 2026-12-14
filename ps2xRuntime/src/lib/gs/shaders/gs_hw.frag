@@ -262,9 +262,9 @@ void main()
                     float invQ = 1.0 / (abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0);
                     texUV = vec2(vTex.x, vTex.y) * invQ * vec2(texW, texH);
                 }
-                uint triSub = tris[idx].hdSubRect;
-                if ((triSub & 0x40000000u) != 0u)
+                if ((vDraw1.w & 0x40000000u) != 0u)
                 {
+                    uint triSub = tris[idx].hdSubRect;
                     texUV.x -= float(triSub & 0x7FFu);
                     texUV.y -= float((triSub >> 11u) & 0x7FFu);
                 }
@@ -287,7 +287,7 @@ void main()
             }
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
-            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x7FFFFFFFu, kTexFilter, linear);
+            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x3FFFFFFFu, kTexFilter, linear);
         }
         else if (kTexFilter == 0u || ((entry & 0x80000000u) == 0u && ((flags >> 23u) & 1u) != 0u))
         {

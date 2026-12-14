@@ -893,7 +893,10 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
     float layer = float(layerI);
     bool isBc7 = ((m.w >> 8u) & 1u) != 0u;
     bool alphaFull255 = ((m.w >> 9u) & 1u) != 0u;
+    bool hasCutout = ((m.w >> 10u) & 1u) != 0u;
     float maxLod = float((m.w >> 16u) & 0xFFu);
+    uint rawMaxA = (m.w >> 24u) & 0xFFu;
+    float maxAlphaNorm = float(rawMaxA != 0u ? rawMaxA : 255u) / 255.0;
     float poolDim = float(max(isBc7 ? hdMeta[0].y : hdMeta[0].x, 4096u));
 
     uint wrapU = s.clampLo & 3u;
@@ -946,7 +949,8 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
         hdCoord = clamp(hdCoord, loClamp, hiClamp);
         vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
         smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
-        if (filterMode != 1u && tcc != 0u && smp.a > 0.0 && smp.a < 0.999 && (lod < 1.0 || !linear))
+        if (hasCutout && filterMode != 1u && tcc != 0u &&
+            smp.a > 0.001 && smp.a < maxAlphaNorm - 0.002 && (lod < 1.0 || !linear))
         {
             vec2 su = clamp(wrapped * scale2, vec2(0.0), hdSize) - 0.5;
             ivec2 i0 = ivec2(floor(su));
@@ -957,44 +961,52 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
                               wrapV == 2u ? int(round(float(maxV + 1u) * scale2.y)) - 1 : int(hdSize.y) - 1);
             loI = clamp(loI, ivec2(0), ivec2(hdSize) - 1);
             hiI = clamp(hiI, loI, ivec2(hdSize) - 1);
-            ivec2 p0 = clamp(i0, loI, hiI);
-            ivec2 p1 = clamp(i0 + 1, loI, hiI);
-            ivec2 orgI = ivec2(hdOrigin);
-            vec4 c00, c10, c01, c11;
-            if (isBc7)
+            vec2 gatherCoord = clamp(wrapped * scale2, vec2(loI) + 0.5, vec2(hiI) + 0.5);
+            vec3 gatherUvw = vec3((hdOrigin + gatherCoord) / poolDim, layer);
+            vec4 a4 = isBc7 ? textureGather(gsHdBc7Smp, gatherUvw, 3) : textureGather(gsHdRgbaSmp, gatherUvw, 3);
+            float gMinA = min(min(a4.x, a4.y), min(a4.z, a4.w));
+            float gMaxA = max(max(a4.x, a4.y), max(a4.z, a4.w));
+            if (gMinA < 0.05 && gMaxA - gMinA >= 0.002)
             {
-                c00 = texelFetch(gsHdBc7Smp, ivec3(orgI + p0, layerI), 0);
-                c10 = texelFetch(gsHdBc7Smp, ivec3(orgI + ivec2(p1.x, p0.y), layerI), 0);
-                c01 = texelFetch(gsHdBc7Smp, ivec3(orgI + ivec2(p0.x, p1.y), layerI), 0);
-                c11 = texelFetch(gsHdBc7Smp, ivec3(orgI + p1, layerI), 0);
-            }
-            else
-            {
-                c00 = texelFetch(gsHdRgbaSmp, ivec3(orgI + p0, layerI), 0);
-                c10 = texelFetch(gsHdRgbaSmp, ivec3(orgI + ivec2(p1.x, p0.y), layerI), 0);
-                c01 = texelFetch(gsHdRgbaSmp, ivec3(orgI + ivec2(p0.x, p1.y), layerI), 0);
-                c11 = texelFetch(gsHdRgbaSmp, ivec3(orgI + p1, layerI), 0);
-            }
-            float minA = min(min(c00.a, c10.a), min(c01.a, c11.a));
-            float maxA = max(max(c00.a, c10.a), max(c01.a, c11.a));
-            if (lod < 1.0)
-            {
-                float w00 = (1.0 - f.x) * (1.0 - f.y);
-                float w10 = f.x * (1.0 - f.y);
-                float w01 = (1.0 - f.x) * f.y;
-                float w11 = f.x * f.y;
-                float wa00 = w00 * c00.a, wa10 = w10 * c10.a, wa01 = w01 * c01.a, wa11 = w11 * c11.a;
-                float swa = wa00 + wa10 + wa01 + wa11;
-                float aOut = w00 * c00.a + w10 * c10.a + w01 * c01.a + w11 * c11.a;
-                if (!linear && minA < 0.05)
-                    aOut = (aOut >= 0.5 * maxA) ? maxA : 0.0;
-                vec3 rgbOut = swa > 1.0e-4 ? (c00.rgb * wa00 + c10.rgb * wa10 + c01.rgb * wa01 + c11.rgb * wa11) / swa : smp.rgb;
-                smp = vec4(rgbOut, aOut);
-            }
-            else if (minA < 0.05)
-            {
-                smp = gsSampleHdNearest(wrapped, scale2, hdSize, hdOrigin, poolDim, layer,
-                                        true, wrapU, wrapV, minU, maxU, minV, maxV, isBc7);
+                ivec2 p0 = clamp(i0, loI, hiI);
+                ivec2 p1 = clamp(i0 + 1, loI, hiI);
+                ivec2 orgI = ivec2(hdOrigin);
+                vec4 c00, c10, c01, c11;
+                if (isBc7)
+                {
+                    c00 = texelFetch(gsHdBc7Smp, ivec3(orgI + p0, layerI), 0);
+                    c10 = texelFetch(gsHdBc7Smp, ivec3(orgI + ivec2(p1.x, p0.y), layerI), 0);
+                    c01 = texelFetch(gsHdBc7Smp, ivec3(orgI + ivec2(p0.x, p1.y), layerI), 0);
+                    c11 = texelFetch(gsHdBc7Smp, ivec3(orgI + p1, layerI), 0);
+                }
+                else
+                {
+                    c00 = texelFetch(gsHdRgbaSmp, ivec3(orgI + p0, layerI), 0);
+                    c10 = texelFetch(gsHdRgbaSmp, ivec3(orgI + ivec2(p1.x, p0.y), layerI), 0);
+                    c01 = texelFetch(gsHdRgbaSmp, ivec3(orgI + ivec2(p0.x, p1.y), layerI), 0);
+                    c11 = texelFetch(gsHdRgbaSmp, ivec3(orgI + p1, layerI), 0);
+                }
+                float minA = min(min(c00.a, c10.a), min(c01.a, c11.a));
+                float maxA = max(max(c00.a, c10.a), max(c01.a, c11.a));
+                if (lod < 1.0)
+                {
+                    float w00 = (1.0 - f.x) * (1.0 - f.y);
+                    float w10 = f.x * (1.0 - f.y);
+                    float w01 = (1.0 - f.x) * f.y;
+                    float w11 = f.x * f.y;
+                    float wa00 = w00 * c00.a, wa10 = w10 * c10.a, wa01 = w01 * c01.a, wa11 = w11 * c11.a;
+                    float swa = wa00 + wa10 + wa01 + wa11;
+                    float aOut = w00 * c00.a + w10 * c10.a + w01 * c01.a + w11 * c11.a;
+                    if (!linear && minA < 0.05)
+                        aOut = (aOut >= 0.5 * maxA) ? maxA : 0.0;
+                    vec3 rgbOut = swa > 1.0e-4 ? (c00.rgb * wa00 + c10.rgb * wa10 + c01.rgb * wa01 + c11.rgb * wa11) / swa : smp.rgb;
+                    smp = vec4(rgbOut, aOut);
+                }
+                else if (minA < 0.05)
+                {
+                    smp = gsSampleHdNearest(wrapped, scale2, hdSize, hdOrigin, poolDim, layer,
+                                            true, wrapU, wrapV, minU, maxU, minV, maxV, isBc7);
+                }
             }
         }
     }

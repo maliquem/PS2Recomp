@@ -110,7 +110,12 @@ void main()
         vDraw0.z = (tris[idx].fogColor & 0xFFFFFFu) | ((tris[idx].alphaFix & 0xFFu) << 24u);
         vDraw0.w = tris[idx].fbmsk;
         if (((frameInfo >> 26u) & 1u) != 0u)
-            vDraw1 = uvec4(tris[idx].texDim, tris[idx].clampLo, tris[idx].clampHi, texSlot[0x100000u + idx]);
+        {
+            uint slotVal = texSlot[0x100000u + idx];
+            if ((slotVal & 0x80000000u) != 0u && (tris[idx].hdSubRect & 0x40000000u) != 0u)
+                slotVal |= 0x40000000u;
+            vDraw1 = uvec4(tris[idx].texDim, tris[idx].clampLo, tris[idx].clampHi, slotVal);
+        }
         vCol = vec4(unpackRgba(iip ? tris[idx].rgba[v] : tris[idx].rgba.z));
         vec2 uv = v == 0u ? tris[idx].uv01.xy : (v == 1u ? tris[idx].uv01.zw : tris[idx].uv2_pad.xy);
         float fog = float((tris[idx].rgba.w >> (8u * v)) & 255u);

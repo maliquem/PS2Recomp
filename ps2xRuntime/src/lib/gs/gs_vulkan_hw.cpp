@@ -547,7 +547,15 @@ public:
         const bool noAlphaWrite = !s.load && (s.colorMask & 8) == 0;
         s.single = s.isUi || (!s.load && ((key & kKeySingle) != 0 || (s.blend == 1 && (noAlphaWrite || (skipBits() & 256u)))));
         s.useSingleMod = s.isUi || (!s.load && (s.blend != 1 || s.single));
-        s.exactZ = !s.load && ((key >> 12) & 3) != 0 && !(skipBits() & 64u);
+        static const bool forceExactZ = [] {
+            if (const char *e = std::getenv("PS2X_GS_EXACT_Z"); e && *e)
+                return *e != '0';
+            const char *c = std::getenv("PS2X_GS_SCALE_CHECK");
+            return c && *c == '1';
+        }();
+        // gl_Position.w == 1.0 keeps hardware D32_SFLOAT depth linear and matching between two-pass AFAIL draws
+        // while keeping Early-Z test active; opt into exactZ only when PS2X_GS_SCALE_CHECK or PS2X_GS_EXACT_Z asks.
+        s.exactZ = !s.load && ((key >> 12) & 3) != 0 && forceExactZ && !(skipBits() & 64u);
         if (s.load)
         {
             s.depthTestEnable = s.depthWriteEnable = key == -2 ? VK_TRUE : VK_FALSE;
@@ -1686,6 +1694,7 @@ public:
             stagePos = curStage;
             copies.push_back(std::move(qc));
 
+            const bool hasCutout = (u.rawMinAlpha <= 12u) && (u.rawMaxAlpha > u.rawMinAlpha);
             uint32_t *meta = hdMetaMapped + hdId * 4u;
             meta[0] = (static_cast<uint32_t>(ax) & 0xFFFFu) | ((static_cast<uint32_t>(ay) & 0xFFFFu) << 16u);
             meta[1] = (u.hdW & 0xFFFFu) | ((u.hdH & 0xFFFFu) << 16u);
@@ -1693,7 +1702,9 @@ public:
             meta[3] = (poolRef.curLayer & 0xFFu) |
                       ((u.isBc7 ? 1u : 0u) << 8u) |
                       ((u.alphaFull255 ? 1u : 0u) << 9u) |
-                      (((usableMips - 1u) & 0xFFu) << 16u);
+                      ((hasCutout ? 1u : 0u) << 10u) |
+                      (((usableMips - 1u) & 0xFFu) << 16u) |
+                      (static_cast<uint32_t>(u.rawMaxAlpha) << 24u);
 
             outResult.statuses[idx] = HdUploadStatus::Uploaded;
             outResult.uploaded.push_back(HdUploaded{u.key, hdId, poolRef.curLayer, u.isBc7, u.isWidescreen});

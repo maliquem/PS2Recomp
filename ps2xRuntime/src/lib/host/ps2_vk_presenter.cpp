@@ -2193,6 +2193,8 @@ struct VkPresenter::Impl
                     uploads[i].mipCount = std::max<uint32_t>(dec.mipCount, 1u);
                     uploads[i].isBc7 = (dec.format == ps2gs::HdTexFormat::DdsBc7);
                     uploads[i].alphaFull255 = (dec.alphaMode == ps2gs::HdAlphaMode::Full_255);
+                    uploads[i].rawMinAlpha = dec.rawMinAlpha;
+                    uploads[i].rawMaxAlpha = dec.rawMaxAlpha;
                     uploads[i].isWidescreen = uploadMeta[i].isWidescreen;
                     uploads[i].data = dec.data.data();
                     uploads[i].dataBytes = dec.data.size();
