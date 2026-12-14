@@ -1,8 +1,10 @@
 #pragma once
 
-#include <cstddef>
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -484,6 +486,36 @@ struct GSRedrawDraw
     float q[3]{};
     alignas(16) uint8_t gpuDraw[256]{};
 };
+
+inline void gsTexClampExtent(int32_t texW, int32_t texH, uint32_t clampLo, uint32_t clampHi, int32_t &w, int32_t &h)
+{
+    auto ext = [](int32_t size, uint32_t mode, uint32_t mn, uint32_t mx) -> int32_t {
+        const int32_t e = mode == 2u ? static_cast<int32_t>(mx) + 1 : mode == 3u ? static_cast<int32_t>(mn | mx) + 1 : size;
+        return std::clamp(e, 1, 1024);
+    };
+    w = ext(texW, clampLo & 3u, (clampLo >> 4u) & 0x3FFu, (clampLo >> 14u) & 0x3FFu);
+    h = ext(texH, (clampLo >> 2u) & 3u, ((clampLo >> 24u) & 0xFFu) | ((clampHi & 3u) << 8u), (clampHi >> 2u) & 0x3FFu);
+}
+
+inline void gsRedrawTexExtent(const GSRedrawDraw &rd, int32_t &w, int32_t &h)
+{
+    uint32_t clampLo = 0u, clampHi = 0u;
+    if (rd.isTriangle)
+    {
+        GpuTriangleDraw td{};
+        std::memcpy(&td, rd.gpuDraw, sizeof(td));
+        clampLo = td.clampLo;
+        clampHi = td.clampHi;
+    }
+    else
+    {
+        GpuSpriteDraw sd{};
+        std::memcpy(&sd, rd.gpuDraw, sizeof(sd));
+        clampLo = sd.clampLo;
+        clampHi = sd.clampHi;
+    }
+    gsTexClampExtent(static_cast<int32_t>(rd.texDim & 0xFFFFu), static_cast<int32_t>(rd.texDim >> 16u), clampLo, clampHi, w, h);
+}
 
 struct GSRedrawSnapshot
 {

@@ -2237,11 +2237,11 @@ struct VkPresenter::Impl
 
         struct TexKey
         {
-            uint32_t tbp0, texMeta, texDim, texaPacked, clutSlot;
+            uint32_t tbp0, texMeta, texDim, decDim, texaPacked, clutSlot;
             bool operator==(const TexKey &o) const
             {
                 return tbp0 == o.tbp0 && texMeta == o.texMeta && texDim == o.texDim &&
-                       texaPacked == o.texaPacked && clutSlot == o.clutSlot;
+                       decDim == o.decDim && texaPacked == o.texaPacked && clutSlot == o.clutSlot;
             }
         };
         struct TexKeyHash
@@ -2251,6 +2251,7 @@ struct VkPresenter::Impl
                 uint64_t h = k.tbp0 * 0x9E3779B97F4A7C15ull;
                 h ^= static_cast<uint64_t>(k.texMeta) << 17u;
                 h ^= static_cast<uint64_t>(k.texDim) * 0xBF58476D1CE4E5B9ull;
+                h ^= static_cast<uint64_t>(k.decDim) * 0xD6E8FEB86659FD93ull;
                 h ^= k.texaPacked;
                 h ^= static_cast<uint64_t>(k.clutSlot) * 0x94D049BB133111EBull;
                 return static_cast<size_t>(h);
@@ -2287,7 +2288,10 @@ struct VkPresenter::Impl
                     if (hdUploadIncomplete && d.hdKey != 0u)
                         return false;
                     const uint32_t drawClutSlot = (d.clutSnapSlot < snap.clutSlotCount) ? d.clutSnapSlot : 0u;
-                    const TexKey tk{d.tbp0, d.texMeta, d.texDim, d.texaPacked, drawClutSlot};
+                    int32_t tw = 1, th = 1;
+                    gsRedrawTexExtent(d, tw, th);
+                    const uint32_t decDim = (static_cast<uint32_t>(tw) & 0xFFFFu) | (static_cast<uint32_t>(th) << 16u);
+                    const TexKey tk{d.tbp0, d.texMeta, d.texDim, decDim, d.texaPacked, drawClutSlot};
                     auto it = atlasCache.find(tk);
                     if (it != atlasCache.end())
                     {
@@ -2295,8 +2299,6 @@ struct VkPresenter::Impl
                     }
                     else
                     {
-                        const int32_t tw = std::max<int32_t>(1, static_cast<int32_t>(d.texDim & 0xFFFFu));
-                        const int32_t th = std::max<int32_t>(1, static_cast<int32_t>(d.texDim >> 16u));
                         if (atlasX + tw > gshw::kAtlasSize)
                         {
                             atlasX = 0;

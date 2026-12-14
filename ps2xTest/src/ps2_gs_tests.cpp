@@ -8235,7 +8235,7 @@ void register_ps2_gs_tests()
         tc.Run("GSVulkanBackend REGION_CLAMP/REGION_REPEAT texBlockExtent prevents false page wraparound splits", [](TestCase &t)
         {
             auto hw = GSVulkanBackend::CreateIfAvailable();
-            if (!hw)
+            if (!hw || !hw->HardwareRasterAvailable())
                 return;
             std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
             hw->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
@@ -8301,6 +8301,26 @@ void register_ps2_gs_tests()
                 sp.vertices[1] = {96.0f, 32.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 32 * 16, 32 * 16, 0};
                 hw->Submit(sp);
             }
+            // Also verify triangle path with REGION_CLAMP 512x448 stays in the same batch.
+            {
+                GSPrimitiveBatch tri{};
+                tri.vertexCount = 3u;
+                tri.state.prim.type = GS_PRIM_TRIANGLE;
+                tri.state.prim.tme = true;
+                tri.state.prim.fst = true;
+                tri.state.textureWidth = 1024u;
+                tri.state.textureHeight = 1024u;
+                tri.state.context.frame = {64u, 8u, GS_PSM_CT32, 0u};
+                tri.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                tri.state.context.scissor = {0u, 511u, 0u, 447u};
+                tri.state.context.tex0 = {0x3000u, 8u, GS_PSM_CT32, 10u, 10u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                tri.state.context.clamp = kRegionClamp512x448;
+                tri.state.context.test = kTestAlways;
+                tri.vertices[0] = {100.0f, 0.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                tri.vertices[1] = {164.0f, 0.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 64u * 16u, 0u, 0};
+                tri.vertices[2] = {100.0f, 64.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, 64u * 16u, 0};
+                hw->Submit(tri);
+            }
             std::vector<uint8_t> snap;
             hw->SnapshotVram(snap);
             t.Equals(hw->RasterBatchesForTests() - batchesBefore, 1ull,
@@ -8311,6 +8331,8 @@ void register_ps2_gs_tests()
                      "REGION_CLAMP bottom tile pixel matches source");
             t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 70u, 10u), kTexColor,
                      "REGION_REPEAT tile pixel matches source");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 110u, 10u), kTexColor,
+                     "REGION_CLAMP triangle pixel matches source");
         });
     });
 }

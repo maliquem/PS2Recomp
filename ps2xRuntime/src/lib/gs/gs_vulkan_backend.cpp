@@ -2567,15 +2567,8 @@ std::array<uint64_t, 8> filterPagesByBlockRectCached(std::array<Entry, N> &cache
 
 void texBlockExtent(const GSDrawState &st, int32_t &w, int32_t &h)
 {
-    const uint32_t clampLo = static_cast<uint32_t>(st.context.clamp);
-    const uint32_t clampHi = static_cast<uint32_t>(st.context.clamp >> 32u);
-    auto ext = [](int size, uint32_t mode, uint32_t mn, uint32_t mx) -> int32_t {
-        const int e = mode == 2u ? static_cast<int>(mx) + 1 : mode == 3u ? static_cast<int>(mn | mx) + 1 : size;
-        return std::clamp(e, 1, 1024);
-    };
-    w = ext(st.textureWidth, clampLo & 3u, (clampLo >> 4u) & 0x3FFu, (clampLo >> 14u) & 0x3FFu);
-    h = ext(st.textureHeight, (clampLo >> 2u) & 3u, ((clampLo >> 24u) & 0xFFu) | ((clampHi & 3u) << 8u),
-            (clampHi >> 2u) & 0x3FFu);
+    gsTexClampExtent(st.textureWidth, st.textureHeight, static_cast<uint32_t>(st.context.clamp),
+                     static_cast<uint32_t>(st.context.clamp >> 32u), w, h);
 }
 
 void GSVulkanBackend::addBatchBoxUnlocked(BatchBlockBox &box, uint32_t psm, uint32_t bp, uint32_t bw,
@@ -8916,13 +8909,19 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
 #if PS2X_GS_HW
     if (hdActiveUnlocked())
     {
+        const uint32_t tbwSafe = std::max<uint32_t>(c.tex0.tbw, 1u);
+        uint32_t hdFirst = first, hdLast = last;
+        if (!staging && (!cacheable || subX != 0u || subY != 0u ||
+                         origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h)))
+            computePsmPageRange(c.tex0.psm, c.tex0.tbp0, tbwSafe, subX, subY,
+                                subX + origW - 1u, subY + origH - 1u, hdFirst, hdLast);
         const bool clutGpuOverwritten =
             (m_hdGpuWrittenClutMask != 0u) && ((m_hdGpuWrittenClutMask & hwClutGroupMask(c.tex0.psm, c.tex0.cpsm, c.tex0.csa)) != 0u);
         bool texGpuOverwritten = false;
-        if (!staging && cacheable && maskOverlapsRange(m_hdGpuWrittenPages, first, last))
+        if (!staging && cacheable && maskOverlapsRange(m_hdGpuWrittenPages, hdFirst, hdLast))
             (void)filterPagesByBlockRectCached(m_blockFootprintCache,
                                                m_hdGpuWrittenPages, m_hdGpuWrittenBlocks, c.tex0.psm, c.tex0.tbp0,
-                                               std::max<uint32_t>(c.tex0.tbw, 1u),
+                                               tbwSafe,
                                                static_cast<int32_t>(subX), static_cast<int32_t>(subY),
                                                static_cast<int32_t>(subX + origW) - 1, static_cast<int32_t>(subY + origH) - 1,
                                                texGpuOverwritten);
@@ -8958,12 +8957,6 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             }
             else
             {
-                const uint32_t tbwSafe = std::max<uint32_t>(c.tex0.tbw, 1u);
-                uint32_t hdFirst = first, hdLast = last;
-                if (staging || !cacheable || subX != 0u || subY != 0u ||
-                    origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h))
-                    computePsmPageRange(c.tex0.psm, c.tex0.tbp0, tbwSafe, subX, subY,
-                                        subX + origW - 1u, subY + origH - 1u, hdFirst, hdLast);
                 const bool indexed = isFourBitIndexedPsm(c.tex0.psm) || isEightBitIndexedPsm(c.tex0.psm);
                 const HdKeyCacheKey hk{
                     c.tex0.tbp0,
@@ -9074,7 +9067,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 m_hwTexLastVal = seenVal;
                 if (cacheable)
                 {
-                    m_hwTexCache[ck] = HwTex{slot, first, last, m_hwGenTick, hdStatus, hdCanonicalKey, hdLayerTag,
+                    m_hwTexCache[ck] = HwTex{slot, staging ? first : hdFirst, staging ? last : hdLast,
+                                             m_hwGenTick, hdStatus, hdCanonicalKey, hdLayerTag,
                                              0u, 0u, hdAlphaBounds, m_hwBatchId};
                     m_hwTexNew.push_back(ck);
                 }
@@ -9709,8 +9703,8 @@ void GSVulkanBackend::scanRedrawTexBlocksUnlocked(const GSRedrawDraw &rd, uint32
     outGpuWritten = false;
     const uint32_t tbw = std::max<uint32_t>(rd.texMeta & 0x3Fu, 1u);
     const uint32_t tpsm = (rd.texMeta >> 6u) & 0x3Fu;
-    const int32_t tw = std::max<int32_t>(1, static_cast<int32_t>(rd.texDim & 0xFFFFu));
-    const int32_t th = std::max<int32_t>(1, static_cast<int32_t>(rd.texDim >> 16u));
+    int32_t tw = 1, th = 1;
+    gsRedrawTexExtent(rd, tw, th);
     if (tw <= 2048 && th <= 2048)
     {
         BlockMask texBlk{};
