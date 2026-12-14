@@ -2642,5 +2642,127 @@ void register_ps2_hd_texture_tests()
             const auto bad8 = pack.load(tmp.dir, {"SLUS-20347", true});
             t.IsFalse(bad8.ok, "8-bit PNG in depth.tsv must be rejected");
         });
+
+        tc.Run("Multi-chunk T4 upload memo >=65536 px and dynamic GPU texture reuse", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            // Regression for startPixel>=65536 memo collision: upload 1024x128 T4 as two identical 65536-px chunks
+            // overwriting a non-zero previous texture, then verify HD replacement matches the fully-overwritten texture.
+            constexpr uint32_t kW = 1024u, kH = 128u, kHalfPx = 65536u;
+            std::vector<uint8_t> clutBytes(16u * 4u, 0u);
+            for (uint32_t i = 0; i < 16u; ++i)
+            {
+                clutBytes[i * 4u + 0u] = static_cast<uint8_t>(i * 16u + 8u);
+                clutBytes[i * 4u + 1u] = static_cast<uint8_t>(240u - i * 12u);
+                clutBytes[i * 4u + 2u] = 96u;
+                clutBytes[i * 4u + 3u] = 128u;
+            }
+            std::vector<uint8_t> expectedRgba(static_cast<size_t>(kW) * kH * 4u, 0u);
+            for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i)
+            {
+                expectedRgba[i * 4u + 0u] = clutBytes[3u * 4u + 0u];
+                expectedRgba[i * 4u + 1u] = clutBytes[3u * 4u + 1u];
+                expectedRgba[i * 4u + 2u] = clutBytes[3u * 4u + 2u];
+                expectedRgba[i * 4u + 3u] = clutBytes[3u * 4u + 3u];
+            }
+            const uint64_t expectedKey = ps2gs::computeCanonicalTextureKey(kW, kH, expectedRgba.data());
+
+            TempDirGuard tmp("t4_chunk_memo");
+            std::vector<uint8_t> hdPx(static_cast<size_t>(kW) * kH * 4u, 0u);
+            for (size_t i = 0; i < static_cast<size_t>(kW) * kH; ++i)
+            {
+                hdPx[i * 4u + 0u] = 10u;
+                hdPx[i * 4u + 1u] = 245u;
+                hdPx[i * 4u + 2u] = 20u;
+                hdPx[i * 4u + 3u] = 255u;
+            }
+            const auto hdPng = makeTestPng(kW, kH, hdPx);
+            writeBinaryFile(tmp.dir / "green.png", hdPng);
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                              hex64(expectedKey) + "\t1024\t128\t1\tpng\tt4\tps2_128\t" +
+                              hex64(ps2gs::xxh3_64(hdPng.data(), hdPng.size())) + "\tgreen.png\n");
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            t.IsTrue(gs.hdTexturesEnabled(), "HD pack configure should succeed");
+
+            // Upload CLUT at block 0x1800 and prime T4 texture at 0x2000 with index 7 everywhere, then drain async GS.
+            gs.uploadImageNative((0x1800ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, 8ull | (2ull << 32), 0ull, clutBytes.data(), static_cast<uint32_t>(clutBytes.size()));
+            std::vector<uint8_t> initT4(static_cast<size_t>(kW) * kH / 2u, 0x77u);
+            gs.uploadImageNative((0x2000ull << 32) | (16ull << 48) | (uint64_t(GS_PSM_T4) << 56),
+                                 0ull, uint64_t(kW) | (uint64_t(kH) << 32), 0ull, initT4.data(), static_cast<uint32_t>(initT4.size()));
+            (void)gs.ReadVram(GS_PSM_CT32, 0u, 1u, 0u, 0u); // drains async GS queue before direct vk->BeginTransfer
+
+            // Now overwrite via two identical 65536-pixel chunks (startPixel=0 and startPixel=65536) with index 3.
+            std::vector<uint8_t> halfChunk(kHalfPx / 2u, 0x33u);
+            GSTransferCommand xfer{};
+            xfer.bitbltbuf.dbp = 0x2000u; xfer.bitbltbuf.dbw = 16u; xfer.bitbltbuf.dpsm = GS_PSM_T4;
+            xfer.trxreg.rrw = kW; xfer.trxreg.rrh = kH;
+            xfer.direction = 0u;
+            vk->BeginTransfer(xfer);
+            vk->UploadImage(halfChunk.data(), static_cast<uint32_t>(halfChunk.size()));
+            vk->UploadImage(halfChunk.data(), static_cast<uint32_t>(halfChunk.size()));
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+
+            bool sawGreen = false;
+            std::array<uint8_t, 4> lastPx{};
+            for (int iter = 0; iter < 40 && !sawGreen; ++iter)
+            {
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                gs.writeRegister(GS_REG_FRAME_1, 70ull | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_ZBUF_1, 140ull | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                const uint64_t tex0 = 0x2000ull | (16ull << 14) | (uint64_t(GS_PSM_T4) << 20) |
+                                      (10ull << 26) | (7ull << 30) | (1ull << 34) | (1ull << 35) |
+                                      (0x1800ull << 37) | (uint64_t(GS_PSM_CT32) << 51) | (1ull << 61);
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, 0ull);
+                gs.writeRegister(GS_REG_UV, (uint64_t(kW - 1u) << 4) | ((uint64_t(kH - 1u) << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+                PresentationFrame f = vk->Present(req);
+                if (f && f.width > 32u && f.height > 32u)
+                {
+                    const size_t off = (size_t(16u) * f.width + 16u) * 4u;
+                    if (f.pixels.size() > off + 3u)
+                    {
+                        lastPx = {f.pixels[off + 0u], f.pixels[off + 1u], f.pixels[off + 2u], f.pixels[off + 3u]};
+                        if (lastPx[1] > 200u && lastPx[0] < 40u)
+                            sawGreen = true;
+                    }
+                }
+                if (!sawGreen)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(sawGreen, "multi-chunk T4 upload with startPixel>=65536 must update shadow VRAM and match HD pack (got " +
+                                   std::to_string(lastPx[0]) + "," + std::to_string(lastPx[1]) + "," +
+                                   std::to_string(lastPx[2]) + "," + std::to_string(lastPx[3]) + ")");
+            gs.setRasterBackend(nullptr);
+        });
     });
 }

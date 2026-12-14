@@ -108,7 +108,7 @@ namespace
             for (size_t i = 0; i < ref.vram.size(); ++i)
                 ref.vram[i] = fast.vram[i] = nextByte();
 
-            const uint32_t bp = 31u, bw = 2u, dsax = 57u, dsay = 29u, rrw = 141u, rrh = 39u;
+            const uint32_t bp = 31u, bw = 4u, dsax = 57u, dsay = 29u, rrw = 141u, rrh = 39u;
             const uint32_t totalPx = rrw * rrh;
             const uint32_t startPx = 19u;
             const uint32_t chunkPx = totalPx - startPx;
@@ -136,6 +136,30 @@ namespace
             const bool dirty2 = GSMem::WriteHostUploadRect(fast.vram.data(), psm, bp, bw, dsax, dsay, rrw, rrh, startPx, chunkPx, payload.data(), &changed2);
             expectEqual(static_cast<uint32_t>(dirty2 ? 1u : 0u), 0u, "identical re-upload must not mark dirty");
             expectEqual(changed2, 0u, "identical re-upload must report 0 changed pixels");
+
+            // Also verify the outChangedPx == nullptr hot path (includes 2x-unrolled P4 even-offset fast loop).
+            BackendFixture refNull, fastNull;
+            for (size_t i = 0; i < refNull.vram.size(); ++i)
+                refNull.vram[i] = fastNull.vram[i] = nextByte();
+            const uint32_t evenStart = 0u, evenPx = rrw * rrh;
+            std::vector<uint8_t> payloadNull(evenPx * 4u);
+            for (auto& b : payloadNull) b = nextByte();
+            for (uint32_t i = 0, c = 0, yy = dsay; i < evenPx; ++i)
+            {
+                uint32_t v = 0u;
+                if (psm == GS_PSM_CT32 || psm == GS_PSM_Z32) std::memcpy(&v, &payloadNull[i * 4u], 4u);
+                else if (psm == GS_PSM_CT24 || psm == GS_PSM_Z24) v = payloadNull[i * 3u] | (payloadNull[i * 3u + 1u] << 8u) | (payloadNull[i * 3u + 2u] << 16u);
+                else if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S) { uint16_t s = 0; std::memcpy(&s, &payloadNull[i * 2u], 2u); v = s; }
+                else if (psm == GS_PSM_T8 || psm == GS_PSM_T8H) v = payloadNull[i];
+                else { uint8_t b = payloadNull[i >> 1u]; v = (i & 1u) ? ((b >> 4u) & 0xFu) : (b & 0xFu); }
+                refNull.backend.WriteVram(psm, bp, bw, dsax + c, yy, v);
+                if (++c == rrw) { c = 0; ++yy; }
+            }
+            const bool dirtyNull1 = GSMem::WriteHostUploadRect(fastNull.vram.data(), psm, bp, bw, dsax, dsay, rrw, rrh, evenStart, evenPx, payloadNull.data(), nullptr);
+            expectEqual(static_cast<uint32_t>(dirtyNull1 ? 1u : 0u), 1u, "nullptr-count first upload marks dirty");
+            expectEqual(static_cast<uint32_t>(fastNull.vram == refNull.vram ? 1u : 0u), 1u, "nullptr-count upload matches WriteVram");
+            const bool dirtyNull2 = GSMem::WriteHostUploadRect(fastNull.vram.data(), psm, bp, bw, dsax, dsay, rrw, rrh, evenStart, evenPx, payloadNull.data(), nullptr);
+            expectEqual(static_cast<uint32_t>(dirtyNull2 ? 1u : 0u), 0u, "nullptr-count identical re-upload is clean");
 
             // Decode parity vs ReadTextureDirect
             std::vector<uint8_t> gotRgba(static_cast<size_t>(rrw) * rrh * 4u);

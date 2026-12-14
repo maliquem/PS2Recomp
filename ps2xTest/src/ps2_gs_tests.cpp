@@ -8156,5 +8156,80 @@ void register_ps2_gs_tests()
                          "MTGS Present advances to FBP 70 (red) once notifyDisplayFbp completes in order");
             }
         });
+
+        tc.Run("GSMem WriteHostUploadRect and DecodeTextureRectToRgba32 parity across all 13 PSMs", [](TestCase &t)
+        {
+            std::array<uint32_t, 256> pal{};
+            for (uint32_t i = 0; i < 256u; ++i)
+                pal[i] = 0x80000000u | (i << 16u) | ((255u - i) << 8u) | ((i * 37u) & 0xFFu);
+
+            const uint8_t psms[] = {
+                GS_PSM_CT32, GS_PSM_CT24, GS_PSM_CT16, GS_PSM_CT16S,
+                GS_PSM_T8, GS_PSM_T4, GS_PSM_T8H, GS_PSM_T4HL, GS_PSM_T4HH,
+                GS_PSM_Z32, GS_PSM_Z24, GS_PSM_Z16, GS_PSM_Z16S
+            };
+            uint32_t rng = 0x13579BDFu;
+            auto nextByte = [&]() -> uint8_t {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                return static_cast<uint8_t>(rng);
+            };
+            std::vector<uint8_t> refVram(PS2_GS_VRAM_SIZE), fastVram(PS2_GS_VRAM_SIZE);
+            GSCpuBackend refBackend;
+            refBackend.Initialize(refVram.data(), static_cast<uint32_t>(refVram.size()));
+            for (uint8_t psm : psms)
+            {
+                for (int mode = 0; mode < 2; ++mode) // 0: odd startPx + outChangedPx, 1: even startPx + nullptr (2x P4 fast path)
+                {
+                    for (size_t i = 0; i < 65536u; ++i)
+                        refVram[i] = fastVram[i] = nextByte();
+                    const uint32_t bp = 31u, bw = 4u, dsax = 57u, dsay = 29u, rrw = 141u, rrh = 39u;
+                    const uint32_t startPx = (mode == 0) ? 19u : 0u;
+                    const uint32_t chunkPx = rrw * rrh - startPx;
+                    std::vector<uint8_t> payload(chunkPx * 4u);
+                    for (auto &b : payload) b = nextByte();
+
+                    for (uint32_t i = 0, col = startPx % rrw, y = dsay + (startPx / rrw); i < chunkPx; ++i)
+                    {
+                        uint32_t v = 0u;
+                        if (psm == GS_PSM_CT32 || psm == GS_PSM_Z32) std::memcpy(&v, &payload[i * 4u], 4u);
+                        else if (psm == GS_PSM_CT24 || psm == GS_PSM_Z24) v = payload[i * 3u] | (payload[i * 3u + 1u] << 8u) | (payload[i * 3u + 2u] << 16u);
+                        else if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S) { uint16_t s = 0; std::memcpy(&s, &payload[i * 2u], 2u); v = s; }
+                        else if (psm == GS_PSM_T8 || psm == GS_PSM_T8H) v = payload[i];
+                        else { uint8_t b = payload[i >> 1u]; v = (i & 1u) ? ((b >> 4u) & 0xFu) : (b & 0xFu); }
+                        refBackend.WriteVram(psm, bp, bw, dsax + col, y, v);
+                        if (++col == rrw) { col = 0; ++y; }
+                    }
+                    uint32_t changed1 = 0u, changed2 = 0u;
+                    const bool d1 = GSMem::WriteHostUploadRect(fastVram.data(), psm, bp, bw, dsax, dsay, rrw, rrh, startPx, chunkPx, payload.data(), mode == 0 ? &changed1 : nullptr);
+                    t.IsTrue(d1, "first WriteHostUploadRect marks dirty");
+                    t.IsTrue(fastVram == refVram, "WriteHostUploadRect matches per-pixel WriteVram");
+                    const bool d2 = GSMem::WriteHostUploadRect(fastVram.data(), psm, bp, bw, dsax, dsay, rrw, rrh, startPx, chunkPx, payload.data(), mode == 0 ? &changed2 : nullptr);
+                    t.IsFalse(d2, "identical re-upload is clean");
+                    if (mode == 0)
+                        t.Equals(changed2, 0u, "identical re-upload reports 0 changed pixels");
+                }
+                std::vector<uint8_t> gotRgba(static_cast<size_t>(141u) * 39u * 4u);
+                const bool indexed = (psm == GS_PSM_T8 || psm == GS_PSM_T8H || psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH);
+                t.IsTrue(GSMem::DecodeTextureRectToRgba32(fastVram.data(), psm, 31u, 4u, 57u, 29u, 141u, 39u, indexed ? pal.data() : nullptr, gotRgba.data()),
+                         "DecodeTextureRectToRgba32 succeeds");
+                bool allMatch = true;
+                for (uint32_t dy = 0; dy < 39u && allMatch; ++dy)
+                {
+                    for (uint32_t dx = 0; dx < 141u; ++dx)
+                    {
+                        const uint32_t raw = GSMem::ReadTextureDirect(fastVram.data(), psm, 31u, 4u, 57u + dx, 29u + dy);
+                        uint32_t expRgba = 0u;
+                        if (indexed) expRgba = pal[raw & ((psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH) ? 0xFu : 0xFFu)];
+                        else if (psm == GS_PSM_CT32 || psm == GS_PSM_Z32) expRgba = raw;
+                        else if (psm == GS_PSM_CT24 || psm == GS_PSM_Z24) expRgba = raw & 0x00FFFFFFu;
+                        else expRgba = (((raw >> 0u) & 0x1Fu) << 3u) | ((((raw >> 5u) & 0x1Fu) << 3u) << 8u) | ((((raw >> 10u) & 0x1Fu) << 3u) << 16u) | ((((raw >> 15u) & 1u) << 7u) << 24u);
+                        uint32_t got = 0u;
+                        std::memcpy(&got, &gotRgba[(static_cast<size_t>(dy) * 141u + dx) * 4u], 4u);
+                        if (got != expRgba) { allMatch = false; break; }
+                    }
+                }
+                t.IsTrue(allMatch, "DecodeTextureRectToRgba32 matches ReadTextureDirect for every pixel");
+            }
+        });
     });
 }

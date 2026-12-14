@@ -5777,8 +5777,9 @@ void GSVulkanBackend::hdMirrorHostUploadUnlocked(uint8_t dpsm, uint32_t dbp, uin
         uploadDescKey = mix64(static_cast<uint64_t>(dbp) | (static_cast<uint64_t>(strideBw) << 16u) |
                               (static_cast<uint64_t>(dpsm) << 32u) | (static_cast<uint64_t>(dsax) << 40u));
         uploadDescKey = mix64(uploadDescKey ^ (static_cast<uint64_t>(dsay) | (static_cast<uint64_t>(rrw) << 16u) |
-                                               (static_cast<uint64_t>(rrh) << 32u) | (static_cast<uint64_t>(startPixel) << 48u)));
-        uploadDescKey = mix64(uploadDescKey ^ static_cast<uint64_t>(pixelCount)) | 1ull;
+                                               (static_cast<uint64_t>(rrh) << 32u)));
+        uploadDescKey = mix64(uploadDescKey ^ (static_cast<uint64_t>(startPixel) |
+                                               (static_cast<uint64_t>(pixelCount) << 32u))) | 1ull;
         uploadDataHash = ps2gs::xxh3_64(bytes, payloadBytes);
         memoChecked = true;
         for (const HdMirrorUploadMemo &memo : m_hdMirrorUploadMemo)
@@ -8855,7 +8856,11 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         {
             storeInCache = false;
             if (cacheable)
-                m_hwTexCache.erase(ck);
+            {
+                if (auto oldIt = m_hwTexCache.find(ck);
+                    oldIt != m_hwTexCache.end() && (oldIt->second.slot & 0x80000000u) != 0u)
+                    m_hwTexCache.erase(oldIt);
+            }
         }
         HwShelf &shelf = m_hwShelf[useScratch ? 1 : 0];
         auto fits = [&] {
