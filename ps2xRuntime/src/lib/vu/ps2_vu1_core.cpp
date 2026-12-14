@@ -4219,22 +4219,35 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     void *jitBody = jitOn ? fastJitBody(pcIdx) : nullptr;
     if (jitBody && checkOn)
     {
-        FastCtx start;
+        // Keep PS2X_VU1_CHECK scratch off runFastDirect's stack frame so the hot path stays <4 KB (no ___chkstk_ms).
+        struct CheckScratch
+        {
+            FastCtx start;
+            FastCtx jit;
+            VU1State stateStart;
+            VU1State stateJit;
+            VU1State stateInterp;
+            FastStatusRing statusJit;
+        };
+        auto chk = std::make_unique<CheckScratch>();
+        FastCtx &start = chk->start;
+        FastCtx &jit = chk->jit;
+        VU1State &stateStart = chk->stateStart;
+        VU1State &stateJit = chk->stateJit;
+        VU1State &stateInterp = chk->stateInterp;
+        FastStatusRing &statusJit = chk->statusJit;
+
         std::memcpy(&start, &c, sizeof(c));
         const std::vector<uint8_t> dataStart(vuData, vuData + dataSize);
-        VU1State stateStart;
         std::memcpy(&stateStart, &m_state, sizeof(m_state));
         const auto flagStart = m_flagPipeline;
         const uint32_t statusStartCount = statusRing.count;
         const uint32_t statusStartBase = statusRing.base;
         c.xgkickSubmit = 0u;
         runFastJit(c, jitBody);
-        FastCtx jit;
         std::memcpy(&jit, &c, sizeof(c));
         const std::vector<uint8_t> dataJit(vuData, vuData + dataSize);
-        VU1State stateJit;
         std::memcpy(&stateJit, &m_state, sizeof(m_state));
-        FastStatusRing statusJit;
         statusJit.count = statusRing.count;
         statusJit.base = statusRing.base;
         {
@@ -4262,7 +4275,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
         };
         jit.issueCycle = c.issueCycle; // scratch inside the loop; the JIT stores it only before a helper call
         // execProducerUpper uses m_state.{vf,acc,q,i} as scratch before final writeback; sync them from FastCtx before diffing.
-        VU1State stateInterp = m_state;
+        stateInterp = m_state;
         auto syncScratch = [](VU1State &st, const FastCtx &fc) {
 #if defined(__SSE2__) || defined(_M_X64)
             for (uint32_t r = 1u; r < 32u; ++r)
