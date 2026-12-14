@@ -167,6 +167,53 @@ namespace
     thread_local GsAsyncWorker *g_activeWorkerCommit = nullptr;
     thread_local const CommittedDisplayState *g_pendingCommittedDisp = nullptr;
 
+    // Uninitialized byte buffer so hot MTGS command appends never zero-fill before memcpy.
+    struct RawByteBuf
+    {
+        uint8_t *ptr = nullptr;
+        size_t sz = 0u;
+        size_t cap = 0u;
+
+        RawByteBuf() = default;
+        ~RawByteBuf() { std::free(ptr); }
+        RawByteBuf(const RawByteBuf &) = delete;
+        RawByteBuf &operator=(const RawByteBuf &) = delete;
+
+        void reserve(size_t need)
+        {
+            if (need <= cap)
+                return;
+            size_t nextCap = cap ? cap * 2u : 4096u;
+            if (nextCap < need)
+                nextCap = need;
+            uint8_t *next = static_cast<uint8_t *>(std::realloc(ptr, nextCap));
+            if (!next)
+                throw std::bad_alloc();
+            ptr = next;
+            cap = nextCap;
+        }
+        uint8_t *growUninit(size_t add)
+        {
+            const size_t off = sz;
+            const size_t need = off + add;
+            if (need > cap)
+                reserve(need);
+            sz = need;
+            return ptr + off;
+        }
+        void clear() noexcept { sz = 0u; }
+        size_t size() const noexcept { return sz; }
+        bool empty() const noexcept { return sz == 0u; }
+        uint8_t *data() noexcept { return ptr; }
+        const uint8_t *data() const noexcept { return ptr; }
+        void swap(RawByteBuf &o) noexcept
+        {
+            std::swap(ptr, o.ptr);
+            std::swap(sz, o.sz);
+            std::swap(cap, o.cap);
+        }
+    };
+
     struct GsAsyncWorker
     {
         static constexpr size_t kMaxProdBytes = 8u << 20;
@@ -177,8 +224,8 @@ namespace
         std::mutex qMtx;
         std::condition_variable qCv;
         std::condition_variable doneCv;
-        std::vector<uint8_t> prodBuf;
-        std::vector<uint8_t> consBuf;
+        RawByteBuf prodBuf;
+        RawByteBuf consBuf;
         uint64_t enqueuedSeq = 0u;
         uint64_t completedSeq = 0u;
         uint64_t prevFieldSeq = 0u;
@@ -236,13 +283,12 @@ namespace
             hdr.sourcePath = g_gsSource.path;
             hdr.drawTag = g_gsDrawTag.tag;
             hdr.drawTagExplicit = g_gsDrawTag.explicitTag ? 1u : 0u;
-            const size_t off = prodBuf.size();
-            prodBuf.resize(off + sizeof(hdr) + n1 + n2);
-            std::memcpy(prodBuf.data() + off, &hdr, sizeof(hdr));
+            uint8_t *dst = prodBuf.growUninit(sizeof(hdr) + n1 + n2);
+            std::memcpy(dst, &hdr, sizeof(hdr));
             if (n1 != 0u && p1 != nullptr)
-                std::memcpy(prodBuf.data() + off + sizeof(hdr), p1, n1);
+                std::memcpy(dst + sizeof(hdr), p1, n1);
             if (n2 != 0u && p2 != nullptr)
-                std::memcpy(prodBuf.data() + off + sizeof(hdr) + n1, p2, n2);
+                std::memcpy(dst + sizeof(hdr) + n1, p2, n2);
             ++enqueuedSeq;
         }
 

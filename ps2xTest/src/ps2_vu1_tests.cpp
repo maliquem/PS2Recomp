@@ -2622,6 +2622,68 @@ void register_ps2_vu1_tests()
             t.Equals(readU32At(11u, 2u), 0x0000FFFFu, "V3_16 unsigned zero-extends 0xFFFF");
             t.Equals(readU32At(12u, 0u), 0x000000FEu, "V2_8 unsigned zero-extends 0xFE");
             t.Equals(readU32At(12u, 1u), 0x00000080u, "V2_8 unsigned zero-extends 0x80");
+
+            // 4) SSE2 V4_16 (cmd 0x6D) signed/unsigned & V4_8 (cmd 0x6E) signed/unsigned via zero-copy REF+TTE DMA chain.
+            const uint32_t refPayloadAddr = 0x120000u;
+            const uint32_t tagListAddr = 0x121000u;
+            uint8_t *rdram = mem.getRDRAM();
+            // Payload 0 (16 bytes): two V4_16 vectors (signed) -> {-1, 2, -32768, 32767} and {0, -2, 100, -100}.
+            const int16_t v416[8] = {-1, 2, -32768, 32767, 0, -2, 100, -100};
+            std::memcpy(rdram + refPayloadAddr, v416, sizeof(v416));
+            // Payload 1 (16 bytes): four V4_8 vectors (signed/unsigned test at qw 22..25).
+            const uint8_t v48[16] = {0xFFu, 0x80u, 0x7Fu, 0x01u, 0xFEu, 0x00u, 0x10u, 0x90u,
+                                     0x01u, 0x02u, 0x03u, 0x04u, 0x81u, 0x82u, 0x83u, 0x84u};
+            std::memcpy(rdram + refPayloadAddr + 16u, v48, sizeof(v48));
+            // DMAtag 0: REF (id=3), qwc=1, addr=refPayloadAddr, TTE = [STCYCL 1/1, UNPACK V4_16 signed num=2 @ qw 20]
+            const uint64_t tag0Lo = 1ull | (3ull << 28) | (static_cast<uint64_t>(refPayloadAddr) << 32);
+            const uint64_t tag0Hi = static_cast<uint64_t>(makeVifCmd(0x01u, 0u, 0x0101u)) |
+                                    (static_cast<uint64_t>(makeVifCmd(0x6Du, 2u, 20u)) << 32);
+            // DMAtag 1: REF (id=3), qwc=1, addr=refPayloadAddr, TTE = [NOP, UNPACK V4_16 unsigned num=2 @ qw 22]
+            const uint64_t tag1Lo = 1ull | (3ull << 28) | (static_cast<uint64_t>(refPayloadAddr) << 32);
+            const uint64_t tag1Hi = static_cast<uint64_t>(makeVifCmd(0x6Du, 2u, static_cast<uint16_t>(0x4000u | 22u))) << 32;
+            // DMAtag 2: REF (id=3), qwc=1, addr=refPayloadAddr+16, TTE = [NOP, UNPACK V4_8 signed num=2 @ qw 24]
+            const uint64_t tag2Lo = 1ull | (3ull << 28) | (static_cast<uint64_t>(refPayloadAddr + 16u) << 32);
+            const uint64_t tag2Hi = static_cast<uint64_t>(makeVifCmd(0x6Eu, 2u, 24u)) << 32;
+            // DMAtag 3: REFE (id=0), qwc=1, addr=refPayloadAddr+16, TTE = [NOP, UNPACK V4_8 unsigned num=2 @ qw 26]
+            const uint64_t tag3Lo = 1ull | (0ull << 28) | (static_cast<uint64_t>(refPayloadAddr + 16u) << 32);
+            const uint64_t tag3Hi = static_cast<uint64_t>(makeVifCmd(0x6Eu, 2u, static_cast<uint16_t>(0x4000u | 26u))) << 32;
+            std::memcpy(rdram + tagListAddr + 0u, &tag0Lo, 8u);
+            std::memcpy(rdram + tagListAddr + 8u, &tag0Hi, 8u);
+            std::memcpy(rdram + tagListAddr + 16u, &tag1Lo, 8u);
+            std::memcpy(rdram + tagListAddr + 24u, &tag1Hi, 8u);
+            std::memcpy(rdram + tagListAddr + 32u, &tag2Lo, 8u);
+            std::memcpy(rdram + tagListAddr + 40u, &tag2Hi, 8u);
+            std::memcpy(rdram + tagListAddr + 48u, &tag3Lo, 8u);
+            std::memcpy(rdram + tagListAddr + 56u, &tag3Hi, 8u);
+            mem.writeIORegister(0x10009030u, tagListAddr);
+            mem.writeIORegister(0x10009020u, 0u);
+            mem.writeIORegister(0x10009000u, 0x145u); // STR=1, TTE=1, MODE=1 (chain), DIR=1
+
+            t.Equals(readU32At(20u, 0u), 0xFFFFFFFFu, "V4_16 signed lane 0 (-1)");
+            t.Equals(readU32At(20u, 2u), 0xFFFF8000u, "V4_16 signed lane 2 (-32768)");
+            t.Equals(readU32At(20u, 3u), 0x00007FFFu, "V4_16 signed lane 3 (32767)");
+            t.Equals(readU32At(22u, 0u), 0x0000FFFFu, "V4_16 unsigned lane 0 (0xFFFF)");
+            t.Equals(readU32At(22u, 2u), 0x00008000u, "V4_16 unsigned lane 2 (0x8000)");
+            t.Equals(readU32At(24u, 0u), 0xFFFFFFFFu, "V4_8 signed lane 0 (-1)");
+            t.Equals(readU32At(24u, 1u), 0xFFFFFF80u, "V4_8 signed lane 1 (-128)");
+            t.Equals(readU32At(24u, 2u), 0x0000007Fu, "V4_8 signed lane 2 (+127)");
+            t.Equals(readU32At(26u, 0u), 0x000000FFu, "V4_8 unsigned lane 0 (0xFF)");
+            t.Equals(readU32At(26u, 1u), 0x00000080u, "V4_8 unsigned lane 1 (0x80)");
+
+            // 5) Identical VIF_MPG re-upload must NOT bump VU1 code generation.
+            std::vector<uint32_t> mpgPkt;
+            mpgPkt.push_back(makeVifCmd(0x4Au, 2u, 0u)); // MPG num=2 (16 bytes) at addr 0
+            mpgPkt.push_back(0x11223344u);
+            mpgPkt.push_back(0x55667788u);
+            mpgPkt.push_back(0x99AABBCCu);
+            mpgPkt.push_back(0xDDEEFF00u);
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(mpgPkt.data()),
+                                static_cast<uint32_t>(mpgPkt.size() * 4u));
+            const uint64_t genAfterFirst = mem.getVU1CodeGeneration();
+            mem.processVIF1Data(reinterpret_cast<const uint8_t *>(mpgPkt.data()),
+                                static_cast<uint32_t>(mpgPkt.size() * 4u));
+            t.Equals(mem.getVU1CodeGeneration(), genAfterFirst,
+                     "Identical VIF_MPG re-upload must not bump vu1CodeGeneration");
         });
 
         tc.Run("reserved opcodes stop before executing or corrupting state", [](TestCase &t)

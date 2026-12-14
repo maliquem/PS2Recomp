@@ -519,7 +519,18 @@ public:
     std::vector<PendingTransfer> m_pendingVif1Transfers;
     // Spent chain buffer kept for the next DMA chain so its capacity is reused.
     std::vector<uint8_t> m_dmaChainScratch;
+    struct DmaSlice
+    {
+        const uint8_t *ptr = nullptr;
+        uint32_t bytes = 0u;
+    };
+    std::vector<DmaSlice> m_dmaSliceScratch;
     void recycleDmaChainBuffers(std::vector<PendingTransfer> &transfers);
+    void completeDmacChannel(uint32_t channelBase);
+    uint32_t processVIF1DataSpan(const uint8_t *data, uint32_t sizeBytes,
+                                 const uint8_t *nextData, uint32_t nextBytes,
+                                 uint32_t &nextConsumed);
+    void processVIF1Slices(const DmaSlice *slices, size_t count);
     std::mutex m_completedDmacMutex;
     std::vector<uint32_t> m_completedDmacCauses;
 

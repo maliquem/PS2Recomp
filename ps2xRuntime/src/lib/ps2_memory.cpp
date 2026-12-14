@@ -1455,17 +1455,32 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     uint32_t asp = (chcr >> 4) & 0x3u;
                     const bool tieEnabled = (chcr & (1u << 7)) != 0u;
                     const int kMaxChainTags = 65536;
-                    std::vector<uint8_t> chainBuf;
-                    chainBuf.swap(m_dmaChainScratch);
-                    chainBuf.clear();
+                    std::vector<DmaSlice> slices;
+                    slices.swap(m_dmaSliceScratch);
+                    slices.clear();
+                    size_t totalChainBytes = 0u;
+                    auto pushSlice = [&](const uint8_t *ptr, uint32_t len)
+                    {
+                        if (len == 0u)
+                            return;
+                        totalChainBytes += len;
+                        if (!slices.empty() && slices.back().ptr + slices.back().bytes == ptr &&
+                            slices.back().bytes <= 0xFFFFFFFFu - len)
+                        {
+                            slices.back().bytes += len;
+                        }
+                        else
+                        {
+                            slices.push_back({ptr, len});
+                        }
+                    };
 
                     auto appendData = [&](uint32_t srcAddr, uint32_t qwCount)
                     {
                         const uint64_t bytes64 = static_cast<uint64_t>(qwCount) * 16ull;
                         uint32_t bytes = (bytes64 > 0xFFFFFFFFull) ? 0xFFFFFFFFu : static_cast<uint32_t>(bytes64);
                         const bool scratch = isScratchpad(srcAddr);
-                        uint32_t src = 0;
-                        src = translateAddress(srcAddr);
+                        uint32_t src = translateAddress(srcAddr);
                         const uint8_t *base2;
                         uint32_t maxSz2;
                         if (scratch)
@@ -1488,7 +1503,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                                 chunk = maxSz2 - src;
                             if (chunk == 0)
                                 break;
-                            chainBuf.insert(chainBuf.end(), base2 + src, base2 + src + chunk);
+                            pushSlice(base2 + src, chunk);
                             bytes -= chunk;
                             src += chunk;
                         }
@@ -1496,9 +1511,8 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                     auto appendVifTagData = [&](uint32_t localTagAddr)
                     {
-                        uint32_t tagPhys = 0u;
                         const bool tagScratch = isScratchpad(localTagAddr);
-                        tagPhys = translateAddress(localTagAddr);
+                        const uint32_t tagPhys = translateAddress(localTagAddr);
 
                         const uint8_t *localBase = tagScratch ? m_scratchpad : m_rdram;
                         const uint32_t localMax = tagScratch ? PS2_SCRATCHPAD_SIZE : PS2_RAM_SIZE;
@@ -1507,7 +1521,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
 
                         // CHCR.TTE sends the DMAtag's upper 64 bits to the channel before
                         // the tag payload. VIF chains use those bytes for two VIFcodes.
-                        chainBuf.insert(chainBuf.end(), localBase + tagPhys + 8u, localBase + tagPhys + 16u);
+                        pushSlice(localBase + tagPhys + 8u, 8u);
                     };
 
                     const bool isVifChannel =
@@ -1644,8 +1658,44 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                     chcr = (chcr & 0x0000FFFFu) | (lastTagUpper << 16);
                     m_ioRegisters[channelBase + 0x00] = chcr;
 
-                    if (!chainBuf.empty())
+                    const bool autoProcessTransfers =
+                        (channelBase == 0x1000A000u) ? (m_gifPacketCallback || m_gifArbiter != nullptr) : true;
+                    const bool directVif1 = autoProcessTransfers && channelBase == 0x10009000u && !slices.empty();
+                    const bool directSingle = autoProcessTransfers && slices.size() == 1u &&
+                                              (channelBase == 0x1000A000u || channelBase == 0x10008000u);
+                    if (directVif1 || directSingle)
                     {
+                        if (!m_pendingGifTransfers.empty() || !m_pendingVif0Transfers.empty() || !m_pendingVif1Transfers.empty())
+                            processPendingTransfers();
+                        if (channelBase == 0x10009000u)
+                        {
+                            processVIF1Slices(slices.data(), slices.size());
+                        }
+                        else if (channelBase == 0x10008000u)
+                        {
+                            processVIF0Data(slices[0].ptr, slices[0].bytes);
+                        }
+                        else if (channelBase == 0x1000A000u)
+                        {
+                            m_seenGifCopy = true;
+                            m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+                            submitGifPacket(GifPathId::Path3, slices[0].ptr, slices[0].bytes, false);
+                        }
+                        if (m_gifArbiter)
+                            m_gifArbiter->drain();
+                        completeDmacChannel(channelBase);
+                        m_dmaSliceScratch.swap(slices);
+                        return true;
+                    }
+
+                    if (!slices.empty())
+                    {
+                        std::vector<uint8_t> chainBuf;
+                        chainBuf.swap(m_dmaChainScratch);
+                        chainBuf.clear();
+                        chainBuf.reserve(totalChainBytes);
+                        for (const DmaSlice &s : slices)
+                            chainBuf.insert(chainBuf.end(), s.ptr, s.ptr + s.bytes);
                         PendingTransfer pt;
                         pt.fromScratchpad = false;
                         pt.srcAddr = 0;
@@ -1664,14 +1714,7 @@ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
                             m_pendingVif0Transfers.push_back(std::move(pt));
                         }
                     }
-                    else
-                    {
-                        m_dmaChainScratch.swap(chainBuf);
-                    }
-                    // else if (channelBase == 0x10009000u)
-                    // {
-
-                    // }
+                    m_dmaSliceScratch.swap(slices);
                 }
                 else if (qwc > 0)
                 {
@@ -1995,47 +2038,41 @@ void PS2Memory::processPendingTransfers()
     if (m_gifArbiter)
         m_gifArbiter->drain();
 
-    static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
-    static constexpr uint32_t VIF0_CHANNEL = 0x10008000;
-    static constexpr uint32_t VIF1_CHANNEL = 0x10009000;
-    static constexpr uint32_t D_STAT = 0x1000E010u;
-
-    auto raiseDStatChannel = [&](uint32_t channelBit)
-    {
-        uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
-        dstat |= (1u << channelBit);
-
-        const uint32_t status = dstat & 0x3FFu;
-        const uint32_t mask = (dstat >> 16) & 0x3FFu;
-        if ((status & mask) != 0u)
-            dstat |= (1u << 31);
-        else
-            dstat &= ~(1u << 31);
-
-        m_ioRegisters[D_STAT] = dstat;
-    };
-
     if (hadGif)
-    {
-        raiseDStatChannel(2u); // GIF channel
-        queueCompletedDmacCause(2u);
-        m_ioRegisters[GIF_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[GIF_CHANNEL + 0x20] = 0;
-    }
+        completeDmacChannel(0x1000A000u);
     if (hadVif0)
-    {
-        raiseDStatChannel(0u); // VIF0 channel
-        queueCompletedDmacCause(0u);
-        m_ioRegisters[VIF0_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[VIF0_CHANNEL + 0x20] = 0;
-    }
+        completeDmacChannel(0x10008000u);
     if (hadVif1)
-    {
-        raiseDStatChannel(1u); // VIF1 channel
-        queueCompletedDmacCause(1u);
-        m_ioRegisters[VIF1_CHANNEL + 0x00] &= ~0x100u;
-        m_ioRegisters[VIF1_CHANNEL + 0x20] = 0;
-    }
+        completeDmacChannel(0x10009000u);
+}
+
+void PS2Memory::completeDmacChannel(uint32_t channelBase)
+{
+    static constexpr uint32_t D_STAT = 0x1000E010u;
+    uint32_t channelBit = 0u;
+    if (channelBase == 0x10008000u)
+        channelBit = 0u;
+    else if (channelBase == 0x10009000u)
+        channelBit = 1u;
+    else if (channelBase == 0x1000A000u)
+        channelBit = 2u;
+    else
+        return;
+
+    uint32_t dstat = m_ioRegisters.count(D_STAT) ? m_ioRegisters[D_STAT] : 0u;
+    dstat |= (1u << channelBit);
+
+    const uint32_t status = dstat & 0x3FFu;
+    const uint32_t mask = (dstat >> 16) & 0x3FFu;
+    if ((status & mask) != 0u)
+        dstat |= (1u << 31);
+    else
+        dstat &= ~(1u << 31);
+
+    m_ioRegisters[D_STAT] = dstat;
+    queueCompletedDmacCause(channelBit);
+    m_ioRegisters[channelBase + 0x00] &= ~0x100u;
+    m_ioRegisters[channelBase + 0x20] = 0u;
 }
 
 void PS2Memory::queueCompletedDmacCause(uint32_t cause)

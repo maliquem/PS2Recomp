@@ -2,6 +2,9 @@
 #include "runtime/ps2_memory.h"
 #include "ps2_prof.h"
 #include <cstring>
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 
 enum VIFCmd : uint8_t
 {
@@ -183,8 +186,11 @@ void PS2Memory::processVIF0Data(const uint8_t *data, uint32_t sizeBytes)
                     copyBytes = PS2_VU0_CODE_SIZE - destAddr;
                 if (pos + copyBytes <= sizeBytes)
                 {
-                    std::memcpy(m_vu0Code + destAddr, data + pos, copyBytes);
-                    markVU0CodeModified();
+                    if (std::memcmp(m_vu0Code + destAddr, data + pos, copyBytes) != 0)
+                    {
+                        std::memcpy(m_vu0Code + destAddr, data + pos, copyBytes);
+                        markVU0CodeModified();
+                    }
                 }
             }
 
@@ -299,9 +305,70 @@ void PS2Memory::processVIF1Data(uint32_t srcPhys, uint32_t sizeBytes)
 
 void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
 {
-    ps2x::prof::Scope profScope(ps2x::prof::PhaseVif);
-    if (sizeBytes == 0u)
+    uint32_t dummyNext = 0u;
+    (void)processVIF1DataSpan(data, sizeBytes, nullptr, 0u, dummyNext);
+}
+
+void PS2Memory::processVIF1Slices(const DmaSlice *slices, size_t count)
+{
+    if (!slices || count == 0u)
         return;
+    if (count == 1u)
+    {
+        processVIF1Data(slices[0].ptr, slices[0].bytes);
+        return;
+    }
+    size_t i = 0u;
+    uint32_t off = 0u;
+    while (i < count)
+    {
+        const uint32_t rem = slices[i].bytes - off;
+        if (rem == 0u)
+        {
+            ++i;
+            off = 0u;
+            continue;
+        }
+        const uint8_t *nextPtr = (i + 1u < count) ? slices[i + 1u].ptr : nullptr;
+        const uint32_t nextLen = (i + 1u < count) ? slices[i + 1u].bytes : 0u;
+        uint32_t nextConsumed = 0u;
+        const uint32_t consumed = processVIF1DataSpan(slices[i].ptr + off, rem, nextPtr, nextLen, nextConsumed);
+        if (consumed == rem)
+        {
+            ++i;
+            off = nextConsumed;
+            if (i < count && off >= slices[i].bytes)
+            {
+                ++i;
+                off = 0u;
+            }
+            continue;
+        }
+        // Rare multi-tag command split: concatenate only the unconsumed tail into scratch and finish.
+        std::vector<uint8_t> tail;
+        tail.swap(m_dmaChainScratch);
+        tail.clear();
+        size_t tailBytes = rem - consumed;
+        for (size_t j = i + 1u; j < count; ++j)
+            tailBytes += slices[j].bytes;
+        tail.reserve(tailBytes);
+        tail.insert(tail.end(), slices[i].ptr + off + consumed, slices[i].ptr + slices[i].bytes);
+        for (size_t j = i + 1u; j < count; ++j)
+            tail.insert(tail.end(), slices[j].ptr, slices[j].ptr + slices[j].bytes);
+        processVIF1Data(tail.data(), static_cast<uint32_t>(tail.size()));
+        m_dmaChainScratch.swap(tail);
+        break;
+    }
+}
+
+uint32_t PS2Memory::processVIF1DataSpan(const uint8_t *data, uint32_t sizeBytes,
+                                        const uint8_t *nextData, uint32_t nextBytes,
+                                        uint32_t &nextConsumed)
+{
+    ps2x::prof::Scope profScope(ps2x::prof::PhaseVif);
+    nextConsumed = 0u;
+    if (sizeBytes == 0u)
+        return 0u;
 
     auto submitPath2Payload = [&](const uint8_t *payload, uint32_t payloadQw, bool directHl)
     {
@@ -348,7 +415,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         {
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             if (availableQw == 0u)
-                break;
+                return nextData ? pos : sizeBytes;
 
             const uint32_t chunkQw = std::min<uint32_t>(m_vif1PendingDirectQwc, availableQw);
             submitPath2Payload(data + pos, chunkQw, m_vif1PendingPath2DirectHl);
@@ -359,6 +426,17 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 m_vif1PendingPath2DirectHl = false;
             continue;
         }
+
+        const uint32_t cmdStart = pos;
+        const uint32_t prevCode = vif1_regs.code;
+        const uint32_t prevNum = vif1_regs.num;
+        const uint32_t prevStat = vif1_regs.stat;
+        auto rollbackIncomplete = [&]() -> uint32_t {
+            vif1_regs.code = prevCode;
+            vif1_regs.num = prevNum;
+            vif1_regs.stat = prevStat;
+            return cmdStart;
+        };
 
         uint32_t cmd;
         memcpy(&cmd, data + pos, 4);
@@ -480,7 +558,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         else if (opcode == VIF_STMASK)
         {
             if (pos + 4 > sizeBytes)
-                break;
+                return nextData ? rollbackIncomplete() : sizeBytes;
             uint32_t maskValue = 0;
             std::memcpy(&maskValue, data + pos, sizeof(maskValue));
             vif1_regs.mask = maskValue;
@@ -490,7 +568,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         else if (opcode == VIF_STROW)
         {
             if (pos + 16 > sizeBytes)
-                break;
+                return nextData ? rollbackIncomplete() : sizeBytes;
             std::memcpy(vif1_regs.row, data + pos, 16);
             pos += 16;
             continue;
@@ -498,7 +576,7 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
         else if (opcode == VIF_STCOL)
         {
             if (pos + 16 > sizeBytes)
-                break;
+                return nextData ? rollbackIncomplete() : sizeBytes;
             std::memcpy(vif1_regs.col, data + pos, 16);
             pos += 16;
             continue;
@@ -508,16 +586,28 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             uint32_t destAddr = (uint32_t)imm * 8u;
             const uint32_t instructionCount = (num == 0u) ? 256u : static_cast<uint32_t>(num);
             const uint32_t mpgBytes = instructionCount * 8u;
+            const bool fromNext = (pos == sizeBytes && nextData != nullptr && mpgBytes <= nextBytes);
+            if (!fromNext && pos + mpgBytes > sizeBytes && nextData != nullptr)
+                return rollbackIncomplete();
+            const uint8_t *mpgSrc = fromNext ? nextData : (data + pos);
             if (m_vu1Code && destAddr < PS2_VU1_CODE_SIZE && mpgBytes > 0)
             {
                 uint32_t copyBytes = mpgBytes;
                 if (destAddr + copyBytes > PS2_VU1_CODE_SIZE)
                     copyBytes = PS2_VU1_CODE_SIZE - destAddr;
-                if (pos + copyBytes <= sizeBytes)
+                if (fromNext || pos + copyBytes <= sizeBytes)
                 {
-                    std::memcpy(m_vu1Code + destAddr, data + pos, copyBytes);
-                    markVU1CodeModified();
+                    if (std::memcmp(m_vu1Code + destAddr, mpgSrc, copyBytes) != 0)
+                    {
+                        std::memcpy(m_vu1Code + destAddr, mpgSrc, copyBytes);
+                        markVU1CodeModified();
+                    }
                 }
+            }
+            if (fromNext)
+            {
+                nextConsumed = mpgBytes;
+                return sizeBytes;
             }
             pos += mpgBytes;
             if (pos > sizeBytes)
@@ -529,6 +619,8 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             uint32_t requestedQw = imm;
             if (requestedQw == 0u)
                 requestedQw = 65536u;
+            if (nextData != nullptr && pos < sizeBytes && ((sizeBytes - pos) & 15u) != 0u)
+                return rollbackIncomplete();
             const uint32_t availableQw = (sizeBytes - pos) / 16u;
             const uint32_t consumeQw = std::min<uint32_t>(requestedQw, availableQw);
             const bool directHl = (opcode == VIF_DIRECTHL);
@@ -601,13 +693,18 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                 vuAddr = (vuAddr + (vif1_regs.tops & 0x3FFu)) & 0x3FFu;
 
             const bool zeroExtend = (imm & 0x4000u) != 0u;
+            const bool fromNext = (pos == sizeBytes && nextData != nullptr && totalBytes <= nextBytes);
+            if (!fromNext && pos + totalBytes > sizeBytes && nextData != nullptr)
+                return rollbackIncomplete();
+            const uint8_t *unpackData = fromNext ? nextData : (data + pos);
+            const bool unpackFits = fromNext || (pos + totalBytes <= sizeBytes);
 
-            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes &&
+            if (m_vu1Data && totalBytes > 0 && unpackFits &&
                 !maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl && vl != 3u)
             {
                 // Fast path for the common case (no mask, no row add, no fill-write): every write
                 // consumes one source vector and the lanes past `components` keep their old value.
-                const uint8_t *src = data + pos;
+                const uint8_t *src = unpackData;
                 if (cl == wl && components == 4 && vl == 0u)
                 {
                     // Bulk V4_32 copy (handles 1024-qword wrap in at most 2 memcpys per 1024 qwords).
@@ -666,6 +763,30 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
                     else if (vl == 1u)
                     {
+#if defined(__SSE2__) || defined(_M_X64)
+                        if (components == 4)
+                        {
+                            const __m128i zero = _mm_setzero_si128();
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, src += 8u)
+                                {
+                                    const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src));
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(nextDst()), _mm_unpacklo_epi16(v, zero));
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, src += 8u)
+                                {
+                                    const __m128i v = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(src));
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(nextDst()),
+                                                     _mm_srai_epi32(_mm_unpacklo_epi16(zero, v), 16));
+                                }
+                            }
+                        }
+                        else
+#endif
                         for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
                         {
                             uint8_t *dst = nextDst();
@@ -689,6 +810,35 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
                     else
                     {
+#if defined(__SSE2__) || defined(_M_X64)
+                        if (components == 4)
+                        {
+                            const __m128i zero = _mm_setzero_si128();
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, src += 4u)
+                                {
+                                    uint32_t raw4 = 0u;
+                                    std::memcpy(&raw4, src, 4u);
+                                    const __m128i v = _mm_cvtsi32_si128(static_cast<int>(raw4));
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(nextDst()),
+                                                     _mm_unpacklo_epi16(_mm_unpacklo_epi8(v, zero), zero));
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, src += 4u)
+                                {
+                                    uint32_t raw4 = 0u;
+                                    std::memcpy(&raw4, src, 4u);
+                                    const __m128i v = _mm_cvtsi32_si128(static_cast<int>(raw4));
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(nextDst()),
+                                                     _mm_srai_epi32(_mm_unpacklo_epi16(zero, _mm_unpacklo_epi8(zero, v)), 24));
+                                }
+                            }
+                        }
+                        else
+#endif
                         for (uint32_t i = 0; i < writeVectorCount; ++i, src += bytesPerVector)
                         {
                             uint8_t *dst = nextDst();
@@ -711,9 +861,9 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     }
                 }
             }
-            else if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            else if (m_vu1Data && totalBytes > 0 && unpackFits)
             {
-                const uint8_t *srcBase = data + pos;
+                const uint8_t *srcBase = unpackData;
                 uint32_t srcIndex = 0u;
                 for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)
                 {
@@ -908,6 +1058,11 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
                     std::memcpy(m_vu1Data + destOff, lanes, sizeof(lanes));
                 }
             }
+            if (fromNext)
+            {
+                nextConsumed = totalBytes;
+                return sizeBytes;
+            }
             pos += totalBytes;
 
             if (pos > sizeBytes)
@@ -919,4 +1074,5 @@ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
             continue;
         }
     }
+    return nextData ? pos : sizeBytes;
 }
