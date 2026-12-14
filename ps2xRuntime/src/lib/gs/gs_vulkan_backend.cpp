@@ -7991,17 +7991,29 @@ int hwOptimizeKeyWithAlphaBounds(const GSDrawState &st, int baseKey, uint32_t mi
     return key;
 }
 
-int hwSpecializeKey(int key, const GSDrawState &st, uint32_t slot, uint16_t texAlphaBounds, bool isSprite)
+int hwSpecializeKey(int key, const GSDrawState &st, uint32_t slot, uint16_t texAlphaBounds,
+                    uint8_t hdLayerTag, GSTexFilter texFilter, bool isSprite)
 {
     if (key < 0 || (key & gshw::kKeyTex) == 0 || (key & gshw::kKeyUi) != 0)
         return key;
     uint32_t texKind = 4u; // PS2 atlas
     if ((slot & 0x80000000u) != 0u)
     {
-        const bool cutoutPossible = (st.context.tex0.tcc != 0u) &&
-                                    ((texAlphaBounds & 0xFFu) == 0u) &&
-                                    (((texAlphaBounds >> 8u) & 0xFFu) > 0u);
-        texKind = cutoutPossible ? 2u : 1u;
+        const uint32_t minA = texAlphaBounds & 0xFFu;
+        const uint32_t maxA = (texAlphaBounds >> 8u) & 0xFFu;
+        const bool cutoutPossible = (st.context.tex0.tcc != 0u) && (minA <= 12u) && (maxA > minA);
+        const bool nearestPossible = (texFilter == GSTexFilter::Nearest) ||
+                                     (texFilter == GSTexFilter::Ps2 && !st.linearFilter);
+        if ((hdLayerTag & 0x80u) != 0u)
+        {
+            const bool isBc7 = (hdLayerTag & 0x40u) != 0u;
+            const bool fastHd = !cutoutPossible && !nearestPossible;
+            texKind = isBc7 ? (fastHd ? 1u : 2u) : (fastHd ? 5u : 6u);
+        }
+        else
+        {
+            texKind = 0u; // overrideHdId: unknown BC7/RGBA format -> dynamic generic HD path
+        }
     }
     else if ((slot & 0x40000000u) != 0u)
     {
@@ -8073,11 +8085,13 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
     const size_t prevTexNew = m_hwTexNew.size();
     const uint32_t prevReadMask = m_hwOpen.readTargetMask;
     uint16_t texAlphaBounds = 0xFF00u;
+    uint8_t hdLayerTag = 0u;
     key = hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
-                                   uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds, directUv);
+                                   uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds, directUv,
+                                   &hdLayerTag);
     key = hwOptimizeKeyWithAlphaBounds(st, key, minVertAlpha, maxVertAlpha, texAlphaBounds,
                                        (slot & 0x80000000u) != 0u, m_texFilter);
-    key = hwSpecializeKey(key, st, slot, texAlphaBounds, isSprite);
+    key = hwSpecializeKey(key, st, slot, texAlphaBounds, hdLayerTag, m_texFilter, isSprite);
     if (!m_hwRaster->pipeline(key) ||
         ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail)))
     {
@@ -8732,7 +8746,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                                               const HdUvRect *uvRect, uint32_t *outHdSubRect,
                                               uint64_t *outCanonicalKey, uint32_t *outSubDim,
                                               uint16_t *outAlphaBounds,
-                                              const HdUvRect *directUv) const
+                                              const HdUvRect *directUv,
+                                              uint8_t *outHdLayerTag) const
 {
     m_redrawLastHdKey = 0u;
     m_redrawLastHdOrigW = 0u;
@@ -8745,6 +8760,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         *outSubDim = 0u;
     if (outAlphaBounds)
         *outAlphaBounds = 0xFF00u;
+    if (outHdLayerTag)
+        *outHdLayerTag = 0u;
     const GSContext &c = st.context;
     if (!st.prim.tme)
         return key;
@@ -8811,6 +8828,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 *outCanonicalKey = m_hwTexLastVal.canonicalKey;
             if (outAlphaBounds)
                 *outAlphaBounds = m_hwTexLastVal.alphaBounds;
+            if (outHdLayerTag)
+                *outHdLayerTag = m_hwTexLastVal.hdLayerTag;
             if (isHd || (!isPs2 && allowNonHdSub && (m_hwTexLastSubPacked & 0x40000000u) != 0u))
             {
                 if (outHdSubRect)
@@ -8926,6 +8945,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             *outCanonicalKey = m_hwTexLastVal.canonicalKey;
         if (outAlphaBounds)
             *outAlphaBounds = m_hwTexLastVal.alphaBounds;
+        if (outHdLayerTag)
+            *outHdLayerTag = m_hwTexLastVal.hdLayerTag;
         writeSubOutputs(slot);
         return key;
     }
@@ -8946,6 +8967,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             *outCanonicalKey = it->second.canonicalKey;
         if (outAlphaBounds)
             *outAlphaBounds = it->second.alphaBounds;
+        if (outHdLayerTag)
+            *outHdLayerTag = it->second.hdLayerTag;
         writeSubOutputs(slot);
         return key;
     }
@@ -9028,8 +9051,10 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                     *outCanonicalKey = it->second.canonicalKey;
                 if (outAlphaBounds)
                     *outAlphaBounds = it->second.alphaBounds;
+                if (outHdLayerTag)
+                    *outHdLayerTag = it->second.hdLayerTag;
                 writeSubOutputs(slot);
-                const HwTexSeenVal seenVal{slot, it->second.canonicalKey, it->second.alphaBounds};
+                const HwTexSeenVal seenVal{slot, it->second.canonicalKey, it->second.alphaBounds, it->second.hdLayerTag};
                 m_hwTexSeen.emplace(f, seenVal);
                 m_hwTexLastValid = true;
                 m_hwTexLastKey = f;
@@ -9205,7 +9230,9 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                     *outCanonicalKey = hdCanonicalKey;
                 if (outAlphaBounds)
                     *outAlphaBounds = hdAlphaBounds;
-                const HwTexSeenVal seenVal{slot, hdCanonicalKey, hdAlphaBounds};
+                if (outHdLayerTag)
+                    *outHdLayerTag = hdLayerTag;
+                const HwTexSeenVal seenVal{slot, hdCanonicalKey, hdAlphaBounds, hdLayerTag};
                 m_hwTexSeen.emplace(f, seenVal);
                 m_hwTexLastValid = true;
                 m_hwTexLastKey = f;
@@ -9312,7 +9339,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     writeSubOutputs(slot);
     if (outAlphaBounds)
         *outAlphaBounds = ps2AlphaBounds;
-    const HwTexSeenVal seenVal{slot, hdCanonicalKey, ps2AlphaBounds};
+    const HwTexSeenVal seenVal{slot, hdCanonicalKey, ps2AlphaBounds, 0u};
     m_hwTexSeen.emplace(f, seenVal);
     m_hwTexLastValid = true;
     m_hwTexLastKey = f;
@@ -11072,7 +11099,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             if (const int wsBaseKey = gsHwKey(state, true); wsBaseKey >= 0)
             {
                 const int wsOptKey = hwOptimizeKeyWithAlphaBounds(state, wsBaseKey, v1.a, v1.a, ws.alphaBounds, true, m_texFilter);
-                const int wsKey = hwSpecializeKey(wsOptKey, state, hwSlot, ws.alphaBounds, true);
+                const int wsKey = hwSpecializeKey(wsOptKey, state, hwSlot, ws.alphaBounds, ws.layerTag, m_texFilter, true);
                 if (m_hwRaster->pipeline(wsKey) &&
                     (!(((wsKey >> 12) & 3) || (wsKey & gshw::kKeyMsk)) || m_hwRaster->pipeline(wsKey | gshw::kKeyFail)))
                     hwKey = wsKey;

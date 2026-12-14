@@ -801,7 +801,7 @@ public:
         rawKeys.push_back(sceneMask | (1 << 6) | 1 | kKeySingle);
         // Prewarm only the hot canonical specialized scene pipelines; rarer combos compile lazily and cache on disk.
         const int triBase = sceneMask | (2 << 6) | (1 << 8) | kKeyTex;
-        for (int tk : {1, 2, 4})
+        for (int tk : {1, 2, 4, 5, 6})
         {
             const int sp = (tk << kKeyTexKindShift) | (1 << kKeyPrimKindShift);
             for (int ate : {0, 1})

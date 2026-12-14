@@ -51,7 +51,6 @@ layout(binding = GS_HW_SMP_BINDING) uniform sampler2D gsTexSmp;
 #ifdef GS_HW_GAME
 layout(binding = 12) uniform sampler2DArray gsHdRgbaSmp;
 layout(binding = 13) uniform sampler2DArray gsHdBc7Smp;
-layout(binding = 14, std430) readonly buffer HdMetaBuf { uvec4 hdMeta[]; };
 layout(binding = 15) uniform sampler2D gsHwTargets[4];
 #endif
 #if defined(GS_HW_TEXCACHE) && !defined(GS_HW_GAME)
@@ -90,7 +89,7 @@ layout(constant_id = 4) const uint kMskPass = 0u;
 layout(constant_id = 5) const uint kUiMode = 0u;
 layout(constant_id = 6) const uint kTexFilter = 0u;
 // Texture/primitive specialization hints (gs_vulkan_hw.h kKeyTexKind*/kKeyPrimKind*): dead-code eliminate unused paths.
-layout(constant_id = 7) const uint kTexKind = 0u;  // 0 generic, 1 HD no-cutout, 2 HD cutout, 3 direct target, 4 PS2 atlas
+layout(constant_id = 7) const uint kTexKind = 0u;  // 0 generic, 1 HD BC7 fast, 2 HD BC7 cutout/near, 3 direct target, 4 PS2 atlas, 5 HD RGBA fast, 6 HD RGBA cutout/near
 layout(constant_id = 8) const uint kPrimKind = 0u; // 0 generic, 1 triangle, 2 sprite
 #ifdef GS_HW_EARLY // bench only (ficha gpu-modo-c passo 6): the raster's Z tested before the shader, every pass
 layout(early_fragment_tests) in;
@@ -104,6 +103,10 @@ layout(location = 0) flat in uvec4 vDraw0; // x: entry, y: flags/test/alpha/tfx/
 layout(location = 1) flat in uvec4 vDraw1; // x: texDim, y: clampLo, z: clampHi, w: texSlot
 layout(location = 2) noperspective in vec4 vCol;
 layout(location = 3) noperspective in vec4 vTex; // xyz: U/V or S/T/Q, w: fog
+layout(location = 7) flat in vec4 vHd0;
+layout(location = 8) flat in vec4 vHd1;
+layout(location = 9) flat in vec4 vHd2;
+layout(location = 10) flat in uvec4 vHd3;
 #ifdef GS_HW_EXACT_Z
 layout(location = 4) flat in vec4 vInv;
 #endif
@@ -247,8 +250,8 @@ void gsTextureHwTarget(inout GsShade s, vec2 uv, uint slotWord, int S, bool line
     uint maxU = (s.clampLo >> 14u) & 0x3FFu;
     uint minV = ((s.clampLo >> 24u) & 0xFFu) | ((s.clampHi & 3u) << 8u);
     uint maxV = (s.clampHi >> 2u) & 0x3FFu;
-    vec2 wrapped = vec2(gsWrapFloat(uv.x, float(texW), wrapU, minU, maxU),
-                        gsWrapFloat(uv.y, float(texH), wrapV, minV, maxV));
+    vec2 wrapped = vec2(gsWrapFloatFast(uv.x, float(texW), 1.0 / float(texW), wrapU, minU, maxU),
+                        gsWrapFloatFast(uv.y, float(texH), 1.0 / float(texH), wrapV, minV, maxV));
     float Sf = float(S);
     vec2 sc = wrapped * Sf;
     ivec2 sz;
@@ -311,7 +314,9 @@ void main()
         gsTexOrigin = ivec2(vDraw1.w & 0x0FFFu, (vDraw1.w >> 16u) & 0x0FFFu);
         bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
         bool isTri = (kPrimKind == 1u) ? true : ((kPrimKind == 2u) ? false : ((entry & 0x80000000u) != 0u));
-        bool useHd = (kTexKind == 1u || kTexKind == 2u) ? true : ((kTexKind == 0u) && ((vDraw1.w & 0x80000000u) != 0u));
+        bool useHd = (kTexKind == 1u || kTexKind == 2u || kTexKind == 5u || kTexKind == 6u)
+                         ? true
+                         : ((kTexKind == 0u) && ((vDraw1.w & 0x80000000u) != 0u));
         bool useDirect = (kTexKind == 3u) ? true : ((kTexKind == 0u) && !useHd && ((vDraw1.w & 0x40000000u) != 0u));
         if (useHd)
         {
@@ -328,7 +333,7 @@ void main()
                 }
                 if ((vDraw1.w & 0x40000000u) != 0u)
                 {
-                    uint triSub = tris[idx].hdSubRect;
+                    uint triSub = vHd3.z;
                     texUV.x -= float(triSub & 0x7FFu);
                     texUV.y -= float((triSub >> 11u) & 0x7FFu);
                 }
@@ -339,7 +344,11 @@ void main()
             }
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
-            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x3FFFFFFFu, kTexFilter, linear, kTexKind != 1u);
+            const int bc7Mode = (kTexKind == 1u || kTexKind == 2u) ? 1 : ((kTexKind == 5u || kTexKind == 6u) ? 0 : -1);
+            const bool allowCutout = (kTexKind != 1u && kTexKind != 5u);
+            const bool allowNearest = (kTexFilter == 1u) || (kTexKind != 1u && kTexKind != 5u);
+            gsTextureHd(s, texUV, gradX, gradY, vHd0, vHd1, vHd2, vHd3,
+                        kTexFilter, linear, allowCutout, allowNearest, bc7Mode);
         }
         else if (useDirect)
         {

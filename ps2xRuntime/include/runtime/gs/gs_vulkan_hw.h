@@ -19,7 +19,8 @@ constexpr int kKeyUiAdd = 1 << 17;  // additive UI blend (Cs * A + Cd, outA = 0)
 constexpr int kKeyUiFade = 1 << 18; // Transition fade over drawn UI (DST_ALPHA / ONE_MINUS_SRC_ALPHA)
 constexpr int kKeyUiSub = 1 << 19;  // subtractive UI blend (Cd - Cs * A, alpha preserved)
 // Fragment shader specialization hints (bits 20..24): dead-code eliminate unused texture/primitive paths.
-// TexKind (bits 20..22): 0 generic, 1 HD no-cutout, 2 HD cutout, 3 direct HW target, 4 PS2 atlas.
+// TexKind (bits 20..22): 0 generic, 1 HD BC7 no-cutout, 2 HD BC7 cutout/nearest, 3 direct HW target,
+//                        4 PS2 atlas, 5 HD RGBA no-cutout, 6 HD RGBA cutout/nearest.
 // PrimKind (bits 23..24): 0 generic, 1 triangle, 2 sprite.
 constexpr int kKeyTexKindShift = 20;
 constexpr int kKeyTexKindMask = 7 << kKeyTexKindShift;

@@ -27,6 +27,7 @@ layout(binding = 4, std430) readonly buffer TriangleList { TriangleDraw tris[]; 
 layout(binding = 5, std430) readonly buffer HwList       { uint hwEntries[]; };
 #ifdef GS_HW_GAME
 layout(binding = 8, std430) readonly buffer TexSlots     { uint texSlot[]; };
+layout(binding = 14, std430) readonly buffer HdMetaBuf   { uvec4 hdMeta[]; };
 #endif
 
 layout(push_constant, std430) uniform HwPush
@@ -41,6 +42,30 @@ layout(location = 0) flat out uvec4 vDraw0; // x: entry, y: flags/test/alpha/tfx
 layout(location = 1) flat out uvec4 vDraw1; // x: texDim, y: clampLo, z: clampHi, w: texSlot
 layout(location = 2) noperspective out vec4 vCol;
 layout(location = 3) noperspective out vec4 vTex; // xyz: U/V or S/T/Q, w: fog
+layout(location = 7) flat out vec4 vHd0;    // xy: hdOrigin, zw: hdSize
+layout(location = 8) flat out vec4 vHd1;    // xy: scale2 (hdSize/origSize), z: invPoolDim, w: layer
+layout(location = 9) flat out vec4 vHd2;    // xy: origSize, zw: invOrigSize
+layout(location = 10) flat out uvec4 vHd3;  // x: m.w, y: floatBitsToUint(exp2(maxLod)), z: triSub, w: floatBitsToUint(maxAlphaNorm)
+void fillHdVaryings(uint slotVal, uint triSub)
+{
+    uint hdId = slotVal & 0x3FFFFFFFu;
+    if (hdId == 0u)
+        return;
+    uvec4 m = hdMeta[hdId];
+    vec2 hdOrigin = vec2(float(m.x & 0xFFFFu), float(m.x >> 16u));
+    vec2 hdSize = max(vec2(float(m.y & 0xFFFFu), float(m.y >> 16u)), vec2(1.0));
+    vec2 origSize = max(vec2(float(m.z & 0xFFFFu), float(m.z >> 16u)), vec2(1.0));
+    bool isBc7 = ((m.w >> 8u) & 1u) != 0u;
+    float invPoolDim = 1.0 / float(max(isBc7 ? hdMeta[0].y : hdMeta[0].x, 4096u));
+    float layer = float(int(m.w & 0xFFu));
+    float maxLod = float((m.w >> 16u) & 0xFFu);
+    uint rawMaxA = (m.w >> 24u) & 0xFFu;
+    float maxAlphaNorm = float(rawMaxA != 0u ? rawMaxA : 255u) / 255.0;
+    vHd0 = vec4(hdOrigin, hdSize);
+    vHd1 = vec4(hdSize / origSize, invPoolDim, layer);
+    vHd2 = vec4(origSize, 1.0 / origSize);
+    vHd3 = uvec4(m.w, floatBitsToUint(exp2(maxLod)), triSub, floatBitsToUint(maxAlphaNorm));
+}
 #ifdef GS_HW_EXACT_Z
 layout(location = 4) flat out vec4 vInv; // invArea and invAreaSample as fp32 pairs
 layout(location = 5) flat out vec4 vZ;   // z2 and z0 - z2 as fp32 pairs
@@ -83,6 +108,10 @@ void main()
     vDraw1 = uvec4(0u);
     vCol = vec4(0.0);
     vTex = vec4(0.0);
+    vHd0 = vec4(0.0);
+    vHd1 = vec4(0.0);
+    vHd2 = vec4(0.0);
+    vHd3 = uvec4(0u);
 #ifdef GS_HW_EXACT_Z
     vInv = vec4(0.0);
     vZ = vec4(0.0);
@@ -112,8 +141,17 @@ void main()
         if (((frameInfo >> 26u) & 1u) != 0u)
         {
             uint slotVal = texSlot[0x100000u + idx];
-            if ((slotVal & 0x80000000u) != 0u && (tris[idx].hdSubRect & 0x40000000u) != 0u)
-                slotVal |= 0x40000000u;
+            uint triSub = 0u;
+            if ((slotVal & 0x80000000u) != 0u)
+            {
+                uint rawSub = tris[idx].hdSubRect;
+                if ((rawSub & 0x40000000u) != 0u)
+                {
+                    slotVal |= 0x40000000u;
+                    triSub = rawSub;
+                }
+                fillHdVaryings(slotVal, triSub);
+            }
             vDraw1 = uvec4(tris[idx].texDim, tris[idx].clampLo, tris[idx].clampHi, slotVal);
         }
         vCol = vec4(unpackRgba(iip ? tris[idx].rgba[v] : tris[idx].rgba.z));
@@ -160,10 +198,14 @@ void main()
             float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
             float texUf = uStart + (pos.x / Sf - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
             float texVf = d.v0f + (d.v1f - d.v0f) * ((pos.y / Sf - float(d.unclippedY0)) * d.invH);
-            if ((slotVal & 0x80000000u) != 0u && (d.stagingTexOff & 0xC0000000u) != 0u)
+            if ((slotVal & 0x80000000u) != 0u)
             {
-                texUf -= float(d.stagingTexRect & 0x7FFu);
-                texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
+                if ((d.stagingTexOff & 0xC0000000u) != 0u)
+                {
+                    texUf -= float(d.stagingTexRect & 0x7FFu);
+                    texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
+                }
+                fillHdVaryings(slotVal, 0u);
             }
             vTex = vec4(texUf, texVf, 0.0, float(d.fogAndColor & 255u));
         }

@@ -744,6 +744,39 @@ void register_ps2_hd_texture_tests()
                          "2x scaled subsample must also contain HD green");
             }
 
+            // Also verify hoisted vHd0..vHd3 + specialized fast BC7/RGBA kTexKind (1/5) + kPrimKind=1 (triangle)
+            // + gsWrapFloatFast REPEAT wrap with negative and >1.0 STQ coordinates.
+            gs.clearFramebufferContext(0u, 0x80000000u);
+            gs.writeRegister(GS_REG_CLAMP_1, 0ull);       // REPEAT on U and V
+            gs.writeRegister(GS_REG_TEX1_1, 1ull << 5);   // MMAG=1 (linear -> fast kTexKind 1/5)
+            gs.writeRegister(GS_REG_PRIM, 3ull | (1ull << 4)); // TRIANGLE | TME (STQ)
+            auto packST = [](float s, float tv) -> uint64_t {
+                uint32_t sb = 0u, tb = 0u;
+                std::memcpy(&sb, &s, 4u);
+                std::memcpy(&tb, &tv, 4u);
+                return uint64_t(sb) | (uint64_t(tb) << 32);
+            };
+            gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+            gs.writeRegister(GS_REG_ST, packST(-1.25f, -1.25f));
+            gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((0ull << 4) << 16));
+            gs.writeRegister(GS_REG_ST, packST(2.25f, -1.25f));
+            gs.writeRegister(GS_REG_XYZ2, (128ull << 4) | ((0ull << 4) << 16));
+            gs.writeRegister(GS_REG_ST, packST(-1.25f, 2.25f));
+            gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+            const PresentationFrame triFrame = vk->Present(req);
+            const uint32_t triScale = (triFrame.width >= 1280u) ? 2u : 1u;
+            const size_t triOff = (size_t(16u * triScale) * triFrame.width + size_t(80u * triScale)) * 4u;
+            const bool triOk = static_cast<bool>(triFrame) && triFrame.width > 80u * triScale &&
+                               triFrame.pixels.size() > triOff + 3u;
+            t.IsTrue(triOk, "HD REPEAT-wrapped bilinear triangle present must succeed");
+            if (triOk)
+            {
+                const uint8_t *tpx = triFrame.pixels.data() + triOff;
+                t.IsTrue(tpx[0] < 8u && tpx[1] > 240u && tpx[2] < 8u,
+                         "HD fast-path specialized triangle with REPEAT wrap must render HD green (got " +
+                             std::to_string(tpx[0]) + "," + std::to_string(tpx[1]) + "," + std::to_string(tpx[2]) + ")");
+            }
+
             gs.setHdTextures(false, "", "");
             gs.setRasterBackend(nullptr);
         };

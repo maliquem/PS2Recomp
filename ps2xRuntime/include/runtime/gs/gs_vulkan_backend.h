@@ -426,7 +426,8 @@ private:
                                  const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
                                  uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr,
                                  uint16_t *outAlphaBounds = nullptr,
-                                 const HdUvRect *directUv = nullptr) const;
+                                 const HdUvRect *directUv = nullptr,
+                                 uint8_t *outHdLayerTag = nullptr) const;
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha, int x1, int y1,
                             uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                             bool isSprite, uint32_t &slot,
@@ -904,6 +905,7 @@ private:
         uint32_t slot = 0u;
         uint64_t canonicalKey = 0u;
         uint16_t alphaBounds = 0xFF00u; // low byte: minPs2Alpha, high byte: maxPs2Alpha
+        uint8_t hdLayerTag = 0u;        // bit 7 valid, bit 6 isBc7, bits 0..3 layer
     };
     mutable std::map<std::array<uint32_t, 8>, HwTexSeenVal> m_hwTexSeen; // open batch: texture fields -> resolved slot/bounds
     mutable bool m_hwTexLastValid = false;

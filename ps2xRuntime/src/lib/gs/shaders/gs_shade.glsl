@@ -481,7 +481,12 @@ void gsTexture(inout GsShade s)
     if (smp)
     {
         const vec2 f = s.texMode == 1 ? vec2(s.fx4, s.fy4) * 0.0625 : vec2(s.fx, s.fy);
-        texColor = ivec4(textureLod(gsTexSmp, (vec2(gsTexOrigin) + vec2(s.u0, s.v0) + f + 0.5) / vec2(textureSize(gsTexSmp, 0)), 0.0) * 255.0 + 0.5);
+#ifdef GS_HW_GAME
+        const vec2 invAtlas = vec2(1.0 / 4096.0);
+#else
+        const vec2 invAtlas = 1.0 / vec2(textureSize(gsTexSmp, 0));
+#endif
+        texColor = ivec4(textureLod(gsTexSmp, (vec2(gsTexOrigin) + vec2(s.u0, s.v0) + f + 0.5) * invAtlas, 0.0) * 255.0 + 0.5);
     }
     else
 #endif
@@ -859,7 +864,19 @@ float gsWrapFloat(float coord, float size, uint mode, uint rMin, uint rMax)
     return float((uint(int(floor(coord))) & rMin) | rMax) + fract(coord);
 }
 
-vec4 gsSampleHdNearest(vec2 wrapped, vec2 scale2, vec2 hdSize, vec2 hdOrigin, float poolDim, float layer,
+float gsWrapFloatFast(float coord, float size, float invSize, uint mode, uint rMin, uint rMax)
+{
+    uint m = mode & 3u;
+    if (m == 0u)
+        return coord - floor(coord * invSize) * size;
+    if (m == 1u)
+        return clamp(coord, 0.0, size);
+    if (m == 2u)
+        return clamp(coord, float(rMin), float(rMax) + 1.0);
+    return float((uint(int(floor(coord))) & rMin) | rMax) + fract(coord);
+}
+
+vec4 gsSampleHdNearest(vec2 wrapped, vec2 scale2, vec2 hdSize, vec2 hdOrigin, float invPoolDim, float layer,
                        bool regionClamp, uint wrapU, uint wrapV, uint minU, uint maxU, uint minV, uint maxV, bool isBc7)
 {
     vec2 loNear = vec2(0.5);
@@ -874,30 +891,34 @@ vec4 gsSampleHdNearest(vec2 wrapped, vec2 scale2, vec2 hdSize, vec2 hdOrigin, fl
         hiNear = clamp(hiNear, loNear, max(hdSize - 0.5, vec2(0.5)));
     }
     vec2 nearCoord = clamp(floor(wrapped * scale2) + 0.5, loNear, hiNear);
-    vec3 nearUvw = vec3((hdOrigin + nearCoord) / poolDim, layer);
+    vec3 nearUvw = vec3((hdOrigin + nearCoord) * invPoolDim, layer);
     return isBc7 ? textureLod(gsHdBc7Smp, nearUvw, 0.0) : textureLod(gsHdRgbaSmp, nearUvw, 0.0);
 }
 
-void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, uint filterMode, bool linear, bool allowCutout)
+void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY,
+                 vec4 hd0, vec4 hd1, vec4 hd2, uvec4 hd3,
+                 uint filterMode, bool linear, bool allowCutout, bool allowNearest, int bc7Mode)
 {
-    if (((s.frameInfo >> 26u) & 1u) == 0u || hdId == 0u)
+    if (((s.frameInfo >> 26u) & 1u) == 0u || hd1.z <= 0.0)
         return;
     uint tfx = (s.texMeta >> 12u) & 3u;
     uint tcc = (s.texMeta >> 14u) & 1u;
 
-    uvec4 m = hdMeta[hdId];
-    vec2 hdOrigin = vec2(float(m.x & 0xFFFFu), float(m.x >> 16u));
-    vec2 hdSize = max(vec2(float(m.y & 0xFFFFu), float(m.y >> 16u)), vec2(1.0));
-    vec2 origSize = max(vec2(float(m.z & 0xFFFFu), float(m.z >> 16u)), vec2(1.0));
-    int layerI = int(m.w & 0xFFu);
-    float layer = float(layerI);
-    bool isBc7 = ((m.w >> 8u) & 1u) != 0u;
-    bool alphaFull255 = ((m.w >> 9u) & 1u) != 0u;
-    bool hasCutout = ((m.w >> 10u) & 1u) != 0u;
-    float maxLod = float((m.w >> 16u) & 0xFFu);
-    uint rawMaxA = (m.w >> 24u) & 0xFFu;
-    float maxAlphaNorm = float(rawMaxA != 0u ? rawMaxA : 255u) / 255.0;
-    float poolDim = float(max(isBc7 ? hdMeta[0].y : hdMeta[0].x, 4096u));
+    vec2 hdOrigin = hd0.xy;
+    vec2 hdSize = hd0.zw;
+    vec2 scale2 = hd1.xy;
+    float invPoolDim = hd1.z;
+    float layer = hd1.w;
+    vec2 origSize = hd2.xy;
+    vec2 invOrigSize = hd2.zw;
+    uint mW = hd3.x;
+    int layerI = int(mW & 0xFFu);
+    bool isBc7 = (bc7Mode == 1) ? true : ((bc7Mode == 0) ? false : (((mW >> 8u) & 1u) != 0u));
+    bool alphaFull255 = ((mW >> 9u) & 1u) != 0u;
+    bool hasCutout = ((mW >> 10u) & 1u) != 0u;
+    float maxLod = float((mW >> 16u) & 0xFFu);
+    float maxAllowedPx = uintBitsToFloat(hd3.y);
+    float maxAlphaNorm = uintBitsToFloat(hd3.w);
 
     uint wrapU = s.clampLo & 3u;
     uint wrapV = (s.clampLo >> 2u) & 3u;
@@ -905,32 +926,43 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
     uint maxU = (s.clampLo >> 14u) & 0x3FFu;
     uint minV = ((s.clampLo >> 24u) & 0xFFu) | ((s.clampHi & 3u) << 8u);
     uint maxV = (s.clampHi >> 2u) & 0x3FFu;
-    vec2 wrapped = vec2(gsWrapFloat(uv.x, origSize.x, wrapU, minU, maxU),
-                        gsWrapFloat(uv.y, origSize.y, wrapV, minV, maxV));
+    vec2 wrapped = vec2(gsWrapFloatFast(uv.x, origSize.x, invOrigSize.x, wrapU, minU, maxU),
+                        gsWrapFloatFast(uv.y, origSize.y, invOrigSize.y, wrapV, minV, maxV));
 
-    vec2 scale2 = hdSize / origSize;
     vec2 hdCoord = wrapped * scale2;
     vec4 smp;
-    if (filterMode == 1u || (filterMode == 0u && !linear && hdSize.x <= origSize.x && hdSize.y <= origSize.y))
+    if (allowNearest && (filterMode == 1u || (filterMode == 0u && !linear && hdSize.x <= origSize.x && hdSize.y <= origSize.y)))
     {
-        smp = gsSampleHdNearest(wrapped, scale2, hdSize, hdOrigin, poolDim, layer,
+        smp = gsSampleHdNearest(wrapped, scale2, hdSize, hdOrigin, invPoolDim, layer,
                                 true, wrapU, wrapV, minU, maxU, minV, maxV, isBc7);
     }
     else
     {
-        vec2 gX = gradX * scale2 / poolDim;
-        vec2 gY = gradY * scale2 / poolDim;
-        float maxG = max(length(gX), length(gY));
-        float maxAllowed = exp2(maxLod) / poolDim;
-        if (maxG > maxAllowed && maxG > 1.0e-9)
+        vec2 gXhd = gradX * scale2;
+        vec2 gYhd = gradY * scale2;
+        float maxGradSq = max(dot(gXhd, gXhd), dot(gYhd, gYhd));
+        vec2 gX = gXhd * invPoolDim;
+        vec2 gY = gYhd * invPoolDim;
+        float lod = 0.0;
+        float halfTex = 0.5;
+        if (maxGradSq > 1.0)
         {
-            float shrink = maxAllowed / maxG;
-            gX *= shrink;
-            gY *= shrink;
+            float maxGhd = sqrt(maxGradSq);
+            if (maxGhd > maxAllowedPx)
+            {
+                float shrink = maxAllowedPx / maxGhd;
+                gX *= shrink;
+                gY *= shrink;
+                lod = maxLod;
+            }
+            else if (maxLod > 0.0)
+            {
+                lod = min(log2(maxGhd), maxLod);
+            }
+            // Trilinear samples ceil(lod); clamp to that mip's half-texel inset so pad=0 tiles never bleed.
+            if (lod > 0.0)
+                halfTex = 0.5 * exp2(min(ceil(lod), maxLod));
         }
-        float lod = clamp(log2(max(max(length(gradX * scale2), length(gradY * scale2)), 1.0)), 0.0, maxLod);
-        // Trilinear samples ceil(lod); clamp to that mip's half-texel inset so pad=0 tiles never bleed.
-        float halfTex = 0.5 * exp2(min(ceil(lod), maxLod));
         vec2 loClamp = vec2(halfTex);
         vec2 hiClamp = hdSize - halfTex;
         if (wrapU == 2u)
@@ -947,7 +979,7 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
         hiClamp = max(hiClamp, loClamp);
         // shortcut: atlas sub-rect clamps at REPEAT/REGION borders; upgrade to 2-tap wrap if tile seams appear
         hdCoord = clamp(hdCoord, loClamp, hiClamp);
-        vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
+        vec3 uvw = vec3((hdOrigin + hdCoord) * invPoolDim, layer);
         smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
         if (allowCutout && hasCutout && filterMode != 1u && tcc != 0u &&
             smp.a > 0.001 && smp.a < maxAlphaNorm - 0.002 && (lod < 1.0 || !linear))
@@ -964,7 +996,7 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
             vec2 gatherLo = vec2(loI) + 0.5;
             vec2 gatherHi = max(gatherLo, vec2(hiI) + 0.49);
             vec2 gatherCoord = clamp(wrapped * scale2, gatherLo, gatherHi);
-            vec3 gatherUvw = vec3((hdOrigin + gatherCoord) / poolDim, layer);
+            vec3 gatherUvw = vec3((hdOrigin + gatherCoord) * invPoolDim, layer);
             vec4 a4 = isBc7 ? textureGather(gsHdBc7Smp, gatherUvw, 3) : textureGather(gsHdRgbaSmp, gatherUvw, 3);
             float gMinA = min(min(a4.x, a4.y), min(a4.z, a4.w));
             float gMaxA = max(max(a4.x, a4.y), max(a4.z, a4.w));
@@ -1006,7 +1038,7 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
                 }
                 else if (minA < 0.05)
                 {
-                    smp = gsSampleHdNearest(wrapped, scale2, hdSize, hdOrigin, poolDim, layer,
+                    smp = gsSampleHdNearest(wrapped, scale2, hdSize, hdOrigin, invPoolDim, layer,
                                             true, wrapU, wrapV, minU, maxU, minV, maxV, isBc7);
                 }
             }
