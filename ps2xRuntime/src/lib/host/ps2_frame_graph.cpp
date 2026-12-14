@@ -361,6 +361,16 @@ namespace ps2vk
         int uploadedLutPreset = -1;
         uint32_t fusedTonemapMode = 0u; // non-zero when execute() fuses adjacent tonemap -> color_grade
 
+        bool ensureLutReady()
+        {
+            return ensureSampler() && ensureLutUploaded() &&
+                   ensureComputePass(lutPass, ps2vk_shaders::kPpLutSpv,
+                                     sizeof(ps2vk_shaders::kPpLutSpv),
+                                     {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                                      VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
+                                     sizeof(LutPush));
+        }
+
         // Etapa N HDR resources, allocated on demand when HDR scene grading is active.
         ImageRes hdrLightMask{};
         ImageRes hdrStatsImg{};
@@ -1848,12 +1858,7 @@ namespace ps2vk
                 },
                 nullptr,
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
-                    if (!ensureSampler() || !ensureLutUploaded() ||
-                        !ensureComputePass(lutPass, ps2vk_shaders::kPpLutSpv,
-                                           sizeof(ps2vk_shaders::kPpLutSpv),
-                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
-                                           sizeof(LutPush)))
+                    if (!ensureLutReady())
                         return false;
                     if (lutPass.boundGen != resourceGen ||
                         lutPass.boundViews[0] != src.view || lutPass.boundViews[1] != dst.view ||
@@ -2564,7 +2569,7 @@ namespace ps2vk
             const FramePass *pass = active[ai];
             // Fuse adjacent tonemap -> color_grade into a single pp_lut dispatch (zero intermediate bandwidth/quantization).
             if (pass->name == "tonemap" && ai + 1u < active.size() && active[ai + 1u]->name == "color_grade" &&
-                m->ensureSampler() && m->ensureLutUploaded())
+                m->ensureLutReady())
             {
                 m->fusedTonemapMode = static_cast<uint32_t>(ps2post::tonemap.load(std::memory_order_relaxed));
                 continue;

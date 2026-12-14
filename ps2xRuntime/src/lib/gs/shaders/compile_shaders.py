@@ -210,15 +210,17 @@ def compile_with_shaderc(source_bytes, name, kind=2):
 def compile_shader(filename, define=None):
     common = (SHADERS_DIR / 'gs_common.glsl').read_bytes()
     shade = (SHADERS_DIR / 'gs_shade.glsl').read_bytes()
+    pp_tm = (SHADERS_DIR / 'pp_tonemap_common.glsl').read_bytes()
     src = (SHADERS_DIR / filename).read_bytes()
     if define:
         head, sep, rest = src.partition(b'\n')
         assert head.strip() == b'#version 450', filename
         src = head + sep + b'#define ' + define.encode() + b'\n' + rest
-    # Expand #include "gs_common.glsl" so both shaderc (without includer) and glslc work identically.
+    # Expand #include directives so both shaderc (without includer) and glslc work identically.
     expanded = src.replace(b'#extension GL_GOOGLE_include_directive : require\n', b'').replace(
         b'#extension GL_GOOGLE_include_directive : require\r\n', b'').replace(
-        b'#include "gs_common.glsl"', common).replace(b'#include "gs_shade.glsl"', shade)
+        b'#include "gs_common.glsl"', common).replace(b'#include "gs_shade.glsl"', shade).replace(
+        b'#include "pp_tonemap_common.glsl"', pp_tm)
     stage, kind = STAGES[Path(filename).suffix]
     glslc = shutil.which('glslc')
     if glslc:
