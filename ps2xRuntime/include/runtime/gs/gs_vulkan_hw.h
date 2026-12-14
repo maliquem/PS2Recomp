@@ -18,6 +18,13 @@ constexpr int kKeyUi = 1 << 16;     // premultiplied RGBA8 UI plane (gs_hw.frag 
 constexpr int kKeyUiAdd = 1 << 17;  // additive UI blend (Cs * A + Cd, outA = 0)
 constexpr int kKeyUiFade = 1 << 18; // Transition fade over drawn UI (DST_ALPHA / ONE_MINUS_SRC_ALPHA)
 constexpr int kKeyUiSub = 1 << 19;  // subtractive UI blend (Cd - Cs * A, alpha preserved)
+// Fragment shader specialization hints (bits 20..24): dead-code eliminate unused texture/primitive paths.
+// TexKind (bits 20..22): 0 generic, 1 HD no-cutout, 2 HD cutout, 3 direct HW target, 4 PS2 atlas.
+// PrimKind (bits 23..24): 0 generic, 1 triangle, 2 sprite.
+constexpr int kKeyTexKindShift = 20;
+constexpr int kKeyTexKindMask = 7 << kKeyTexKindShift;
+constexpr int kKeyPrimKindShift = 23;
+constexpr int kKeyPrimKindMask = 3 << kKeyPrimKindShift;
 constexpr int32_t kAtlasSize = 4096; // the decoded textures: the backend's cache and one batch's staging textures
 
 // A run of draw entries with one pipeline and scissor; entries index the frame's hw entry list.

@@ -878,7 +878,7 @@ vec4 gsSampleHdNearest(vec2 wrapped, vec2 scale2, vec2 hdSize, vec2 hdOrigin, fl
     return isBc7 ? textureLod(gsHdBc7Smp, nearUvw, 0.0) : textureLod(gsHdRgbaSmp, nearUvw, 0.0);
 }
 
-void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, uint filterMode, bool linear)
+void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, uint filterMode, bool linear, bool allowCutout)
 {
     if (((s.frameInfo >> 26u) & 1u) == 0u || hdId == 0u)
         return;
@@ -949,7 +949,7 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint hdId, ui
         hdCoord = clamp(hdCoord, loClamp, hiClamp);
         vec3 uvw = vec3((hdOrigin + hdCoord) / poolDim, layer);
         smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
-        if (hasCutout && filterMode != 1u && tcc != 0u &&
+        if (allowCutout && hasCutout && filterMode != 1u && tcc != 0u &&
             smp.a > 0.001 && smp.a < maxAlphaNorm - 0.002 && (lod < 1.0 || !linear))
         {
             vec2 su = clamp(wrapped * scale2, vec2(0.0), hdSize) - 0.5;

@@ -89,6 +89,9 @@ layout(constant_id = 4) const uint kMskPass = 0u;
 // Etapa E separated premultiplied UI target: 0 normal GS scene, 1 UI opaque/alpha-over/fade, 2 UI additive/sub.
 layout(constant_id = 5) const uint kUiMode = 0u;
 layout(constant_id = 6) const uint kTexFilter = 0u;
+// Texture/primitive specialization hints (gs_vulkan_hw.h kKeyTexKind*/kKeyPrimKind*): dead-code eliminate unused paths.
+layout(constant_id = 7) const uint kTexKind = 0u;  // 0 generic, 1 HD no-cutout, 2 HD cutout, 3 direct target, 4 PS2 atlas
+layout(constant_id = 8) const uint kPrimKind = 0u; // 0 generic, 1 triangle, 2 sprite
 #ifdef GS_HW_EARLY // bench only (ficha gpu-modo-c passo 6): the raster's Z tested before the shader, every pass
 layout(early_fragment_tests) in;
 #endif
@@ -307,12 +310,15 @@ void main()
         s.clampHi = vDraw1.z;
         gsTexOrigin = ivec2(vDraw1.w & 0x0FFFu, (vDraw1.w >> 16u) & 0x0FFFu);
         bool linear = ((s.frameInfo >> 31u) & 1u) != 0u;
-        if ((vDraw1.w & 0x80000000u) != 0u)
+        bool isTri = (kPrimKind == 1u) ? true : ((kPrimKind == 2u) ? false : ((entry & 0x80000000u) != 0u));
+        bool useHd = (kTexKind == 1u || kTexKind == 2u) ? true : ((kTexKind == 0u) && ((vDraw1.w & 0x80000000u) != 0u));
+        bool useDirect = (kTexKind == 3u) ? true : ((kTexKind == 0u) && !useHd && ((vDraw1.w & 0x40000000u) != 0u));
+        if (useHd)
         {
             vec2 texUV;
-            int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
-            if ((entry & 0x80000000u) != 0u)
+            if (isTri)
             {
+                int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
                 if (((flags >> 23u) & 1u) != 0u)
                     texUV = vec2(vTex.x, vTex.y) / 16.0;
                 else
@@ -329,31 +335,19 @@ void main()
             }
             else
             {
-                SpriteDraw d = sprites[idx];
-                float S = float(pc.scale);
-                float sx = gl_FragCoord.x / S;
-                float sy = gl_FragCoord.y / S;
-                float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
-                float texUf = uStart + (sx - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
-                float texVf = d.v0f + (d.v1f - d.v0f) * ((sy - float(d.unclippedY0)) * d.invH);
-                if ((d.stagingTexOff & 0xC0000000u) != 0u)
-                {
-                    texUf -= float(d.stagingTexRect & 0x7FFu);
-                    texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
-                }
-                texUV = vec2(texUf, texVf);
+                texUV = vTex.xy;
             }
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
-            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x3FFFFFFFu, kTexFilter, linear);
+            gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x3FFFFFFFu, kTexFilter, linear, kTexKind != 1u);
         }
-        else if ((vDraw1.w & 0x40000000u) != 0u)
+        else if (useDirect)
         {
             int S = int(pc.scale);
             vec2 texUV;
-            int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
-            if ((entry & 0x80000000u) != 0u)
+            if (isTri)
             {
+                int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
                 if (((flags >> 23u) & 1u) != 0u)
                     texUV = vec2(vTex.x, vTex.y) / 16.0;
                 else
@@ -364,20 +358,13 @@ void main()
             }
             else
             {
-                SpriteDraw d = sprites[idx];
-                float Sf = float(S);
-                float sx = gl_FragCoord.x / Sf;
-                float sy = gl_FragCoord.y / Sf;
-                float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
-                float texUf = uStart + (sx - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
-                float texVf = d.v0f + (d.v1f - d.v0f) * ((sy - float(d.unclippedY0)) * d.invH);
-                texUV = vec2(texUf, texVf);
+                texUV = vTex.xy;
             }
             gsTextureHwTarget(s, texUV, vDraw1.w, S, linear);
         }
-        else if (kTexFilter == 0u || ((entry & 0x80000000u) == 0u && ((flags >> 23u) & 1u) != 0u))
+        else if (kTexFilter == 0u || (!isTri && ((flags >> 23u) & 1u) != 0u))
         {
-            if ((entry & 0x80000000u) != 0u)
+            if (isTri)
             {
                 int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
                 float texUf, texVf;
@@ -429,7 +416,7 @@ void main()
         {
             vec2 texUV;
             int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
-            if ((entry & 0x80000000u) != 0u)
+            if (isTri)
             {
                 if (((flags >> 23u) & 1u) != 0u)
                     texUV = vec2(vTex.x, vTex.y) / 16.0;

@@ -152,9 +152,26 @@ void main()
         vDraw0.z = (d.fogAndColor >> 8u) | ((d.alphaFix & 0xFFu) << 24u);
         vDraw0.w = d.fbmsk;
         if (((d.frameInfo >> 26u) & 1u) != 0u)
-            vDraw1 = uvec4(d.texDim, d.clampLo, d.clampHi, texSlot[idx]);
+        {
+            uint slotVal = texSlot[idx];
+            vDraw1 = uvec4(d.texDim, d.clampLo, d.clampHi, slotVal);
+            float Sf = float(S);
+            bool linear = ((d.frameInfo >> 31u) & 1u) != 0u;
+            float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
+            float texUf = uStart + (pos.x / Sf - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
+            float texVf = d.v0f + (d.v1f - d.v0f) * ((pos.y / Sf - float(d.unclippedY0)) * d.invH);
+            if ((slotVal & 0x80000000u) != 0u && (d.stagingTexOff & 0xC0000000u) != 0u)
+            {
+                texUf -= float(d.stagingTexRect & 0x7FFu);
+                texVf -= float((d.stagingTexRect >> 11u) & 0x7FFu);
+            }
+            vTex = vec4(texUf, texVf, 0.0, float(d.fogAndColor & 255u));
+        }
+        else
+        {
+            vTex = vec4(0.0, 0.0, 0.0, float(d.fogAndColor & 255u));
+        }
         vCol = vec4(unpackRgba(d.rgba));
-        vTex = vec4(0.0, 0.0, 0.0, float(d.fogAndColor & 255u));
 #ifdef GS_HW_EXACT_Z
         vZ = vec4(pairOf(double(d.zVal)), 0.0, 0.0);
 #endif

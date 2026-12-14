@@ -429,7 +429,7 @@ private:
                                  const HdUvRect *directUv = nullptr) const;
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha, int x1, int y1,
                             uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
-                            uint32_t &slot,
+                            bool isSprite, uint32_t &slot,
                             const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
                             uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr,
                             const HdUvRect *directUv = nullptr) const;

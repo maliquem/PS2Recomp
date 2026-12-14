@@ -7990,11 +7990,34 @@ int hwOptimizeKeyWithAlphaBounds(const GSDrawState &st, int baseKey, uint32_t mi
         key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
     return key;
 }
+
+int hwSpecializeKey(int key, const GSDrawState &st, uint32_t slot, uint16_t texAlphaBounds, bool isSprite)
+{
+    if (key < 0 || (key & gshw::kKeyTex) == 0 || (key & gshw::kKeyUi) != 0)
+        return key;
+    uint32_t texKind = 4u; // PS2 atlas
+    if ((slot & 0x80000000u) != 0u)
+    {
+        const bool cutoutPossible = (st.context.tex0.tcc != 0u) &&
+                                    ((texAlphaBounds & 0xFFu) == 0u) &&
+                                    (((texAlphaBounds >> 8u) & 0xFFu) > 0u);
+        texKind = cutoutPossible ? 2u : 1u;
+    }
+    else if ((slot & 0x40000000u) != 0u)
+    {
+        texKind = 3u; // Direct HW target
+    }
+    const uint32_t primKind = isSprite ? 2u : 1u;
+    key &= ~(gshw::kKeyTexKindMask | gshw::kKeyPrimKindMask);
+    key |= (static_cast<int>(texKind) << gshw::kKeyTexKindShift) |
+           (static_cast<int>(primKind) << gshw::kKeyPrimKindShift);
+    return key;
+}
 } // namespace
 
 int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha,
                                          int x1, int y1, uint32_t stagingTexOff, uint32_t stagingTexRect,
-                                         uint64_t stagingHash, uint32_t stagingRrh, uint32_t &slot,
+                                         uint64_t stagingHash, uint32_t stagingRrh, bool isSprite, uint32_t &slot,
                                          const HdUvRect *uvRect, uint32_t *outHdSubRect,
                                          uint64_t *outCanonicalKey, uint32_t *outSubDim,
                                          const HdUvRect *directUv) const
@@ -8054,6 +8077,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
                                    uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds, directUv);
     key = hwOptimizeKeyWithAlphaBounds(st, key, minVertAlpha, maxVertAlpha, texAlphaBounds,
                                        (slot & 0x80000000u) != 0u, m_texFilter);
+    key = hwSpecializeKey(key, st, slot, texAlphaBounds, isSprite);
     if (!m_hwRaster->pipeline(key) ||
         ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail)))
     {
@@ -10228,6 +10252,8 @@ void GSVulkanBackend::redrawNoteGpuBatchUnlocked(const PageMask &pages, const Bl
 
 void GSVulkanBackend::pushRedrawDrawUnlocked(GSRedrawDraw rd) const
 {
+    // Redraw replays draws against snapshot textures whose residency may differ from capture time; keep generic FS.
+    rd.hwKey &= ~(gshw::kKeyTexKindMask | gshw::kKeyPrimKindMask);
     const int blend = rd.hwKey & 3;
     const int rgbMask = (rd.hwKey >> 2) & 7;
     const bool msk = (rd.hwKey & gshw::kKeyMsk) != 0;
@@ -10951,7 +10977,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         }
         recordSceneDepthAndFogDrawUnlocked(batch, fbpBlock, static_cast<uint64_t>(std::max(drawW, 1)) * std::max(drawH, 1));
         hwKey = hwBeginDrawUnlocked(state, v1.a, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
-                                    hwSlot, &spriteUv, &hdSubRect, &hdCanonKey, &hdSubDim, &directUv);
+                                    true, hwSlot, &spriteUv, &hdSubRect, &hdCanonKey, &hdSubDim, &directUv);
         if (hasDeferredTexReduce && (hwKey < 0 || (hwSlot & 0xC0000000u) != 0x40000000u))
             reduceUnlocked(deferredTexReduce, kRTex);
     }
@@ -11045,7 +11071,8 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             // Re-evaluate ATE/ABE elision against the widescreen replacement's actual alpha bounds.
             if (const int wsBaseKey = gsHwKey(state, true); wsBaseKey >= 0)
             {
-                const int wsKey = hwOptimizeKeyWithAlphaBounds(state, wsBaseKey, v1.a, v1.a, ws.alphaBounds, true, m_texFilter);
+                const int wsOptKey = hwOptimizeKeyWithAlphaBounds(state, wsBaseKey, v1.a, v1.a, ws.alphaBounds, true, m_texFilter);
+                const int wsKey = hwSpecializeKey(wsOptKey, state, hwSlot, ws.alphaBounds, true);
                 if (m_hwRaster->pipeline(wsKey) &&
                     (!(((wsKey >> 12) & 3) || (wsKey & gshw::kKeyMsk)) || m_hwRaster->pipeline(wsKey | gshw::kKeyFail)))
                     hwKey = wsKey;
@@ -11531,7 +11558,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                 if (triMaxA < 255u) ++triMaxA;
             }
         }
-        hwKey = hwBeginDrawUnlocked(state, triMinA, triMaxA, maxX, maxY, 0u, 0u, 0u, 0u, hwSlot,
+        hwKey = hwBeginDrawUnlocked(state, triMinA, triMaxA, maxX, maxY, 0u, 0u, 0u, 0u, false, hwSlot,
                                     &triUv, &triSubRect, &triCanonKey, &triSubDim);
         if (hasDeferredTexReduce && (hwKey < 0 || (hwSlot & 0xC0000000u) != 0x40000000u))
             reduceUnlocked(deferredTexReduce, kRTex);

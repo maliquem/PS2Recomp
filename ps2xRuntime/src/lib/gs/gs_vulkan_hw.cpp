@@ -614,9 +614,11 @@ public:
     {
         if (key < 0)
             return static_cast<uint64_t>(static_cast<uint32_t>(key));
-        const uint32_t filterKey = (key & kKeyTex) ? (texFilter & 7u) : 0u;
         const DynPipeState s = computeDynPipeState(key);
-        int ck = key;
+        const int specBits = (!s.isUi && (key & kKeyTex)) ? (key & (kKeyTexKindMask | kKeyPrimKindMask)) : 0;
+        const uint32_t texKind = static_cast<uint32_t>((specBits & kKeyTexKindMask) >> kKeyTexKindShift);
+        const uint32_t filterKey = ((key & kKeyTex) && texKind != 3u) ? (texFilter & 7u) : 0u;
+        int ck = (key & ~(kKeyTexKindMask | kKeyPrimKindMask)) | specBits;
         if (extDynState1)
             ck &= ~((3 << 6) | (1 << 8));
         if (extDynState3 && !s.msk)
@@ -629,7 +631,7 @@ public:
                 const int outBits = (!s.useSingleMod) ? 1 : (s.single ? (1 | kKeySingle) : 0);
                 const int afailBits = extDynState1 ? (s.exactZ ? (1 << 12) : 0) : (key & (3 << 12));
                 ck = (0xFu << 2) | depthBits | outBits | afailBits | (s.fail ? kKeyFail : 0) |
-                     (key & ((1 << 9) | kKeyTex));
+                     (key & ((1 << 9) | kKeyTex)) | specBits;
             }
         }
         return static_cast<uint64_t>(static_cast<uint32_t>(ck)) | (static_cast<uint64_t>(filterKey) << 32u);
@@ -644,10 +646,18 @@ public:
                  s.load ? loadVs : (s.exactZ ? vsExactZ : vs), "main"};
         st[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
                  s.load ? loadFs : s.exactZ ? (s.useSingleMod ? fsExactZSingle : fsExactZ) : (s.useSingleMod ? fsSingle : fs), "main"};
-        const uint32_t sc[7] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(s.single),
-                                VkBool32(s.fail && !s.msk), s.msk ? (s.fail ? 2u : 1u) : 0u, s.uiMode, filterKey & 7u};
-        const VkSpecializationMapEntry se[7] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}, {5, 20, 4}, {6, 24, 4}};
-        const VkSpecializationInfo si{7, se, sizeof(sc), sc};
+        const uint32_t texKind = (!s.load && !s.isUi && (key & kKeyTex))
+                                     ? static_cast<uint32_t>((key & kKeyTexKindMask) >> kKeyTexKindShift)
+                                     : 0u;
+        const uint32_t primKind = (!s.load && !s.isUi && (key & kKeyTex))
+                                      ? static_cast<uint32_t>((key & kKeyPrimKindMask) >> kKeyPrimKindShift)
+                                      : 0u;
+        const uint32_t sc[9] = {VkBool32((key >> 9) & 1), VkBool32((key >> 10) & 1), VkBool32(s.single),
+                                VkBool32(s.fail && !s.msk), s.msk ? (s.fail ? 2u : 1u) : 0u, s.uiMode, filterKey & 7u,
+                                texKind, primKind};
+        const VkSpecializationMapEntry se[9] = {
+            {0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {4, 16, 4}, {5, 20, 4}, {6, 24, 4}, {7, 28, 4}, {8, 32, 4}};
+        const VkSpecializationInfo si{9, se, sizeof(sc), sc};
         if (!s.load)
             st[1].pSpecializationInfo = &si;
         VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -789,6 +799,27 @@ public:
         for (int blend : {0, 1, 3})
             rawKeys.push_back(sceneMask | (1 << 6) | blend);
         rawKeys.push_back(sceneMask | (1 << 6) | 1 | kKeySingle);
+        // Prewarm only the hot canonical specialized scene pipelines; rarer combos compile lazily and cache on disk.
+        const int triBase = sceneMask | (2 << 6) | (1 << 8) | kKeyTex;
+        for (int tk : {1, 2, 4})
+        {
+            const int sp = (tk << kKeyTexKindShift) | (1 << kKeyPrimKindShift);
+            for (int ate : {0, 1})
+            {
+                rawKeys.push_back(triBase | (ate << 9) | sp);
+                rawKeys.push_back(triBase | 1 | (ate << 9) | sp);
+                rawKeys.push_back(triBase | 1 | kKeySingle | (ate << 9) | sp);
+            }
+            rawKeys.push_back(triBase | (1 << 9) | (1 << 12) | 1 | kKeySingle | kKeyFail | sp);
+        }
+        const int sprBase = sceneMask | (1 << 6) | kKeyTex;
+        for (int tk : {3, 4})
+        {
+            const int sp = (tk << kKeyTexKindShift) | (2 << kKeyPrimKindShift);
+            rawKeys.push_back(sprBase | sp);
+            rawKeys.push_back(sprBase | 1 | kKeySingle | sp);
+            rawKeys.push_back(sprBase | 2 | sp);
+        }
 
         std::vector<uint64_t> out;
         out.reserve(rawKeys.size());
