@@ -8571,6 +8571,7 @@ void register_ps2_gs_tests()
                 sp.state.prim.type = GS_PRIM_SPRITE;
                 sp.state.prim.tme = true;
                 sp.state.prim.fst = true;
+                sp.state.linearFilter = true; // bypasses deferred CT32 staging so !staging fast-path executes
                 sp.state.textureWidth = 64u;
                 sp.state.textureHeight = 64u;
                 sp.state.context.frame = {0u, 1u, GS_PSM_CT32, 0u};
@@ -8587,8 +8588,14 @@ void register_ps2_gs_tests()
             };
 
             uploadSub32(0u, 0u, kRed);
-            drawSub(0.0f, 0.0f, 0u, 0u);  // populates m_hwTexLastValid (single sub-rect at 0,0)
-            drawSub(0.0f, 32.0f, 0u, 0u); // hits m_hwTexLastValid fast-path
+            drawSub(0.0f, 0.0f, 0u, 0u);  // populates m_hwTexLastValid (!staging, single sub-rect at 0,0)
+            drawSub(0.0f, 32.0f, 0u, 0u); // hits m_hwTexLastValid fast-path (uvFitsSingle == true)
+            drawSub(32.0f, 0.0f, 32u, 0u); // UV outside single sub-rect -> uvFitsSingle == false (must sample 0, not red)
+            std::vector<uint8_t> snapBefore;
+            hw->SnapshotVram(snapBefore);
+            t.Equals(GSMem::ReadTextureDirect(snapBefore.data(), GS_PSM_CT32, 0u, 1u, 48u, 16u), 0u,
+                     "Draw outside single uploaded sub-rect must not hit uvFitsSingle fast-path");
+
             uploadSub32(32u, 0u, kGreen); // bumps m_hdUploadRectsGen and adds second sub-rect
             drawSub(32.0f, 0.0f, 32u, 0u);
             uploadSub32(0u, 0u, kBlue); // overwrites first sub-rect

@@ -392,7 +392,20 @@ namespace ps2x::iop::detail
         std::memset(m_reverbSilentTicks, 0, sizeof(m_reverbSilentTicks));
         std::memset(m_reverbRamGen, 0, sizeof(m_reverbRamGen));
         std::memset(m_reverbCfgKey, 0, sizeof(m_reverbCfgKey));
+        m_reverbActiveStart[0] = m_reverbActiveStart[1] = 1u;
+        m_reverbActiveEnd[0] = m_reverbActiveEnd[1] = 0u;
         m_reverbAreaOverlap = false;
+        m_reverbBlockCacheDisabled = false;
+    }
+
+    bool Spu2Synth::isVoiceBlockCacheable(uint32_t block) const noexcept
+    {
+        if (block < 0x2000u || m_reverbBlockCacheDisabled)
+            return false;
+        if ((block >= m_reverbActiveStart[0] && block <= m_reverbActiveEnd[0]) ||
+            (block >= m_reverbActiveStart[1] && block <= m_reverbActiveEnd[1]))
+            return false;
+        return true;
     }
 
     void Spu2Synth::clearOutput()
@@ -754,12 +767,34 @@ namespace ps2x::iop::detail
             {
                 m_reverbCfgKey[c] = revKey;
                 std::memset(m_reverbSilentTicks[c], 0, sizeof(m_reverbSilentTicks[c]));
+                ++m_ramWriteGen;
+                if (m_ramWriteGen == 0u)
+                {
+                    m_ramWriteGen = 1u;
+                    std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
+                }
             }
         }
         const uint32_t s0 = m_cfg[0].esa & 0x3FFFFFu, e0 = (m_cfg[0].eea & 0x3FFFFFu) | 0xFFFFu;
         const uint32_t s1 = m_cfg[1].esa & 0x3FFFFFu, e1 = (m_cfg[1].eea & 0x3FFFFFu) | 0xFFFFu;
         m_reverbAreaOverlap = (e0 >= kRamHalfwords) || (e1 >= kRamHalfwords) ||
                               ((s0 < e0) && (s1 < e1) && (s0 <= e1) && (s1 <= e0));
+        m_reverbBlockCacheDisabled = (e0 >= kRamHalfwords) || (e1 >= kRamHalfwords);
+        for (uint32_t c = 0; c < kCoreCount; ++c)
+        {
+            const uint32_t start = m_cfg[c].esa & 0x3FFFFFu;
+            const uint32_t end = (m_cfg[c].eea & 0x3FFFFFu) | 0xFFFFu;
+            if (m_reverbEnabled && m_cfg[c].fxEnable && start < end && end < kRamHalfwords)
+            {
+                m_reverbActiveStart[c] = start;
+                m_reverbActiveEnd[c] = end;
+            }
+            else
+            {
+                m_reverbActiveStart[c] = 1u;
+                m_reverbActiveEnd[c] = 0u;
+            }
+        }
     }
 
     void Spu2Synth::incrementNax(Voice &voice)
@@ -792,7 +827,8 @@ namespace ps2x::iop::detail
         const bool needRefill = static_cast<int32_t>(voice.decWrite - voice.decRead) <= 12;
         if (needRefill || !voice.loopMode)
         {
-            if (block >= 0x2000u && m_voiceLoopBlock[c][index] == block && m_voiceLoopGen[c][index] == m_ramWriteGen)
+            const bool cacheable = isVoiceBlockCacheable(block);
+            if (cacheable && m_voiceLoopBlock[c][index] == block && m_voiceLoopGen[c][index] == m_ramWriteGen)
             {
                 if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
                     voice.lsa = block;
@@ -800,7 +836,7 @@ namespace ps2x::iop::detail
             else
             {
                 voice.loopFlags = static_cast<uint8_t>(static_cast<uint16_t>(ramRead(block)) >> 8u); // 1 end, 2 repeat, 4 loop start
-                if (block >= 0x2000u)
+                if (cacheable)
                 {
                     m_voiceLoopBlock[c][index] = block;
                     m_voiceLoopGen[c][index] = m_ramWriteGen;
@@ -955,10 +991,21 @@ namespace ps2x::iop::detail
         const auto set = [&](uint32_t offset, int64_t value)
         {
             const uint32_t rel = index(offset);
+            const int16_t clamped = static_cast<int16_t>(clamp16(value));
             if (area)
-                area[rel] = static_cast<int16_t>(clamp16(value));
+            {
+                area[rel] = clamped;
+            }
             else
-                ramWrite(rel + start, static_cast<int16_t>(clamp16(value)));
+            {
+                // Reverb writes stay inside [start, end]; voices reading that range bypass the loop cache,
+                // so active reverb does not thrash m_ramWriteGen / activeMask for unrelated sound RAM voices.
+                const uint32_t hw = (rel + start) & kRamHalfwordMask;
+                int16_t prev = 0;
+                std::memcpy(&prev, m_ram.data() + hw * 2u, 2u);
+                if (prev != clamped)
+                    std::memcpy(m_ram.data() + hw * 2u, &clamped, 2u);
+            }
         };
         const auto mul = [](int64_t a, int64_t b) { return (a * b) >> 15; };
 
@@ -1082,7 +1129,7 @@ namespace ps2x::iop::detail
                     static_cast<int32_t>(voice.decWrite - voice.decRead) > 12)
                 {
                     const uint32_t block = voice.nax & 0xFFFF8u;
-                    if (block >= 0x2000u && m_voiceLoopBlock[c][v] == block && m_voiceLoopGen[c][v] == m_ramWriteGen)
+                    if (isVoiceBlockCacheable(block) && m_voiceLoopBlock[c][v] == block && m_voiceLoopGen[c][v] == m_ramWriteGen)
                     {
                         if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
                             voice.lsa = block;
@@ -1226,7 +1273,10 @@ namespace ps2x::iop::detail
             std::memset(m_reverbSilentTicks, 0, sizeof(m_reverbSilentTicks));
             std::memset(m_reverbRamGen, 0, sizeof(m_reverbRamGen));
             std::memset(m_reverbCfgKey, 0, sizeof(m_reverbCfgKey));
+            m_reverbActiveStart[0] = m_reverbActiveStart[1] = 1u;
+            m_reverbActiveEnd[0] = m_reverbActiveEnd[1] = 0u;
             m_reverbAreaOverlap = false;
+            m_reverbBlockCacheDisabled = false;
         }
     }
 }

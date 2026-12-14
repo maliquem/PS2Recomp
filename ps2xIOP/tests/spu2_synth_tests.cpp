@@ -471,6 +471,26 @@ namespace
         const bool woke = std::any_of(maskS->output(0).begin(), maskS->output(0).end(),
                                       [](int16_t x) { return x != 0; });
         check(woke, "voice dropped from activeMask wakes cleanly on keyOn");
+
+        // 4) A voice whose block lives inside an active bus-0 reverb work area must never cache stale loop flags.
+        auto revOverlapS = makeSynth();
+        setHall(*revOverlapS);
+        upload(*revOverlapS, 0u, 0x07u, kFlat);
+        setVoice(*revOverlapS, 0u, 0u, 0u);
+        // Point voice 4 inside the hall work area (0xEC810..0xEFFFF), stopped with pitch=0, loopMode=false.
+        w(*revOverlapS, 4u * 0x10u + 0x4u, 0u);
+        w(*revOverlapS, 0x1C0u + 4u * 12u + 8u, 0xEu);
+        w(*revOverlapS, 0x1C0u + 4u * 12u + 10u, 0xD001u); // nax = 0xED001 (block 0xED000 inside hall area)
+        keyOn(*revOverlapS, 0u, 1u);
+        revOverlapS->render(4096u); // active reverb writes into 0xEC810..0xEFFFF while voice 4 stays uncached
+        // Now explicitly write loop-start flag (0x0400) at 0xED000 via PIO and verify voice 4 observes lsa=0xED000.
+        w(*revOverlapS, 0x1A8u, 0xEu);
+        w(*revOverlapS, 0x1AAu, 0xD000u);
+        w(*revOverlapS, 0x1ACu, 0x0400u);
+        revOverlapS->render(4u);
+        const uint32_t v4Lsa = (static_cast<uint32_t>(r(*revOverlapS, 0x1C0u + 4u * 12u + 4u)) << 16u) |
+                               r(*revOverlapS, 0x1C0u + 4u * 12u + 6u);
+        check(v4Lsa == 0xED000u, "voice inside active reverb area must read live loop flags without stale cache");
     }
 }
 

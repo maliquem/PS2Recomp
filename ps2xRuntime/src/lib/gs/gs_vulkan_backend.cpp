@@ -23,6 +23,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <new>
 #include <stdexcept>
 #include <type_traits>
 #include <atomic>
@@ -7850,14 +7851,15 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     if (!m_vram || batch.vertexCount == 0u)
         return;
 
+    static_assert(std::is_trivially_copyable_v<GSPrimitiveBatch>);
     alignas(GSPrimitiveBatch) unsigned char localBatchStorage[sizeof(GSPrimitiveBatch)];
     const GSPrimitiveBatch *submitBatch = &batch;
     const GSDrawTag resolvedTag = classifyBatchDrawTagUnlocked(batch);
     m_frameDrawTagMask |= drawTagBit(resolvedTag);
     if (resolvedTag != batch.state.drawTag)
     {
-        auto *localBatch = reinterpret_cast<GSPrimitiveBatch *>(localBatchStorage);
-        std::memcpy(localBatch, &batch, sizeof(GSPrimitiveBatch));
+        auto *localBatch = std::launder(static_cast<GSPrimitiveBatch *>(
+            std::memcpy(localBatchStorage, &batch, sizeof(GSPrimitiveBatch))));
         localBatch->state.drawTag = resolvedTag;
         submitBatch = localBatch;
     }

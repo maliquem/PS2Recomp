@@ -185,6 +185,7 @@ namespace ps2x::iop::detail
         void raiseIrq(uint32_t core);
         void reverb(uint32_t core, int bus, const int32_t in[2], int32_t out[2]);
         void clearPrivateReverb(uint32_t core);
+        [[nodiscard]] bool isVoiceBlockCacheable(uint32_t block) const noexcept;
 
         std::vector<uint8_t> m_ram;
         std::array<uint16_t, 0x400u> m_rawRegs{}; // every register as written; live values override on read
@@ -208,7 +209,10 @@ namespace ps2x::iop::detail
         uint32_t m_reverbSilentTicks[kCoreCount][kBusCount]{};
         uint32_t m_reverbRamGen[kCoreCount]{};
         uint64_t m_reverbCfgKey[kCoreCount]{};
+        uint32_t m_reverbActiveStart[kCoreCount]{1u, 1u};
+        uint32_t m_reverbActiveEnd[kCoreCount]{0u, 0u};
         bool m_reverbAreaOverlap = false;
+        bool m_reverbBlockCacheDisabled = false;
 
         // PS2X_SPU2_TRACE=<file>: every register write, DMA and render call goes to the file, for the
         // offline replayer (tests/spu2_trace_replay.cpp). Format: one tag byte per event, then
