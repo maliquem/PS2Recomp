@@ -2849,5 +2849,116 @@ void register_ps2_vu1_tests()
                      std::bit_cast<uint32_t>(203.0f),
                      "untouched VF20 preserved across VF read/write mask");
         });
+
+        tc.Run("VU1 JIT inline near-cancellation (OPMSUB/MADD/MSUB) and subnormal boundary match reference", [](TestCase &t)
+        {
+            auto runProg = [&](uint32_t maxCycles, VU1Interpreter &vuOut)
+            {
+                Vu1Fixture fx;
+                t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+                // qw 1: non-exact floats whose OPMULA+OPMSUB self-cross yields float +0.0f but negative double residual.
+                const float d1[4] = {1.3f, 2.7f, 3.1f, 1.0f};
+                // qw 2..4: mixed 4-lane MADD:
+                //   x: acc=+(1+2^-22), fs=-(1+2^-23), ft=+(1+2^-23) -> prod_f32=-(1+2^-22), r=+0.0f, exact=-2^-46 (neg near-cancel)
+                //   y: acc=-(1+2^-22), fs=+(1+2^-23), ft=+(1+2^-23) -> prod_f32=+(1+2^-22), r=+0.0f, exact=+2^-46 (pos near-cancel)
+                //   z: acc=-2.0f, fs=1.0f, ft=2.0f -> exact=0.0 (exact zero)
+                //   w: acc=-6.0f (+ vf0.w=1 -> -5.0f), fs=1.0f, ft=1.0f -> r=-4.0f (normal negative)
+                const float d2[4] = {-std::bit_cast<float>(0x3F800001u), std::bit_cast<float>(0x3F800001u), 1.0f, 1.0f};
+                const float d3[4] = {std::bit_cast<float>(0x3F800001u), std::bit_cast<float>(0x3F800001u), 2.0f, 1.0f};
+                const float d4[4] = {std::bit_cast<float>(0x3F800002u), -std::bit_cast<float>(0x3F800002u), -2.0f, -6.0f};
+                // qw 5..7: subnormal boundary & true underflow (both must fall back to C++):
+                //   x: fs=ft=0x25B504F4 (sqrt(2)*2^-52+eps) -> prod_f32=2^-103, exact=2^-103+0.803*2^-126;
+                //      acc=2^-103-2^-127 (0x0BFFFFFF) -> acc-prod_f32=-2^-127 (subnormal!), |exact|=1.803*2^-126 (< 2^-125).
+                //   y: true underflow (0 < |exact| < FLT_MIN): acc=2^-126, fs=2^-126*(1+2^-23), ft=1.0f -> U+Z+S.
+                const float d5[4] = {std::bit_cast<float>(0x25B504F4u), std::bit_cast<float>(0x00800001u), 1.0f, 1.0f};
+                const float d6[4] = {std::bit_cast<float>(0x25B504F4u), 1.0f, 1.0f, 1.0f};
+                const float d7[4] = {std::bit_cast<float>(0x0BFFFFFFu), std::bit_cast<float>(0x00800000u), -1.0f, 2.0f};
+                std::memcpy(fx.data + 16u, d1, 16u);
+                std::memcpy(fx.data + 32u, d2, 16u);
+                std::memcpy(fx.data + 48u, d3, 16u);
+                std::memcpy(fx.data + 64u, d4, 16u);
+                std::memcpy(fx.data + 80u, d5, 16u);
+                std::memcpy(fx.data + 96u, d6, 16u);
+                std::memcpy(fx.data + 112u, d7, 16u);
+
+                uint32_t pc = 0u;
+                auto emit = [&](uint32_t lower, uint32_t upper) {
+                    writeVuInstructionPair(fx.code, pc, lower, upper);
+                    pc += 8u;
+                };
+                auto nops = [&](int n) { for (int i = 0; i < n; ++i) emit(0u, kVuUpperNop); };
+
+                emit(makeVuFlagImmediate(0x15u, 0u, 0u), kVuUpperNop); // FSSET 0
+                nops(4);
+                emit(makeVuIaddiu(9u, 0u, 0xFFFF), kVuUpperNop);
+                for (uint8_t r = 1u; r <= 7u; ++r)
+                    emit(makeVuLq(0xFu, r, 0u, static_cast<int16_t>(r)), kVuUpperNop);
+                nops(3);
+
+                // 1) Real-float OPMULA + OPMSUB self-cross (negative near-cancellation on x, y, z)
+                emit(0u, makeVuUpperSpecial(0x2Eu, 0xEu, 1u, 1u));   // OPMULA.xyz ACC, vf1, vf1
+                nops(3);
+                emit(0u, makeVuUpper(0x2Eu, 0xEu, 1u, 1u, 8u));      // OPMSUB.xyz vf8, vf1, vf1
+                nops(4);
+                emit(makeVuFlagRegister(0x1Au, 1u, 9u), kVuUpperNop);    // FMAND vi1, vi9
+                emit(makeVuFlagImmediate(0x16u, 2u, 0x3C0u), kVuUpperNop); // FSAND vi2, 0x3C0
+
+                // 2) Mixed 4-lane MADD (x=neg near, y=pos near, z=exact zero, w=normal neg)
+                emit(makeVuFlagImmediate(0x15u, 0u, 0u), kVuUpperNop); // FSSET 0
+                nops(4);
+                emit(0u, makeVuUpperSpecial(0x28u, 0xFu, 0u, 4u));   // ADDA.xyzw ACC, vf4, vf0
+                nops(3);
+                emit(0u, makeVuUpper(0x29u, 0xFu, 3u, 2u, 9u));      // MADD.xyzw vf9, vf2, vf3
+                nops(4);
+                emit(makeVuFlagRegister(0x1Au, 3u, 9u), kVuUpperNop);    // FMAND vi3, vi9
+                emit(makeVuFlagImmediate(0x16u, 4u, 0x3C0u), kVuUpperNop); // FSAND vi4, 0x3C0
+
+                // 3) Subnormal boundary & true underflow MSUB (must fall back and match reference bit-for-bit)
+                emit(makeVuFlagImmediate(0x15u, 0u, 0u), kVuUpperNop); // FSSET 0
+                nops(4);
+                emit(0u, makeVuUpperSpecial(0x28u, 0xFu, 0u, 7u));   // ADDA.xyzw ACC, vf7, vf0
+                nops(3);
+                emit(0u, makeVuUpper(0x2Du, 0xFu, 6u, 5u, 10u));     // MSUB.xyzw vf10, vf5, vf6
+                nops(4);
+                emit(makeVuFlagRegister(0x1Au, 5u, 9u), kVuUpperNop);    // FMAND vi5, vi9
+                emit(makeVuFlagImmediate(0x16u, 6u, 0x3C0u), kVuUpperNop); // FSAND vi6, 0x3C0
+
+                emit(0u, kVuUpperNop | 0x40000000u);                 // [E]
+                emit(0u, kVuUpperNop);
+
+                vuOut.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                              fx.gs, &fx.mem, 0u, 0u, 0u, maxCycles);
+            };
+
+            VU1Interpreter refVu, fastVu;
+            runProg(16383u, refVu);
+            const uint64_t jitRuns0 = ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load();
+            runProg(16384u, fastVu);
+#if defined(_WIN64)
+            t.IsTrue(ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load() > jitRuns0,
+                     "near-cancellation test must execute via VU1 JIT");
+#else
+            (void)jitRuns0;
+#endif
+            for (int r : {8, 9, 10})
+            {
+                for (int c = 0; c < 4; ++c)
+                {
+                    t.Equals(std::bit_cast<uint32_t>(fastVu.state().vf[r][c]),
+                             std::bit_cast<uint32_t>(refVu.state().vf[r][c]),
+                             "near-cancel VF[" + std::to_string(r) + "][" + std::to_string(c) + "] matches reference");
+                }
+            }
+            // Verify expected MAC flags explicitly:
+            // vi1 (OPMSUB self-cross): Z=0, S=xyz (0xE0)
+            t.Equals(refVu.state().vi[1], 0xE0, "ref OPMSUB self-cross should set S_xyz and clear Z");
+            // vi3 (mixed MADD): x=S (0x80), y=none, z=Z (0x02), w=S (0x10) -> 0x92
+            t.Equals(refVu.state().vi[3], 0x92, "ref mixed MADD should report x=S, y=0, z=Z, w=S (0x92)");
+            // vi5 (subnormal boundary x + true underflow y): y sets U+S+Z (0x0444), x sets S (0x80)
+            t.IsTrue((refVu.state().vi[5] & 0x0400) != 0, "ref MSUB y lane should set underflow U_y (0x0400)");
+            for (int i = 1; i <= 6; ++i)
+                t.Equals(fastVu.state().vi[i], refVu.state().vi[i],
+                         "near-cancel MAC/STATUS vi[" + std::to_string(i) + "] matches reference");
+        });
     });
 }

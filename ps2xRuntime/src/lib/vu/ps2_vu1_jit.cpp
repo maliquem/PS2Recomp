@@ -193,6 +193,13 @@ namespace
             movdFromEax(x);
             pshufd(x, x, 0);
         }
+        // xmm x = broadcast imm64 (clobbers rax).
+        void broadcastImm64(uint32_t x, uint64_t imm)
+        {
+            u8(0x48); u8(0xB8); u64(imm);                                 // mov rax, imm64
+            u8(0x66); u8(0x48); u8(0x0F); u8(0x6E); u8(0xC0u | (x << 3)); // movq xmmX, rax
+            sseR(0x66, 0x6C, x, x);                                       // punpcklqdq xmmX, xmmX
+        }
         void movEaxM(uint32_t r, int32_t disp) // mov r32, [rbx+disp]
         {
             u8(0x8B);
@@ -569,9 +576,10 @@ namespace
             e.u8(0xA8); e.u8(blendImm(p.uDest)); // test al, laneMask
             const size_t jFallback = e.jcc32(kCcNe);
 
-            // Fast path: compute sign + exact-zero MAC flags BEFORE storeMasked (which clobbers xmm5), then write dst and push ring.
-            const size_t fastWriteLabel = e.b.size();
+            // Fast path: extract sign (eax) + zero (r10d) masks BEFORE storeMasked (which clobbers xmm5), then write dst and push ring.
             e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | r);               // movmskps eax, xmmR
+            e.u8(0x44); e.u8(0x0F); e.u8(0x50); e.u8(0xD5);        // movmskps r10d, xmm5 (Z lanes)
+            const size_t fastWriteLabel = e.b.size();
             e.u8(0xC1); e.u8(0xE0); e.u8(0x02);                    // shl eax, 2
             e.u8(0x89); e.u8(0xC1);                                // mov ecx, eax
             e.u8(0x48); e.u8(0xBA); e.u64(0xF7B3D591E6A2C480ull);  // mov rdx, bitrev4_lut
@@ -579,9 +587,8 @@ namespace
             e.u8(0x48); e.u8(0xD3); e.u8(0xEA);                    // shr rdx, cl
             e.u8(0xC1); e.u8(0xE2); e.u8(0x04);                    // shl edx, 4
             e.u8(0x81); e.u8(0xE2); e.u32(uint32_t(p.uDest) << 4); // and edx, uDest << 4
-            e.u8(0x0F); e.u8(0x50); e.u8(0xC5);                    // movmskps eax, xmm5 (Z lanes)
-            e.u8(0xC1); e.u8(0xE0); e.u8(0x02);                    // shl eax, 2
-            e.u8(0x89); e.u8(0xC1);                                // mov ecx, eax
+            e.u8(0x41); e.u8(0xC1); e.u8(0xE2); e.u8(0x02);        // shl r10d, 2
+            e.u8(0x44); e.u8(0x89); e.u8(0xD1);                    // mov ecx, r10d
             e.u8(0x49); e.u8(0xD3); e.u8(0xE8);                    // shr r8, cl
             e.u8(0x41); e.u8(0x83); e.u8(0xE0); e.u8(p.uDest);     // and r8d, uDest
             e.u8(0x44); e.u8(0x09); e.u8(0xC2);                    // or edx, r8d
@@ -652,8 +659,10 @@ namespace
             e.patch(jFallback, e.b.size());
             if (isFmacAccOp)
             {
-                // Cold SSE2 double check for exact-zero cancellation (|acc| == |fs*ft| != 0) without calling C++/x87.
-                // Preserves xmm2 (r), xmm5 (exp(r)==0), and r9d (extraSticky) on return to fastWriteLabel.
+                // Cold SSE2 double handler for exact-zero AND normal near-cancellation (|exact| >= 2^-125) without
+                // calling C++/x87. With |exact| >= 2^-125 and exp(r)==0, exp(prod_f32) >= -102 so acc and prod_f32
+                // are multiples of 2^-126 and acc +- prod_f32 == +0.0f identically (never subnormal in FTZ=0 ref).
+                // Preserves xmm2 (r), xmm5 (exp(r)==0), and r9d (extraSticky) on jump to fastWriteLabel.
                 e.movapsRR(3, 5);
                 e.sseR(0x66, 0xDF, 3, 4); // pandn xmm3, xmm4 (~exp0 & failMask)
                 if (hasSubnormProdMask)
@@ -674,45 +683,94 @@ namespace
                 e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
                 const size_t jRealFb2 = e.jcc32(kCcNe);
 
-                const uint32_t dpOp = isAccSub ? 0x5Cu : 0x58u; // subpd / addpd
-                // Lo 2 lanes (x, y) in binary64: exact product + exact cancellation check.
-                loadFsFt();
-                e.sseR(0, 0x5A, 0, 0);    // cvtps2pd xmm0, xmm0
-                e.sseR(0, 0x5A, 1, 1);    // cvtps2pd xmm1, xmm1
-                e.sseR(0x66, 0x59, 0, 1); // mulpd xmm0, xmm1
-                e.movapsLoad(3, kOffAcc);
-                e.sseR(0, 0x5A, 3, 3);    // cvtps2pd xmm3, xmm3
-                e.sseR(0x66, dpOp, 3, 0); // addpd/subpd xmm3, xmm0
-                e.sseR(0x66, 0x57, 0, 0); // xorpd xmm0, xmm0
-                e.sseR(0x66, 0xC2, 3, 0); e.u8(0x00); // cmpeqpd xmm3, xmm0
-                e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xCB); // movmskpd ecx, xmm3
+                // Extract failMask into r8d so xmm4 can hold the double abs-mask across lo/hi lane pairs.
+                e.u8(0x44); e.u8(0x0F); e.u8(0x50); e.u8(0xC4); // movmskps r8d, xmm4
+                e.broadcastImm64(4, 0x7FFFFFFFFFFFFFFFull);
 
-                if ((laneMask & 0xCu) != 0u)
-                {
+                const uint32_t dpOp = isAccSub ? 0x5Cu : 0x58u; // subpd / addpd
+                // Evaluates 2 lanes in binary64 into: ecx = exactZeroMask, r10d = normalNearMask (|exact|>=2^-125),
+                // r11d = exactSignMask. Preserves r8d, r9d, xmm2, xmm4, xmm5.
+                auto evalTwoLanes = [&](bool isHi) {
                     loadFsFt();
-                    e.sseR(0, 0x12, 0, 0);    // movhlps xmm0, xmm0
-                    e.sseR(0, 0x12, 1, 1);    // movhlps xmm1, xmm1
+                    if (isHi)
+                    {
+                        e.sseR(0, 0x12, 0, 0); // movhlps xmm0, xmm0
+                        e.sseR(0, 0x12, 1, 1); // movhlps xmm1, xmm1
+                    }
                     e.sseR(0, 0x5A, 0, 0);    // cvtps2pd xmm0, xmm0
                     e.sseR(0, 0x5A, 1, 1);    // cvtps2pd xmm1, xmm1
                     e.sseR(0x66, 0x59, 0, 1); // mulpd xmm0, xmm1
                     e.movapsLoad(3, kOffAcc);
-                    e.sseR(0, 0x12, 3, 3);    // movhlps xmm3, xmm3
+                    if (isHi)
+                        e.sseR(0, 0x12, 3, 3); // movhlps xmm3, xmm3
                     e.sseR(0, 0x5A, 3, 3);    // cvtps2pd xmm3, xmm3
                     e.sseR(0x66, dpOp, 3, 0); // addpd/subpd xmm3, xmm0
-                    e.sseR(0x66, 0x57, 0, 0); // xorpd xmm0, xmm0
-                    e.sseR(0x66, 0xC2, 3, 0); e.u8(0x00); // cmpeqpd xmm3, xmm0
-                    e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC3); // movmskpd eax, xmm3
-                    e.u8(0xC1); e.u8(0xE0); e.u8(0x02); // shl eax, 2
-                    e.u8(0x09); e.u8(0xC1);             // or ecx, eax
-                }
-                e.u8(0x0F); e.u8(0x50); e.u8(0xC4); // movmskps eax, xmm4
-                e.u8(0xF7); e.u8(0xD1);             // not ecx
+                    if (!isHi)
+                    {
+                        e.u8(0x66); e.u8(0x44); e.u8(0x0F); e.u8(0x50); e.u8(0xDB); // movmskpd r11d, xmm3
+                    }
+                    else
+                    {
+                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC3); // movmskpd eax, xmm3
+                        e.u8(0xC1); e.u8(0xE0); e.u8(0x02);             // shl eax, 2
+                        e.u8(0x41); e.u8(0x09); e.u8(0xC3);             // or r11d, eax
+                    }
+                    e.sseR(0x66, 0x57, 0, 0);               // xorpd xmm0, xmm0
+                    e.movapsRR(1, 3);
+                    e.sseR(0x66, 0xC2, 1, 0); e.u8(0x00);   // cmpeqpd xmm1, xmm0
+                    if (!isHi)
+                    {
+                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC9); // movmskpd ecx, xmm1
+                    }
+                    else
+                    {
+                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC1); // movmskpd eax, xmm1
+                        e.u8(0xC1); e.u8(0xE0); e.u8(0x02);             // shl eax, 2
+                        e.u8(0x09); e.u8(0xC1);                         // or ecx, eax
+                    }
+                    e.sseR(0x66, 0x54, 3, 4);               // andpd xmm3, xmm4 (|exact|)
+                    e.broadcastImm64(0, 0x3820000000000000ull); // 2^-125 in binary64
+                    e.sseR(0x66, 0xC2, 0, 3); e.u8(0x02);   // cmplepd xmm0, xmm3 (2^-125 <= |exact|)
+                    if (!isHi)
+                    {
+                        e.u8(0x66); e.u8(0x44); e.u8(0x0F); e.u8(0x50); e.u8(0xD0); // movmskpd r10d, xmm0
+                    }
+                    else
+                    {
+                        e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC0); // movmskpd eax, xmm0
+                        e.u8(0xC1); e.u8(0xE0); e.u8(0x02);             // shl eax, 2
+                        e.u8(0x41); e.u8(0x09); e.u8(0xC2);             // or r10d, eax
+                    }
+                };
+                evalTwoLanes(false);
+                if ((laneMask & 0xCu) != 0u)
+                    evalTwoLanes(true);
+
+                // Reject if any enabled failing lane is neither exact zero nor |exact| >= 2^-125.
+                e.u8(0x89); e.u8(0xCA);             // mov edx, ecx
+                e.u8(0x44); e.u8(0x09); e.u8(0xD2); // or edx, r10d
+                e.u8(0xF7); e.u8(0xD2);             // not edx
+                e.u8(0x44); e.u8(0x21); e.u8(0xC2); // and edx, r8d
+                e.u8(0xF6); e.u8(0xC2); e.u8(laneMask); // test dl, laneMask
+                const size_t jRealFb3 = e.jcc32(kCcNe);
+
+                // Merge near-cancellation lanes (nearFailMask = normalNearMask & failMask):
+                // keep xmm2 (+0.0f) untouched for dst store, clear MAC Z, set MAC S = signbit(exact).
+                e.u8(0x45); e.u8(0x21); e.u8(0xC2); // and r10d, r8d (nearFailMask)
+                e.u8(0x44); e.u8(0x89); e.u8(0xD1); // mov ecx, r10d
+                e.u8(0xF7); e.u8(0xD1);             // not ecx (~nearFailMask)
+                e.u8(0x0F); e.u8(0x50); e.u8(0xD5); // movmskps edx, xmm5 (rawZMask)
+                e.u8(0x21); e.u8(0xCA);             // and edx, ecx (finalZMask)
+                e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | r); // movmskps eax, xmmR (rawSMask)
                 e.u8(0x21); e.u8(0xC8);             // and eax, ecx
-                e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
-                e.patch(e.jcc32(kCcE), fastWriteLabel);
+                e.u8(0x45); e.u8(0x21); e.u8(0xD3); // and r11d, r10d (exactSignMask & nearFailMask)
+                e.u8(0x44); e.u8(0x09); e.u8(0xD8); // or eax, r11d (finalSMask)
+                e.u8(0x41); e.u8(0x89); e.u8(0xD2); // mov r10d, edx (finalZMask)
+                e.patch(e.jmp32(), fastWriteLabel);
 
                 e.patch(jRealFb1, e.b.size());
                 e.patch(jRealFb2, e.b.size());
+                e.patch(jRealFb3, e.b.size());
             }
             callProducer(pairIdx);
             e.patch(jDone, e.b.size());
