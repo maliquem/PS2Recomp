@@ -1382,9 +1382,11 @@ void register_ps2_hd_texture_tests()
             }
             for (size_t i = 0u; i < hdGreen.size(); i += 4u)
             {
+                const size_t y = (i / 4u) / 32u;
                 hdGreen[i + 1u] = 255u;
                 hdGreen[i + 3u] = 255u;
                 hdRed[i + 0u] = 255u;
+                hdRed[i + 2u] = (y < 2u) ? 255u : 0u; // top 2 HD rows magenta (v=8..9) to prove triSub subtracts dsay=8
                 hdRed[i + 3u] = 255u;
             }
 
@@ -1465,14 +1467,26 @@ void register_ps2_hd_texture_tests()
                 gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
                 gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
 
+                // Also draw a PRIM=3 triangle sampling top band (v=8.25..8.75) of the bottom sub-rect (dsay=8):
+                // hoisted vHd3.z must subtract dsay=8 -> local v=0.25..0.75 (magenta, not clamped bottom red).
+                gs.writeRegister(GS_REG_PRIM, 3ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_UV, (4ull << 4) | (((8ull << 4) + 4ull) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((0ull << 4) << 16));
+                gs.writeRegister(GS_REG_UV, (12ull << 4) | (((8ull << 4) + 4ull) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (128ull << 4) | ((0ull << 4) << 16));
+                gs.writeRegister(GS_REG_UV, (4ull << 4) | (((8ull << 4) + 12ull) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((64ull << 4) << 16));
+
                 const PresentationFrame f = vk->Present(req);
-                if (f && f.width >= 64u && f.height >= 100u)
+                if (f && f.width >= 200u && f.height >= 100u)
                 {
                     const uint8_t *pT = f.pixels.data() + (size_t(32u) * f.width + 64u) * 4u;
                     const uint8_t *pB = f.pixels.data() + (size_t(96u) * f.width + 64u) * 4u;
+                    const uint8_t *pTri = f.pixels.data() + (size_t(32u) * f.width + 160u) * 4u;
                     topPx = {pT[0], pT[1], pT[2]};
                     botPx = {pB[0], pB[1], pB[2]};
-                    if (isGreen(topPx) && isRed(botPx))
+                    const bool triMagenta = pTri[0] > 240u && pTri[1] < 8u && pTri[2] > 240u;
+                    if (isGreen(topPx) && isRed(botPx) && triMagenta)
                     {
                         ok = true;
                         break;

@@ -852,18 +852,6 @@ void gsTextureFiltered(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY, uint fi
     s.color = combineTex(tfx, tcc, s.color, texColor);
 }
 
-float gsWrapFloat(float coord, float size, uint mode, uint rMin, uint rMax)
-{
-    uint m = mode & 3u;
-    if (m == 0u)
-        return mod(coord, max(size, 1.0));
-    if (m == 1u)
-        return clamp(coord, 0.0, size);
-    if (m == 2u)
-        return clamp(coord, float(rMin), float(rMax) + 1.0);
-    return float((uint(int(floor(coord))) & rMin) | rMax) + fract(coord);
-}
-
 float gsWrapFloatFast(float coord, float size, float invSize, uint mode, uint rMin, uint rMax)
 {
     uint m = mode & 3u;
