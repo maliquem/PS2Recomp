@@ -8477,6 +8477,66 @@ void register_ps2_gs_tests()
                      "Direct target sampled green pixel matches original RTT");
             t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 400u, 400u), kRed,
                      "Direct target sampled bottom-right red pixel matches original RTT");
+
+            // 6. Form A 2D rect copy + linear sampling + 5th-target eviction pressure (4 cached targets read in one batch).
+            auto drawSolid1 = [&](uint32_t fbp, uint8_t r, uint8_t g, uint8_t b) {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.context.frame = {fbp, 1u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 63u, 0u, 31u};
+                sp.state.context.test = kTestAlways;
+                sp.vertices[0] = {0.0f, 0.0f, 0.0, r, g, b, 0x80u, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                sp.vertices[1] = {64.0f, 32.0f, 0.0, r, g, b, 0x80u, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                hw->Submit(sp);
+            };
+            // Populate 4 distinct color target slots (pages 10, 12, 14, 16).
+            drawSolid1(10u, 0xA0u, 0x10u, 0x20u);
+            drawSolid1(12u, 0x10u, 0xB0u, 0x20u);
+            drawSolid1(14u, 0x10u, 0x20u, 0xC0u);
+            // Form A 2D copy from page 14 -> page 16 (64x32, sbw=dbw=1, aligned).
+            {
+                GSTransferCommand cpA{};
+                cpA.direction = 2u;
+                cpA.bitbltbuf = {14u * 32u, 1u, GS_PSM_CT32, 16u * 32u, 1u, GS_PSM_CT32};
+                cpA.trxpos = {0u, 0u, 0u, 0u, 0u};
+                cpA.trxreg = {64u, 32u};
+                hw->BeginTransfer(cpA);
+            }
+            // Sample all 4 cached targets in a single batch writing to 5th target (page 18), with linear=true.
+            const uint32_t srcPages[4] = {10u, 12u, 14u, 16u};
+            for (int k = 0; k < 4; ++k)
+            {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.prim.tme = true;
+                sp.state.prim.fst = true;
+                sp.state.linearFilter = true;
+                sp.state.textureWidth = 64u;
+                sp.state.textureHeight = 32u;
+                sp.state.context.frame = {18u, 1u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 63u, 0u, 31u};
+                sp.state.context.tex0 = {srcPages[k] * 32u, 1u, GS_PSM_CT32, 6u, 5u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                sp.state.context.clamp = 5ull;
+                sp.state.context.test = kTestAlways;
+                const float x0 = static_cast<float>(k * 16);
+                sp.vertices[0] = {x0, 0.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                sp.vertices[1] = {x0 + 16.0f, 32.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 64u * 16u, 32u * 16u, 0};
+                hw->Submit(sp);
+            }
+            std::vector<uint8_t> snap2;
+            hw->SnapshotVram(snap2);
+            t.Equals(GSMem::ReadTextureDirect(snap2.data(), GS_PSM_CT32, 18u * 32u, 1u, 8u, 16u), 0x802010A0u,
+                     "5th target draw 0 (from target slot 10) must not drop under 4-slot pressure");
+            t.Equals(GSMem::ReadTextureDirect(snap2.data(), GS_PSM_CT32, 18u * 32u, 1u, 24u, 16u), 0x8020B010u,
+                     "5th target draw 1 (from target slot 12) must not drop under 4-slot pressure");
+            t.Equals(GSMem::ReadTextureDirect(snap2.data(), GS_PSM_CT32, 18u * 32u, 1u, 40u, 16u), 0x80C02010u,
+                     "5th target draw 2 (from target slot 14) must not drop under 4-slot pressure");
+            t.Equals(GSMem::ReadTextureDirect(snap2.data(), GS_PSM_CT32, 18u * 32u, 1u, 56u, 16u), 0x80C02010u,
+                     "5th target draw 3 (Form A copied target slot 16) must not drop under 4-slot pressure");
         });
     });
 }

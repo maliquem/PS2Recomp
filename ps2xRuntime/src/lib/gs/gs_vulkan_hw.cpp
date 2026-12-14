@@ -2321,10 +2321,26 @@ public:
             return;
         const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
         settle(cb);
+        const bool dstAlreadyTransfer = (colors[dstSlot].curLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
         transitionSlot(cb, colors[srcSlot], false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
         transitionSlot(cb, colors[dstSlot], false, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-        std::vector<VkImageCopy> regions;
-        regions.reserve(count);
+        if (dstAlreadyTransfer)
+        {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+        }
+        VkImageCopy stackRegions[16];
+        std::vector<VkImageCopy> heapRegions;
+        VkImageCopy *regionData = stackRegions;
+        if (count > 16u)
+        {
+            heapRegions.resize(count);
+            regionData = heapRegions.data();
+        }
+        uint32_t regionCount = 0u;
         for (uint32_t i = 0u; i < count; ++i)
         {
             const int32_t sx = std::clamp<int32_t>(rects[i].sx * int32_t(S), 0, int32_t(W));
@@ -2341,13 +2357,13 @@ public:
             r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
             r.dstOffset = {dx, dy, 0};
             r.extent = {static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), 1u};
-            regions.push_back(r);
+            regionData[regionCount++] = r;
         }
-        if (!regions.empty())
+        if (regionCount != 0u)
         {
             vkCmdCopyImage(cb, colors[srcSlot].img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            colors[dstSlot].img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                           static_cast<uint32_t>(regions.size()), regions.data());
+                           regionCount, regionData);
             colors[dstSlot].ready = true;
         }
     }

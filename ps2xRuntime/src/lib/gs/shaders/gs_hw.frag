@@ -248,10 +248,15 @@ void gsTextureHwTarget(inout GsShade s, vec2 uv, uint slotWord, int S, bool line
                         gsWrapFloat(uv.y, float(texH), wrapV, minV, maxV));
     float Sf = float(S);
     vec2 sc = wrapped * Sf;
-    ivec2 sz = ivec2(textureSize(gsHwTargets[0], 0));
+    ivec2 sz;
+    if (tSlot == 0u) sz = ivec2(textureSize(gsHwTargets[0], 0));
+    else if (tSlot == 1u) sz = ivec2(textureSize(gsHwTargets[1], 0));
+    else if (tSlot == 2u) sz = ivec2(textureSize(gsHwTargets[2], 0));
+    else sz = ivec2(textureSize(gsHwTargets[3], 0));
     vec2 loC = vec2(wrapU == 2u ? float(minU) * Sf : 0.0, wrapV == 2u ? float(minV) * Sf : 0.0);
-    vec2 hiC = vec2(wrapU == 2u ? float(maxU + 1u) * Sf : float(texW) * Sf,
-                    wrapV == 2u ? float(maxV + 1u) * Sf : float(texH) * Sf);
+    float hiU = (wrapU == 2u) ? float(maxU + 1u) : ((wrapU == 3u) ? float((minU | maxU) + 1u) : float(texW));
+    float hiV = (wrapV == 2u) ? float(maxV + 1u) : ((wrapV == 3u) ? float((minV | maxV) + 1u) : float(texH));
+    vec2 hiC = vec2(hiU, hiV) * Sf;
     vec2 lim = vec2(validCols != 0u ? float(validCols * 64u) * Sf : float(sz.x),
                     validRows != 0u ? float(validRows * 32u) * Sf : float(sz.y));
     hiC = min(hiC, min(lim, vec2(sz)));

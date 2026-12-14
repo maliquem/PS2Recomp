@@ -6898,13 +6898,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
             // Upload only the modified destination pages so unrelated HW targets and caches stay scaled.
             uploadCpuVramPagesUnlocked(dst);
             const size_t cmdsBefore = m_cmds.size();
-            for (uint32_t w = 0u; w < dst.size(); ++w)
-    {
-        for (uint64_t bits = dst[w] & m_dirty1x[w]; bits; bits &= bits - 1ull)
-            m_dirty1xBlocks[w * 64u + static_cast<uint32_t>(std::countr_zero(bits))] = 0u;
-        m_dirty1x[w] &= ~dst[w];
-    }
-    invalidateScaledPagesUnlocked(dst);
+            invalidateScaledPagesUnlocked(dst);
             if (m_cmds.size() > cmdsBefore)
             {
                 mergeMasks(m_cmdWritePages, dst);
@@ -7041,13 +7035,7 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         setPageRange(m_gpuReadPages, srcFirst, srcLast);
         mergeMasks(m_gpuWritePages, dst);
         mergeMasks(m_cmdWritePages, dst);
-        for (uint32_t w = 0u; w < dst.size(); ++w)
-    {
-        for (uint64_t bits = dst[w] & m_dirty1x[w]; bits; bits &= bits - 1ull)
-            m_dirty1xBlocks[w * 64u + static_cast<uint32_t>(std::countr_zero(bits))] = 0u;
-        m_dirty1x[w] &= ~dst[w];
-    }
-    invalidateScaledPagesUnlocked(dst);
+        invalidateScaledPagesUnlocked(dst);
         if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
             hwPagesWrittenUnlocked(dst, 2u);
         noteLocalCopyHazard();
@@ -8039,6 +8027,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
         hwOpenBatchUnlocked(st, false);
     const size_t prevDecodes = m_hwDecodes.size();
     const size_t prevTexNew = m_hwTexNew.size();
+    const uint32_t prevReadMask = m_hwOpen.readTargetMask;
     uint16_t texAlphaBounds = 0xFF00u;
     key = hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
                                    uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds, directUv);
@@ -8048,6 +8037,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
         ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail)))
     {
         // Roll back any decode/cache entry added by this draw so the previous batch does not carry an orphan decode.
+        m_hwOpen.readTargetMask = prevReadMask;
         if (m_hwDecodes.size() > prevDecodes)
             m_hwDecodes.resize(prevDecodes);
         if (m_hwTexNew.size() > prevTexNew)
@@ -9636,11 +9626,26 @@ int GSVulkanBackend::hwDirectTargetSlotUnlocked(const GSDrawState &st, int32_t t
         return -1;
     for (int i = 0; i < gshw::kTargets; ++i)
     {
-        if (m_batchHw == 1 && m_hwOpen.slot == i)
-            continue;
         const HwTarget &t = m_hwTargets[i];
         if (!t.used || t.psm != GS_PSM_CT32 || t.bp != c.tex0.tbp0 || t.fbw != tbw)
             continue;
+        if (m_batchHw == 1 && (m_hwOpen.readTargetMask & (1u << static_cast<uint32_t>(i))) == 0u &&
+            std::popcount(m_hwOpen.readTargetMask) >= gshw::kTargets - 1)
+        {
+            // Keep at least one evictable color slot if the open batch's destination target is not yet resident.
+            bool dstResident = false;
+            for (int j = 0; j < gshw::kTargets; ++j)
+            {
+                const HwTarget &d = m_hwTargets[j];
+                if (d.used && d.bp == m_hwOpen.fbp && d.fbw == m_hwOpen.fbw && d.psm == m_hwOpen.fpsm)
+                {
+                    dstResident = true;
+                    break;
+                }
+            }
+            if (!dstResident)
+                continue;
+        }
         PageMask texPages{};
         hwPagesUnlocked(t, rx0, ry0, rx1, ry1, texPages);
         if (excludePages && masksOverlap(texPages, *excludePages))
@@ -10790,9 +10795,9 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             const uint8_t wv = static_cast<uint8_t>((ctx.clamp >> 2u) & 3u);
             if (wu <= 2u && wv <= 2u)
             {
-                const float uA = u0f + static_cast<float>(drawX0 - unclippedX0) * duPerPx;
+                const float uA = u0f + static_cast<float>(binX0 - unclippedX0) * duPerPx;
                 const float uB = u0f + static_cast<float>(drawX1 + 1 - unclippedX0) * duPerPx;
-                const float vA = v0f + (v1f - v0f) * (static_cast<float>(drawY0 - unclippedY0) * invH);
+                const float vA = v0f + (v1f - v0f) * (static_cast<float>(binY0 - unclippedY0) * invH);
                 const float vB = v0f + (v1f - v0f) * (static_cast<float>(drawY1 + 1 - unclippedY0) * invH);
                 float uLo = std::min(uA, uB), uHi = std::max(uA, uB);
                 float vLo = std::min(vA, vB), vHi = std::max(vA, vB);
@@ -10858,7 +10863,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         recordSceneDepthAndFogDrawUnlocked(batch, fbpBlock, static_cast<uint64_t>(std::max(drawW, 1)) * std::max(drawH, 1));
         hwKey = hwBeginDrawUnlocked(state, v1.a, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
                                     hwSlot, &spriteUv, &hdSubRect, &hdCanonKey, &hdSubDim, &directUv);
-        if (hwKey < 0 && hasDeferredTexReduce)
+        if (hasDeferredTexReduce && (hwKey < 0 || (hwSlot & 0xC0000000u) != 0x40000000u))
             reduceUnlocked(deferredTexReduce, kRTex);
     }
 
@@ -11439,7 +11444,7 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         }
         hwKey = hwBeginDrawUnlocked(state, triMinA, triMaxA, maxX, maxY, 0u, 0u, 0u, 0u, hwSlot,
                                     &triUv, &triSubRect, &triCanonKey, &triSubDim);
-        if (hwKey < 0 && hasDeferredTexReduce)
+        if (hasDeferredTexReduce && (hwKey < 0 || (hwSlot & 0xC0000000u) != 0x40000000u))
             reduceUnlocked(deferredTexReduce, kRTex);
         if (state.overrideHdId == 0u && state.drawTag == GSDrawTag::Background && triCanonKey != 0u &&
             m_frameBgPs2tKeys.size() < 16u &&
