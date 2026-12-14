@@ -232,6 +232,7 @@ private:
         ScaleFill,   // marks scaled pages [firstTile, firstTile + tileCount) stale in the page table
         ScaleExpand, // rebuilds page firstTile's scaled plane (slot tileCount) from the 1x page
         HwStore,     // GSScaleMode::Hardware: m_hwSyncs[firstTile, firstTile + tileCount) of the target images into the planes
+        HwCopyColor, // GSScaleMode::Hardware: m_hwCopyRects[firstTile, firstTile + tileCount) copied directly between color target images
         HwDecode,    // GSScaleMode::Hardware: m_hwDecodes[firstTile, firstTile + tileCount) into the atlas (ficha gpu-modo-c 3b)
         Reduce,      // without the 1x pass: m_reduceCopies[firstTile, firstTile + tileCount) (page | slot << 16), each
                      // plane's subsample 0 into its 1x page (ficha imagem-autoridade passo 2)
@@ -424,12 +425,14 @@ private:
                                  bool uiBatch, uint32_t &slot,
                                  const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
                                  uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr,
-                                 uint16_t *outAlphaBounds = nullptr) const;
+                                 uint16_t *outAlphaBounds = nullptr,
+                                 const HdUvRect *directUv = nullptr) const;
     int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha, int x1, int y1,
                             uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                             uint32_t &slot,
                             const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
-                            uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr) const;
+                            uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr,
+                            const HdUvRect *directUv = nullptr) const;
     uint16_t computePs2TexAlphaBoundsUnlocked(const GSDrawState &st) const;
     int hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
                               uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
@@ -480,7 +483,12 @@ private:
     // 4 submission / present / tests; planes changed 0 compute, 1 expand, 2 upload / transfer, 3 another image draws.
     bool hwStoreUnlocked(const PageMask &pages, int only, int except, int why, bool colorOnly = false) const;
     void hwPlanesChangedUnlocked(const PageMask &pages, int except, int why) const;
-    int hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t psm) const;
+    int hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t psm, int protectSlot = -1) const;
+    int hwDirectTargetSlotUnlocked(const GSDrawState &st, int32_t texExtW, int32_t texExtH,
+                                   const PageMask *excludePages = nullptr,
+                                   const HdUvRect *sampleUv = nullptr,
+                                   uint32_t *outSlotWord = nullptr) const;
+    bool tryHwLocalCopyUnlocked(const GSTransferCommand &command, const PageMask &dst) const;
     void hwPrepareBatchUnlocked() const;
     bool hwFlushImagesUnlocked(const PageMask &pages, bool full) const;
     // Ficha imagem-autoridade passo 2: without the 1x pass, m_dirty1x holds the pages whose planes (or a target image)
@@ -937,6 +945,7 @@ private:
     mutable std::vector<gshw::Run> m_hwRuns;
     mutable std::vector<gshw::Decode> m_hwDecodes;
     mutable std::vector<gshw::Sync> m_hwSyncs; // this submission's loads and stores
+    mutable std::vector<gshw::CopyRect> m_hwCopyRects; // this submission's direct color-target copies
     struct HwGroupEntry
     {
         HwShape shape;

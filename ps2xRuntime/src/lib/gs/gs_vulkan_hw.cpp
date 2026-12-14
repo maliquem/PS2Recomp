@@ -51,7 +51,7 @@ namespace
     X(vkUpdateDescriptorSets) X(vkCmdBeginRenderPass) X(vkCmdEndRenderPass) X(vkCmdBindPipeline)                      \
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdDraw)              \
     X(vkCmdDispatch) X(vkCmdPipelineBarrier) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage)                 \
-    X(vkCmdCopyImageToBuffer) X(vkDeviceWaitIdle)
+    X(vkCmdCopyImage) X(vkCmdCopyImageToBuffer) X(vkDeviceWaitIdle)
 
 struct PipeCacheHeader
 {
@@ -1072,17 +1072,19 @@ public:
         if (vkCreateRenderPass(dev, &rp, nullptr, &pass) != VK_SUCCESS)
             return false;
 
-        // Set 0: gs_hw.vert/.frag 0-5, 7, 8, 11-14; gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
+        // Set 0: gs_hw.vert/.frag 0-5, 7, 8, 11-15; gs_hw_load/store 0, 1, 6, 9; gs_hw_texdecode 0-2, 7, 10.
         // Set 1: gs_hw_store's sampled target image (color or depth); also shared with gs_present's sets 1 and 2.
-        VkDescriptorSetLayoutBinding bs[15];
+        VkDescriptorSetLayoutBinding bs[16];
         for (uint32_t i = 0; i < 15; ++i)
             bs[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL, nullptr};
         bs[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         bs[11].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bs[12].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bs[13].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bs[15] = {15, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, static_cast<uint32_t>(kTargets),
+                  VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo dl{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        dl.bindingCount = 15;
+        dl.bindingCount = 16;
         dl.pBindings = bs;
         if (vkCreateDescriptorSetLayout(dev, &dl, nullptr, &dsl) != VK_SUCCESS)
             return false;
@@ -1102,7 +1104,7 @@ public:
             return false;
         const VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 11 * 4},
                                             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4},
-                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * 4 + kTotalTargets + kTotalZTargets}};
+                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, (3 + kTargets) * 4 + kTotalTargets + kTotalZTargets}};
         VkDescriptorPoolCreateInfo pi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pi.maxSets = 4 + kTotalTargets + kTotalZTargets;
         pi.poolSizeCount = 3;
@@ -1230,13 +1232,13 @@ public:
             return true;
         if (t.failed) // shortcut: a slot that failed once stays unmade (no retry per batch)
             return false;
-        const VkImageUsageFlags uiColorTransfer = (i >= kUiColorSlot) ? (VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) : 0u;
+        const VkImageUsageFlags colorTransfer = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
         const VkImageUsageFlags uiDepthTransfer = (i >= kUiDepthSlot) ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u;
         if (!(z ? image(t.img, W, H, VK_FORMAT_D32_SFLOAT,
                         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | uiDepthTransfer,
                         VK_IMAGE_ASPECT_DEPTH_BIT)
                 : image(t.img, W, H, VK_FORMAT_R8G8B8A8_UNORM,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | uiColorTransfer,
+                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | colorTransfer,
                         VK_IMAGE_ASPECT_COLOR_BIT)))
         {
             t.failed = true;
@@ -1278,6 +1280,8 @@ public:
                 return false;
             }
         t.made = true;
+        if (!z && i < kTargets)
+            ++hdGen;
         return true;
     }
 
@@ -1787,7 +1791,7 @@ public:
         const uint64_t bufs[11] = {b.vram, b.clut, b.staging, b.sprites, b.tris, b.entries, b.scaleTable, 0, b.slots,
                                    b.scalePool, b.decodes};
         VkDescriptorBufferInfo bi[12]{};
-        VkWriteDescriptorSet wr[15]{};
+        VkWriteDescriptorSet wr[16]{};
         for (uint32_t i = 0; i < 11; ++i)
         {
             wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, i, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
@@ -1800,6 +1804,10 @@ public:
                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             hdBc7Info{hdAniso[curAnisoIdx], hdBc7.valid() ? hdBc7.img.view : hdDummy.view,
                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo targetInfos[kTargets]{};
+        for (int i = 0; i < kTargets; ++i)
+            targetInfos[i] = {linearAniso[0], colors[i].made ? colors[i].img.view : atlas.view,
+                              colors[i].made ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL};
         wr[7].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         wr[7].pBufferInfo = nullptr;
         wr[7].pImageInfo = &atlasInfo;
@@ -1812,7 +1820,10 @@ public:
         bi[11] = {hdMetaBuf.buf, 0, VK_WHOLE_SIZE};
         wr[14] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, 14, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
         wr[14].pBufferInfo = &bi[11];
-        vkUpdateDescriptorSets(dev, 15, wr, 0, nullptr);
+        wr[15] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, it->set, 15, 0, static_cast<uint32_t>(kTargets),
+                  VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+        wr[15].pImageInfo = targetInfos;
+        vkUpdateDescriptorSets(dev, 16, wr, 0, nullptr);
         return it->set;
     }
 
@@ -1862,10 +1873,10 @@ public:
         }
         else if (s.curLayout != VK_IMAGE_LAYOUT_UNDEFINED)
         {
-            srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            srcStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             ib.srcAccessMask = 0;
         }
-        VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
         if (want == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL)
         {
             dstStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -1888,7 +1899,7 @@ public:
         }
         else
         {
-            dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
             ib.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         }
         vkCmdPipelineBarrier(cb, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &ib);
@@ -2019,6 +2030,9 @@ public:
             vkCmdClearDepthStencilImage(cb, depths[zs].img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearDepth, 1u, &depthRange);
         }
         makeReady(cb, &t, &depths[zs]);
+        for (int i = 0; i < kTargets; ++i)
+            if ((bt.readTargetMask & (1u << i)) != 0u && i != bt.slot && colors[i].made)
+                transitionSlot(cb, colors[i], false, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         if (bt.decodeCount && !(skip & 1u))
         {
             if (!(skip & 512u))
@@ -2294,6 +2308,48 @@ public:
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
                              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0u, 1u, &mb, 0u, nullptr, 0u, nullptr);
+    }
+
+    void copyColorTarget(void *cmd,
+                         int srcSlot,
+                         int dstSlot,
+                         const CopyRect *rects,
+                         uint32_t count) override
+    {
+        if (srcSlot < 0 || srcSlot >= kTargets || dstSlot < 0 || dstSlot >= kTargets || srcSlot == dstSlot ||
+            !colors[srcSlot].made || !colors[dstSlot].made || !rects || count == 0u)
+            return;
+        const VkCommandBuffer cb = static_cast<VkCommandBuffer>(cmd);
+        settle(cb);
+        transitionSlot(cb, colors[srcSlot], false, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        transitionSlot(cb, colors[dstSlot], false, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        std::vector<VkImageCopy> regions;
+        regions.reserve(count);
+        for (uint32_t i = 0u; i < count; ++i)
+        {
+            const int32_t sx = std::clamp<int32_t>(rects[i].sx * int32_t(S), 0, int32_t(W));
+            const int32_t sy = std::clamp<int32_t>(rects[i].sy * int32_t(S), 0, int32_t(H));
+            const int32_t dx = std::clamp<int32_t>(rects[i].dx * int32_t(S), 0, int32_t(W));
+            const int32_t dy = std::clamp<int32_t>(rects[i].dy * int32_t(S), 0, int32_t(H));
+            const int32_t cw = std::min({rects[i].w * int32_t(S), int32_t(W) - sx, int32_t(W) - dx});
+            const int32_t ch = std::min({rects[i].h * int32_t(S), int32_t(H) - sy, int32_t(H) - dy});
+            if (cw <= 0 || ch <= 0)
+                continue;
+            VkImageCopy r{};
+            r.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            r.srcOffset = {sx, sy, 0};
+            r.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 0u, 1u};
+            r.dstOffset = {dx, dy, 0};
+            r.extent = {static_cast<uint32_t>(cw), static_cast<uint32_t>(ch), 1u};
+            regions.push_back(r);
+        }
+        if (!regions.empty())
+        {
+            vkCmdCopyImage(cb, colors[srcSlot].img.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           colors[dstSlot].img.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           static_cast<uint32_t>(regions.size()), regions.data());
+            colors[dstSlot].ready = true;
+        }
     }
 
     void store(void *cmd, const Buffers &b, const Sync *syncs, uint32_t first, uint32_t count) override

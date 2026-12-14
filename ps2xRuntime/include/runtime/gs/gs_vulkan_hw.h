@@ -53,6 +53,12 @@ struct Sync
 };
 // kSync1x (ficha imagem-autoridade passo 4): a store of subsample 0 straight into the 1x words, not into the planes.
 constexpr uint32_t kSyncZ = 1u, kSyncColor = 2u, kSync1x = 4u;
+// A 1x rect copy between two scaled color target images (Local->Local RTT fast path).
+struct CopyRect
+{
+    int32_t sx, sy, dx, dy, w, h;
+};
+
 // One tile batch on one target image: its runs, its textures and the rects loaded from the planes first.
 struct Batch
 {
@@ -63,6 +69,7 @@ struct Batch
     uint32_t firstRun, runCount, firstDecode, decodeCount;
     int32_t slot, zslot;                // the color image and the depth image (-1: the batch has no Z)
     uint32_t firstLoad, loadCount;      // Syncs loaded from the planes at the start of the render pass
+    uint32_t readTargetMask = 0u;       // bitmask of color target slots (0..kTargets-1) sampled directly as textures
 };
 struct Buffers
 {
@@ -195,6 +202,11 @@ public:
                                    uint32_t srcY,
                                    uint32_t width,
                                    uint32_t height) = 0;
+    virtual void copyColorTarget(void *cmd,
+                                 int srcSlot,
+                                 int dstSlot,
+                                 const CopyRect *rects,
+                                 uint32_t count) = 0;
 };
 
 void clearRedrawSubRect(bool isTriangle, void *gpuDraw);

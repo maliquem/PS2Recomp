@@ -8349,5 +8349,134 @@ void register_ps2_gs_tests()
             t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 110u, 10u), kTexColor,
                      "REGION_CLAMP triangle pixel matches source");
         });
+
+        tc.Run("GSVulkanBackend direct scaled HW target Local->Local copy and sampling preserves RTT", [](TestCase &t)
+        {
+            auto hw = GSVulkanBackend::CreateIfAvailable();
+            if (!hw || !hw->HardwareRasterAvailable())
+                return;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            hw->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            hw->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            const uint64_t kTestAlways = (1ull << 16u) | (1ull << 17u);
+            // Busin 0 exact REGION_CLAMP encoding: MAXU=512 (0x200), MAXV=448 (0x1C0) on 512x448 tbw=8 buffer.
+            const uint64_t kRegionClamp512x448 =
+                2ull | (2ull << 2u) | (512ull << 14u) | (448ull << 34u);
+
+            // 1. Draw solid red background + green rectangle into fbp=64 (512x448, fbw=8, CT32).
+            auto drawSolid = [&](uint32_t fbp, float x0, float y0, float x1, float y1, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.context.frame = {fbp, 8u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 511u, 0u, 447u};
+                sp.state.context.test = kTestAlways;
+                sp.vertices[0] = {x0, y0, 0.0, r, g, b, a, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                sp.vertices[1] = {x1, y1, 0.0, r, g, b, a, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                hw->Submit(sp);
+            };
+            drawSolid(64u, 0.0f, 0.0f, 512.0f, 448.0f, 0xCCu, 0x22u, 0x11u, 0x80u);
+            drawSolid(64u, 64.0f, 32.0f, 192.0f, 160.0f, 0x10u, 0xDDu, 0x30u, 0x80u);
+            // Draw a sharp diagonal triangle (200,100)-(264,100)-(200,164) so 2x subpixels on the diagonal differ.
+            {
+                GSPrimitiveBatch tri{};
+                tri.vertexCount = 3u;
+                tri.state.prim.type = GS_PRIM_TRIANGLE;
+                tri.state.context.frame = {64u, 8u, GS_PSM_CT32, 0u};
+                tri.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                tri.state.context.scissor = {0u, 511u, 0u, 447u};
+                tri.state.context.test = kTestAlways;
+                tri.vertices[0] = {200.0f, 100.0f, 0.0, 0xF0u, 0xF0u, 0x10u, 0x80u, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                tri.vertices[1] = {264.0f, 100.0f, 0.0, 0xF0u, 0xF0u, 0x10u, 0x80u, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                tri.vertices[2] = {200.0f, 164.0f, 0.0, 0xF0u, 0xF0u, 0x10u, 0x80u, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                hw->Submit(tri);
+            }
+
+            // 2. Busin 0 Form B linear whole-page Local->Local copy: 4 chunks of sbw=dbw=1, 64x896 (28 pages each)
+            // from fbp=64 (block 0x800, pages 64..175) to tbp=0x3000 (pages 384..495).
+            for (uint32_t chunk = 0u; chunk < 4u; ++chunk)
+            {
+                GSTransferCommand cp{};
+                cp.direction = 2u;
+                cp.bitbltbuf = {0x800u + chunk * 28u * 32u, 1u, GS_PSM_CT32,
+                                0x3000u + chunk * 28u * 32u, 1u, GS_PSM_CT32};
+                cp.trxpos = {0u, 0u, 0u, 0u, 0u};
+                cp.trxreg = {64u, 896u};
+                hw->BeginTransfer(cp);
+            }
+
+            // 3. Overwrite fbp=64 with blue, then sample 0x3000 directly back onto fbp=64 via sprites.
+            drawSolid(64u, 0.0f, 0.0f, 512.0f, 448.0f, 0x10u, 0x20u, 0xEEu, 0x80u);
+            for (int row = 0; row < 14; ++row)
+            {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.prim.tme = true;
+                sp.state.prim.fst = true;
+                sp.state.textureWidth = 1024u;
+                sp.state.textureHeight = 1024u;
+                sp.state.context.frame = {64u, 8u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 511u, 0u, 447u};
+                sp.state.context.tex0 = {0x3000u, 8u, GS_PSM_CT32, 10u, 10u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                sp.state.context.clamp = kRegionClamp512x448;
+                sp.state.context.test = kTestAlways;
+                const float y0 = static_cast<float>(row * 32);
+                const float y1 = static_cast<float>((row + 1) * 32);
+                const uint16_t v0 = static_cast<uint16_t>(row * 32 * 16);
+                const uint16_t v1 = static_cast<uint16_t>((row + 1) * 32 * 16);
+                sp.vertices[0] = {0.0f, y0, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, v0, 0};
+                sp.vertices[1] = {512.0f, y1, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 512u * 16u, v1, 0};
+                hw->Submit(sp);
+            }
+
+            // 4. Verify 2x Present preserves subpixel diagonal sharpness (would be identical 2x2 blocks if reduced to 1x).
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 64ull | (8ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (4ull << 23) | (2559ull << 32) | (447ull << 44);
+            const PresentationFrame pf = hw->Present(req);
+            t.IsTrue(pf && pf.width == 1024u && pf.height == 896u,
+                     "2x Present after direct target copy+sample produces 1024x896 frame");
+            if (pf && pf.width == 1024u && pf.height == 896u)
+            {
+                bool sawSubpixelEdge = false;
+                for (uint32_t y = 104u; y < 160u && !sawSubpixelEdge; ++y)
+                {
+                    for (uint32_t x = 204u; x < 260u; ++x)
+                    {
+                        const uint8_t *tl = &pf.pixels[(size_t(y * 2u) * pf.width + x * 2u) * 4u];
+                        const uint8_t *br = &pf.pixels[(size_t(y * 2u + 1u) * pf.width + x * 2u + 1u) * 4u];
+                        if (tl[1] > 200u && br[1] < 80u)
+                        {
+                            sawSubpixelEdge = true;
+                            break;
+                        }
+                    }
+                }
+                t.IsTrue(sawSubpixelEdge,
+                         "Direct scaled target copy+sample must preserve 2x subpixel diagonal edge without 1x reduction");
+            }
+
+            // 5. Verify 1x VRAM snapshot reflects both copied 0x3000 and sampled-back fbp=64.
+            std::vector<uint8_t> snap;
+            hw->SnapshotVram(snap);
+            const uint32_t kRed = 0x801122CCu;
+            const uint32_t kGreen = 0x8030DD10u;
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x3000u, 8u, 10u, 10u), kRed,
+                     "Form B HwCopyColor destination red pixel coherent in 1x VRAM snapshot");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x3000u, 8u, 100u, 80u), kGreen,
+                     "Form B HwCopyColor destination green pixel coherent in 1x VRAM snapshot");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 10u, 10u), kRed,
+                     "Direct target sampled red pixel matches original RTT");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 100u, 80u), kGreen,
+                     "Direct target sampled green pixel matches original RTT");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 400u, 400u), kRed,
+                     "Direct target sampled bottom-right red pixel matches original RTT");
+        });
     });
 }

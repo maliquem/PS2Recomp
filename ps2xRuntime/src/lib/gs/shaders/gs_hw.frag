@@ -52,6 +52,7 @@ layout(binding = GS_HW_SMP_BINDING) uniform sampler2D gsTexSmp;
 layout(binding = 12) uniform sampler2DArray gsHdRgbaSmp;
 layout(binding = 13) uniform sampler2DArray gsHdBc7Smp;
 layout(binding = 14, std430) readonly buffer HdMetaBuf { uvec4 hdMeta[]; };
+layout(binding = 15) uniform sampler2D gsHwTargets[4];
 #endif
 #if defined(GS_HW_TEXCACHE) && !defined(GS_HW_GAME)
 layout(binding = 8, std430) readonly buffer TexSlots { uint texSlot[]; }; // sprites at idx, triangles at 2^20 + idx
@@ -225,6 +226,58 @@ layout(location = 0, index = 0) out vec4 o0;
 layout(location = 0, index = 1) out vec4 o1;
 #endif
 
+#ifdef GS_HW_GAME
+void gsTextureHwTarget(inout GsShade s, vec2 uv, uint slotWord, int S, bool linear)
+{
+    if (((s.frameInfo >> 26u) & 1u) == 0u)
+        return;
+    uint tSlot = slotWord & 3u;
+    uint validCols = (slotWord >> 4u) & 0x1Fu;
+    uint validRows = (slotWord >> 9u) & 0x1Fu;
+    uint tfx = (s.texMeta >> 12u) & 3u;
+    uint tcc = (s.texMeta >> 14u) & 1u;
+    int texW = max(int(s.texDim & 0xFFFFu), 1);
+    int texH = max(int(s.texDim >> 16u), 1);
+    uint wrapU = s.clampLo & 3u;
+    uint wrapV = (s.clampLo >> 2u) & 3u;
+    uint minU = (s.clampLo >> 4u) & 0x3FFu;
+    uint maxU = (s.clampLo >> 14u) & 0x3FFu;
+    uint minV = ((s.clampLo >> 24u) & 0xFFu) | ((s.clampHi & 3u) << 8u);
+    uint maxV = (s.clampHi >> 2u) & 0x3FFu;
+    vec2 wrapped = vec2(gsWrapFloat(uv.x, float(texW), wrapU, minU, maxU),
+                        gsWrapFloat(uv.y, float(texH), wrapV, minV, maxV));
+    float Sf = float(S);
+    vec2 sc = wrapped * Sf;
+    ivec2 sz = ivec2(textureSize(gsHwTargets[0], 0));
+    vec2 loC = vec2(wrapU == 2u ? float(minU) * Sf : 0.0, wrapV == 2u ? float(minV) * Sf : 0.0);
+    vec2 hiC = vec2(wrapU == 2u ? float(maxU + 1u) * Sf : float(texW) * Sf,
+                    wrapV == 2u ? float(maxV + 1u) * Sf : float(texH) * Sf);
+    vec2 lim = vec2(validCols != 0u ? float(validCols * 64u) * Sf : float(sz.x),
+                    validRows != 0u ? float(validRows * 32u) * Sf : float(sz.y));
+    hiC = min(hiC, min(lim, vec2(sz)));
+    vec4 smp;
+    if (!linear)
+    {
+        ivec2 tc = clamp(ivec2(floor(sc)), ivec2(loC), max(ivec2(loC), ivec2(hiC) - 1));
+        if (tSlot == 0u) smp = texelFetch(gsHwTargets[0], tc, 0);
+        else if (tSlot == 1u) smp = texelFetch(gsHwTargets[1], tc, 0);
+        else if (tSlot == 2u) smp = texelFetch(gsHwTargets[2], tc, 0);
+        else smp = texelFetch(gsHwTargets[3], tc, 0);
+    }
+    else
+    {
+        vec2 cSc = clamp(sc, loC + 0.5, max(loC + 0.5, hiC - 0.5));
+        vec2 nuv = cSc / vec2(sz);
+        if (tSlot == 0u) smp = textureLod(gsHwTargets[0], nuv, 0.0);
+        else if (tSlot == 1u) smp = textureLod(gsHwTargets[1], nuv, 0.0);
+        else if (tSlot == 2u) smp = textureLod(gsHwTargets[2], nuv, 0.0);
+        else smp = textureLod(gsHwTargets[3], nuv, 0.0);
+    }
+    ivec4 texColor = clamp(ivec4(smp * 255.0 + 0.5), 0, 255);
+    s.color = combineTex(tfx, tcc, s.color, texColor);
+}
+#endif
+
 void main()
 {
 #ifdef GS_HW_GAME
@@ -288,6 +341,34 @@ void main()
             vec2 gradX = dFdx(texUV);
             vec2 gradY = dFdy(texUV);
             gsTextureHd(s, texUV, gradX, gradY, vDraw1.w & 0x3FFFFFFFu, kTexFilter, linear);
+        }
+        else if ((vDraw1.w & 0x40000000u) != 0u)
+        {
+            int S = int(pc.scale);
+            vec2 texUV;
+            int texW = int(s.texDim & 0xFFFFu), texH = int(s.texDim >> 16u);
+            if ((entry & 0x80000000u) != 0u)
+            {
+                if (((flags >> 23u) & 1u) != 0u)
+                    texUV = vec2(vTex.x, vTex.y) / 16.0;
+                else
+                {
+                    float invQ = 1.0 / (abs(vTex.z) > 1.0e-8 ? vTex.z : 1.0);
+                    texUV = vec2(vTex.x, vTex.y) * invQ * vec2(texW, texH);
+                }
+            }
+            else
+            {
+                SpriteDraw d = sprites[idx];
+                float Sf = float(S);
+                float sx = gl_FragCoord.x / Sf;
+                float sy = gl_FragCoord.y / Sf;
+                float uStart = float(d.uBaseFixed) / 65536.0 + (linear ? 0.5 : 0.0);
+                float texUf = uStart + (sx - float(d.drawX0) - 0.5) * (float(d.uStepFixed) / 65536.0);
+                float texVf = d.v0f + (d.v1f - d.v0f) * ((sy - float(d.unclippedY0)) * d.invH);
+                texUV = vec2(texUf, texVf);
+            }
+            gsTextureHwTarget(s, texUV, vDraw1.w, S, linear);
         }
         else if (kTexFilter == 0u || ((entry & 0x80000000u) == 0u && ((flags >> 23u) & 1u) != 0u))
         {

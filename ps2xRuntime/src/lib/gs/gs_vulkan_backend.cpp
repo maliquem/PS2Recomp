@@ -3713,6 +3713,13 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 m_hwRaster->store(cb, hwBufs, m_hwSyncs.data(), cmd.firstTile, cmd.tileCount);
             boundPipeline = nullptr;
         }
+        else if (cmd.kind == CmdKind::HwCopyColor)
+        {
+            if (scaled && m_hwRaster)
+                m_hwRaster->copyColorTarget(cb, cmd.hwBatch & 0xFFFF, (cmd.hwBatch >> 16) & 0xFFFF,
+                                            m_hwCopyRects.data() + cmd.firstTile, cmd.tileCount);
+            boundPipeline = nullptr;
+        }
         else if (cmd.kind == CmdKind::HwDecode)
         {
             if (scaled && m_hwRaster)
@@ -6891,7 +6898,13 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
             // Upload only the modified destination pages so unrelated HW targets and caches stay scaled.
             uploadCpuVramPagesUnlocked(dst);
             const size_t cmdsBefore = m_cmds.size();
-            invalidateScaledPagesUnlocked(dst);
+            for (uint32_t w = 0u; w < dst.size(); ++w)
+    {
+        for (uint64_t bits = dst[w] & m_dirty1x[w]; bits; bits &= bits - 1ull)
+            m_dirty1xBlocks[w * 64u + static_cast<uint32_t>(std::countr_zero(bits))] = 0u;
+        m_dirty1x[w] &= ~dst[w];
+    }
+    invalidateScaledPagesUnlocked(dst);
             if (m_cmds.size() > cmdsBefore)
             {
                 mergeMasks(m_cmdWritePages, dst);
@@ -6945,6 +6958,15 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
                                 command.trxpos.dsay, command.trxpos.dsax + command.trxreg.rrw - 1u,
                                 command.trxpos.dsay + command.trxreg.rrh - 1u, dst))
             setPageRange(dst, dstFirst, dstLast);
+        if (tryHwLocalCopyUnlocked(command, dst))
+        {
+            noteLocalCopyHazard();
+            trackLocalCopyUploadRectsUnlocked(command);
+            hdMirrorLocalCopyUnlocked(command);
+            m_transferState.copiedPixels = total;
+            m_transferState.direction = 3u;
+            return;
+        }
         if (noPass1xUnlocked()) // the copy reads the source's 1x pages and keeps uncovered blocks of the destination's
         {
             PageMask needReduce{};
@@ -7019,7 +7041,13 @@ void GSVulkanBackend::BeginTransfer(const GSTransferCommand &command)
         setPageRange(m_gpuReadPages, srcFirst, srcLast);
         mergeMasks(m_gpuWritePages, dst);
         mergeMasks(m_cmdWritePages, dst);
-        invalidateScaledPagesUnlocked(dst);
+        for (uint32_t w = 0u; w < dst.size(); ++w)
+    {
+        for (uint64_t bits = dst[w] & m_dirty1x[w]; bits; bits &= bits - 1ull)
+            m_dirty1xBlocks[w * 64u + static_cast<uint32_t>(std::countr_zero(bits))] = 0u;
+        m_dirty1x[w] &= ~dst[w];
+    }
+    invalidateScaledPagesUnlocked(dst);
         if (m_hwRaster || m_uiRaster || !m_drawTagHashes.empty())
             hwPagesWrittenUnlocked(dst, 2u);
         noteLocalCopyHazard();
@@ -7959,7 +7987,8 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
                                          int x1, int y1, uint32_t stagingTexOff, uint32_t stagingTexRect,
                                          uint64_t stagingHash, uint32_t stagingRrh, uint32_t &slot,
                                          const HdUvRect *uvRect, uint32_t *outHdSubRect,
-                                         uint64_t *outCanonicalKey, uint32_t *outSubDim) const
+                                         uint64_t *outCanonicalKey, uint32_t *outSubDim,
+                                         const HdUvRect *directUv) const
 {
     slot = 0u;
     m_redrawLastHdKey = 0u;
@@ -8012,7 +8041,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
     const size_t prevTexNew = m_hwTexNew.size();
     uint16_t texAlphaBounds = 0xFF00u;
     key = hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
-                                   uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds);
+                                   uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds, directUv);
     key = hwOptimizeKeyWithAlphaBounds(st, key, minVertAlpha, maxVertAlpha, texAlphaBounds,
                                        (slot & 0x80000000u) != 0u, m_texFilter);
     if (!m_hwRaster->pipeline(key) ||
@@ -8667,7 +8696,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                                               bool uiBatch, uint32_t &slot,
                                               const HdUvRect *uvRect, uint32_t *outHdSubRect,
                                               uint64_t *outCanonicalKey, uint32_t *outSubDim,
-                                              uint16_t *outAlphaBounds) const
+                                              uint16_t *outAlphaBounds,
+                                              const HdUvRect *directUv) const
 {
     m_redrawLastHdKey = 0u;
     m_redrawLastHdOrigW = 0u;
@@ -8693,6 +8723,18 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     int32_t w = 0, h = 0;
     texBlockExtent(st, w, h);
     const bool staging = (stagingTexOff & 0x80000000u) != 0u;
+    if (!uiBatch && !staging && noPass1xUnlocked())
+    {
+        uint32_t slotWord = 0u;
+        const int directSlot = hwDirectTargetSlotUnlocked(st, w, h, nullptr, directUv, &slotWord);
+        if (directSlot >= 0)
+        {
+            slot = slotWord;
+            m_hwOpen.readTargetMask |= 1u << static_cast<uint32_t>(directSlot);
+            m_hwTargets[directSlot].lastUse = ++m_hwUse;
+            return key;
+        }
+    }
     const bool isPs2 = (m_texFilter == GSTexFilter::Ps2);
     const uint32_t wrapU = static_cast<uint32_t>(c.clamp & 3u);
     const uint32_t wrapV = static_cast<uint32_t>((c.clamp >> 2u) & 3u);
@@ -9313,7 +9355,7 @@ void GSVulkanBackend::hwAddDrawUnlocked(uint32_t encodedIdx, int key, uint32_t s
 bool GSVulkanBackend::hwSplitUnlocked() const
 {
     static const bool kOn = [] { const char *v = std::getenv("PS2X_GS_HWSPLIT"); return !v || *v != '0'; }();
-    if (!kOn || m_batchHw != 1 || m_batchDraws.empty())
+    if (!kOn || m_batchHw != 1 || m_batchDraws.empty() || m_hwOpen.readTargetMask != 0u)
         return false;
     const gshw::Batch &bt = m_hwOpen;
     for (int k = 0; k < (bt.z ? 2 : 1); ++k)
@@ -9390,6 +9432,7 @@ void GSVulkanBackend::hwClearSubmissionUnlocked() const
     m_hwRuns.clear();
     m_hwDecodes.clear();
     m_hwSyncs.clear();
+    m_hwCopyRects.clear();
     m_hwEntryCount = 0u;
 }
 
@@ -9531,7 +9574,7 @@ void GSVulkanBackend::hwPlanesChangedUnlocked(const PageMask &pages, int except,
 
 // The image (color, or depth: z) that holds buffer (bp, fbw, psm): a free one when none does, else the least recently
 // used of its kind, whose newer pages go back first.
-int GSVulkanBackend::hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t psm) const
+int GSVulkanBackend::hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t psm, int protectSlot) const
 {
     const int lo = z ? gshw::kTargets : 0, hi = z ? gshw::kTargets + gshw::kZTargets : gshw::kTargets;
     int slot = -1;
@@ -9548,9 +9591,17 @@ int GSVulkanBackend::hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t
                 slot = i;
         if (slot < 0) // slot 0 of each kind always exists, so some image of the kind is in use
         {
+            const uint32_t readMask = (!z && m_batchHw == 1) ? m_hwOpen.readTargetMask : 0u;
             for (int i = lo; i < hi; ++i)
-                if (m_hwTargets[i].used && (slot < 0 || m_hwTargets[i].lastUse < m_hwTargets[slot].lastUse))
+            {
+                if (!m_hwTargets[i].used || i == protectSlot ||
+                    (!z && m_batchHw == 1 && (i == m_hwOpen.slot || (readMask & (1u << i)) != 0u)))
+                    continue;
+                if (slot < 0 || m_hwTargets[i].lastUse < m_hwTargets[slot].lastUse)
                     slot = i;
+            }
+            if (slot < 0)
+                return -1;
             PageMask all;
             all.fill(~0ull);
             hwStoreUnlocked(all, slot, -1, z ? 2 : 1);
@@ -9559,6 +9610,281 @@ int GSVulkanBackend::hwImageUnlocked(bool z, uint32_t bp, uint32_t fbw, uint32_t
     }
     m_hwTargets[slot].lastUse = ++m_hwUse;
     return slot;
+}
+
+int GSVulkanBackend::hwDirectTargetSlotUnlocked(const GSDrawState &st, int32_t texExtW, int32_t texExtH,
+                                                const PageMask *excludePages,
+                                                const HdUvRect *sampleUv,
+                                                uint32_t *outSlotWord) const
+{
+    if (!noPass1xUnlocked() || !st.prim.tme || st.overrideHdId != 0u)
+        return -1;
+    const GSContext &c = st.context;
+    if (c.tex0.psm != GS_PSM_CT32)
+        return -1;
+    const uint32_t tbw = std::max<uint32_t>(c.tex0.tbw, 1u);
+    const uint32_t fbpBlock = GSInternal::framePageBaseToBlock(c.frame.fbp);
+    if (c.tex0.tbp0 == fbpBlock)
+        return -1;
+    const uint32_t maxW = std::min(tbw * 64u, kHwImageW);
+    const int32_t rx0 = (sampleUv && sampleUv->valid) ? sampleUv->minU : 0;
+    const int32_t ry0 = (sampleUv && sampleUv->valid) ? sampleUv->minV : 0;
+    const int32_t rx1 = (sampleUv && sampleUv->valid) ? (sampleUv->maxU + 1) : texExtW;
+    const int32_t ry1 = (sampleUv && sampleUv->valid) ? (sampleUv->maxV + 1) : texExtH;
+    if (rx0 < 0 || ry0 < 0 || rx1 <= rx0 || ry1 <= ry0 ||
+        static_cast<uint32_t>(rx1) > maxW || static_cast<uint32_t>(ry1) > kHwImageH)
+        return -1;
+    for (int i = 0; i < gshw::kTargets; ++i)
+    {
+        if (m_batchHw == 1 && m_hwOpen.slot == i)
+            continue;
+        const HwTarget &t = m_hwTargets[i];
+        if (!t.used || t.psm != GS_PSM_CT32 || t.bp != c.tex0.tbp0 || t.fbw != tbw)
+            continue;
+        PageMask texPages{};
+        hwPagesUnlocked(t, rx0, ry0, rx1, ry1, texPages);
+        if (excludePages && masksOverlap(texPages, *excludePages))
+            continue;
+        if (m_batchHw == 1 && masksOverlap(texPages, m_batchWritePages))
+            continue;
+        bool ok = true;
+        bool partialBlocks = false;
+        for (size_t w = 0u; w < texPages.size() && ok; ++w)
+        {
+            const uint64_t tp = texPages[w];
+            if ((tp & ~t.fresh[w]) != 0ull || (tp & t.stalePages[w]) != 0ull)
+            {
+                ok = false;
+                break;
+            }
+            for (uint64_t bits = tp; bits; bits &= bits - 1ull)
+            {
+                const uint32_t page = static_cast<uint32_t>(w * 64u) + static_cast<uint32_t>(std::countr_zero(bits));
+                if (t.usedBlocks[page] != 0xFFFFFFFFu)
+                {
+                    partialBlocks = true;
+                    break;
+                }
+            }
+        }
+        if (ok && partialBlocks)
+        {
+            BlockMask texBlocks{};
+            stampBlockRect(GS_PSM_CT32, c.tex0.tbp0, tbw, rx0, ry0, rx1 - 1, ry1 - 1, &texBlocks);
+            for (size_t w = 0u; w < texPages.size() && ok; ++w)
+                for (uint64_t bits = texPages[w]; bits; bits &= bits - 1ull)
+                {
+                    const uint32_t page = static_cast<uint32_t>(w * 64u) + static_cast<uint32_t>(std::countr_zero(bits));
+                    if ((texBlocks[page] & ~t.usedBlocks[page]) != 0u)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+        }
+        if (ok)
+        {
+            if (outSlotWord)
+            {
+                const uint32_t validCols = std::min<uint32_t>(t.fbw, kHwImageW / 64u);
+                const uint32_t maxRows = kHwImageH / 32u;
+                const uint32_t basePage = t.bp >> 5u;
+                uint32_t validRows = static_cast<uint32_t>((ry1 + 31) / 32);
+                while (validRows < maxRows)
+                {
+                    bool rowFresh = true;
+                    for (uint32_t col = 0u; col < validCols; ++col)
+                    {
+                        const uint32_t p = (basePage + validRows * t.fbw + col) & 511u;
+                        const uint64_t bit = 1ull << (p & 63u);
+                        if ((t.fresh[p >> 6u] & bit) == 0ull || (t.stalePages[p >> 6u] & bit) != 0ull)
+                        {
+                            rowFresh = false;
+                            break;
+                        }
+                    }
+                    if (!rowFresh)
+                        break;
+                    ++validRows;
+                }
+                *outSlotWord = 0x40000000u | static_cast<uint32_t>(i & 3) |
+                               ((validCols & 0x1Fu) << 4u) | ((validRows & 0x1Fu) << 9u);
+            }
+            return i;
+        }
+    }
+    return -1;
+}
+
+bool GSVulkanBackend::tryHwLocalCopyUnlocked(const GSTransferCommand &command, const PageMask &dst) const
+{
+    if (!noPass1xUnlocked())
+        return false;
+    const uint8_t spsm = command.bitbltbuf.spsm;
+    const uint8_t dpsm = command.bitbltbuf.dpsm;
+    if (spsm != GS_PSM_CT32 || dpsm != GS_PSM_CT32 || command.trxpos.dir != 0u)
+        return false;
+    const uint32_t sbp = command.bitbltbuf.sbp;
+    const uint32_t dbp = command.bitbltbuf.dbp;
+    const uint32_t sbw = std::max<uint32_t>(command.bitbltbuf.sbw, 1u);
+    const uint32_t dbw = std::max<uint32_t>(command.bitbltbuf.dbw, 1u);
+    const uint32_t ssax = command.trxpos.ssax, ssay = command.trxpos.ssay;
+    const uint32_t dsax = command.trxpos.dsax, dsay = command.trxpos.dsay;
+    const uint32_t rrw = command.trxreg.rrw, rrh = command.trxreg.rrh;
+    if ((sbp & 31u) != 0u || (dbp & 31u) != 0u || rrw == 0u || rrh == 0u)
+        return false;
+
+    int srcSlot = -1;
+    uint32_t dstBp = 0u, dstFbw = 0u;
+    std::vector<gshw::CopyRect> rects;
+
+    // Form B: linear whole-page copy (sbw=dbw=1, 64 x 32*N pages, e.g. Busin 0's 4x 64x896 RTT copies).
+    if (sbw == 1u && dbw == 1u && ssax == 0u && dsax == 0u && (ssay & 31u) == 0u && (dsay & 31u) == 0u &&
+        rrw == 64u && (rrh & 31u) == 0u)
+    {
+        const uint32_t srcPage0 = (sbp >> 5u) + (ssay >> 5u);
+        const uint32_t dstPage0 = (dbp >> 5u) + (dsay >> 5u);
+        const uint32_t pageCount = rrh >> 5u;
+        if (srcPage0 + pageCount > 512u || dstPage0 + pageCount > 512u ||
+            (srcPage0 < dstPage0 + pageCount && dstPage0 < srcPage0 + pageCount))
+            return false;
+        for (int i = 0; i < gshw::kTargets; ++i)
+        {
+            const HwTarget &t = m_hwTargets[i];
+            if (!t.used || t.psm != GS_PSM_CT32 || t.fbw == 0u || (t.bp & 31u) != 0u)
+                continue;
+            const uint32_t tBasePage = t.bp >> 5u;
+            if (srcPage0 < tBasePage)
+                continue;
+            const uint32_t rel0 = srcPage0 - tBasePage;
+            if (dstPage0 < rel0)
+                continue;
+            const uint32_t candDstBase = dstPage0 - rel0;
+            if (candDstBase == tBasePage || candDstBase + rel0 + pageCount > 512u)
+                continue;
+            bool ok = true;
+            for (uint32_t k = 0u; k < pageCount && ok; ++k)
+            {
+                const uint32_t sp = srcPage0 + k;
+                const uint32_t w = sp >> 6u;
+                const uint64_t bit = 1ull << (sp & 63u);
+                const uint32_t rel = rel0 + k;
+                const uint32_t px = rel % t.fbw;
+                const uint32_t py = rel / t.fbw;
+                if ((t.fresh[w] & bit) == 0ull || (t.stalePages[w] & bit) != 0ull ||
+                    (px + 1u) * 64u > kHwImageW || (py + 1u) * 32u > kHwImageH)
+                    ok = false;
+            }
+            if (!ok)
+                continue;
+            srcSlot = i;
+            dstBp = candDstBase << 5u;
+            dstFbw = t.fbw;
+            for (uint32_t k = 0u; k < pageCount;)
+            {
+                const uint32_t rel = rel0 + k;
+                const uint32_t px0 = rel % dstFbw;
+                const uint32_t py = rel / dstFbw;
+                uint32_t run = 1u;
+                while (k + run < pageCount && px0 + run < dstFbw)
+                    ++run;
+                const int32_t sx = static_cast<int32_t>(px0 * 64u);
+                const int32_t sy = static_cast<int32_t>(py * 32u);
+                const int32_t rw = static_cast<int32_t>(run * 64u);
+                if (!rects.empty() && rects.back().sx == sx && rects.back().w == rw &&
+                    rects.back().sy + rects.back().h == sy)
+                    rects.back().h += 32;
+                else
+                    rects.push_back({sx, sy, sx, sy, rw, 32});
+                k += run;
+            }
+            break;
+        }
+    }
+    // Form A: page-aligned 2D rect copy between same-stride CT32 targets.
+    else if (dbw == sbw && sbp != dbp &&
+             (ssax & 63u) == 0u && (ssay & 31u) == 0u && (dsax & 63u) == 0u && (dsay & 31u) == 0u &&
+             (rrw & 63u) == 0u && (rrh & 31u) == 0u &&
+             ssax + rrw <= std::min(sbw * 64u, kHwImageW) && ssay + rrh <= kHwImageH &&
+             dsax + rrw <= std::min(dbw * 64u, kHwImageW) && dsay + rrh <= kHwImageH)
+    {
+        for (int i = 0; i < gshw::kTargets; ++i)
+        {
+            const HwTarget &t = m_hwTargets[i];
+            if (!t.used || t.psm != GS_PSM_CT32 || t.bp != sbp || t.fbw != sbw)
+                continue;
+            PageMask srcPages{};
+            hwPagesUnlocked(t, static_cast<int32_t>(ssax), static_cast<int32_t>(ssay),
+                            static_cast<int32_t>(ssax + rrw), static_cast<int32_t>(ssay + rrh), srcPages);
+            if (masksOverlap(srcPages, dst))
+                continue;
+            bool ok = true;
+            for (size_t w = 0u; w < srcPages.size() && ok; ++w)
+                if ((srcPages[w] & ~t.fresh[w]) != 0ull || (srcPages[w] & t.stalePages[w]) != 0ull)
+                    ok = false;
+            if (!ok)
+                continue;
+            srcSlot = i;
+            dstBp = dbp;
+            dstFbw = dbw;
+            rects.push_back({static_cast<int32_t>(ssax), static_cast<int32_t>(ssay),
+                             static_cast<int32_t>(dsax), static_cast<int32_t>(dsay),
+                             static_cast<int32_t>(rrw), static_cast<int32_t>(rrh)});
+            break;
+        }
+    }
+
+    if (srcSlot < 0 || rects.empty())
+        return false;
+
+    if (!m_deferredClutCmds.empty() && masksOverlap(m_deferredClutReadPages, dst))
+        flushDeferredClutsUnlocked(true);
+
+    m_hwTargets[srcSlot].lastUse = ++m_hwUse;
+    const int dstSlot = hwImageUnlocked(false, dstBp, dstFbw, GS_PSM_CT32, srcSlot);
+    if (dstSlot < 0 || dstSlot == srcSlot)
+        return false;
+
+    for (uint32_t w = 0u; w < dst.size(); ++w)
+    {
+        for (uint64_t bits = dst[w] & m_dirty1x[w]; bits; bits &= bits - 1ull)
+            m_dirty1xBlocks[w * 64u + static_cast<uint32_t>(std::countr_zero(bits))] = 0u;
+        m_dirty1x[w] &= ~dst[w];
+    }
+    invalidateScaledPagesUnlocked(dst);
+    const uint32_t firstRect = static_cast<uint32_t>(m_hwCopyRects.size());
+    m_hwCopyRects.insert(m_hwCopyRects.end(), rects.begin(), rects.end());
+    PendingCmd cmd{};
+    cmd.kind = CmdKind::HwCopyColor;
+    cmd.firstTile = firstRect;
+    cmd.tileCount = static_cast<uint32_t>(rects.size());
+    cmd.hwBatch = (dstSlot << 16) | srcSlot;
+    m_cmds.push_back(cmd);
+
+    HwTarget &dstTgt = m_hwTargets[dstSlot];
+    const uint32_t pKey = (GS_PSM_CT32 & 0x3Fu) | ((dstFbw & 0x3Fu) << 6u);
+    for (uint32_t w = 0u; w < dst.size(); ++w)
+    {
+        const uint64_t bits = dst[w];
+        if (bits == 0ull)
+            continue;
+        dstTgt.fresh[w] |= bits;
+        dstTgt.newer[w] |= bits;
+        dstTgt.stalePages[w] &= ~bits;
+        m_dirty1x[w] |= bits;
+        for (uint64_t b = bits; b; b &= b - 1ull)
+        {
+            const uint32_t page = w * 64u + static_cast<uint32_t>(std::countr_zero(b));
+            dstTgt.staleBlocks[page] = 0u;
+            dstTgt.usedBlocks[page] = 0xFFFFFFFFu;
+            m_dirty1xBlocks[page] = 0xFFFFFFFFu;
+            m_scalePages[page].pendingKey = pKey;
+        }
+    }
+    dstTgt.usedRectValid = false;
+    mergeMasks(m_cmdWritePages, dst);
+    hwPagesWrittenUnlocked(dst, 2u);
+    return true;
 }
 
 // The open raster batch takes its color image and, when it tests or writes Z, its depth image; the other images'
@@ -10457,6 +10783,59 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             statClose(texHazard ? kCloseTex : kCloseFrame);
             closeTileBatchUnlocked();
         }
+        HdUvRect directUv{};
+        if (noPass1x && usesVramTex && ctx.tex0.psm == GS_PSM_CT32 && !fieldBlend)
+        {
+            const uint8_t wu = static_cast<uint8_t>(ctx.clamp & 3u);
+            const uint8_t wv = static_cast<uint8_t>((ctx.clamp >> 2u) & 3u);
+            if (wu <= 2u && wv <= 2u)
+            {
+                const float uA = u0f + static_cast<float>(drawX0 - unclippedX0) * duPerPx;
+                const float uB = u0f + static_cast<float>(drawX1 + 1 - unclippedX0) * duPerPx;
+                const float vA = v0f + (v1f - v0f) * (static_cast<float>(drawY0 - unclippedY0) * invH);
+                const float vB = v0f + (v1f - v0f) * (static_cast<float>(drawY1 + 1 - unclippedY0) * invH);
+                float uLo = std::min(uA, uB), uHi = std::max(uA, uB);
+                float vLo = std::min(vA, vB), vHi = std::max(vA, vB);
+                if (wu == 2u)
+                {
+                    const float minU = static_cast<float>((ctx.clamp >> 4u) & 0x3FFu);
+                    const float maxU = static_cast<float>(((ctx.clamp >> 14u) & 0x3FFu) + 1u);
+                    uLo = std::clamp(uLo, minU, maxU);
+                    uHi = std::clamp(uHi, minU, maxU);
+                }
+                else if (wu == 1u)
+                {
+                    uLo = std::clamp(uLo, 0.0f, static_cast<float>(texW));
+                    uHi = std::clamp(uHi, 0.0f, static_cast<float>(texW));
+                }
+                if (wv == 2u)
+                {
+                    const float minV = static_cast<float>((ctx.clamp >> 24u) & 0x3FFu);
+                    const float maxV = static_cast<float>(((ctx.clamp >> 34u) & 0x3FFu) + 1u);
+                    vLo = std::clamp(vLo, minV, maxV);
+                    vHi = std::clamp(vHi, minV, maxV);
+                }
+                else if (wv == 1u)
+                {
+                    vLo = std::clamp(vLo, 0.0f, static_cast<float>(texH));
+                    vHi = std::clamp(vHi, 0.0f, static_cast<float>(texH));
+                }
+                if (uLo >= 0.0f && vLo >= 0.0f && uHi <= static_cast<float>(texW) && vHi <= static_cast<float>(texH))
+                {
+                    directUv.valid = true;
+                    directUv.minU = static_cast<int32_t>(std::floor(uLo + 1e-4f));
+                    directUv.maxU = std::max(directUv.minU, static_cast<int32_t>(std::ceil(uHi - 1e-4f)) - 1);
+                    directUv.minV = static_cast<int32_t>(std::floor(vLo + 1e-4f));
+                    directUv.maxV = std::max(directUv.minV, static_cast<int32_t>(std::ceil(vHi - 1e-4f)) - 1);
+                }
+            }
+        }
+        const int directTexSlot =
+            (noPass1x && usesVramTex) ? hwDirectTargetSlotUnlocked(state, texExtW, texExtH, &fbPages, &directUv) : -1;
+        if (directTexSlot >= 0)
+            m_hwTargets[directTexSlot].lastUse = ++m_hwUse;
+        PageMask deferredTexReduce{};
+        bool hasDeferredTexReduce = false;
         if (noPass1x && usesVramTex && maskOverlapsRange(m_dirty1x, texFirst, texLast))
         {
             bool any = false;
@@ -10464,11 +10843,23 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                                                               m_dirty1x, m_dirty1xBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
                                                               std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, any);
             if (any)
-                reduceUnlocked(tex, kRTex);
+            {
+                if (directTexSlot >= 0)
+                {
+                    deferredTexReduce = tex;
+                    hasDeferredTexReduce = true;
+                }
+                else
+                {
+                    reduceUnlocked(tex, kRTex);
+                }
+            }
         }
         recordSceneDepthAndFogDrawUnlocked(batch, fbpBlock, static_cast<uint64_t>(std::max(drawW, 1)) * std::max(drawH, 1));
         hwKey = hwBeginDrawUnlocked(state, v1.a, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
-                                    hwSlot, &spriteUv, &hdSubRect, &hdCanonKey, &hdSubDim);
+                                    hwSlot, &spriteUv, &hdSubRect, &hdCanonKey, &hdSubDim, &directUv);
+        if (hwKey < 0 && hasDeferredTexReduce)
+            reduceUnlocked(deferredTexReduce, kRTex);
     }
 
     auto resolveSpriteSubRect = [&](uint32_t slotVal, uint32_t subRect, uint32_t subDim,
@@ -11005,6 +11396,12 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
             statClose(texHazard ? kCloseTex : kCloseFrame);
             closeTileBatchUnlocked();
         }
+        const int directTexSlot =
+            (noPass1x && state.prim.tme) ? hwDirectTargetSlotUnlocked(state, texExtW, texExtH, &fbPages) : -1;
+        if (directTexSlot >= 0)
+            m_hwTargets[directTexSlot].lastUse = ++m_hwUse;
+        PageMask deferredTexReduce{};
+        bool hasDeferredTexReduce = false;
         if (noPass1x && state.prim.tme && maskOverlapsRange(m_dirty1x, texFirst, texLast))
         {
             bool any = false;
@@ -11012,7 +11409,17 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
                                                               m_dirty1x, m_dirty1xBlocks, ctx.tex0.psm, ctx.tex0.tbp0,
                                                               std::max<uint32_t>(ctx.tex0.tbw, 1u), 0, 0, texExtW - 1, texExtH - 1, any);
             if (any)
-                reduceUnlocked(tex, kRTex);
+            {
+                if (directTexSlot >= 0)
+                {
+                    deferredTexReduce = tex;
+                    hasDeferredTexReduce = true;
+                }
+                else
+                {
+                    reduceUnlocked(tex, kRTex);
+                }
+            }
         }
         uint64_t triCanonKey = 0u;
         recordSceneDepthAndFogDrawUnlocked(
@@ -11032,6 +11439,8 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         }
         hwKey = hwBeginDrawUnlocked(state, triMinA, triMaxA, maxX, maxY, 0u, 0u, 0u, 0u, hwSlot,
                                     &triUv, &triSubRect, &triCanonKey, &triSubDim);
+        if (hwKey < 0 && hasDeferredTexReduce)
+            reduceUnlocked(deferredTexReduce, kRTex);
         if (state.overrideHdId == 0u && state.drawTag == GSDrawTag::Background && triCanonKey != 0u &&
             m_frameBgPs2tKeys.size() < 16u &&
             std::find(m_frameBgPs2tKeys.begin(), m_frameBgPs2tKeys.end(), triCanonKey) == m_frameBgPs2tKeys.end())
