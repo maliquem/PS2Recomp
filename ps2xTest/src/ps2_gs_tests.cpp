@@ -8231,5 +8231,86 @@ void register_ps2_gs_tests()
                 t.IsTrue(allMatch, "DecodeTextureRectToRgba32 matches ReadTextureDirect for every pixel");
             }
         });
+
+        tc.Run("GSVulkanBackend REGION_CLAMP/REGION_REPEAT texBlockExtent prevents false page wraparound splits", [](TestCase &t)
+        {
+            auto hw = GSVulkanBackend::CreateIfAvailable();
+            if (!hw)
+                return;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            hw->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            hw->SetRenderScale(2u, GSScaleMode::Hardware);
+
+            // Busin 0 pattern: fbp=64 (pages 64..175), texture at tbp0=0x3000 (page 384), TEX0 1024x1024
+            // clamped to 512x448 via REGION_CLAMP (pages 384..495, disjoint from fbp=64).
+            const uint32_t kTexColor = 0x80336699u;
+            std::vector<uint8_t> fill(512u * 448u * 4u);
+            for (size_t i = 0; i < fill.size(); i += 4u)
+                std::memcpy(&fill[i], &kTexColor, 4u);
+            GSTransferCommand tr{};
+            tr.direction = 0u;
+            tr.bitbltbuf = {0u, 0u, 0u, 0x3000u, 8u, GS_PSM_CT32};
+            tr.trxpos = {0u, 0u, 0u, 0u, 0u};
+            tr.trxreg = {512u, 448u};
+            hw->BeginTransfer(tr);
+            hw->UploadImage(fill.data(), static_cast<uint32_t>(fill.size()));
+
+            const uint64_t kRegionClamp512x448 =
+                2ull | (2ull << 2u) | (511ull << 14u) | (447ull << 34u);
+            const uint64_t kTestAlways = (1ull << 16u) | (1ull << 17u);
+            const uint64_t batchesBefore = hw->RasterBatchesForTests();
+            for (int row = 0; row < 14; ++row)
+            {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.prim.tme = true;
+                sp.state.prim.fst = true;
+                sp.state.textureWidth = 1024u;
+                sp.state.textureHeight = 1024u;
+                sp.state.context.frame = {64u, 8u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 511u, 0u, 447u};
+                sp.state.context.tex0 = {0x3000u, 8u, GS_PSM_CT32, 10u, 10u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                sp.state.context.clamp = kRegionClamp512x448;
+                sp.state.context.test = kTestAlways;
+                const float y0 = static_cast<float>(row * 32);
+                const float y1 = static_cast<float>((row + 1) * 32);
+                const uint16_t v0 = static_cast<uint16_t>(row * 32 * 16);
+                const uint16_t v1 = static_cast<uint16_t>((row + 1) * 32 * 16);
+                sp.vertices[0] = {0.0f, y0, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0u, v0, 0};
+                sp.vertices[1] = {64.0f, y1, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 64u * 16u, v1, 0};
+                hw->Submit(sp);
+            }
+            // Also verify REGION_REPEAT (mask=31, fix=0 -> 32x32) does not wrap into fbp=64.
+            {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.prim.tme = true;
+                sp.state.prim.fst = true;
+                sp.state.textureWidth = 1024u;
+                sp.state.textureHeight = 1024u;
+                sp.state.context.frame = {64u, 8u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 511u, 0u, 447u};
+                sp.state.context.tex0 = {0x3000u, 8u, GS_PSM_CT32, 10u, 10u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                sp.state.context.clamp = 3ull | (3ull << 2u) | (31ull << 4u) | (31ull << 24u);
+                sp.state.context.test = kTestAlways;
+                sp.vertices[0] = {64.0f, 0.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 0, 0, 0};
+                sp.vertices[1] = {96.0f, 32.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f, 32 * 16, 32 * 16, 0};
+                hw->Submit(sp);
+            }
+            std::vector<uint8_t> snap;
+            hw->SnapshotVram(snap);
+            t.Equals(hw->RasterBatchesForTests() - batchesBefore, 1ull,
+                     "REGION_CLAMP 512x448 and REGION_REPEAT 32x32 on tbp0=0x3000 must stay in 1 batch without wrapping into fbp=64");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 10u, 10u), kTexColor,
+                     "REGION_CLAMP first tile pixel matches source");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 10u, 420u), kTexColor,
+                     "REGION_CLAMP bottom tile pixel matches source");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0x800u, 8u, 70u, 10u), kTexColor,
+                     "REGION_REPEAT tile pixel matches source");
+        });
     });
 }

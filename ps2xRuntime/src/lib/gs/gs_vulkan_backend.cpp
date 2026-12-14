@@ -2571,7 +2571,7 @@ void texBlockExtent(const GSDrawState &st, int32_t &w, int32_t &h)
     const uint32_t clampHi = static_cast<uint32_t>(st.context.clamp >> 32u);
     auto ext = [](int size, uint32_t mode, uint32_t mn, uint32_t mx) -> int32_t {
         const int e = mode == 2u ? static_cast<int>(mx) + 1 : mode == 3u ? static_cast<int>(mn | mx) + 1 : size;
-        return std::clamp(std::max(size, e), 1, 1024);
+        return std::clamp(e, 1, 1024);
     };
     w = ext(st.textureWidth, clampLo & 3u, (clampLo >> 4u) & 0x3FFu, (clampLo >> 14u) & 0x3FFu);
     h = ext(st.textureHeight, (clampLo >> 2u) & 3u, ((clampLo >> 24u) & 0xFFu) | ((clampHi & 3u) << 8u),
@@ -7788,9 +7788,11 @@ GSDrawTag GSVulkanBackend::classifyBatchDrawTagUnlocked(const GSPrimitiveBatch &
         if (!samplesRenderTarget)
         {
             uint32_t t0 = 0u, t1 = 0u;
+            int32_t texExtW = 0, texExtH = 0;
+            texBlockExtent(st, texExtW, texExtH);
             computePsmPageRange(ctx.tex0.psm, ctx.tex0.tbp0, std::max<uint32_t>(ctx.tex0.tbw, 1u), 0u, 0u,
-                                std::max<uint32_t>(st.textureWidth, 1u) - 1u,
-                                std::max<uint32_t>(st.textureHeight, 1u) - 1u, t0, t1);
+                                static_cast<uint32_t>(std::max(texExtW - 1, 0)),
+                                static_cast<uint32_t>(std::max(texExtH - 1, 0)), t0, t1);
             if (maskOverlapsRange(m_drawTagGpuWrittenPages, t0, t1) || maskOverlapsRange(m_batchWritePages, t0, t1))
                 samplesRenderTarget = true;
         }
@@ -8560,15 +8562,15 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
     if (st.prim.tme && (stagingTexOff & 0x80000000u) == 0u)
     {
         outUsesVramTex = true;
-        const uint32_t maxU = static_cast<uint32_t>(std::max<int>(st.textureWidth - 1, 0));
-        const uint32_t maxV = static_cast<uint32_t>(std::max<int>(st.textureHeight - 1, 0));
+        int32_t texExtW = 0, texExtH = 0;
+        texBlockExtent(st, texExtW, texExtH);
+        const uint32_t maxU = static_cast<uint32_t>(std::max(texExtW - 1, 0));
+        const uint32_t maxV = static_cast<uint32_t>(std::max(texExtH - 1, 0));
         computePsmPageRange(c.tex0.psm, c.tex0.tbp0, std::max<uint32_t>(c.tex0.tbw, 1u), 0u, 0u,
                             maxU, maxV, outTexFirst, outTexLast);
         materializeDeferredUploadsUnlocked(outTexFirst, outTexLast, false);
         if (noPass1xUnlocked() && maskOverlapsRange(m_dirty1x, outTexFirst, outTexLast))
         {
-            int32_t texExtW = 0, texExtH = 0;
-            texBlockExtent(st, texExtW, texExtH);
             bool any = false;
             const PageMask tex = filterPagesByBlockRectCached(m_blockFootprintCache,
                                                               m_dirty1x, m_dirty1xBlocks, c.tex0.psm, c.tex0.tbp0,
@@ -10347,6 +10349,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
     uint64_t stagingHash = 0u;
     bool usesVramTex = false;
     uint32_t texFirst = 0u, texLast = 0u;
+    int32_t texExtW = 0, texExtH = 0;
     const bool uiSepActive = uiSeparationActiveUnlocked();
     const bool wantsUiOnly =
         uiSepActive && state.drawTag == GSDrawTag::Ui && canRouteToUiPlaneUnlocked(state, fbpBlock);
@@ -10402,9 +10405,10 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
         if ((stagingTexOff & 0x80000000u) == 0u && state.overrideHdId == 0u)
         {
             usesVramTex = true;
+            texBlockExtent(state, texExtW, texExtH);
             computePsmPageRange(ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, 0u, 0u,
-                                static_cast<uint32_t>(std::max(texW - 1, 0)),
-                                static_cast<uint32_t>(std::max(texH - 1, 0)), texFirst, texLast);
+                                static_cast<uint32_t>(std::max(texExtW - 1, 0)),
+                                static_cast<uint32_t>(std::max(texExtH - 1, 0)), texFirst, texLast);
             materializeDeferredUploadsUnlocked(texFirst, texLast, false);
         }
     }
@@ -10440,9 +10444,6 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
             if (!ctx.zbuf.zmask)
                 materializeDeferredUploadsUnlocked(zFirst, zLast, false);
         }
-        int32_t texExtW = 0, texExtH = 0;
-        if (noPass1x && usesVramTex)
-            texBlockExtent(state, texExtW, texExtH);
         bool texHazard =
             usesVramTex && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
         if (texHazard && noPass1x && m_batchHw == 1)
@@ -10952,11 +10953,13 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
     }
 
     uint32_t texFirst = 0u, texLast = 0u;
+    int32_t texExtW = 0, texExtH = 0;
     if (state.prim.tme)
     {
+        texBlockExtent(state, texExtW, texExtH);
         computePsmPageRange(ctx.tex0.psm, ctx.tex0.tbp0, ctx.tex0.tbw, 0u, 0u,
-                            static_cast<uint32_t>(std::max<int>(state.textureWidth - 1, 0)),
-                            static_cast<uint32_t>(std::max<int>(state.textureHeight - 1, 0)), texFirst, texLast);
+                            static_cast<uint32_t>(std::max(texExtW - 1, 0)),
+                            static_cast<uint32_t>(std::max(texExtH - 1, 0)), texFirst, texLast);
         materializeDeferredUploadsUnlocked(texFirst, texLast, false);
     }
 
@@ -10989,9 +10992,6 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
             if (!ctx.zbuf.zmask)
                 materializeDeferredUploadsUnlocked(zFirst, zLast, false);
         }
-        int32_t texExtW = 0, texExtH = 0;
-        if (noPass1x && state.prim.tme)
-            texBlockExtent(state, texExtW, texExtH);
         bool texHazard =
             state.prim.tme && maskOverlapsRange(noPass1x ? m_batchWritePages : m_batchOwnWritePages, texFirst, texLast);
         if (texHazard && noPass1x && m_batchHw == 1)
