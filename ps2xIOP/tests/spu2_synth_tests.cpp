@@ -407,6 +407,71 @@ namespace
             check(allZero, "stopped voice 1/3 with pitch=0 must still zero capture RAM at 0x" + std::to_string(base));
         }
     }
+
+    void testIdleReverbAndActiveMask()
+    {
+        // 1) After silent idle (triggers the 64-tick all-zero RAM idle-reverb fast-path), waking up with
+        //    a note must produce the exact same PCM as a synth whose reverb never entered idle-skip
+        //    (same hall config, same phase after 512 samples).
+        auto idleS = makeSynth();
+        setHall(*idleS);
+        idleS->render(512u); // >= 64 silent ticks on zeroed work area -> enters idle-skip
+        bool idleSilent = true;
+        for (int16_t v : idleS->output(0))
+            idleSilent = idleSilent && v == 0;
+        check(idleSilent, "idle hall reverb produces exact silence");
+        idleS->clearOutput();
+
+        // Control synth: identical hall config, but write a tiny sentinel into an unused core-1-overlapping
+        // or DMA-invalidated pattern? Better: disable idle-skip by putting core 1 ESA/EEA overlapping core 0
+        // with core 1 fxEnable=0 and evol=0 so core 1 never writes RAM, forcing core 0 to run the full loop.
+        auto refS = makeSynth();
+        setHall(*refS);
+        w(*refS, 0x400u + 0x2E0u, 0xEu);
+        w(*refS, 0x400u + 0x2E2u, 0xC810u);
+        w(*refS, 0x400u + 0x33Cu, 0xEu);
+        w(*refS, 0x400u + 0x19Au, 0xC000u); // core 1 fxEnable=0
+        refS->render(512u);
+        refS->clearOutput();
+
+        upload(*idleS, 0u, 0x07u, kFlat);
+        upload(*refS, 0u, 0x07u, kFlat);
+        setVoice(*idleS, 0u, 0u, 0u);
+        setVoice(*refS, 0u, 0u, 0u);
+        keyOn(*idleS, 0u, 1u);
+        keyOn(*refS, 0u, 1u);
+        idleS->render(4096u);
+        refS->render(4096u);
+        check(idleS->output(0) == refS->output(0), "waking hall reverb after idle-skip is sample-exact");
+
+        // 2) DMA write into the reverb work area must invalidate idle-skip immediately (even with silent input).
+        auto dmaS = makeSynth();
+        setHall(*dmaS);
+        dmaS->render(256u); // enters idle-skip
+        dmaS->clearOutput();
+        std::vector<int16_t> impulseArea(0x37F0u, int16_t{0x3000});
+        w(*dmaS, 0x1A8u, 0xEu);
+        w(*dmaS, 0x1AAu, 0xC810u);
+        dmaS->dmaWrite(0, reinterpret_cast<const uint8_t *>(impulseArea.data()),
+                       static_cast<uint32_t>(impulseArea.size() * 2u));
+        dmaS->render(256u);
+        const bool anyWetAfterDma = std::any_of(dmaS->output(0).begin(), dmaS->output(0).end(),
+                                                [](int16_t x) { return x != 0; });
+        check(anyWetAfterDma, "DMA write into reverb work area wakes reverb out of idle-skip");
+
+        // 3) Stopped non-capture voice with pitch=0 dropped from activeMask must still wake on keyOn.
+        auto maskS = makeSynth();
+        upload(*maskS, 0u, 0x07u, kFlat);
+        w(*maskS, 5u * 0x10u + 0x4u, 0u); // voice 5 pitch = 0
+        maskS->render(512u);              // voice 5 enters activeMask skip
+        setVoice(*maskS, 0u, 5u, 0u);
+        keyOn(*maskS, 0u, 1u << 5u);
+        maskS->clearOutput();
+        maskS->render(128u);
+        const bool woke = std::any_of(maskS->output(0).begin(), maskS->output(0).end(),
+                                      [](int16_t x) { return x != 0; });
+        check(woke, "voice dropped from activeMask wakes cleanly on keyOn");
+    }
 }
 
 int main()
@@ -420,6 +485,7 @@ int main()
     testMusicClock();
     testStatxResetAndDreq();
     testStoppedCaptureVoicesZeroRam();
+    testIdleReverbAndActiveMask();
     if (g_failed != 0)
     {
         std::cout << g_failed << " spu2 synth checks failed\n";

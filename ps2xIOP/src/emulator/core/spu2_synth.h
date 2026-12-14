@@ -179,7 +179,7 @@ namespace ps2x::iop::detail
         void ramWrite(uint32_t halfword, int16_t value) noexcept;
 
         void loadConfig();
-        void tick();
+        void tick(uint32_t activeMask[kCoreCount]);
         void stepVoice(uint32_t core, uint32_t index, int32_t &outL, int32_t &outR);
         void incrementNax(Voice &voice);
         void raiseIrq(uint32_t core);
@@ -200,10 +200,15 @@ namespace ps2x::iop::detail
         uint32_t m_musicAcc = 0u;
         bool m_irq = false;
         bool m_reverbEnabled = true;
-        // Host-only cache for ADPCM block loop flags (kept outside m_cores so savestate layout stays unchanged).
+        // Host-only cache for ADPCM block loop flags and idle reverb (kept outside m_cores so savestate layout stays unchanged).
         uint32_t m_ramWriteGen = 1u;
+        uint32_t m_extRamWriteGen = 1u;
         uint32_t m_voiceLoopBlock[kCoreCount][kVoicesPerCore]{};
         uint32_t m_voiceLoopGen[kCoreCount][kVoicesPerCore]{};
+        uint32_t m_reverbSilentTicks[kCoreCount][kBusCount]{};
+        uint32_t m_reverbRamGen[kCoreCount]{};
+        uint64_t m_reverbCfgKey[kCoreCount]{};
+        bool m_reverbAreaOverlap = false;
 
         // PS2X_SPU2_TRACE=<file>: every register write, DMA and render call goes to the file, for the
         // offline replayer (tests/spu2_trace_replay.cpp). Format: one tag byte per event, then

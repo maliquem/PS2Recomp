@@ -5,6 +5,7 @@
 #include "spu2_synth.h"
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -274,6 +275,55 @@ namespace ps2x::iop::detail
                 core.noiseOut = (core.noiseOut << 1) | kAdd[(core.noiseOut >> 10) & 63u];
             }
         }
+
+        uint64_t hashReverbConfig(const auto &cfg, bool reverbEnabled)
+        {
+            const auto mix = [](uint64_t h, uint32_t v) { return (h ^ v) * 0x100000001b3ull; };
+            uint64_t h = 0xcbf29ce484222325ull;
+            h = mix(h, cfg.esa);
+            h = mix(h, cfg.eea);
+            h = mix(h, (cfg.fxEnable ? 1u : 0u) | (reverbEnabled ? 2u : 0u));
+            h = mix(h, static_cast<uint32_t>(cfg.evol[0]));
+            h = mix(h, static_cast<uint32_t>(cfg.evol[1]));
+            h = mix(h, static_cast<uint32_t>(cfg.iirVol));
+            h = mix(h, static_cast<uint32_t>(cfg.wallVol));
+            h = mix(h, static_cast<uint32_t>(cfg.apf1Vol));
+            h = mix(h, static_cast<uint32_t>(cfg.apf2Vol));
+            for (uint32_t i = 0; i < 4u; ++i)
+                h = mix(h, static_cast<uint32_t>(cfg.combVol[i]));
+            for (uint32_t ch = 0; ch < 2u; ++ch)
+            {
+                const auto &s = cfg.side[ch];
+                h = mix(h, s.sameSrc);
+                h = mix(h, s.sameDst);
+                h = mix(h, s.diffSrc);
+                h = mix(h, s.diffDst);
+                for (uint32_t i = 0; i < 4u; ++i)
+                    h = mix(h, s.comb[i]);
+                h = mix(h, s.apf1Src);
+                h = mix(h, s.apf1Dst);
+                h = mix(h, s.apf2Src);
+                h = mix(h, s.apf2Dst);
+                h = mix(h, static_cast<uint32_t>(s.inCoef));
+            }
+            return h;
+        }
+
+        bool isAllZeroBytes(const uint8_t *data, size_t size)
+        {
+            size_t off = 0u;
+            for (; off + 8u <= size; off += 8u)
+            {
+                uint64_t w64 = 0u;
+                std::memcpy(&w64, data + off, 8u);
+                if (w64 != 0u)
+                    return false;
+            }
+            for (; off < size; ++off)
+                if (data[off] != 0u)
+                    return false;
+            return true;
+        }
     }
 
     std::array<int16_t, 4> Spu2Synth::interpolationRow(uint32_t phase)
@@ -335,7 +385,14 @@ namespace ps2x::iop::detail
         ++m_ramWriteGen;
         if (m_ramWriteGen == 0u)
             m_ramWriteGen = 1u;
+        ++m_extRamWriteGen;
+        if (m_extRamWriteGen == 0u)
+            m_extRamWriteGen = 1u;
         std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
+        std::memset(m_reverbSilentTicks, 0, sizeof(m_reverbSilentTicks));
+        std::memset(m_reverbRamGen, 0, sizeof(m_reverbRamGen));
+        std::memset(m_reverbCfgKey, 0, sizeof(m_reverbCfgKey));
+        m_reverbAreaOverlap = false;
     }
 
     void Spu2Synth::clearOutput()
@@ -354,8 +411,12 @@ namespace ps2x::iop::detail
     void Spu2Synth::ramWrite(uint32_t halfword, int16_t value) noexcept
     {
         const uint32_t hw = halfword & kRamHalfwordMask;
+        int16_t prev = 0;
+        std::memcpy(&prev, m_ram.data() + hw * 2u, 2u);
+        if (prev == value)
+            return;
         std::memcpy(m_ram.data() + hw * 2u, &value, 2u);
-        if (hw >= 0x1000u && (hw & 7u) == 0u)
+        if (hw >= 0x2000u && (hw & 7u) == 0u)
         {
             ++m_ramWriteGen;
             if (m_ramWriteGen == 0u)
@@ -499,6 +560,12 @@ namespace ps2x::iop::detail
         case kTsa + 2u: core.tsa = (core.tsa & 0x000F0000u) | value; return;
         case kPioData:
             ramWrite(core.tsa, static_cast<int16_t>(value));
+            ++m_extRamWriteGen;
+            if (m_extRamWriteGen == 0u)
+            {
+                m_extRamWriteGen = 1u;
+                std::memset(m_reverbRamGen, 0, sizeof(m_reverbRamGen));
+            }
             core.tsa = (core.tsa + 1u) & kRamHalfwordMask;
             return;
         case kAdmas:
@@ -538,6 +605,12 @@ namespace ps2x::iop::detail
         {
             m_ramWriteGen = 1u;
             std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
+        }
+        ++m_extRamWriteGen;
+        if (m_extRamWriteGen == 0u)
+        {
+            m_extRamWriteGen = 1u;
+            std::memset(m_reverbRamGen, 0, sizeof(m_reverbRamGen));
         }
         core.tsa = (core.tsa + (byteSize / 2u)) & kRamHalfwordMask;
         // A transfer into a reverb work area is the game clearing it: clear the other buses' copies too.
@@ -618,7 +691,10 @@ namespace ps2x::iop::detail
     void Spu2Synth::clearPrivateReverb(uint32_t core)
     {
         for (int bus = 1; bus < kBusCount; ++bus)
+        {
             m_reverbRam[core * kBusCount + static_cast<uint32_t>(bus)].clear();
+            m_reverbSilentTicks[core][static_cast<size_t>(bus)] = 0u;
+        }
     }
 
     void Spu2Synth::raiseIrq(uint32_t core)
@@ -673,7 +749,17 @@ namespace ps2x::iop::detail
                            {high32(kComb1RSrc), high32(kComb2RSrc), high32(kComb3RSrc), high32(kComb4RSrc)},
                            high32(kApf1RDst) - high32(kApf1Size), high32(kApf1RDst),
                            high32(kApf2RDst) - high32(kApf2Size), high32(kApf2RDst), vol(kInCoefR)};
+            const uint64_t revKey = hashReverbConfig(cfg, m_reverbEnabled);
+            if (revKey != m_reverbCfgKey[c])
+            {
+                m_reverbCfgKey[c] = revKey;
+                std::memset(m_reverbSilentTicks[c], 0, sizeof(m_reverbSilentTicks[c]));
+            }
         }
+        const uint32_t s0 = m_cfg[0].esa & 0x3FFFFFu, e0 = (m_cfg[0].eea & 0x3FFFFFu) | 0xFFFFu;
+        const uint32_t s1 = m_cfg[1].esa & 0x3FFFFFu, e1 = (m_cfg[1].eea & 0x3FFFFFu) | 0xFFFFu;
+        m_reverbAreaOverlap = (e0 >= kRamHalfwords) || (e1 >= kRamHalfwords) ||
+                              ((s0 < e0) && (s1 < e1) && (s0 <= e1) && (s1 <= e0));
     }
 
     void Spu2Synth::incrementNax(Voice &voice)
@@ -706,7 +792,7 @@ namespace ps2x::iop::detail
         const bool needRefill = static_cast<int32_t>(voice.decWrite - voice.decRead) <= 12;
         if (needRefill || !voice.loopMode)
         {
-            if (block >= 0x1000u && m_voiceLoopBlock[c][index] == block && m_voiceLoopGen[c][index] == m_ramWriteGen)
+            if (block >= 0x2000u && m_voiceLoopBlock[c][index] == block && m_voiceLoopGen[c][index] == m_ramWriteGen)
             {
                 if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
                     voice.lsa = block;
@@ -714,7 +800,7 @@ namespace ps2x::iop::detail
             else
             {
                 voice.loopFlags = static_cast<uint8_t>(static_cast<uint16_t>(ramRead(block)) >> 8u); // 1 end, 2 repeat, 4 loop start
-                if (block >= 0x1000u)
+                if (block >= 0x2000u)
                 {
                     m_voiceLoopBlock[c][index] = block;
                     m_voiceLoopGen[c][index] = m_ramWriteGen;
@@ -812,8 +898,16 @@ namespace ps2x::iop::detail
         {
             auto &buf = m_reverbRam[c * kBusCount + static_cast<uint32_t>(bus)];
             if (buf.size() != size)
+            {
                 buf.assign(size, 0);
+                m_reverbSilentTicks[c][static_cast<size_t>(bus)] = 0u;
+            }
             area = buf.data();
+        }
+        else if (m_reverbRamGen[c] != m_extRamWriteGen)
+        {
+            m_reverbRamGen[c] = m_extRamWriteGen;
+            m_reverbSilentTicks[c][0] = 0u;
         }
         const uint32_t r = m_busTicks[static_cast<size_t>(bus)] & 1u;
         const int64_t base = rv.areaPos < size ? rv.areaPos : rv.areaPos % size; // the game may have shrunk the area
@@ -825,6 +919,15 @@ namespace ps2x::iop::detail
             rv.down[1][rv.pos] = rv.down[1][rv.pos | 64u] = static_cast<int16_t>(clamp16(in[1]));
             rv.up[0][rv.pos] = rv.up[0][rv.pos | 64u] = 0;
             rv.up[1][rv.pos] = rv.up[1][rv.pos | 64u] = 0;
+            rv.pos = (rv.pos + 1u) & 63u;
+            m_reverbSilentTicks[c][static_cast<size_t>(bus)] = 0u;
+            return;
+        }
+        const bool canIdleSkip = (bus != 0) || (!m_reverbAreaOverlap && start >= 0x2000u && end < kRamHalfwords);
+        const uint32_t idleThresh = size * 2u + 128u;
+        uint32_t &silentTicks = m_reverbSilentTicks[c][static_cast<size_t>(bus)];
+        if (canIdleSkip && (in[0] | in[1]) == 0 && silentTicks >= idleThresh)
+        {
             rv.pos = (rv.pos + 1u) & 63u;
             return;
         }
@@ -889,10 +992,24 @@ namespace ps2x::iop::detail
         rv.pos = (rv.pos + 1u) & 63u;
         out[0] = reverbFilter(rv.up[0], rv.pos, 2);
         out[1] = reverbFilter(rv.up[1], rv.pos, 2);
+        if (!canIdleSkip || (in[0] | in[1] | out[0] | out[1]) != 0 || (same | diff | wet | apf1 | apf2) != 0)
+        {
+            silentTicks = 0u;
+            return;
+        }
+        if (silentTicks >= idleThresh)
+            return;
+        ++silentTicks;
+        if (silentTicks == 64u)
+        {
+            const uint8_t *rawArea = area ? reinterpret_cast<const uint8_t *>(area) : (m_ram.data() + start * 2u);
+            if (isAllZeroBytes(rawArea, static_cast<size_t>(size) * 2u))
+                silentTicks = idleThresh;
+        }
     }
 
     // One 48 kHz sample of both cores (PCSX2 spu2Mix / MixCore), with the mix kept apart per bus.
-    void Spu2Synth::tick()
+    void Spu2Synth::tick(uint32_t activeMask[kCoreCount])
     {
         bool musicTick = true;
         if (m_musicRatio < 0x10000u)
@@ -942,6 +1059,7 @@ namespace ps2x::iop::detail
                 }
                 core.endx &= ~core.keyOn;
                 core.keyOn = core.keyOff = 0u;
+                activeMask[c] = 0x00FFFFFFu;
             }
 
             if ((core.mvol[0].reg & 0x8000u) != 0u)
@@ -952,8 +1070,9 @@ namespace ps2x::iop::detail
 
             const bool anyIrq = m_cfg[0].irqEnable || m_cfg[1].irqEnable;
             int32_t dry[kBusCount][2] = {}, wet[kBusCount][2] = {};
-            for (uint32_t v = 0; v < kVoicesPerCore; ++v)
+            for (uint32_t mask = activeMask[c]; mask != 0u; mask &= mask - 1u)
             {
+                const uint32_t v = static_cast<uint32_t>(std::countr_zero(mask));
                 Voice &voice = core.voices[v];
                 const uint32_t bus = voice.bus;
                 if (!runs(static_cast<int>(bus)))
@@ -963,11 +1082,12 @@ namespace ps2x::iop::detail
                     static_cast<int32_t>(voice.decWrite - voice.decRead) > 12)
                 {
                     const uint32_t block = voice.nax & 0xFFFF8u;
-                    if (block >= 0x1000u && m_voiceLoopBlock[c][v] == block && m_voiceLoopGen[c][v] == m_ramWriteGen)
+                    if (block >= 0x2000u && m_voiceLoopBlock[c][v] == block && m_voiceLoopGen[c][v] == m_ramWriteGen)
                     {
                         if ((voice.loopFlags & 4u) != 0u && !voice.loopMode)
                             voice.lsa = block;
                         voice.outX = 0;
+                        activeMask[c] &= ~(1u << v);
                         continue;
                     }
                 }
@@ -1065,8 +1185,17 @@ namespace ps2x::iop::detail
             for (int bus = 0; bus < kBusCount; ++bus)
                 if ((m_busUsed & (1u << bus)) != 0u)
                     m_out[static_cast<size_t>(bus)].reserve(m_out[static_cast<size_t>(bus)].size() + frames * 2u);
+            uint32_t activeMask[kCoreCount] = {0x00FFFFFFu, 0x00FFFFFFu};
+            uint32_t lastRamGen = m_ramWriteGen;
             for (size_t f = 0; f < frames; ++f)
-                tick();
+            {
+                if (m_ramWriteGen != lastRamGen)
+                {
+                    lastRamGen = m_ramWriteGen;
+                    activeMask[0] = activeMask[1] = 0x00FFFFFFu;
+                }
+                tick(activeMask);
+            }
         }
         for (const Core &core : m_cores)
         {
@@ -1090,7 +1219,14 @@ namespace ps2x::iop::detail
             ++m_ramWriteGen;
             if (m_ramWriteGen == 0u)
                 m_ramWriteGen = 1u;
+            ++m_extRamWriteGen;
+            if (m_extRamWriteGen == 0u)
+                m_extRamWriteGen = 1u;
             std::memset(m_voiceLoopGen, 0, sizeof(m_voiceLoopGen));
+            std::memset(m_reverbSilentTicks, 0, sizeof(m_reverbSilentTicks));
+            std::memset(m_reverbRamGen, 0, sizeof(m_reverbRamGen));
+            std::memset(m_reverbCfgKey, 0, sizeof(m_reverbCfgKey));
+            m_reverbAreaOverlap = false;
         }
     }
 }

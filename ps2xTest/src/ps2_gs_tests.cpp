@@ -8538,5 +8538,72 @@ void register_ps2_gs_tests()
             t.Equals(GSMem::ReadTextureDirect(snap2.data(), GS_PSM_CT32, 18u * 32u, 1u, 56u, 16u), 0x80C02010u,
                      "5th target draw 3 (Form A copied target slot 16) must not drop under 4-slot pressure");
         });
+
+        tc.Run("GSVulkanBackend hwTexLastValid fast-path invalidates on sub-rect upload", [](TestCase &t)
+        {
+            auto hw = GSVulkanBackend::CreateIfAvailable();
+            if (!hw || !hw->HardwareRasterAvailable())
+                return;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            hw->Initialize(vram.data(), static_cast<uint32_t>(vram.size()));
+            hw->SetRenderScale(2u, GSScaleMode::Hardware);
+            hw->SetTextureFilter(GSTexFilter::Bilinear, 1u);
+
+            constexpr uint32_t kTexTbp = 0x1000u;
+            constexpr uint32_t kRed = 0x801020E0u;
+            constexpr uint32_t kGreen = 0x8020D010u;
+            constexpr uint32_t kBlue = 0x80E02010u;
+            const uint64_t kTestAlways = (1ull << 16u) | (1ull << 17u);
+
+            auto uploadSub32 = [&](uint16_t dsax, uint16_t dsay, uint32_t color) {
+                GSTransferCommand tr{};
+                tr.direction = 0u;
+                tr.bitbltbuf = {0u, 1u, GS_PSM_CT32, kTexTbp, 1u, GS_PSM_CT32};
+                tr.trxpos = {0u, 0u, dsax, dsay, 0u};
+                tr.trxreg = {32u, 32u};
+                hw->BeginTransfer(tr);
+                std::vector<uint32_t> px(32u * 32u, color);
+                hw->UploadImage(reinterpret_cast<const uint8_t *>(px.data()), static_cast<uint32_t>(px.size() * 4u));
+            };
+            auto drawSub = [&](float x0, float y0, uint16_t u0, uint16_t v0) {
+                GSPrimitiveBatch sp{};
+                sp.vertexCount = 2u;
+                sp.state.prim.type = GS_PRIM_SPRITE;
+                sp.state.prim.tme = true;
+                sp.state.prim.fst = true;
+                sp.state.textureWidth = 64u;
+                sp.state.textureHeight = 64u;
+                sp.state.context.frame = {0u, 1u, GS_PSM_CT32, 0u};
+                sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                sp.state.context.scissor = {0u, 63u, 0u, 63u};
+                sp.state.context.tex0 = {kTexTbp, 1u, GS_PSM_CT32, 6u, 6u, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+                sp.state.context.clamp = 5ull; // CLAMP both U/V
+                sp.state.context.test = kTestAlways;
+                sp.vertices[0] = {x0, y0, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f,
+                                  static_cast<uint16_t>(u0 * 16u), static_cast<uint16_t>(v0 * 16u), 0};
+                sp.vertices[1] = {x0 + 32.0f, y0 + 32.0f, 0.0, 128, 128, 128, 128, 1.0f, 0.0f, 0.0f,
+                                  static_cast<uint16_t>((u0 + 32u) * 16u), static_cast<uint16_t>((v0 + 32u) * 16u), 0};
+                hw->Submit(sp);
+            };
+
+            uploadSub32(0u, 0u, kRed);
+            drawSub(0.0f, 0.0f, 0u, 0u);  // populates m_hwTexLastValid (single sub-rect at 0,0)
+            drawSub(0.0f, 32.0f, 0u, 0u); // hits m_hwTexLastValid fast-path
+            uploadSub32(32u, 0u, kGreen); // bumps m_hdUploadRectsGen and adds second sub-rect
+            drawSub(32.0f, 0.0f, 32u, 0u);
+            uploadSub32(0u, 0u, kBlue); // overwrites first sub-rect
+            drawSub(32.0f, 32.0f, 0u, 0u);
+
+            std::vector<uint8_t> snap;
+            hw->SnapshotVram(snap);
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0u, 1u, 16u, 16u), kRed,
+                     "First draw samples initial red sub-rect");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0u, 1u, 16u, 48u), kRed,
+                     "Second consecutive draw via hwTexLastValid fast-path matches red sub-rect");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0u, 1u, 48u, 16u), kGreen,
+                     "Draw after second sub-rect upload invalidates fast-path and samples green");
+            t.Equals(GSMem::ReadTextureDirect(snap.data(), GS_PSM_CT32, 0u, 1u, 48u, 48u), kBlue,
+                     "Draw after overwriting sub-rect samples updated blue");
+        });
     });
 }

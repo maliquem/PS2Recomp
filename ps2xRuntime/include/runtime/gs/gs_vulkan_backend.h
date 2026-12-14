@@ -909,6 +909,26 @@ private:
     mutable bool m_hwTexLastValid = false;
     mutable std::array<uint32_t, 8> m_hwTexLastKey{};
     mutable HwTexSeenVal m_hwTexLastVal{};
+    mutable uint64_t m_hwTexLastUploadGen = 0u;
+    mutable uint32_t m_hwTexLastOrigW = 0u;
+    mutable uint32_t m_hwTexLastOrigH = 0u;
+    mutable uint32_t m_hwTexLastSubX = 0u;
+    mutable uint32_t m_hwTexLastSubY = 0u;
+    mutable uint32_t m_hwTexLastSubPacked = 0u;
+    mutable bool m_hwTexLastAllowNonHdSub = false;
+    mutable bool m_hwTexLastUploadNone = false;
+    mutable bool m_hwTexLastUploadSingle = false;
+    mutable bool m_hwTexLastIsPs2 = false;
+    mutable bool m_hwTexLastHdActive = false;
+    mutable uint64_t m_hdUploadRectsGen = 0u;
+    void hdClearUploadRectsUnlocked() const
+    {
+        if (!m_hdUploadRects.empty())
+        {
+            m_hdUploadRects.clear();
+            ++m_hdUploadRectsGen;
+        }
+    }
     // Texture cache (ficha gs-hibrido-c passo 3): a decoded texture stays in the atlas across batches and submissions
     // while no page it reads is written after its decode. Key: the decode fields without the staging words, plus the
     // CLUT groups it reads. m_hwTexNew: the open batch's entries, gone with it when it closes empty.

@@ -1996,7 +1996,7 @@ void GSVulkanBackend::destroyVulkan()
     if (m_hdMgr)
         m_hdMgr->shutdown();
     std::vector<uint8_t>().swap(m_hdShadowVram);
-    m_hdUploadRects.clear();
+    hdClearUploadRectsUnlocked();
     hdResetShadowCacheUnlocked();
 #endif
     FrameSlot *const slots[2] = {&m_cur, &m_spare};
@@ -3659,7 +3659,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
         m_scaleFillAllPending = false;
         emitComputeBarrier();
         m_cpuVramDirtyForGpu = false;
-        m_hdUploadRects.clear();
+        hdClearUploadRectsUnlocked();
 #if PS2X_GS_HW
         if (hdActiveUnlocked())
         {
@@ -5285,7 +5285,7 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
                 m_hwRaster->setTextureFilter(static_cast<uint32_t>(m_texFilter), m_texAnisotropy);
             if (m_hdMgr)
                 m_hdMgr->resetResident();
-            m_hdUploadRects.clear();
+            hdClearUploadRectsUnlocked();
             if (m_hwRaster && m_hdMgr && m_hdMgr->active() && m_vram)
             {
                 GSMem::InitLookupTables();
@@ -5313,7 +5313,7 @@ void GSVulkanBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
     {
 #if PS2X_GS_HW
         std::vector<uint8_t>().swap(m_hdShadowVram);
-        m_hdUploadRects.clear();
+        hdClearUploadRectsUnlocked();
         hdClearAllGpuWrittenUnlocked();
         hdResetShadowCacheUnlocked();
 #endif
@@ -5402,7 +5402,7 @@ void GSVulkanBackend::SetHdTextures(bool enabled, const std::string &packDir, co
             std::memcpy(m_hdShadowVram.data(), m_vram, kVramBytes);
             m_hdShadowClut.fill(0u);
         }
-        m_hdUploadRects.clear();
+        hdClearUploadRectsUnlocked();
         hdClearAllGpuWrittenUnlocked();
         hdResetShadowCacheUnlocked();
     }
@@ -5410,7 +5410,7 @@ void GSVulkanBackend::SetHdTextures(bool enabled, const std::string &packDir, co
     {
         std::vector<uint8_t>().swap(m_hdShadowVram);
         m_hdShadowClut.fill(0u);
-        m_hdUploadRects.clear();
+        hdClearUploadRectsUnlocked();
         hdClearAllGpuWrittenUnlocked();
         hdResetShadowCacheUnlocked();
     }
@@ -5483,24 +5483,31 @@ void GSVulkanBackend::hdRecordUploadRectUnlocked(uint32_t dbp, uint8_t dpsm, uin
                           static_cast<int32_t>(dsax + rrw) - 1, static_cast<int32_t>(dsay + rrh) - 1,
                           rec.pageBlocks);
     vec.push_back(std::move(rec));
+    ++m_hdUploadRectsGen;
 }
 
 void GSVulkanBackend::hdInvalidateUploadRectsRangeUnlocked(uint32_t firstPage, uint32_t lastPage) const
 {
     if (lastPage < firstPage)
         return;
+    bool removedAny = false;
     for (auto it = m_hdUploadRects.begin(); it != m_hdUploadRects.end();)
     {
         auto &vec = it->second;
         for (auto rit = vec.begin(); rit != vec.end();)
         {
             if (!(rit->lastPage < firstPage || rit->firstPage > lastPage))
+            {
                 rit = vec.erase(rit);
+                removedAny = true;
+            }
             else
                 ++rit;
         }
         it = vec.empty() ? m_hdUploadRects.erase(it) : std::next(it);
     }
+    if (removedAny)
+        ++m_hdUploadRectsGen;
     for (auto *m : {&m_hdRmwFallback, &m_hdLastMatchedByTbp})
     {
         for (auto it = m->begin(); it != m->end();)
@@ -5510,6 +5517,7 @@ void GSVulkanBackend::hdInvalidateUploadRectsRangeUnlocked(uint32_t firstPage, u
 
 void GSVulkanBackend::hdInvalidateUploadRectsUnlocked(const PageMask &pages, const BlockMask *blocks) const
 {
+    bool removedAny = false;
     for (auto it = m_hdUploadRects.begin(); it != m_hdUploadRects.end();)
     {
         auto &vec = it->second;
@@ -5539,10 +5547,18 @@ void GSVulkanBackend::hdInvalidateUploadRectsUnlocked(const PageMask &pages, con
                                                  static_cast<int32_t>(rit->dsay + rit->h) - 1, hit);
                 }
             }
-            rit = hit ? vec.erase(rit) : std::next(rit);
+            if (hit)
+            {
+                rit = vec.erase(rit);
+                removedAny = true;
+            }
+            else
+                ++rit;
         }
         it = vec.empty() ? m_hdUploadRects.erase(it) : std::next(it);
     }
+    if (removedAny)
+        ++m_hdUploadRectsGen;
 }
 
 void GSVulkanBackend::hdInvalidatePatchCacheUnlocked(const PageMask &pages, const BlockMask *blocks) const
@@ -5825,7 +5841,7 @@ void GSVulkanBackend::hdSyncShadowStateOnLoadUnlocked(const uint8_t *clut1024) c
         std::memcpy(m_hdShadowVram.data(), m_vram, kVramBytes);
     if (clut1024)
         std::memcpy(m_hdShadowClut.data(), clut1024, m_hdShadowClut.size());
-    m_hdUploadRects.clear();
+    hdClearUploadRectsUnlocked();
     hdClearAllGpuWrittenUnlocked();
     hdResetShadowCacheUnlocked();
     if (m_hwRaster)
@@ -6359,7 +6375,7 @@ void GSVulkanBackend::Initialize(uint8_t *vram, uint32_t vramSize)
         m_hwClutSig.fill(mix64(++m_hwClutResets));
     }
     m_hdShadowClut.fill(0u);
-    m_hdUploadRects.clear();
+    hdClearUploadRectsUnlocked();
     m_fbpSceneState.clear();
     m_zOwners.clear();
     m_lastFbpStateKey = UINT32_MAX;
@@ -6426,7 +6442,7 @@ void GSVulkanBackend::Reset()
         m_hwClutSig.fill(mix64(++m_hwClutResets));
     }
     m_hdShadowClut.fill(0u);
-    m_hdUploadRects.clear();
+    hdClearUploadRectsUnlocked();
     m_redrawDraws.clear();
     m_redrawUnsupported = false;
     m_redrawOverflow = false;
@@ -7721,6 +7737,8 @@ GSDrawTag GSVulkanBackend::classifyBatchDrawTagUnlocked(const GSPrimitiveBatch &
     // Signal 1: Game profile explicit hook.
     if (st.drawTagExplicit)
         return st.drawTag;
+    if (m_drawTagHashes.empty() && !m_uiFallbackHeuristic)
+        return GSDrawTag::Scene;
 
     const GSContext &ctx = st.context;
     // Signal 2: Registered font/UI atlas texture hash.
@@ -7832,15 +7850,16 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
     if (!m_vram || batch.vertexCount == 0u)
         return;
 
-    GSPrimitiveBatch localBatch;
+    alignas(GSPrimitiveBatch) unsigned char localBatchStorage[sizeof(GSPrimitiveBatch)];
     const GSPrimitiveBatch *submitBatch = &batch;
     const GSDrawTag resolvedTag = classifyBatchDrawTagUnlocked(batch);
     m_frameDrawTagMask |= drawTagBit(resolvedTag);
     if (resolvedTag != batch.state.drawTag)
     {
-        localBatch = batch;
-        localBatch.state.drawTag = resolvedTag;
-        submitBatch = &localBatch;
+        auto *localBatch = reinterpret_cast<GSPrimitiveBatch *>(localBatchStorage);
+        std::memcpy(localBatch, &batch, sizeof(GSPrimitiveBatch));
+        localBatch->state.drawTag = resolvedTag;
+        submitBatch = localBatch;
     }
 
     captureEventUnlocked('B', submitBatch, static_cast<uint32_t>(sizeof(*submitBatch)));
@@ -8726,12 +8745,61 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         }
     }
     const bool isPs2 = (m_texFilter == GSTexFilter::Ps2);
+#if PS2X_GS_HW
+    const bool hdActive = hdActiveUnlocked();
+#else
+    const bool hdActive = false;
+#endif
     const uint32_t wrapU = static_cast<uint32_t>(c.clamp & 3u);
     const uint32_t wrapV = static_cast<uint32_t>((c.clamp >> 2u) & 3u);
     const bool allowNonHdSub = staging || (wrapU <= 1u && wrapV <= 1u);
+    const uint32_t texMetaMasked = packTexMeta(c.tex0) & 0x07FF8FFFu;
+    const uint32_t texDim = (static_cast<uint32_t>(st.textureWidth) & 0xFFFFu) | (static_cast<uint32_t>(st.textureHeight) << 16u);
+    const uint32_t texaPacked = packTexa(st.texa);
+    if (!staging && m_hwTexLastValid && m_hwTexLastUploadGen == m_hdUploadRectsGen &&
+        m_hwTexLastAllowNonHdSub == allowNonHdSub && m_hwTexLastIsPs2 == isPs2 &&
+        m_hwTexLastHdActive == hdActive &&
+        m_hwTexLastKey[0] == c.tex0.tbp0 && m_hwTexLastKey[1] == texMetaMasked &&
+        m_hwTexLastKey[2] == texDim && m_hwTexLastKey[3] == texaPacked &&
+        m_hwTexLastKey[4] == static_cast<uint32_t>(w) && m_hwTexLastKey[5] == static_cast<uint32_t>(h))
+    {
+        const bool uvFitsSingle =
+            m_hwTexLastUploadSingle &&
+            ((uvRect && uvRect->valid)
+                 ? (uvRect->minU >= static_cast<int32_t>(m_hwTexLastSubX) &&
+                    uvRect->maxU < static_cast<int32_t>(m_hwTexLastSubX + m_hwTexLastOrigW) &&
+                    uvRect->minV >= static_cast<int32_t>(m_hwTexLastSubY) &&
+                    uvRect->maxV < static_cast<int32_t>(m_hwTexLastSubY + m_hwTexLastOrigH))
+                 : (m_hwTexLastSubX == 0u && m_hwTexLastSubY == 0u && (hdActive || allowNonHdSub)));
+        if (m_hwTexLastUploadNone || uvFitsSingle)
+        {
+            slot = m_hwTexLastVal.slot;
+            const bool isHd = (slot & 0x80000000u) != 0u;
+            if (isHd && m_hwTexLastVal.canonicalKey != 0u)
+            {
+                m_redrawLastHdKey = m_hwTexLastVal.canonicalKey;
+                m_redrawLastHdOrigW = m_hwTexLastOrigW;
+                m_redrawLastHdOrigH = m_hwTexLastOrigH;
+            }
+            if (outCanonicalKey)
+                *outCanonicalKey = m_hwTexLastVal.canonicalKey;
+            if (outAlphaBounds)
+                *outAlphaBounds = m_hwTexLastVal.alphaBounds;
+            if (isHd || (!isPs2 && allowNonHdSub && (m_hwTexLastSubPacked & 0x40000000u) != 0u))
+            {
+                if (outHdSubRect)
+                    *outHdSubRect = m_hwTexLastSubPacked;
+                if (outSubDim && !isHd)
+                    *outSubDim = (m_hwTexLastOrigW & 0xFFFFu) | (m_hwTexLastOrigH << 16u);
+            }
+            return key;
+        }
+    }
     uint32_t origW = std::max<uint32_t>(st.textureWidth, 1u);
     uint32_t origH = std::max<uint32_t>(st.textureHeight, 1u);
     uint32_t subX = 0u, subY = 0u, subRectPacked = 0u;
+    bool uploadNone = true;
+    bool uploadSingle = false;
 #if PS2X_GS_HW
     if (staging)
     {
@@ -8748,6 +8816,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         const uint32_t tbw = std::max<uint32_t>(c.tex0.tbw, 1u);
         if (const auto rIt = m_hdUploadRects.find(c.tex0.tbp0); rIt != m_hdUploadRects.end())
         {
+            uploadNone = false;
             const auto &vec = rIt->second;
             if (uvRect && uvRect->valid)
             {
@@ -8765,6 +8834,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                         subY = rit->dsay;
                         origW = rit->w;
                         origH = rit->h;
+                        uploadSingle = (vec.size() == 1u);
                         break;
                     }
                 }
@@ -8776,6 +8846,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
             {
                 origW = vec[0].w;
                 origH = vec[0].h;
+                uploadSingle = true;
             }
         }
         if ((subX | subY) != 0u ||
@@ -8795,15 +8866,27 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 *outSubDim = subDimPacked;
         }
     };
-    const uint32_t texDim = (static_cast<uint32_t>(st.textureWidth) & 0xFFFFu) | (static_cast<uint32_t>(st.textureHeight) << 16u);
     const uint32_t f6 = staging ? stagingTexOff : (subRectPacked | (atlasSubShift ? 0x20000000u : 0u));
     const uint32_t f7 = staging ? stagingTexRect
                                 : ((atlasSubShift || (subX | subY) != 0u ||
                                     origW != static_cast<uint32_t>(w) || origH != static_cast<uint32_t>(h))
                                        ? subDimPacked
                                        : 0u);
-    const std::array<uint32_t, 8> f{c.tex0.tbp0, packTexMeta(c.tex0) & 0x07FF8FFFu, texDim, packTexa(st.texa),
+    const std::array<uint32_t, 8> f{c.tex0.tbp0, texMetaMasked, texDim, texaPacked,
                                     static_cast<uint32_t>(w), static_cast<uint32_t>(h), f6, f7};
+    auto recordLastMeta = [&]() {
+        m_hwTexLastUploadGen = m_hdUploadRectsGen;
+        m_hwTexLastOrigW = origW;
+        m_hwTexLastOrigH = origH;
+        m_hwTexLastSubX = subX;
+        m_hwTexLastSubY = subY;
+        m_hwTexLastSubPacked = subRectPacked;
+        m_hwTexLastAllowNonHdSub = allowNonHdSub;
+        m_hwTexLastUploadNone = !staging && uploadNone;
+        m_hwTexLastUploadSingle = !staging && uploadSingle;
+        m_hwTexLastIsPs2 = isPs2;
+        m_hwTexLastHdActive = hdActive;
+    };
     if (m_hwTexLastValid && m_hwTexLastKey == f)
     {
         slot = m_hwTexLastVal.slot;
@@ -8825,6 +8908,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         m_hwTexLastValid = true;
         m_hwTexLastKey = f;
         m_hwTexLastVal = it->second;
+        recordLastMeta();
         slot = it->second.slot;
         if ((slot & 0x80000000u) != 0u && it->second.canonicalKey != 0u)
         {
@@ -8924,6 +9008,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 m_hwTexLastValid = true;
                 m_hwTexLastKey = f;
                 m_hwTexLastVal = seenVal;
+                recordLastMeta();
                 ++m_hwTexHitsTotal;
                 if (g_stats.on)
                     ++g_stats.hwTexHits;
@@ -9099,6 +9184,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 m_hwTexLastValid = true;
                 m_hwTexLastKey = f;
                 m_hwTexLastVal = seenVal;
+                recordLastMeta();
                 if (cacheable)
                 {
                     m_hwTexCache[ck] = HwTex{slot, staging ? first : hdFirst, staging ? last : hdLast,
@@ -9205,6 +9291,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     m_hwTexLastValid = true;
     m_hwTexLastKey = f;
     m_hwTexLastVal = seenVal;
+    recordLastMeta();
     if (storeInCache)
     {
         m_hwTexCache[ck] = HwTex{slot, first, last, m_hwGenTick, hdStatus, hdCanonicalKey, 0u,
