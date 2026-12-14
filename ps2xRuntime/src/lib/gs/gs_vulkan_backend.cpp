@@ -6648,11 +6648,11 @@ void GSVulkanBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclu
         hdResetShadowCacheUnlocked();
     }
     bool clutFromGpu = false;
-    if (hdActiveUnlocked() && maskOverlapsRange(m_hdGpuWrittenPages, clutFirst, clutLast))
+    if (shadowMirrorActiveUnlocked() && maskOverlapsRange(m_hdGpuWrittenPages, clutFirst, clutLast))
         (void)filterPagesByBlockRectCached(m_blockFootprintCache,
                                            m_hdGpuWrittenPages, m_hdGpuWrittenBlocks, tex0.cpsm, tex0.cbp,
                                            clutBw, clutX0, clutY0, clutX1, clutY1, clutFromGpu);
-    if (hdActiveUnlocked())
+    if (shadowMirrorActiveUnlocked())
     {
         for (uint32_t m = clutWritten; m; m &= m - 1u)
         {
@@ -7860,66 +7860,21 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 // Ficha gs-hibrido-b, C hybrid (GSScaleMode::Hardware). A batch runs on the GPU raster when every draw in it is
 // eligible and draws one target; the textures it reads are decoded into the atlas at its start, which is where the
 // compute reads them too (an upload or CLUT load over them closes the batch first).
-int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha,
-                                         int x1, int y1, uint32_t stagingTexOff, uint32_t stagingTexRect,
-                                         uint64_t stagingHash, uint32_t stagingRrh, uint32_t &slot,
-                                         const HdUvRect *uvRect, uint32_t *outHdSubRect,
-                                         uint64_t *outCanonicalKey, uint32_t *outSubDim) const
+namespace
 {
-    slot = 0u;
-    m_redrawLastHdKey = 0u;
-    m_redrawLastHdOrigW = 0u;
-    m_redrawLastHdOrigH = 0u;
-    if (outHdSubRect)
-        *outHdSubRect = 0u;
-    if (outCanonicalKey)
-        *outCanonicalKey = 0u;
-    if (outSubDim)
-        *outSubDim = 0u;
-    if (!m_hwRaster)
-        return -1;
+int hwOptimizeKeyWithAlphaBounds(const GSDrawState &st, int baseKey, uint32_t minVertAlpha, uint32_t maxVertAlpha,
+                                 uint16_t texAlphaBounds, bool isHdSlot, GSTexFilter texFilter)
+{
     const GSContext &c = st.context;
-    int key = gsHwKey(st, true);
-    const uint32_t fbp = GSInternal::framePageBaseToBlock(c.frame.fbp), fbw = std::max<uint32_t>(c.frame.fbw, 1u);
-    // shortcut: past the raster's 1024x512 image, or past the frame width (its pages wrap to the next row, which the
-    // target image's page masks do not map), the draw stays in the compute; upgrade if such targets matter.
-    if (x1 >= static_cast<int>(kHwImageW) || y1 >= static_cast<int>(kHwImageH) || x1 >= static_cast<int>(fbw * 64u))
-        key = -1;
-    const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
-    const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
-    const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
-                            m_hwOpen.zbp == zbp && m_hwOpen.zpsm == zpsm;
-    if (m_batchHw == 2)
-        closeTileBatchUnlocked();
-    if (m_batchDraws.empty() && !m_hwSplit)
-        hwDropOpenUnlocked();
-    else if (key >= 0 ? !sameTarget : m_batchHw == 1)
-    {
-        statClose(kCloseHw);
-        closeTileBatchUnlocked();
-    }
-    if (key < 0)
-    {
-        m_batchHw = 0;
-        return -1;
-    }
-
-    if (m_batchHw != 1)
-        hwOpenBatchUnlocked(st, false);
-    uint16_t texAlphaBounds = 0xFF00u;
-    key = hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
-                                   uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds);
-
-    // Exact fragment alpha bounds from vertex alpha + resolved texture alpha (combineTex in gs_common.glsl).
     uint32_t fragMinA = minVertAlpha;
     uint32_t fragMaxA = maxVertAlpha;
     if (st.prim.tme && c.tex0.tcc != 0u)
     {
         uint32_t tMinA = texAlphaBounds & 0xFFu;
         uint32_t tMaxA = (texAlphaBounds >> 8u) & 0xFFu;
-        if ((slot & 0x80000000u) == 0u && m_texFilter != GSTexFilter::Ps2)
+        if (!isHdSlot && texFilter != GSTexFilter::Ps2)
         {
-            if ((m_texFilter == GSTexFilter::Bicubic || m_texFilter == GSTexFilter::Jinc2) && tMinA != tMaxA)
+            if ((texFilter == GSTexFilter::Bicubic || texFilter == GSTexFilter::Jinc2) && tMinA != tMaxA)
             {
                 tMinA = 0u;
                 tMaxA = 255u;
@@ -7947,9 +7902,7 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
         }
     }
 
-    // Mathematically exact state elision:
-    // 1) ATE with provably always-pass/always-fail alpha drops discard/twoPass/exactZ and restores HW Early-Z/Hi-Z.
-    // 2) Dual blend (Cs - Cd) * C + Cd with provably C==128 (or PABE always skipping) is bit-identical to ABE=0.
+    int key = baseKey;
     GSDrawState stOpt = st;
     bool optChanged = false;
     if ((c.test & 1ull) != 0ull)
@@ -7959,11 +7912,11 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
         bool alwaysPass = false, alwaysFail = false;
         switch (atst)
         {
-        case 2u: alwaysPass = fragMaxA < aref; alwaysFail = fragMinA >= aref; break;                        // LESS
-        case 3u: alwaysPass = fragMaxA <= aref; alwaysFail = fragMinA > aref; break;                        // LEQUAL
+        case 2u: alwaysPass = fragMaxA < aref; alwaysFail = fragMinA >= aref; break;                                           // LESS
+        case 3u: alwaysPass = fragMaxA <= aref; alwaysFail = fragMinA > aref; break;                                           // LEQUAL
         case 4u: alwaysPass = (fragMinA == aref && fragMaxA == aref); alwaysFail = (fragMaxA < aref || fragMinA > aref); break; // EQUAL
-        case 5u: alwaysPass = fragMinA >= aref; alwaysFail = fragMaxA < aref; break;                        // GEQUAL
-        case 6u: alwaysPass = fragMinA > aref; alwaysFail = fragMaxA <= aref; break;                        // GREATER
+        case 5u: alwaysPass = fragMinA >= aref; alwaysFail = fragMaxA < aref; break;                                           // GEQUAL
+        case 6u: alwaysPass = fragMinA > aref; alwaysFail = fragMaxA <= aref; break;                                           // GREATER
         case 7u: alwaysPass = (fragMaxA < aref || fragMinA > aref); alwaysFail = (fragMinA == aref && fragMaxA == aref); break; // NOTEQUAL
         default: break;
         }
@@ -8001,9 +7954,84 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVert
         key |= gshw::kKeyTex;
     if ((key & 3) == 1 && ((c.alpha >> 4u) & 3u) == 0u && !(c.fba & 1u) && !st.pabe && fragMaxA <= 128u)
         key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
+    return key;
+}
+} // namespace
+
+int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha,
+                                         int x1, int y1, uint32_t stagingTexOff, uint32_t stagingTexRect,
+                                         uint64_t stagingHash, uint32_t stagingRrh, uint32_t &slot,
+                                         const HdUvRect *uvRect, uint32_t *outHdSubRect,
+                                         uint64_t *outCanonicalKey, uint32_t *outSubDim) const
+{
+    slot = 0u;
+    m_redrawLastHdKey = 0u;
+    m_redrawLastHdOrigW = 0u;
+    m_redrawLastHdOrigH = 0u;
+    if (outHdSubRect)
+        *outHdSubRect = 0u;
+    if (outCanonicalKey)
+        *outCanonicalKey = 0u;
+    if (outSubDim)
+        *outSubDim = 0u;
+    if (!m_hwRaster)
+        return -1;
+    const GSContext &c = st.context;
+    int key = gsHwKey(st, true);
+    const uint32_t fbp = GSInternal::framePageBaseToBlock(c.frame.fbp), fbw = std::max<uint32_t>(c.frame.fbw, 1u);
+    // shortcut: past the raster's 1024x512 image, or past the frame width (its pages wrap to the next row, which the
+    // target image's page masks do not map), the draw stays in the compute; upgrade if such targets matter.
+    if (x1 >= static_cast<int>(kHwImageW) || y1 >= static_cast<int>(kHwImageH) || x1 >= static_cast<int>(fbw * 64u))
+        key = -1;
+    // Reject partial-FBMSK draws without ATE on devices lacking logicOp before opening/decoding into the HW atlas.
+    if (key >= 0 && (key & gshw::kKeyMsk) != 0 && (c.test & 1ull) == 0ull)
+    {
+        const int probeKey = key | (st.prim.tme ? gshw::kKeyTex : 0);
+        if (!m_hwRaster->pipeline(probeKey) || !m_hwRaster->pipeline(probeKey | gshw::kKeyFail))
+            key = -1;
+    }
+    const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
+    const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
+    const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
+                            m_hwOpen.zbp == zbp && m_hwOpen.zpsm == zpsm;
+    if (m_batchHw == 2)
+        closeTileBatchUnlocked();
+    if (m_batchDraws.empty() && !m_hwSplit)
+        hwDropOpenUnlocked();
+    else if (key >= 0 ? !sameTarget : m_batchHw == 1)
+    {
+        statClose(kCloseHw);
+        closeTileBatchUnlocked();
+    }
+    if (key < 0)
+    {
+        m_batchHw = 0;
+        return -1;
+    }
+
+    if (m_batchHw != 1)
+        hwOpenBatchUnlocked(st, false);
+    const size_t prevDecodes = m_hwDecodes.size();
+    const size_t prevTexNew = m_hwTexNew.size();
+    uint16_t texAlphaBounds = 0xFF00u;
+    key = hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
+                                   uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds);
+    key = hwOptimizeKeyWithAlphaBounds(st, key, minVertAlpha, maxVertAlpha, texAlphaBounds,
+                                       (slot & 0x80000000u) != 0u, m_texFilter);
     if (!m_hwRaster->pipeline(key) ||
         ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail)))
     {
+        // Roll back any decode/cache entry added by this draw so the previous batch does not carry an orphan decode.
+        if (m_hwDecodes.size() > prevDecodes)
+            m_hwDecodes.resize(prevDecodes);
+        if (m_hwTexNew.size() > prevTexNew)
+        {
+            for (size_t i = prevTexNew; i < m_hwTexNew.size(); ++i)
+                m_hwTexCache.erase(m_hwTexNew[i]);
+            m_hwTexNew.resize(prevTexNew);
+        }
+        m_hwTexSeen.clear();
+        m_hwTexLastValid = false;
         if (m_batchDraws.empty() && !m_hwSplit)
             hwDropOpenUnlocked();
         else
@@ -10532,6 +10560,14 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                                    ? static_cast<float>((hdSubRect >> 11u) & 0x7FFu)
                                    : 0.0f;
             hwSlot = 0x80000000u | static_cast<uint32_t>(ws.hdId);
+            // Re-evaluate ATE/ABE elision against the widescreen replacement's actual alpha bounds.
+            if (const int wsBaseKey = gsHwKey(state, true); wsBaseKey >= 0)
+            {
+                const int wsKey = hwOptimizeKeyWithAlphaBounds(state, wsBaseKey, v1.a, v1.a, ws.alphaBounds, true, m_texFilter);
+                if (m_hwRaster->pipeline(wsKey) &&
+                    (!(((wsKey >> 12) & 3) || (wsKey & gshw::kKeyMsk)) || m_hwRaster->pipeline(wsKey | gshw::kKeyFail)))
+                    hwKey = wsKey;
+            }
             spriteStagingOff = 0u;
             spriteStagingRect = 0u;
             spriteExtraDepth = 0u;

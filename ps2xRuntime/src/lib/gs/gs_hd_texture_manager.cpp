@@ -268,6 +268,7 @@ namespace ps2gs
             touchLayerUnlocked(it->second.layer, it->second.isBc7);
             res.hdId = static_cast<int32_t>(it->second.hdId);
             res.layerTag = packLayerTag(it->second.layer, it->second.isBc7);
+            res.alphaBounds = it->second.alphaBounds;
         }
         else if (m_wsFailed.find(canonicalKey) == m_wsFailed.end())
         {
@@ -297,6 +298,7 @@ namespace ps2gs
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 res.hdId = static_cast<int32_t>(it->second.hdId);
                 res.layerTag = packLayerTag(it->second.layer, it->second.isBc7);
+                res.alphaBounds = it->second.alphaBounds;
                 return res;
             }
             if (m_wsFailed.find(canonicalKey) != m_wsFailed.end())

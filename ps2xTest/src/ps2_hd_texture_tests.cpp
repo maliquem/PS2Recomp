@@ -2899,6 +2899,46 @@ void register_ps2_hd_texture_tests()
                 gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | (800ull << 32));
                 gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
                 gs.writeRegister(GS_REG_XYZ2, (96ull << 4) | ((32ull << 4) << 16) | (800ull << 32));
+
+                // Draw 4: T4 + CT32 CLUT opaque (alpha=128) + Gouraud triangle (iip=1) MODULATE + ABE=1 FIX=128
+                std::vector<uint8_t> t4Clut(16u * 4u, 0u);
+                for (uint32_t i = 0u; i < 16u; ++i) { t4Clut[i * 4u + 0u] = 40u; t4Clut[i * 4u + 1u] = 180u; t4Clut[i * 4u + 2u] = 220u; t4Clut[i * 4u + 3u] = 128u; }
+                gs.uploadImageNative((0x1B00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                     0ull, 8ull | (2ull << 32), 0ull, t4Clut.data(), static_cast<uint32_t>(t4Clut.size()));
+                std::vector<uint8_t> t4Idx(16u * 16u / 2u, 0x22u);
+                gs.uploadImageNative((0x1C00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_T4) << 56),
+                                     0ull, 16ull | (16ull << 32), 0ull, t4Idx.data(), static_cast<uint32_t>(t4Idx.size()));
+                gs.writeRegister(GS_REG_ALPHA_1, 0x64ull | (128ull << 32)); // A=0, B=1, C=FIX(2), D=1, FIX=128 -> opaque!
+                gs.writeRegister(GS_REG_TEST_1, 1ull | (5ull << 1) | (126ull << 4) | (1ull << 12) | (1ull << 16) | (2ull << 17));
+                gs.writeRegister(GS_REG_TEX0_1, 0x1C00ull | (1ull << 14) | (uint64_t(GS_PSM_T4) << 20) |
+                                                    (4ull << 26) | (4ull << 30) | (1ull << 34) | (0ull << 35) |
+                                                    (0x1B00ull << 37) | (uint64_t(GS_PSM_CT32) << 51) | (1ull << 61));
+                gs.writeRegister(GS_REG_PRIM, 3ull | (1ull << 3) | (1ull << 4) | (1ull << 6) | (1ull << 8)); // TRI | IIP | TME | ABE | FST
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, (96ull << 4) | (900ull << 32));
+                gs.writeRegister(GS_REG_RGBAQ, 0x40808080ull | (0x3F800000ull << 32)); // varying vertex alpha 64 -> must NOT elide!
+                gs.writeRegister(GS_REG_UV, (16ull << 4));
+                gs.writeRegister(GS_REG_XYZ2, (128ull << 4) | (900ull << 32));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (128ull << 4) | ((32ull << 4) << 16) | (900ull << 32));
+
+                // Draw 5: PABE=1 with As=64 (<128 -> skips blend -> ABE elided) + kKeySingle check (PABE=0, As=64)
+                gs.writeRegister(GS_REG_ALPHA_1, 0x44ull);
+                gs.writeRegister(GS_REG_PABE, 1ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (2ull << 17));
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 6)); // untextured SPRITE | ABE
+                gs.writeRegister(GS_REG_RGBAQ, 0x40D06020ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_XYZ2, (128ull << 4) | (950ull << 32));
+                gs.writeRegister(GS_REG_XYZ2, (144ull << 4) | ((32ull << 4) << 16) | (950ull << 32));
+                gs.writeRegister(GS_REG_PABE, 0ull);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 6) | (1ull << 8)); // textured SPRITE | ABE (As=64 -> kKeySingle)
+                gs.writeRegister(GS_REG_RGBAQ, 0x40808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, (144ull << 4) | (950ull << 32));
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (160ull << 4) | ((32ull << 4) << 16) | (950ull << 32));
             };
             GSPresentationRequest req{};
             req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
@@ -2915,7 +2955,7 @@ void register_ps2_hd_texture_tests()
                 uint32_t diffs = 0u;
                 for (uint32_t y = 0u; y < 32u; ++y)
                 {
-                    for (uint32_t x = 0u; x < 96u; ++x)
+                    for (uint32_t x = 0u; x < 160u; ++x)
                     {
                         const size_t o1 = (size_t(y) * ref1x.width + x) * 4u;
                         const size_t o2 = (size_t(y * 2u) * hw2x.width + x * 2u) * 4u;
@@ -2924,7 +2964,7 @@ void register_ps2_hd_texture_tests()
                                 ++diffs;
                     }
                 }
-                t.Equals(diffs, 0u, "2x HW ATE/ABE elision matches 1x compute reference across pass/fail/mixed draws");
+                t.Equals(diffs, 0u, "2x HW ATE/ABE elision matches 1x compute reference across CT24/CT16/T4-CLUT/IIP/PABE/FIX/kKeySingle");
             }
             gs.setRasterBackend(nullptr);
         });

@@ -38,6 +38,7 @@ namespace ps2gs
         uint16_t origH = 0u;
         uint16_t wideW = 0u;
         uint16_t anchorX = 0u;
+        uint16_t alphaBounds = 0xFF00u; // low byte: minPs2Alpha, high byte: maxPs2Alpha
     };
 
     struct HdStatsSnapshot
