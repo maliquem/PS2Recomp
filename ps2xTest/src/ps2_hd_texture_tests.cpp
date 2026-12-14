@@ -2764,5 +2764,169 @@ void register_ps2_hd_texture_tests()
                                    std::to_string(lastPx[2]) + "," + std::to_string(lastPx[3]) + ")");
             gs.setRasterBackend(nullptr);
         });
+
+        tc.Run("HD PNG and BC7 modes 0-7 alpha bounds and exact ATE/ABE elision parity", [](TestCase &t)
+        {
+            TempDirGuard tmp("alpha_bounds");
+            // 1) PNG alpha bounds: opaque (255 -> 128 in Ps2_128, 255 in Full_255), semi (64 -> 32), cutout snap (<=12 -> 0).
+            auto testPngBounds = [&](const std::string &name, uint8_t a0, uint8_t a1, const char *modeStr,
+                                     uint8_t expMin, uint8_t expMax) {
+                std::vector<uint8_t> px(4u * 4u * 4u, 200u);
+                for (size_t i = 0; i < 16u; ++i)
+                    px[i * 4u + 3u] = (i & 1u) ? a1 : a0;
+                const auto png = makeTestPng(4u, 4u, px);
+                writeBinaryFile(tmp.dir / (name + ".png"), png);
+                const uint64_t key = ps2gs::xxh3_64(name.data(), name.size()) | 1ull;
+                writeTextFile(tmp.dir / "pack.toml",
+                              "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+                writeTextFile(tmp.dir / "textures.tsv",
+                              "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                                  hex64(key) + "\t2\t2\t2\tpng\tct32\t" + modeStr + "\t" +
+                                  hex64(ps2gs::xxh3_64(png.data(), png.size())) + "\t" + name + ".png\n");
+                ps2gs::HdTexturePack pack;
+                const auto loadRes = pack.load(tmp.dir, {"SLUS-20347", true});
+                t.IsTrue(loadRes.ok, "PNG bounds pack load: " + loadRes.error);
+                const ps2gs::HdTextureEntry *e = pack.find(key);
+                t.IsTrue(e != nullptr, "PNG bounds entry found");
+                ps2gs::HdDecodedImage dec{};
+                std::string err;
+                t.IsTrue(e && pack.decodeEntry(*e, dec, &err), "PNG decode: " + err);
+                t.Equals(dec.minPs2Alpha, expMin, name + " minPs2Alpha");
+                t.Equals(dec.maxPs2Alpha, expMax, name + " maxPs2Alpha");
+            };
+            testPngBounds("png_opaque128", 255u, 255u, "ps2_128", 128u, 128u);
+            testPngBounds("png_opaque255", 255u, 255u, "full_255", 255u, 255u);
+            testPngBounds("png_cutout_snap", 10u, 255u, "ps2_128", 0u, 128u);
+
+            // 2) BC7 modes 0-7 + invalid mode alpha bounds.
+            auto testBc7Block = [&](const std::string &name, uint64_t lo, uint64_t hi, const char *modeStr,
+                                    uint8_t expMin, uint8_t expMax) {
+                std::array<uint8_t, 16> blk{};
+                std::memcpy(blk.data(), &lo, 8u);
+                std::memcpy(blk.data() + 8u, &hi, 8u);
+                const auto dds = makeTestDdsBc7(4u, 4u, 1u, 98u, &blk);
+                writeBinaryFile(tmp.dir / (name + ".dds"), dds);
+                const uint64_t key = ps2gs::xxh3_64(name.data(), name.size()) | 1ull;
+                writeTextFile(tmp.dir / "pack.toml",
+                              "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+                writeTextFile(tmp.dir / "textures.tsv",
+                              "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n" +
+                                  hex64(key) + "\t2\t2\t2\tdds_bc7\tct32\t" + modeStr + "\t" +
+                                  hex64(ps2gs::xxh3_64(dds.data(), dds.size())) + "\t" + name + ".dds\n");
+                ps2gs::HdTexturePack pack;
+                t.IsTrue(pack.load(tmp.dir, {"SLUS-20347", true}).ok, name + " load");
+                const ps2gs::HdTextureEntry *e = pack.find(key);
+                ps2gs::HdDecodedImage dec{};
+                t.IsTrue(e && pack.decodeEntry(*e, dec), name + " decode");
+                t.Equals(dec.minPs2Alpha, expMin, name + " minPs2Alpha");
+                t.Equals(dec.maxPs2Alpha, expMax, name + " maxPs2Alpha");
+            };
+            // Mode 1 (opaque 255)
+            testBc7Block("bc7_m1", 1ull << 1u, 0ull, "ps2_128", 128u, 128u);
+            // Mode 4 rot=0 a0=a1=0x3F (255) vs rot=1 r0=r1=0 (swapped with A -> 0!)
+            testBc7Block("bc7_m4_rot0_opaque", (1ull << 4u) | (0xFFFull << 38u), 0ull, "ps2_128", 128u, 128u);
+            testBc7Block("bc7_m4_rot1_zero", (1ull << 4u) | (1ull << 5u) | (0xFFFull << 38u), 0ull, "full_255", 0u, 0u);
+            // Mode 5 rot=0 a0=a1=0xFF (255) vs rot=2 g0=g1=0x7F (255)
+            testBc7Block("bc7_m5_rot0_opaque", (1ull << 5u) | (0x3FFFull << 50u), 0x3ull, "ps2_128", 128u, 128u);
+            testBc7Block("bc7_m5_rot2_opaque", (1ull << 5u) | (2ull << 6u) | (0x3FFFull << 22u), 0ull, "ps2_128", 128u, 128u);
+            // Mode 6 a0=a1=0x7F, p0=p1=1 -> A=255 -> Ps2 128; and a0=0, a1=0x7F, p0=0, p1=1 -> [0, 128]
+            testBc7Block("bc7_m6_opaque", (1ull << 6u) | (0x3FFFull << 49u) | (1ull << 63u), 1ull, "ps2_128", 128u, 128u);
+            testBc7Block("bc7_m6_mixed", (1ull << 6u) | (0x7Full << 56u), 1ull, "ps2_128", 0u, 128u);
+            // Mode 7 all 4 alpha endpoints 0x1F + 4 p-bits = 1 -> 255
+            testBc7Block("bc7_m7_opaque", 1ull << 7u, (0xFFFFFull << 10u) | (0xFull << 30u), "ps2_128", 128u, 128u);
+            // Invalid mode (byte0 == 0) -> (0,0,0,0)
+            testBc7Block("bc7_invalid", 0ull, 0ull, "full_255", 0u, 0u);
+
+            // 3) Real Vulkan GPU parity check: ATE=GEQUAL AFAIL=FB_ONLY + ABE=1 opaque/semi/fail vs 1x compute reference.
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize");
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+
+            // Upload 16x16 CT24 texture (TA0=128, AEM=0 -> exact alpha 128) and 16x16 CT16 (TA0=0, TA1=128, mixed).
+            std::vector<uint8_t> ct24(16u * 16u * 3u, 0u);
+            for (size_t i = 0; i < 16u * 16u; ++i) { ct24[i * 3u + 0u] = 220u; ct24[i * 3u + 1u] = 40u; ct24[i * 3u + 2u] = 60u; }
+            gs.uploadImageNative((0x1900ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT24) << 56),
+                                 0ull, 16ull | (16ull << 32), 0ull, ct24.data(), static_cast<uint32_t>(ct24.size()));
+            std::vector<uint16_t> ct16(16u * 16u, 0u);
+            for (size_t i = 0; i < 16u * 16u; ++i) ct16[i] = (i & 1u) ? 0x83E0u : 0x001Fu; // alternating A=1 green / A=0 red
+            gs.uploadImageNative((0x1A00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT16) << 56),
+                                 0ull, 16ull | (16ull << 32), 0ull, reinterpret_cast<const uint8_t *>(ct16.data()),
+                                 static_cast<uint32_t>(ct16.size() * 2u));
+
+            auto drawScene = [&](bool use1x) {
+                gs.setRenderScale(use1x ? 1u : 2u, use1x ? GSScaleMode::Replicate : GSScaleMode::Hardware);
+                gs.clearFramebufferContext(0u, 0x80102030u);
+                gs.writeRegister(GS_REG_FRAME_1, 70ull | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_ZBUF_1, 140ull | (uint64_t(GS_PSM_Z24) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                gs.writeRegister(GS_REG_TEXA, 128ull | (128ull << 32)); // TA0=128, AEM=0, TA1=128
+                gs.writeRegister(GS_REG_ALPHA_1, 0x44ull); // (Cs - Cd) * As + Cd
+                // Draw 1: always-pass opaque (ATE=1, GEQUAL 126, FB_ONLY) + ABE=1 with As=128 -> elided to opaque!
+                gs.writeRegister(GS_REG_TEST_1, 1ull | (5ull << 1) | (126ull << 4) | (1ull << 12) | (1ull << 16) | (2ull << 17));
+                gs.writeRegister(GS_REG_TEX0_1, 0x1900ull | (1ull << 14) | (uint64_t(GS_PSM_CT24) << 20) |
+                                                    (4ull << 26) | (4ull << 30) | (1ull << 34) | (0ull << 35));
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 6) | (1ull << 8)); // SPRITE | TME | ABE | FST
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, (0ull) | (500ull << 32));
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (32ull << 4) | ((32ull << 4) << 16) | (500ull << 32));
+                // Draw 2: always-fail (ATST=GREATER, AREF=128, AFAIL=FB_ONLY) at higher Z (1000) -> writes RGB, NOT Z!
+                gs.writeRegister(GS_REG_TEST_1, 1ull | (6ull << 1) | (128ull << 4) | (1ull << 12) | (1ull << 16) | (2ull << 17));
+                gs.writeRegister(GS_REG_RGBAQ, 0x8020E040ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, (32ull << 4) | (1000ull << 32));
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | ((32ull << 4) << 16) | (1000ull << 32));
+                // Draw 3: mixed alpha CT16 (TA0=0, TA1=128) with GEQUAL 64, AFAIL=FB_ONLY -> must keep twoPass!
+                gs.writeRegister(GS_REG_TEXA, 0ull | (128ull << 32));
+                gs.writeRegister(GS_REG_TEST_1, 1ull | (5ull << 1) | (64ull << 4) | (1ull << 12) | (1ull << 16) | (2ull << 17));
+                gs.writeRegister(GS_REG_TEX0_1, 0x1A00ull | (1ull << 14) | (uint64_t(GS_PSM_CT16) << 20) |
+                                                    (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, (64ull << 4) | (800ull << 32));
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (96ull << 4) | ((32ull << 4) << 16) | (800ull << 32));
+            };
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+            drawScene(true);
+            const PresentationFrame ref1x = vk->Present(req);
+            drawScene(false);
+            const PresentationFrame hw2x = vk->Present(req);
+            t.IsTrue(static_cast<bool>(ref1x) && static_cast<bool>(hw2x), "both 1x and 2x HW presents succeed");
+            if (ref1x && hw2x && hw2x.width == ref1x.width * 2u && hw2x.height == ref1x.height * 2u)
+            {
+                uint32_t diffs = 0u;
+                for (uint32_t y = 0u; y < 32u; ++y)
+                {
+                    for (uint32_t x = 0u; x < 96u; ++x)
+                    {
+                        const size_t o1 = (size_t(y) * ref1x.width + x) * 4u;
+                        const size_t o2 = (size_t(y * 2u) * hw2x.width + x * 2u) * 4u;
+                        for (int ch = 0; ch < 3; ++ch)
+                            if (std::abs(int(ref1x.pixels[o1 + ch]) - int(hw2x.pixels[o2 + ch])) > 1)
+                                ++diffs;
+                    }
+                }
+                t.Equals(diffs, 0u, "2x HW ATE/ABE elision matches 1x compute reference across pass/fail/mixed draws");
+            }
+            gs.setRasterBackend(nullptr);
+        });
     });
 }

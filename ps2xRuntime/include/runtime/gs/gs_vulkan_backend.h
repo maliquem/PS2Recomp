@@ -423,12 +423,14 @@ private:
                                  uint64_t stagingHash, uint32_t stagingRrh, int key,
                                  bool uiBatch, uint32_t &slot,
                                  const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
-                                 uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr) const;
-    int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1, uint32_t stagingTexOff,
-                            uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
+                                 uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr,
+                                 uint16_t *outAlphaBounds = nullptr) const;
+    int hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha, int x1, int y1,
+                            uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                             uint32_t &slot,
                             const HdUvRect *uvRect = nullptr, uint32_t *outHdSubRect = nullptr,
                             uint64_t *outCanonicalKey = nullptr, uint32_t *outSubDim = nullptr) const;
+    uint16_t computePs2TexAlphaBoundsUnlocked(const GSDrawState &st) const;
     int hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, int x1, int y1, uint32_t stagingTexOff,
                               uint32_t stagingTexRect, uint64_t stagingHash, uint32_t stagingRrh,
                               bool &outUsesVramTex, uint32_t &outTexFirst, uint32_t &outTexLast,
@@ -866,6 +868,10 @@ private:
     mutable uint32_t m_hdMirrorUploadMemoNext = 0u;
     mutable std::array<uint64_t, 32> m_hdShadowClutGroupHash{};
     mutable std::array<uint64_t, 32> m_hdShadowClutGroupSrcSig{};
+    mutable std::array<uint8_t, 32> m_hdShadowClut16Flags{};   // per 16-entry CT16 group: bit0=aBit1, bit1=aBit0&rgb!=0, bit2=u16==0
+    mutable std::array<uint8_t, 16> m_hdShadowClut32MinA{};    // per 16-entry CT32 group: min raw 8-bit alpha
+    mutable std::array<uint8_t, 16> m_hdShadowClut32MaxA{};    // per 16-entry CT32 group: max raw 8-bit alpha
+    mutable std::array<uint8_t, 16> m_hdShadowClut24HasZero{}; // per 16-entry CT24 group: non-zero if any entry has rgb==0
     mutable std::unordered_map<HdKeyCacheKey, HdKeyCacheEntry, HdKeyCacheKeyHash> m_hdKeyCache;
     mutable uint32_t m_hdTouchedBc7Mask = 0u;
     mutable uint32_t m_hdTouchedRgbaMask = 0u;
@@ -885,10 +891,16 @@ private:
     // The atlas's shelf allocators: [0] the cache's top half, kept across batches; [1] the bottom half, the open
     // batch's scratch for staging textures (never cached, so they do not spread over the cache's texels).
     mutable std::array<HwShelf, 2> m_hwShelf{};
-    mutable std::map<std::array<uint32_t, 8>, std::pair<uint32_t, uint64_t>> m_hwTexSeen; // open batch: texture fields -> {slot, canonicalKey}
+    struct HwTexSeenVal
+    {
+        uint32_t slot = 0u;
+        uint64_t canonicalKey = 0u;
+        uint16_t alphaBounds = 0xFF00u; // low byte: minPs2Alpha, high byte: maxPs2Alpha
+    };
+    mutable std::map<std::array<uint32_t, 8>, HwTexSeenVal> m_hwTexSeen; // open batch: texture fields -> resolved slot/bounds
     mutable bool m_hwTexLastValid = false;
     mutable std::array<uint32_t, 8> m_hwTexLastKey{};
-    mutable std::pair<uint32_t, uint64_t> m_hwTexLastVal{};
+    mutable HwTexSeenVal m_hwTexLastVal{};
     // Texture cache (ficha gs-hibrido-c passo 3): a decoded texture stays in the atlas across batches and submissions
     // while no page it reads is written after its decode. Key: the decode fields without the staging words, plus the
     // CLUT groups it reads. m_hwTexNew: the open batch's entries, gone with it when it closes empty.
@@ -900,6 +912,7 @@ private:
         uint8_t hdLayerTag = 0u;           // bit 7: valid, bit 6: isBc7, bits 3..0: layer
         uint16_t decW = 0u;                // allocated atlas slot width (for safe in-place reuse)
         uint16_t decH = 0u;                // allocated atlas slot height (for safe in-place reuse)
+        uint16_t alphaBounds = 0xFF00u;    // low byte: minPs2Alpha, high byte: maxPs2Alpha
         uint64_t lastBatchId = 0u;         // open batch id that last referenced this atlas slot
     };
     mutable uint64_t m_hwBatchId = 0u;

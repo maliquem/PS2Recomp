@@ -15,6 +15,7 @@
 #endif
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <charconv>
 #include <cmath>
@@ -600,6 +601,135 @@ namespace ps2gs
             return true;
         }
 
+        void computeRgba8AlphaBounds(const uint8_t *rgba, size_t byteCount, uint8_t &outMin, uint8_t &outMax)
+        {
+            if (!rgba || byteCount < 4u)
+            {
+                outMin = 0u;
+                outMax = 255u;
+                return;
+            }
+            uint8_t mn = 255u, mx = 0u;
+            for (size_t i = 3u; i < byteCount; i += 4u)
+            {
+                const uint8_t a = rgba[i];
+                if (a < mn) mn = a;
+                if (a > mx) mx = a;
+                if (mn == 0u && mx == 255u)
+                    break;
+            }
+            outMin = mn;
+            outMax = mx;
+        }
+
+        void computeBc7AlphaBounds(const uint8_t *data, size_t byteCount, uint8_t &outMin, uint8_t &outMax)
+        {
+            if (!data || byteCount < 16u || (byteCount & 15u) != 0u)
+            {
+                outMin = 0u;
+                outMax = 255u;
+                return;
+            }
+            auto exp5 = [](uint64_t v) -> uint8_t { return static_cast<uint8_t>((v << 3u) | (v >> 2u)); };
+            auto exp6 = [](uint64_t v) -> uint8_t { return static_cast<uint8_t>((v << 2u) | (v >> 4u)); };
+            auto exp7 = [](uint64_t v) -> uint8_t { return static_cast<uint8_t>((v << 1u) | (v >> 6u)); };
+            uint8_t mn = 255u, mx = 0u;
+            auto update = [&](uint8_t a) {
+                if (a < mn) mn = a;
+                if (a > mx) mx = a;
+            };
+            for (size_t off = 0u; off + 16u <= byteCount; off += 16u)
+            {
+                uint64_t lo = 0u, hi = 0u;
+                std::memcpy(&lo, data + off, 8u);
+                std::memcpy(&hi, data + off + 8u, 8u);
+                const uint32_t b0 = static_cast<uint32_t>(lo & 0xFFu);
+                if (b0 == 0u)
+                {
+                    // Invalid BC7 mode decodes to (0, 0, 0, 0).
+                    update(0u);
+                }
+                else
+                {
+                    const unsigned mode = static_cast<unsigned>(std::countr_zero(b0));
+                    if (mode <= 3u)
+                    {
+                        update(255u);
+                    }
+                    else if (mode == 4u)
+                    {
+                        const uint32_t rot = static_cast<uint32_t>((lo >> 5u) & 3u);
+                        if (rot == 0u)
+                        {
+                            update(exp6((lo >> 38u) & 0x3Fu));
+                            update(exp6((lo >> 44u) & 0x3Fu));
+                        }
+                        else
+                        {
+                            const unsigned baseBit = 8u + (rot - 1u) * 10u;
+                            update(exp5((lo >> baseBit) & 0x1Fu));
+                            update(exp5((lo >> (baseBit + 5u)) & 0x1Fu));
+                        }
+                    }
+                    else if (mode == 5u)
+                    {
+                        const uint32_t rot = static_cast<uint32_t>((lo >> 6u) & 3u);
+                        if (rot == 0u)
+                        {
+                            update(static_cast<uint8_t>((lo >> 50u) & 0xFFu));
+                            update(static_cast<uint8_t>(((lo >> 58u) & 0x3Fu) | ((hi & 0x3u) << 6u)));
+                        }
+                        else
+                        {
+                            const unsigned baseBit = 8u + (rot - 1u) * 14u;
+                            update(exp7((lo >> baseBit) & 0x7Fu));
+                            update(exp7((lo >> (baseBit + 7u)) & 0x7Fu));
+                        }
+                    }
+                    else if (mode == 6u)
+                    {
+                        update(static_cast<uint8_t>((((lo >> 49u) & 0x7Fu) << 1u) | ((lo >> 63u) & 1u)));
+                        update(static_cast<uint8_t>((((lo >> 56u) & 0x7Fu) << 1u) | (hi & 1u)));
+                    }
+                    else
+                    {
+                        // Mode 7: 4 5-bit alpha endpoints at bits 74..93 (hi bits 10..29) + 4 p-bits at 94..97 (hi bits 30..33).
+                        for (unsigned k = 0u; k < 4u; ++k)
+                        {
+                            const uint64_t a6 = (((hi >> (10u + 5u * k)) & 0x1Fu) << 1u) | ((hi >> (30u + k)) & 1u);
+                            update(exp6(a6));
+                        }
+                    }
+                }
+                if (mn == 0u && mx == 255u)
+                    break;
+            }
+            outMin = mn;
+            outMax = mx;
+        }
+
+        void convertHdAlphaBoundsToPs2(uint8_t rawMin, uint8_t rawMax, HdAlphaMode mode,
+                                       uint8_t &outMin, uint8_t &outMax)
+        {
+            // gs_shade.glsl::gsTextureHd snaps cutout alpha down to 0 when !linear && minA < 0.05 (raw <= 12).
+            if (rawMin <= 12u)
+                rawMin = 0u;
+            const uint8_t hiCap = (mode == HdAlphaMode::Full_255) ? 255u : 128u;
+            uint8_t mn = (mode == HdAlphaMode::Full_255)
+                             ? rawMin
+                             : static_cast<uint8_t>(std::clamp(static_cast<int>((rawMin / 255.0f) * 128.0f + 0.5f), 0, 128));
+            uint8_t mx = (mode == HdAlphaMode::Full_255)
+                             ? rawMax
+                             : static_cast<uint8_t>(std::clamp(static_cast<int>((rawMax / 255.0f) * 128.0f + 0.5f), 0, 128));
+            if (rawMin < rawMax)
+            {
+                if (mn > 0u) --mn;
+                if (mx < hiCap) ++mx;
+            }
+            outMin = mn;
+            outMax = mx;
+        }
+
         bool decodePackImageFile(const fs::path &packDir,
                                  std::string_view relPath,
                                  HdTexFormat format,
@@ -657,6 +787,9 @@ namespace ps2gs
                 out.width = expectedW;
                 out.height = expectedH;
                 out.mipCount = 1u;
+                uint8_t rawMinA = 0u, rawMaxA = 255u;
+                computeRgba8AlphaBounds(out.data.data(), out.data.size(), rawMinA, rawMaxA);
+                convertHdAlphaBoundsToPs2(rawMinA, rawMaxA, alphaMode, out.minPs2Alpha, out.maxPs2Alpha);
                 return true;
             }
 
@@ -675,6 +808,9 @@ namespace ps2gs
             out.mips = std::move(ddsHdr.mips);
             for (auto &m : out.mips)
                 m.offset -= kDdsBc7HeaderBytes;
+            uint8_t rawMinA = 0u, rawMaxA = 255u;
+            computeBc7AlphaBounds(out.data.data(), out.data.size(), rawMinA, rawMaxA);
+            convertHdAlphaBoundsToPs2(rawMinA, rawMaxA, alphaMode, out.minPs2Alpha, out.maxPs2Alpha);
             return true;
         }
     } // namespace

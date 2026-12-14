@@ -152,6 +152,8 @@ namespace ps2gs
         uint32_t width = 0u;
         uint32_t height = 0u;
         uint32_t mipCount = 1u;
+        uint8_t minPs2Alpha = 0u;
+        uint8_t maxPs2Alpha = 255u;
         std::vector<uint8_t> data;
         std::vector<DdsMipSlice> mips; // Empty for PNG; offsets relative to data[0] for DDS BC7.
     };

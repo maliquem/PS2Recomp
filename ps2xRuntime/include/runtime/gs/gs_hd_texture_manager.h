@@ -67,10 +67,13 @@ namespace ps2gs
         size_t entryCount() const { return m_pack.size() + m_pack.widescreenSize() + m_pack.depthSize(); }
 
         // Returns resident hdId (> 0), or 0 if not yet resident.
-        int32_t lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr) const;
+        // outAlphaBounds (optional): low byte = minPs2Alpha, high byte = maxPs2Alpha (0xFF00u when unknown).
+        int32_t lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr,
+                               uint16_t *outAlphaBounds = nullptr) const;
 
         // Returns: > 0 resident hdId, 0 pending/enqueued, -1 not in pack or failed/inactive.
-        int32_t lookupOrRequest(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr);
+        int32_t lookupOrRequest(uint64_t canonicalKey, uint8_t *outLayerTag = nullptr,
+                                uint16_t *outAlphaBounds = nullptr);
 
         HdWidescreenResidency widescreenLookupResident(uint64_t canonicalKey) const;
         HdWidescreenResidency widescreenLookupOrRequest(uint64_t canonicalKey);
@@ -89,7 +92,8 @@ namespace ps2gs
                             size_t maxBytes = 12u * 1024u * 1024u);
         void requeueCompleted(std::vector<CompletedHdImage> &items);
 
-        void markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen = false);
+        void markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen = false,
+                          uint16_t alphaBounds = 0xFF00u);
         void markFailed(uint64_t key, bool isWidescreen = false);
         uint32_t pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer,
                                    uint32_t nonEmptyMask = 0xFFFFFFFFu) const;
@@ -103,6 +107,7 @@ namespace ps2gs
             uint32_t hdId = 0u;
             uint32_t layer = 0u;
             bool isBc7 = false;
+            uint16_t alphaBounds = 0xFF00u; // low byte: minPs2Alpha, high byte: maxPs2Alpha
         };
 
         static constexpr size_t kMaxTrackedLayers = 16u;

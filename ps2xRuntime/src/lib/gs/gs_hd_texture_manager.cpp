@@ -170,10 +170,13 @@ namespace ps2gs
             (isBc7 ? m_layerTouchBc7 : m_layerTouchRgba)[layer] = ++m_touchTick;
     }
 
-    int32_t GsHdTextureManager::lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag) const
+    int32_t GsHdTextureManager::lookupResident(uint64_t canonicalKey, uint8_t *outLayerTag,
+                                               uint16_t *outAlphaBounds) const
     {
         if (outLayerTag)
             *outLayerTag = 0u;
+        if (outAlphaBounds)
+            *outAlphaBounds = 0xFF00u;
         if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
             return 0;
         std::lock_guard<std::mutex> lock(m_mutex);
@@ -183,13 +186,18 @@ namespace ps2gs
         touchLayerUnlocked(it->second.layer, it->second.isBc7);
         if (outLayerTag)
             *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
+        if (outAlphaBounds)
+            *outAlphaBounds = it->second.alphaBounds;
         return static_cast<int32_t>(it->second.hdId);
     }
 
-    int32_t GsHdTextureManager::lookupOrRequest(uint64_t canonicalKey, uint8_t *outLayerTag)
+    int32_t GsHdTextureManager::lookupOrRequest(uint64_t canonicalKey, uint8_t *outLayerTag,
+                                                uint16_t *outAlphaBounds)
     {
         if (outLayerTag)
             *outLayerTag = 0u;
+        if (outAlphaBounds)
+            *outAlphaBounds = 0xFF00u;
         if (canonicalKey == 0u || !m_active.load(std::memory_order_acquire))
             return -1;
 
@@ -201,6 +209,8 @@ namespace ps2gs
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 if (outLayerTag)
                     *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
+                if (outAlphaBounds)
+                    *outAlphaBounds = it->second.alphaBounds;
                 return static_cast<int32_t>(it->second.hdId);
             }
             if (m_failed.find(canonicalKey) != m_failed.end())
@@ -222,6 +232,8 @@ namespace ps2gs
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 if (outLayerTag)
                     *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
+                if (outAlphaBounds)
+                    *outAlphaBounds = it->second.alphaBounds;
                 return static_cast<int32_t>(it->second.hdId);
             }
             if (m_failed.find(canonicalKey) != m_failed.end())
@@ -425,13 +437,14 @@ namespace ps2gs
         items.clear();
     }
 
-    void GsHdTextureManager::markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen)
+    void GsHdTextureManager::markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen,
+                                          uint16_t alphaBounds)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         (isWidescreen ? m_wsPending : m_pending).erase(key);
         if (hdId > 0u)
         {
-            (isWidescreen ? m_wsResident : m_resident)[key] = ResidentInfo{hdId, layer, isBc7};
+            (isWidescreen ? m_wsResident : m_resident)[key] = ResidentInfo{hdId, layer, isBc7, alphaBounds};
             touchLayerUnlocked(layer, isBc7);
         }
     }

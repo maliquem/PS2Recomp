@@ -3574,7 +3574,19 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                                              static_cast<uint32_t>(uploads.size()), batchRes);
                 m_hdStageParity ^= 1u;
                 for (const gshw::HdUploaded &done : batchRes.uploaded)
-                    m_hdMgr->markResident(done.key, done.hdId, done.layer, done.isBc7, done.isWidescreen);
+                {
+                    uint16_t alphaBounds = 0xFF00u;
+                    for (const ps2gs::CompletedHdImage &c : completed)
+                    {
+                        if (c.key == done.key && c.isWidescreen == done.isWidescreen)
+                        {
+                            alphaBounds = static_cast<uint16_t>(c.image.minPs2Alpha) |
+                                          (static_cast<uint16_t>(c.image.maxPs2Alpha) << 8u);
+                            break;
+                        }
+                    }
+                    m_hdMgr->markResident(done.key, done.hdId, done.layer, done.isBc7, done.isWidescreen, alphaBounds);
+                }
                 std::vector<ps2gs::CompletedHdImage> retry;
                 for (size_t ui = 0u; ui < batchRes.statuses.size(); ++ui)
                 {
@@ -5660,8 +5672,133 @@ void GSVulkanBackend::hdRefreshShadowClutHashUnlocked(uint32_t groupMask) const
     for (uint32_t m = groupMask; m; m &= m - 1u)
     {
         const uint32_t g = static_cast<uint32_t>(std::countr_zero(m));
-        m_hdShadowClutGroupHash[g] = ps2gs::xxh3_64(m_hdShadowClut.data() + static_cast<size_t>(g) * 32u, 32u);
+        const uint8_t *grp = m_hdShadowClut.data() + static_cast<size_t>(g) * 32u;
+        m_hdShadowClutGroupHash[g] = ps2gs::xxh3_64(grp, 32u);
+        uint8_t flags16 = 0u;
+        for (uint32_t i = 0u; i < 16u; ++i)
+        {
+            uint16_t v = 0u;
+            std::memcpy(&v, grp + i * 2u, 2u);
+            if ((v & 0x8000u) != 0u)
+                flags16 |= 1u;
+            else if (v != 0u)
+                flags16 |= 2u;
+            else
+                flags16 |= 4u;
+        }
+        m_hdShadowClut16Flags[g] = flags16;
     }
+    const uint32_t mask32 = (groupMask | (groupMask >> 16u)) & 0xFFFFu;
+    for (uint32_t m = mask32; m; m &= m - 1u)
+    {
+        const uint32_t g = static_cast<uint32_t>(std::countr_zero(m));
+        const uint8_t *loGrp = m_hdShadowClut.data() + static_cast<size_t>(g) * 32u;
+        const uint8_t *hiGrp = m_hdShadowClut.data() + static_cast<size_t>(g + 16u) * 32u;
+        uint8_t mn = 255u, mx = 0u, hasZeroRgb = 0u;
+        for (uint32_t i = 0u; i < 16u; ++i)
+        {
+            uint16_t lo16 = 0u, hi16 = 0u;
+            std::memcpy(&lo16, loGrp + i * 2u, 2u);
+            std::memcpy(&hi16, hiGrp + i * 2u, 2u);
+            const uint8_t a = static_cast<uint8_t>(hi16 >> 8u);
+            if (a < mn) mn = a;
+            if (a > mx) mx = a;
+            if (lo16 == 0u && (hi16 & 0x00FFu) == 0u)
+                hasZeroRgb = 1u;
+        }
+        m_hdShadowClut32MinA[g] = mn;
+        m_hdShadowClut32MaxA[g] = mx;
+        m_hdShadowClut24HasZero[g] = hasZeroRgb;
+    }
+}
+
+uint16_t GSVulkanBackend::computePs2TexAlphaBoundsUnlocked(const GSDrawState &st) const
+{
+    const GSContext &c = st.context;
+    const uint8_t psm = c.tex0.psm;
+    const uint8_t ta0 = st.texa.ta0;
+    const uint8_t ta1 = st.texa.ta1;
+    const bool aem = st.texa.aem;
+    auto pack = [](uint8_t mn, uint8_t mx) -> uint16_t {
+        return static_cast<uint16_t>(mn) | (static_cast<uint16_t>(mx) << 8u);
+    };
+
+    if (psm == GS_PSM_CT24 || psm == GS_PSM_Z24)
+        return pack(aem ? uint8_t{0u} : ta0, ta0);
+    if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S || psm == GS_PSM_Z16 || psm == GS_PSM_Z16S)
+    {
+        uint8_t mn = std::min(ta0, ta1);
+        const uint8_t mx = std::max(ta0, ta1);
+        if (aem)
+            mn = 0u;
+        return pack(mn, mx);
+    }
+
+    const bool four = isFourBitIndexedPsm(psm);
+    const bool eight = isEightBitIndexedPsm(psm);
+    if (!four && !eight)
+        return 0xFF00u;
+    if (!shadowMirrorActiveUnlocked())
+        return 0xFF00u;
+
+    const uint32_t cpsm = c.tex0.cpsm;
+    const uint32_t csa = c.tex0.csa;
+    const uint32_t csm = c.tex0.csm;
+    const uint32_t groupMask = hwClutGroupMask(psm, cpsm, csa);
+    if (groupMask == 0u || (m_hdGpuWrittenClutMask & groupMask) != 0u)
+        return 0xFF00u;
+
+    if (cpsm == GS_PSM_CT32)
+    {
+        uint8_t mn = 255u, mx = 0u;
+        if (four)
+        {
+            const uint32_t g = csa & 0x0Fu;
+            mn = m_hdShadowClut32MinA[g];
+            mx = m_hdShadowClut32MaxA[g];
+        }
+        else
+        {
+            const uint32_t g0 = (csm == 0u) ? (csa & 0x0Fu) : 0u;
+            for (uint32_t g = g0; g < 16u; ++g)
+            {
+                mn = std::min(mn, m_hdShadowClut32MinA[g]);
+                mx = std::max(mx, m_hdShadowClut32MaxA[g]);
+            }
+        }
+        return pack(mn, mx);
+    }
+    if (cpsm == GS_PSM_CT24)
+    {
+        if (!aem)
+            return pack(ta0, ta0);
+        uint8_t hasZero = 0u;
+        if (four)
+            hasZero = m_hdShadowClut24HasZero[csa & 0x0Fu];
+        else
+        {
+            const uint32_t g0 = (csm == 0u) ? (csa & 0x0Fu) : 0u;
+            for (uint32_t g = g0; g < 16u; ++g)
+                hasZero |= m_hdShadowClut24HasZero[g];
+        }
+        return pack(hasZero ? uint8_t{0u} : ta0, ta0);
+    }
+    if (cpsm == GS_PSM_CT16 || cpsm == GS_PSM_CT16S)
+    {
+        uint8_t flags = 0u;
+        const uint32_t count = four ? 1u : 16u;
+        for (uint32_t k = 0u; k < count; ++k)
+            flags |= m_hdShadowClut16Flags[(csa + k) & 31u];
+        if (flags == 0u)
+            return 0xFF00u;
+        uint8_t mn = 255u, mx = 0u;
+        auto add = [&](uint8_t a) { mn = std::min(mn, a); mx = std::max(mx, a); };
+        if ((flags & 1u) != 0u) add(ta1);
+        if ((flags & 2u) != 0u) add(ta0);
+        if ((flags & 4u) != 0u) add(aem ? uint8_t{0u} : ta0);
+        return pack(mn, mx);
+    }
+    return 0xFF00u;
 }
 
 uint64_t GSVulkanBackend::hdShadowClutHashUnlocked(uint32_t tpsm, uint32_t cpsm, uint32_t csm, uint32_t csa) const
@@ -7723,9 +7860,9 @@ void GSVulkanBackend::Submit(const GSPrimitiveBatch &batch)
 // Ficha gs-hibrido-b, C hybrid (GSScaleMode::Hardware). A batch runs on the GPU raster when every draw in it is
 // eligible and draws one target; the textures it reads are decoded into the atlas at its start, which is where the
 // compute reads them too (an upload or CLUT load over them closes the batch first).
-int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlpha, int x1, int y1,
-                                         uint32_t stagingTexOff, uint32_t stagingTexRect, uint64_t stagingHash,
-                                         uint32_t stagingRrh, uint32_t &slot,
+int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t minVertAlpha, uint32_t maxVertAlpha,
+                                         int x1, int y1, uint32_t stagingTexOff, uint32_t stagingTexRect,
+                                         uint64_t stagingHash, uint32_t stagingRrh, uint32_t &slot,
                                          const HdUvRect *uvRect, uint32_t *outHdSubRect,
                                          uint64_t *outCanonicalKey, uint32_t *outSubDim) const
 {
@@ -7748,13 +7885,6 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
     // target image's page masks do not map), the draw stays in the compute; upgrade if such targets matter.
     if (x1 >= static_cast<int>(kHwImageW) || y1 >= static_cast<int>(kHwImageH) || x1 >= static_cast<int>(fbw * 64u))
         key = -1;
-    if (key >= 0 && st.prim.tme)
-        key |= gshw::kKeyTex;
-    else if (key >= 0 && (key & 3) == 1 && ((c.alpha >> 4u) & 3u) == 0u && !(c.fba & 1u) && !st.pabe && maxAlpha <= 128u)
-        key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
-    if (key >= 0 && (!m_hwRaster->pipeline(key) ||
-                     ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail))))
-        key = -1; // a pipeline that fails keeps the draw in the compute (logged once)
     const uint32_t zbp = GSInternal::framePageBaseToBlock(c.zbuf.zbp);
     const uint32_t fpsm = c.frame.psm & 0x3Fu, zpsm = c.zbuf.psm & 0x3Fu;
     const bool sameTarget = m_batchHw == 1 && m_hwOpen.fbp == fbp && m_hwOpen.fbw == fbw && m_hwOpen.fpsm == fpsm &&
@@ -7776,8 +7906,112 @@ int GSVulkanBackend::hwBeginDrawUnlocked(const GSDrawState &st, uint32_t maxAlph
 
     if (m_batchHw != 1)
         hwOpenBatchUnlocked(st, false);
-    return hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
-                                    uvRect, outHdSubRect, outCanonicalKey, outSubDim);
+    uint16_t texAlphaBounds = 0xFF00u;
+    key = hwResolveTextureUnlocked(st, stagingTexOff, stagingTexRect, stagingHash, stagingRrh, key, false, slot,
+                                   uvRect, outHdSubRect, outCanonicalKey, outSubDim, &texAlphaBounds);
+
+    // Exact fragment alpha bounds from vertex alpha + resolved texture alpha (combineTex in gs_common.glsl).
+    uint32_t fragMinA = minVertAlpha;
+    uint32_t fragMaxA = maxVertAlpha;
+    if (st.prim.tme && c.tex0.tcc != 0u)
+    {
+        uint32_t tMinA = texAlphaBounds & 0xFFu;
+        uint32_t tMaxA = (texAlphaBounds >> 8u) & 0xFFu;
+        if ((slot & 0x80000000u) == 0u && m_texFilter != GSTexFilter::Ps2)
+        {
+            if ((m_texFilter == GSTexFilter::Bicubic || m_texFilter == GSTexFilter::Jinc2) && tMinA != tMaxA)
+            {
+                tMinA = 0u;
+                tMaxA = 255u;
+            }
+            else if (tMinA <= 12u)
+            {
+                tMinA = 0u;
+            }
+        }
+        const uint32_t tfx = c.tex0.tfx;
+        if (tfx == 0u)
+        {
+            fragMinA = std::min(255u, (tMinA * minVertAlpha) >> 7u);
+            fragMaxA = std::min(255u, (tMaxA * maxVertAlpha) >> 7u);
+        }
+        else if (tfx == 2u)
+        {
+            fragMinA = std::min(255u, tMinA + minVertAlpha);
+            fragMaxA = std::min(255u, tMaxA + maxVertAlpha);
+        }
+        else
+        {
+            fragMinA = tMinA;
+            fragMaxA = tMaxA;
+        }
+    }
+
+    // Mathematically exact state elision:
+    // 1) ATE with provably always-pass/always-fail alpha drops discard/twoPass/exactZ and restores HW Early-Z/Hi-Z.
+    // 2) Dual blend (Cs - Cd) * C + Cd with provably C==128 (or PABE always skipping) is bit-identical to ABE=0.
+    GSDrawState stOpt = st;
+    bool optChanged = false;
+    if ((c.test & 1ull) != 0ull)
+    {
+        const uint32_t atst = static_cast<uint32_t>((c.test >> 1u) & 7u);
+        const uint32_t aref = static_cast<uint32_t>((c.test >> 4u) & 0xFFu);
+        bool alwaysPass = false, alwaysFail = false;
+        switch (atst)
+        {
+        case 2u: alwaysPass = fragMaxA < aref; alwaysFail = fragMinA >= aref; break;                        // LESS
+        case 3u: alwaysPass = fragMaxA <= aref; alwaysFail = fragMinA > aref; break;                        // LEQUAL
+        case 4u: alwaysPass = (fragMinA == aref && fragMaxA == aref); alwaysFail = (fragMaxA < aref || fragMinA > aref); break; // EQUAL
+        case 5u: alwaysPass = fragMinA >= aref; alwaysFail = fragMaxA < aref; break;                        // GEQUAL
+        case 6u: alwaysPass = fragMinA > aref; alwaysFail = fragMaxA <= aref; break;                        // GREATER
+        case 7u: alwaysPass = (fragMaxA < aref || fragMinA > aref); alwaysFail = (fragMinA == aref && fragMaxA == aref); break; // NOTEQUAL
+        default: break;
+        }
+        if (alwaysPass)
+        {
+            stOpt.context.test &= ~1ull;
+            optChanged = true;
+        }
+        else if (alwaysFail)
+        {
+            stOpt.context.test &= ~(7ull << 1u); // ATST = NEVER (0)
+            optChanged = true;
+        }
+    }
+    if ((key & 3) == 1)
+    {
+        const uint32_t cc = static_cast<uint32_t>((c.alpha >> 4u) & 3u);
+        const uint32_t fix = static_cast<uint32_t>((c.alpha >> 32u) & 0xFFu);
+        if ((cc == 0u && fragMinA == 128u && fragMaxA == 128u) ||
+            (cc == 2u && fix == 128u) ||
+            (st.pabe && fragMaxA < 128u))
+        {
+            stOpt.prim.abe = false;
+            optChanged = true;
+        }
+    }
+    if (optChanged)
+    {
+        const int optKey = gsHwKey(stOpt, true);
+        if (optKey >= 0 && ((optKey & gshw::kKeyMsk) == 0 || (key & gshw::kKeyMsk) != 0))
+            key = optKey;
+    }
+
+    if (st.prim.tme)
+        key |= gshw::kKeyTex;
+    if ((key & 3) == 1 && ((c.alpha >> 4u) & 3u) == 0u && !(c.fba & 1u) && !st.pabe && fragMaxA <= 128u)
+        key |= gshw::kKeySingle; // (Cs - Cd) * As + Cd with As <= 128 as one source (gs_hw.frag kSingle)
+    if (!m_hwRaster->pipeline(key) ||
+        ((((key >> 12) & 3) || (key & gshw::kKeyMsk)) && !m_hwRaster->pipeline(key | gshw::kKeyFail)))
+    {
+        if (m_batchDraws.empty() && !m_hwSplit)
+            hwDropOpenUnlocked();
+        else
+            closeTileBatchUnlocked();
+        m_batchHw = 0;
+        return -1; // a pipeline that fails keeps the draw in the compute (logged once)
+    }
+    return key;
 }
 
 namespace
@@ -8407,7 +8641,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                                               uint64_t stagingHash, uint32_t stagingRrh, int key,
                                               bool uiBatch, uint32_t &slot,
                                               const HdUvRect *uvRect, uint32_t *outHdSubRect,
-                                              uint64_t *outCanonicalKey, uint32_t *outSubDim) const
+                                              uint64_t *outCanonicalKey, uint32_t *outSubDim,
+                                              uint16_t *outAlphaBounds) const
 {
     m_redrawLastHdKey = 0u;
     m_redrawLastHdOrigW = 0u;
@@ -8418,6 +8653,8 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         *outCanonicalKey = 0u;
     if (outSubDim)
         *outSubDim = 0u;
+    if (outAlphaBounds)
+        *outAlphaBounds = 0xFF00u;
     const GSContext &c = st.context;
     if (!st.prim.tme)
         return key;
@@ -8512,15 +8749,17 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                                     static_cast<uint32_t>(w), static_cast<uint32_t>(h), f6, f7};
     if (m_hwTexLastValid && m_hwTexLastKey == f)
     {
-        slot = m_hwTexLastVal.first;
-        if ((slot & 0x80000000u) != 0u && m_hwTexLastVal.second != 0u)
+        slot = m_hwTexLastVal.slot;
+        if ((slot & 0x80000000u) != 0u && m_hwTexLastVal.canonicalKey != 0u)
         {
-            m_redrawLastHdKey = m_hwTexLastVal.second;
+            m_redrawLastHdKey = m_hwTexLastVal.canonicalKey;
             m_redrawLastHdOrigW = origW;
             m_redrawLastHdOrigH = origH;
         }
         if (outCanonicalKey)
-            *outCanonicalKey = m_hwTexLastVal.second;
+            *outCanonicalKey = m_hwTexLastVal.canonicalKey;
+        if (outAlphaBounds)
+            *outAlphaBounds = m_hwTexLastVal.alphaBounds;
         writeSubOutputs(slot);
         return key;
     }
@@ -8529,15 +8768,17 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         m_hwTexLastValid = true;
         m_hwTexLastKey = f;
         m_hwTexLastVal = it->second;
-        slot = it->second.first;
-        if ((slot & 0x80000000u) != 0u && it->second.second != 0u)
+        slot = it->second.slot;
+        if ((slot & 0x80000000u) != 0u && it->second.canonicalKey != 0u)
         {
-            m_redrawLastHdKey = it->second.second;
+            m_redrawLastHdKey = it->second.canonicalKey;
             m_redrawLastHdOrigW = origW;
             m_redrawLastHdOrigH = origH;
         }
         if (outCanonicalKey)
-            *outCanonicalKey = it->second.second;
+            *outCanonicalKey = it->second.canonicalKey;
+        if (outAlphaBounds)
+            *outAlphaBounds = it->second.alphaBounds;
         writeSubOutputs(slot);
         return key;
     }
@@ -8582,11 +8823,13 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 {
                     if (it->second.hdId == 0 && it->second.canonicalKey != 0u)
                     {
-                        const int32_t resId = m_hdMgr->lookupResident(it->second.canonicalKey, &it->second.hdLayerTag);
+                        uint16_t hdBounds = 0xFF00u;
+                        const int32_t resId = m_hdMgr->lookupResident(it->second.canonicalKey, &it->second.hdLayerTag, &hdBounds);
                         if (resId > 0)
                         {
                             it->second.hdId = resId;
                             it->second.slot = 0x80000000u | static_cast<uint32_t>(resId);
+                            it->second.alphaBounds = hdBounds;
                         }
                     }
                     else if (it->second.hdId > 0 && (it->second.hdLayerTag & 0x80u) != 0u)
@@ -8616,11 +8859,14 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 slot = it->second.slot;
                 if (outCanonicalKey)
                     *outCanonicalKey = it->second.canonicalKey;
+                if (outAlphaBounds)
+                    *outAlphaBounds = it->second.alphaBounds;
                 writeSubOutputs(slot);
-                m_hwTexSeen.emplace(f, std::pair<uint32_t, uint64_t>{slot, it->second.canonicalKey});
+                const HwTexSeenVal seenVal{slot, it->second.canonicalKey, it->second.alphaBounds};
+                m_hwTexSeen.emplace(f, seenVal);
                 m_hwTexLastValid = true;
                 m_hwTexLastKey = f;
-                m_hwTexLastVal = {slot, it->second.canonicalKey};
+                m_hwTexLastVal = seenVal;
                 ++m_hwTexHitsTotal;
                 if (g_stats.on)
                     ++g_stats.hwTexHits;
@@ -8635,6 +8881,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
     int32_t hdStatus = -1;
     uint64_t hdCanonicalKey = 0u;
     uint8_t hdLayerTag = 0u;
+    uint16_t hdAlphaBounds = 0xFF00u;
     bool texDynamicGpu = (miss == 3);
 #if PS2X_GS_HW
     if (hdActiveUnlocked())
@@ -8664,7 +8911,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                 const uint8_t *words = static_cast<const uint8_t *>(m_cur.uploadStaging.mapped) +
                                        (stagingTexOff & 0x7FFFFFFFu);
                 hdCanonicalKey = ps2gs::computeCanonicalTextureKey(rrw, stagingRrh, words);
-                hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
+                hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag, &hdAlphaBounds);
                 if (hdStatus < 0 && (stagingTexRect & 0x3FFFFFu) == 0u)
                 {
                     if (const auto fbIt = m_hdRmwFallback.find(c.tex0.tbp0); fbIt != m_hdRmwFallback.end())
@@ -8674,7 +8921,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                             fb.origW == rrw && fb.origH == stagingRrh)
                         {
                             hdCanonicalKey = fb.canonicalKey;
-                            hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
+                            hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag, &hdAlphaBounds);
                         }
                     }
                 }
@@ -8717,7 +8964,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                     {
                         hit = true;
                         hdCanonicalKey = kIt->second.canonicalKey;
-                        hdStatus = kIt->second.inPack ? m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag) : -1;
+                        hdStatus = kIt->second.inPack ? m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag, &hdAlphaBounds) : -1;
                         if (hdStatus >= 0 && subX == 0u && subY == 0u)
                         {
                             const auto fbIt = m_hdRmwFallback.find(c.tex0.tbp0);
@@ -8742,7 +8989,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                         m_hdShadowVram.data(), m_hdShadowClut.data(), c.tex0.tbp0, tbwSafe,
                         c.tex0.psm, origW, origH, c.tex0.cpsm, c.tex0.csm, c.tex0.csa, m_hdScratchRgba,
                         subX, subY);
-                    hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
+                    hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag, &hdAlphaBounds);
                     if (hdStatus >= 0 && subX == 0u && subY == 0u)
                     {
                         HdPatchBase pb{
@@ -8766,7 +9013,7 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                                 fb.clutHash == hk.clutHash)
                             {
                                 hdCanonicalKey = fb.canonicalKey;
-                                hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag);
+                                hdStatus = m_hdMgr->lookupOrRequest(hdCanonicalKey, &hdLayerTag, &hdAlphaBounds);
                             }
                         }
                     }
@@ -8788,13 +9035,17 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
                     *outHdSubRect = subRectPacked;
                 if (outCanonicalKey)
                     *outCanonicalKey = hdCanonicalKey;
-                m_hwTexSeen.emplace(f, std::pair<uint32_t, uint64_t>{slot, hdCanonicalKey});
+                if (outAlphaBounds)
+                    *outAlphaBounds = hdAlphaBounds;
+                const HwTexSeenVal seenVal{slot, hdCanonicalKey, hdAlphaBounds};
+                m_hwTexSeen.emplace(f, seenVal);
                 m_hwTexLastValid = true;
                 m_hwTexLastKey = f;
-                m_hwTexLastVal = {slot, hdCanonicalKey};
+                m_hwTexLastVal = seenVal;
                 if (cacheable)
                 {
-                    m_hwTexCache[ck] = HwTex{slot, first, last, m_hwGenTick, hdStatus, hdCanonicalKey, hdLayerTag, 0u, 0u, m_hwBatchId};
+                    m_hwTexCache[ck] = HwTex{slot, first, last, m_hwGenTick, hdStatus, hdCanonicalKey, hdLayerTag,
+                                             0u, 0u, hdAlphaBounds, m_hwBatchId};
                     m_hwTexNew.push_back(ck);
                 }
                 return key;
@@ -8885,17 +9136,21 @@ int GSVulkanBackend::hwResolveTextureUnlocked(const GSDrawState &st, uint32_t st
         shelf.x += decW;
         shelf.h = std::max(shelf.h, decH);
     }
+    const uint16_t ps2AlphaBounds = computePs2TexAlphaBoundsUnlocked(st);
     slot = static_cast<uint32_t>(ax) | (static_cast<uint32_t>(ay) << 16u);
     m_hwDecodes.push_back({ax, ay, decW, decH, f[0], f[1], texDim, f[3], decStagingOff, decStagingRect});
     writeSubOutputs(slot);
-    m_hwTexSeen.emplace(f, std::pair<uint32_t, uint64_t>{slot, hdCanonicalKey});
+    if (outAlphaBounds)
+        *outAlphaBounds = ps2AlphaBounds;
+    const HwTexSeenVal seenVal{slot, hdCanonicalKey, ps2AlphaBounds};
+    m_hwTexSeen.emplace(f, seenVal);
     m_hwTexLastValid = true;
     m_hwTexLastKey = f;
-    m_hwTexLastVal = {slot, hdCanonicalKey};
+    m_hwTexLastVal = seenVal;
     if (storeInCache)
     {
         m_hwTexCache[ck] = HwTex{slot, first, last, m_hwGenTick, hdStatus, hdCanonicalKey, 0u,
-                                 static_cast<uint16_t>(decW), static_cast<uint16_t>(decH), m_hwBatchId};
+                                 static_cast<uint16_t>(decW), static_cast<uint16_t>(decH), ps2AlphaBounds, m_hwBatchId};
         m_hwTexNew.push_back(ck);
     }
     return key;
@@ -10187,7 +10442,7 @@ void GSVulkanBackend::recordSpriteUnlocked(const GSPrimitiveBatch &batch)
                 reduceUnlocked(tex, kRTex);
         }
         recordSceneDepthAndFogDrawUnlocked(batch, fbpBlock, static_cast<uint64_t>(std::max(drawW, 1)) * std::max(drawH, 1));
-        hwKey = hwBeginDrawUnlocked(state, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
+        hwKey = hwBeginDrawUnlocked(state, v1.a, v1.a, drawX1, drawY1, stagingTexOff, stagingTexRect, stagingHash, stagingRrh,
                                     hwSlot, &spriteUv, &hdSubRect, &hdCanonKey, &hdSubDim);
     }
 
@@ -10731,7 +10986,19 @@ void GSVulkanBackend::recordTriangleUnlocked(const GSPrimitiveBatch &batch)
         recordSceneDepthAndFogDrawUnlocked(
             batch, fbpBlock,
             static_cast<uint64_t>(std::max(maxX - binX0 + 1, 1)) * static_cast<uint64_t>(std::max(maxY - binY0 + 1, 1)));
-        hwKey = hwBeginDrawUnlocked(state, std::max({v0.a, v1.a, v2.a}), maxX, maxY, 0u, 0u, 0u, 0u, hwSlot,
+        uint32_t triMinA = v2.a;
+        uint32_t triMaxA = v2.a;
+        if (state.prim.iip)
+        {
+            triMinA = std::min({v0.a, v1.a, v2.a});
+            triMaxA = std::max({v0.a, v1.a, v2.a});
+            if (triMinA < triMaxA)
+            {
+                if (triMinA > 0u) --triMinA;
+                if (triMaxA < 255u) ++triMaxA;
+            }
+        }
+        hwKey = hwBeginDrawUnlocked(state, triMinA, triMaxA, maxX, maxY, 0u, 0u, 0u, 0u, hwSlot,
                                     &triUv, &triSubRect, &triCanonKey, &triSubDim);
         if (state.overrideHdId == 0u && state.drawTag == GSDrawTag::Background && triCanonKey != 0u &&
             m_frameBgPs2tKeys.size() < 16u &&
