@@ -3567,6 +3567,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 u.isWidescreen = c.isWidescreen;
                 u.rawMinAlpha = c.image.rawMinAlpha;
                 u.rawMaxAlpha = c.image.rawMaxAlpha;
+                u.hasLinearAlphaBleed = c.image.hasLinearAlphaBleed;
                 u.data = c.image.data.data();
                 u.dataBytes = c.image.data.size();
                 if (isBc7 && !c.image.mips.empty())
@@ -3599,16 +3600,19 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                 for (const gshw::HdUploaded &done : batchRes.uploaded)
                 {
                     uint16_t alphaBounds = 0xFF00u;
+                    bool hasLinearBleed = true;
                     for (const ps2gs::CompletedHdImage &c : completed)
                     {
                         if (c.key == done.key && c.isWidescreen == done.isWidescreen)
                         {
                             alphaBounds = static_cast<uint16_t>(c.image.minPs2Alpha) |
                                           (static_cast<uint16_t>(c.image.maxPs2Alpha) << 8u);
+                            hasLinearBleed = c.image.hasLinearAlphaBleed;
                             break;
                         }
                     }
-                    m_hdMgr->markResident(done.key, done.hdId, done.layer, done.isBc7, done.isWidescreen, alphaBounds);
+                    m_hdMgr->markResident(done.key, done.hdId, done.layer, done.isBc7, done.isWidescreen,
+                                          alphaBounds, hasLinearBleed);
                 }
                 std::vector<ps2gs::CompletedHdImage> retry;
                 for (size_t ui = 0u; ui < batchRes.statuses.size(); ++ui)
@@ -4052,7 +4056,7 @@ void GSVulkanBackend::submitPendingUnlocked(bool copyVramToReadback, bool waitFo
                         const uint8_t matchTag =
                             static_cast<uint8_t>(0x80u | (evictBc7 ? 0x40u : 0u) | (targetLayer & 0x0Fu));
                         for (auto it = m_hwTexCache.begin(); it != m_hwTexCache.end(); )
-                            it = (it->second.hdId > 0 && it->second.hdLayerTag == matchTag)
+                            it = (it->second.hdId > 0 && (it->second.hdLayerTag & 0xCFu) == matchTag)
                                      ? m_hwTexCache.erase(it)
                                      : std::next(it);
                         m_hwTexSeen.clear();
@@ -8034,12 +8038,14 @@ int hwSpecializeKey(int key, const GSDrawState &st, uint32_t slot, uint16_t texA
     {
         const uint32_t minA = texAlphaBounds & 0xFFu;
         const uint32_t maxA = (texAlphaBounds >> 8u) & 0xFFu;
-        const bool cutoutPossible = (st.context.tex0.tcc != 0u) && (minA <= 12u) && (maxA > minA);
         const bool nearestPossible = (texFilter == GSTexFilter::Nearest) ||
                                      (texFilter == GSTexFilter::Ps2 && !st.linearFilter);
         if ((hdLayerTag & 0x80u) != 0u)
         {
             const bool isBc7 = (hdLayerTag & 0x40u) != 0u;
+            const bool hasLinearBleed = (hdLayerTag & 0x20u) != 0u;
+            const bool cutoutPossible = (st.context.tex0.tcc != 0u) && (minA <= 12u) && (maxA > minA) &&
+                                        (!st.linearFilter || hasLinearBleed);
             const bool fastHd = !cutoutPossible && !nearestPossible;
             texKind = isBc7 ? (fastHd ? 1u : 2u) : (fastHd ? 5u : 6u);
         }

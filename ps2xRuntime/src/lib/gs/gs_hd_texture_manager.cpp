@@ -159,9 +159,11 @@ namespace ps2gs
         return true;
     }
 
-    static uint8_t packLayerTag(uint32_t layer, bool isBc7)
+    static uint8_t packLayerTag(uint32_t layer, bool isBc7, bool hasLinearAlphaBleed)
     {
-        return (layer < 16u) ? static_cast<uint8_t>(0x80u | (isBc7 ? 0x40u : 0u) | (layer & 0x0Fu)) : 0u;
+        return (layer < 16u)
+                   ? static_cast<uint8_t>(0x80u | (isBc7 ? 0x40u : 0u) | (hasLinearAlphaBleed ? 0x20u : 0u) | (layer & 0x0Fu))
+                   : 0u;
     }
 
     void GsHdTextureManager::touchLayerUnlocked(uint32_t layer, bool isBc7) const
@@ -185,7 +187,7 @@ namespace ps2gs
             return 0;
         touchLayerUnlocked(it->second.layer, it->second.isBc7);
         if (outLayerTag)
-            *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
+            *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7, it->second.hasLinearAlphaBleed);
         if (outAlphaBounds)
             *outAlphaBounds = it->second.alphaBounds;
         return static_cast<int32_t>(it->second.hdId);
@@ -208,7 +210,7 @@ namespace ps2gs
             {
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 if (outLayerTag)
-                    *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
+                    *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7, it->second.hasLinearAlphaBleed);
                 if (outAlphaBounds)
                     *outAlphaBounds = it->second.alphaBounds;
                 return static_cast<int32_t>(it->second.hdId);
@@ -231,7 +233,7 @@ namespace ps2gs
             {
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 if (outLayerTag)
-                    *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7);
+                    *outLayerTag = packLayerTag(it->second.layer, it->second.isBc7, it->second.hasLinearAlphaBleed);
                 if (outAlphaBounds)
                     *outAlphaBounds = it->second.alphaBounds;
                 return static_cast<int32_t>(it->second.hdId);
@@ -267,7 +269,7 @@ namespace ps2gs
         {
             touchLayerUnlocked(it->second.layer, it->second.isBc7);
             res.hdId = static_cast<int32_t>(it->second.hdId);
-            res.layerTag = packLayerTag(it->second.layer, it->second.isBc7);
+            res.layerTag = packLayerTag(it->second.layer, it->second.isBc7, it->second.hasLinearAlphaBleed);
             res.alphaBounds = it->second.alphaBounds;
         }
         else if (m_wsFailed.find(canonicalKey) == m_wsFailed.end())
@@ -297,7 +299,7 @@ namespace ps2gs
             {
                 touchLayerUnlocked(it->second.layer, it->second.isBc7);
                 res.hdId = static_cast<int32_t>(it->second.hdId);
-                res.layerTag = packLayerTag(it->second.layer, it->second.isBc7);
+                res.layerTag = packLayerTag(it->second.layer, it->second.isBc7, it->second.hasLinearAlphaBleed);
                 res.alphaBounds = it->second.alphaBounds;
                 return res;
             }
@@ -440,13 +442,13 @@ namespace ps2gs
     }
 
     void GsHdTextureManager::markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen,
-                                          uint16_t alphaBounds)
+                                          uint16_t alphaBounds, bool hasLinearAlphaBleed)
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         (isWidescreen ? m_wsPending : m_pending).erase(key);
         if (hdId > 0u)
         {
-            (isWidescreen ? m_wsResident : m_resident)[key] = ResidentInfo{hdId, layer, isBc7, alphaBounds};
+            (isWidescreen ? m_wsResident : m_resident)[key] = ResidentInfo{hdId, layer, isBc7, hasLinearAlphaBleed, alphaBounds};
             touchLayerUnlocked(layer, isBc7);
         }
     }

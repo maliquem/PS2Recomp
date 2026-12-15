@@ -156,6 +156,7 @@ namespace ps2gs
         uint8_t maxPs2Alpha = 255u;
         uint8_t rawMinAlpha = 0u;
         uint8_t rawMaxAlpha = 255u;
+        bool hasLinearAlphaBleed = false;
         std::vector<uint8_t> data;
         std::vector<DdsMipSlice> mips; // Empty for PNG; offsets relative to data[0] for DDS BC7.
     };

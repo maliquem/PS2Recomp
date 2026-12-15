@@ -1027,10 +1027,12 @@ void register_ps2_hd_texture_tests()
             t.IsFalse(mgr.isSameLoadedPack(tmp.dir.string(), "SLUS-99999"), "mismatched gameId must not match");
 
             mgr.markResident(key1, 10u, 0u, true);
-            mgr.markResident(key2, 11u, 1u, true);
+            mgr.markResident(key2, 11u, 1u, true, false, 0xFF00u, false);
             uint8_t layerTag = 0u;
             t.Equals(mgr.lookupResident(key1, &layerTag), int32_t{10}, "key1 must remain resident on layer 0");
-            t.Equals(layerTag, uint8_t{0xC0u}, "lookupResident must pack valid+Bc7+layer0 tag");
+            t.Equals(layerTag, uint8_t{0xE0u}, "lookupResident must pack valid+Bc7+bleed+layer0 tag by default");
+            t.Equals(mgr.lookupResident(key2, &layerTag), int32_t{11}, "key2 must remain resident on layer 1");
+            t.Equals(layerTag, uint8_t{0xC1u}, "lookupResident must clear bleed bit when hasLinearAlphaBleed=false");
             t.Equals(mgr.pickEvictionLayer(true, 4u, 2u), uint32_t{3}, "untouched layer 3 must evict before touched layers");
 
             // Add key3 on layer 3 -> layer 1 must now be oldest between {0,1,3} while curLayer=2.
@@ -3014,6 +3016,116 @@ void register_ps2_hd_texture_tests()
                 t.Equals(diffs, 0u, "2x HW ATE/ABE elision matches 1x compute reference across CT24/CT16/T4-CLUT/IIP/PABE/FIX/kKeySingle");
             }
             gs.setRasterBackend(nullptr);
+        });
+
+        tc.Run("HD linear alpha-bleed detector distinguishes uniform-RGB soft alpha from dark-transparent cutouts (PNG + BC7)", [](TestCase &t) {
+            TempDirGuard tmp("linear_alpha_bleed");
+
+            // 1. Uniform-RGB soft-alpha PNG (white RGB everywhere, alpha 0..255) -> hasLinearAlphaBleed must be false.
+            std::vector<uint8_t> softPngPx(8u * 8u * 4u, 255u);
+            for (uint32_t y = 0u; y < 8u; ++y)
+                for (uint32_t x = 0u; x < 8u; ++x)
+                    softPngPx[(y * 8u + x) * 4u + 3u] = (x < 4u) ? 0u : 255u;
+            const auto softPng = makeTestPng(8u, 8u, softPngPx);
+            const std::string softPngHash = hex64(ps2gs::xxh3_64(softPng.data(), softPng.size()));
+            writeBinaryFile(tmp.dir / "soft.png", softPng);
+
+            // 2. Dark-transparent cutout PNG (black a=0 bordering green a=255) -> hasLinearAlphaBleed must be true.
+            std::vector<uint8_t> cutPngPx(8u * 8u * 4u, 0u);
+            for (uint32_t y = 0u; y < 8u; ++y)
+            {
+                for (uint32_t x = 4u; x < 8u; ++x)
+                {
+                    const size_t o = (y * 8u + x) * 4u;
+                    cutPngPx[o + 1u] = 220u;
+                    cutPngPx[o + 3u] = 255u;
+                }
+            }
+            const auto cutPng = makeTestPng(8u, 8u, cutPngPx);
+            const std::string cutPngHash = hex64(ps2gs::xxh3_64(cutPng.data(), cutPng.size()));
+            writeBinaryFile(tmp.dir / "cut.png", cutPng);
+
+            // Helper: build minimal 8x4 DX10 BC7 DDS with 2 explicit 16-byte mip0 blocks.
+            auto makeBc7Dds8x4 = [](std::array<uint8_t, 16> blk0, std::array<uint8_t, 16> blk1) {
+                std::vector<uint8_t> dds(148u + 32u, 0u);
+                std::memcpy(dds.data(), "DDS ", 4u);
+                auto put32 = [&](size_t off, uint32_t v) { std::memcpy(dds.data() + off, &v, 4u); };
+                put32(4u, 124u);       // dwSize
+                put32(8u, 0x1007u);    // CAPS|HEIGHT|WIDTH|PIXELFORMAT
+                put32(12u, 4u);        // height
+                put32(16u, 8u);        // width
+                put32(28u, 1u);        // mipMapCount
+                put32(76u, 32u);       // ddspf.dwSize
+                put32(80u, 0x4u);      // DDPF_FOURCC
+                std::memcpy(dds.data() + 84u, "DX10", 4u);
+                put32(108u, 0x1000u);  // DDSCAPS_TEXTURE
+                put32(128u, 98u);      // DXGI_FORMAT_BC7_UNORM
+                put32(132u, 3u);       // D3D10_RESOURCE_DIMENSION_TEXTURE2D
+                put32(140u, 1u);       // arraySize
+                std::memcpy(dds.data() + 148u, blk0.data(), 16u);
+                std::memcpy(dds.data() + 164u, blk1.data(), 16u);
+                return dds;
+            };
+            auto makeMode6Block = [](uint8_t r0, uint8_t g0, uint8_t b0, uint8_t a0,
+                                     uint8_t r1, uint8_t g1, uint8_t b1, uint8_t a1) {
+                uint64_t lo = 1ull << 6u; // mode 6
+                uint64_t hi = 0ull;
+                lo |= uint64_t(r0 >> 1u) << 7u;
+                lo |= uint64_t(r1 >> 1u) << 14u;
+                lo |= uint64_t(g0 >> 1u) << 21u;
+                lo |= uint64_t(g1 >> 1u) << 28u;
+                lo |= uint64_t(b0 >> 1u) << 35u;
+                lo |= uint64_t(b1 >> 1u) << 42u;
+                lo |= uint64_t(a0 >> 1u) << 49u;
+                lo |= uint64_t(a1 >> 1u) << 56u;
+                lo |= uint64_t(a0 & 1u) << 63u;
+                hi |= uint64_t(a1 & 1u);
+                std::array<uint8_t, 16> out{};
+                std::memcpy(out.data(), &lo, 8u);
+                std::memcpy(out.data() + 8u, &hi, 8u);
+                return out;
+            };
+
+            // 3. Uniform-white soft-alpha BC7 (a0=0, a1=255, RGB=254..255) -> hasLinearAlphaBleed must be false.
+            const auto softBlk = makeMode6Block(254u, 254u, 254u, 0u, 255u, 255u, 255u, 255u);
+            const auto softDds = makeBc7Dds8x4(softBlk, softBlk);
+            const std::string softDdsHash = hex64(ps2gs::xxh3_64(softDds.data(), softDds.size()));
+            writeBinaryFile(tmp.dir / "soft.dds", softDds);
+
+            // 4. Cross-block bleed BC7: all-transparent black block bordering all-opaque green block -> true.
+            const auto zeroBlk = makeMode6Block(0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+            const auto greenBlk = makeMode6Block(0u, 220u, 0u, 255u, 0u, 220u, 0u, 255u);
+            const auto bleedDds = makeBc7Dds8x4(zeroBlk, greenBlk);
+            const std::string bleedDdsHash = hex64(ps2gs::xxh3_64(bleedDds.data(), bleedDds.size()));
+            writeBinaryFile(tmp.dir / "bleed.dds", bleedDds);
+
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv",
+                          "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n"
+                          "0000000000000001\t8\t8\t1\tpng\tct32\tfull_255\t" + softPngHash + "\tsoft.png\n"
+                          "0000000000000002\t8\t8\t1\tpng\tct32\tfull_255\t" + cutPngHash + "\tcut.png\n"
+                          "0000000000000003\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + softDdsHash + "\tsoft.dds\n"
+                          "0000000000000004\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + bleedDdsHash + "\tbleed.dds\n");
+
+            ps2gs::HdTexturePack pack;
+            const auto vr = pack.load(tmp.dir, {"SLUS-20347", true});
+            t.IsTrue(vr.ok, "Test bleed pack load must succeed: " + vr.error);
+
+            ps2gs::HdDecodedImage dec{};
+            std::string err;
+            const auto *e1 = pack.find(1u);
+            const auto *e2 = pack.find(2u);
+            const auto *e3 = pack.find(3u);
+            const auto *e4 = pack.find(4u);
+            t.IsTrue(e1 && pack.decodeEntry(*e1, dec, &err), "soft.png decode: " + err);
+            t.IsFalse(dec.hasLinearAlphaBleed, "Uniform-RGB soft-alpha PNG must NOT flag linear alpha bleed");
+            t.IsTrue(e2 && pack.decodeEntry(*e2, dec, &err), "cut.png decode: " + err);
+            t.IsTrue(dec.hasLinearAlphaBleed, "Black-transparent cutout PNG must flag linear alpha bleed");
+            t.IsTrue(e3 && pack.decodeEntry(*e3, dec, &err), "soft.dds decode: " + err);
+            t.IsFalse(dec.hasLinearAlphaBleed, "Uniform-RGB soft-alpha BC7 must NOT flag linear alpha bleed");
+            t.IsTrue(e4 && pack.decodeEntry(*e4, dec, &err), "bleed.dds decode: " + err);
+            t.IsTrue(dec.hasLinearAlphaBleed, "Adjacent black-transparent & green-opaque BC7 blocks must flag linear alpha bleed");
         });
     });
 }

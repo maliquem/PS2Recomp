@@ -2247,6 +2247,7 @@ struct VkPresenter::Impl
                     uploads[i].alphaFull255 = (dec.alphaMode == ps2gs::HdAlphaMode::Full_255);
                     uploads[i].rawMinAlpha = dec.rawMinAlpha;
                     uploads[i].rawMaxAlpha = dec.rawMaxAlpha;
+                    uploads[i].hasLinearAlphaBleed = dec.hasLinearAlphaBleed;
                     uploads[i].isWidescreen = uploadMeta[i].isWidescreen;
                     uploads[i].data = dec.data.data();
                     uploads[i].dataBytes = dec.data.size();

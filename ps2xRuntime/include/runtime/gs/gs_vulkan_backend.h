@@ -910,7 +910,7 @@ private:
         uint32_t slot = 0u;
         uint64_t canonicalKey = 0u;
         uint16_t alphaBounds = 0xFF00u; // low byte: minPs2Alpha, high byte: maxPs2Alpha
-        uint8_t hdLayerTag = 0u;        // bit 7 valid, bit 6 isBc7, bits 0..3 layer
+        uint8_t hdLayerTag = 0u;        // bit 7 valid, bit 6 isBc7, bit 5 hasLinearAlphaBleed, bits 0..3 layer
     };
     mutable std::map<std::array<uint32_t, 8>, HwTexSeenVal> m_hwTexSeen; // open batch: texture fields -> resolved slot/bounds
     mutable bool m_hwTexLastValid = false;
@@ -944,7 +944,7 @@ private:
         uint32_t slot, first, last, stamp; // atlas origin (or bit 31 = HD), pages read, m_hwGenTick at decode
         int32_t hdId = -1;                 // -1 none, 0 pending async decode, >0 resident hdId
         uint64_t canonicalKey = 0u;
-        uint8_t hdLayerTag = 0u;           // bit 7: valid, bit 6: isBc7, bits 3..0: layer
+        uint8_t hdLayerTag = 0u;           // bit 7: valid, bit 6: isBc7, bit 5: hasLinearAlphaBleed, bits 3..0: layer
         uint16_t decW = 0u;                // allocated atlas slot width (for safe in-place reuse)
         uint16_t decH = 0u;                // allocated atlas slot height (for safe in-place reuse)
         uint16_t alphaBounds = 0xFF00u;    // low byte: minPs2Alpha, high byte: maxPs2Alpha

@@ -94,7 +94,7 @@ namespace ps2gs
         void requeueCompleted(std::vector<CompletedHdImage> &items);
 
         void markResident(uint64_t key, uint32_t hdId, uint32_t layer, bool isBc7, bool isWidescreen = false,
-                          uint16_t alphaBounds = 0xFF00u);
+                          uint16_t alphaBounds = 0xFF00u, bool hasLinearAlphaBleed = true);
         void markFailed(uint64_t key, bool isWidescreen = false);
         uint32_t pickEvictionLayer(bool isBc7, uint32_t layerCount, uint32_t curLayer,
                                    uint32_t nonEmptyMask = 0xFFFFFFFFu) const;
@@ -108,6 +108,7 @@ namespace ps2gs
             uint32_t hdId = 0u;
             uint32_t layer = 0u;
             bool isBc7 = false;
+            bool hasLinearAlphaBleed = true;
             uint16_t alphaBounds = 0xFF00u; // low byte: minPs2Alpha, high byte: maxPs2Alpha
         };
 

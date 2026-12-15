@@ -1729,6 +1729,7 @@ public:
             copies.push_back(std::move(qc));
 
             const bool hasCutout = (u.rawMinAlpha <= 12u) && (u.rawMaxAlpha > u.rawMinAlpha);
+            const bool hasLinearBleed = hasCutout && u.hasLinearAlphaBleed;
             uint32_t *meta = hdMetaMapped + hdId * 4u;
             meta[0] = (static_cast<uint32_t>(ax) & 0xFFFFu) | ((static_cast<uint32_t>(ay) & 0xFFFFu) << 16u);
             meta[1] = (u.hdW & 0xFFFFu) | ((u.hdH & 0xFFFFu) << 16u);
@@ -1737,6 +1738,7 @@ public:
                       ((u.isBc7 ? 1u : 0u) << 8u) |
                       ((u.alphaFull255 ? 1u : 0u) << 9u) |
                       ((hasCutout ? 1u : 0u) << 10u) |
+                      ((hasLinearBleed ? 1u : 0u) << 11u) |
                       (((usableMips - 1u) & 0xFFu) << 16u) |
                       (static_cast<uint32_t>(u.rawMaxAlpha) << 24u);
 

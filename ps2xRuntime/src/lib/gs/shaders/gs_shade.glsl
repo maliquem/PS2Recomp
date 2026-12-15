@@ -904,6 +904,7 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY,
     bool isBc7 = (bc7Mode == 1) ? true : ((bc7Mode == 0) ? false : (((mW >> 8u) & 1u) != 0u));
     bool alphaFull255 = ((mW >> 9u) & 1u) != 0u;
     bool hasCutout = ((mW >> 10u) & 1u) != 0u;
+    bool hasLinearBleed = ((mW >> 11u) & 1u) != 0u;
     float maxLod = float((mW >> 16u) & 0xFFu);
     float maxAllowedPx = uintBitsToFloat(hd3.y);
     float maxAlphaNorm = uintBitsToFloat(hd3.w);
@@ -929,12 +930,14 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY,
         vec2 gXhd = gradX * scale2;
         vec2 gYhd = gradY * scale2;
         float maxGradSq = max(dot(gXhd, gXhd), dot(gYhd, gYhd));
-        vec2 gX = gXhd * invPoolDim;
-        vec2 gY = gYhd * invPoolDim;
         float lod = 0.0;
         float halfTex = 0.5;
+        vec2 gX = vec2(0.0);
+        vec2 gY = vec2(0.0);
         if (maxGradSq > 1.0)
         {
+            gX = gXhd * invPoolDim;
+            gY = gYhd * invPoolDim;
             float maxGhd = sqrt(maxGradSq);
             if (maxGhd > maxAllowedPx)
             {
@@ -968,8 +971,11 @@ void gsTextureHd(inout GsShade s, vec2 uv, vec2 gradX, vec2 gradY,
         // shortcut: atlas sub-rect clamps at REPEAT/REGION borders; upgrade to 2-tap wrap if tile seams appear
         hdCoord = clamp(hdCoord, loClamp, hiClamp);
         vec3 uvw = vec3((hdOrigin + hdCoord) * invPoolDim, layer);
-        smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
-        if (allowCutout && hasCutout && filterMode != 1u && tcc != 0u &&
+        if (maxGradSq <= 1.0)
+            smp = isBc7 ? textureLod(gsHdBc7Smp, uvw, 0.0) : textureLod(gsHdRgbaSmp, uvw, 0.0);
+        else
+            smp = isBc7 ? textureGrad(gsHdBc7Smp, uvw, gX, gY) : textureGrad(gsHdRgbaSmp, uvw, gX, gY);
+        if (allowCutout && (linear ? hasLinearBleed : hasCutout) && filterMode != 1u && tcc != 0u &&
             smp.a > 0.001 && smp.a < maxAlphaNorm - 0.002 && (lod < 1.0 || !linear))
         {
             vec2 su = clamp(wrapped * scale2, vec2(0.0), hdSize) - 0.5;
