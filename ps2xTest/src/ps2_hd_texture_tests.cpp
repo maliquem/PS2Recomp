@@ -1031,8 +1031,10 @@ void register_ps2_hd_texture_tests()
             uint8_t layerTag = 0u;
             t.Equals(mgr.lookupResident(key1, &layerTag), int32_t{10}, "key1 must remain resident on layer 0");
             t.Equals(layerTag, uint8_t{0xE0u}, "lookupResident must pack valid+Bc7+bleed+layer0 tag by default");
+            t.Equals(static_cast<uint8_t>(layerTag & 0xCFu), uint8_t{0xC0u}, "eviction tag mask 0xCF must ignore linear-bleed bit");
             t.Equals(mgr.lookupResident(key2, &layerTag), int32_t{11}, "key2 must remain resident on layer 1");
             t.Equals(layerTag, uint8_t{0xC1u}, "lookupResident must clear bleed bit when hasLinearAlphaBleed=false");
+            t.Equals(static_cast<uint8_t>(layerTag & 0xCFu), uint8_t{0xC1u}, "eviction tag mask 0xCF must match layer1 without bleed bit");
             t.Equals(mgr.pickEvictionLayer(true, 4u, 2u), uint32_t{3}, "untouched layer 3 must evict before touched layers");
 
             // Add key3 on layer 3 -> layer 1 must now be oldest between {0,1,3} while curLayer=2.
@@ -3099,6 +3101,96 @@ void register_ps2_hd_texture_tests()
             const std::string bleedDdsHash = hex64(ps2gs::xxh3_64(bleedDds.data(), bleedDds.size()));
             writeBinaryFile(tmp.dir / "bleed.dds", bleedDds);
 
+            // 5. Intra-block bleed BC7 mode 6 (black a=0 and green a=255 in the same block) -> true.
+            const auto intraBlk = makeMode6Block(0u, 0u, 0u, 0u, 0u, 220u, 0u, 255u);
+            const auto intraDds = makeBc7Dds8x4(intraBlk, intraBlk);
+            const std::string intraDdsHash = hex64(ps2gs::xxh3_64(intraDds.data(), intraDds.size()));
+            writeBinaryFile(tmp.dir / "intra.dds", intraDds);
+
+            auto makeRawBlock = [](uint64_t lo, uint64_t hi) {
+                std::array<uint8_t, 16> out{};
+                std::memcpy(out.data(), &lo, 8u);
+                std::memcpy(out.data() + 8u, &hi, 8u);
+                return out;
+            };
+            // 6. BC7 mode 4 rot=1 (swaps R & A): uniform green RGB=(0,255,0), a0=0, a1=255 -> false.
+            const auto m4SoftBlk = makeRawBlock((1ull << 4u) | (1ull << 5u) | (31ull << 13u) | (31ull << 18u) | (31ull << 23u), 0ull);
+            const auto m4SoftDds = makeBc7Dds8x4(m4SoftBlk, m4SoftBlk);
+            const std::string m4SoftHash = hex64(ps2gs::xxh3_64(m4SoftDds.data(), m4SoftDds.size()));
+            writeBinaryFile(tmp.dir / "m4_soft.dds", m4SoftDds);
+
+            // 7. BC7 mode 4 rot=2 (swaps G & A): black a=0 vs red a=255 -> true.
+            const auto m4BleedBlk = makeRawBlock((1ull << 4u) | (2ull << 5u) | (31ull << 13u) | (31ull << 23u), 0ull);
+            const auto m4BleedDds = makeBc7Dds8x4(m4BleedBlk, m4BleedBlk);
+            const std::string m4BleedHash = hex64(ps2gs::xxh3_64(m4BleedDds.data(), m4BleedDds.size()));
+            writeBinaryFile(tmp.dir / "m4_bleed.dds", m4BleedDds);
+
+            // 8. BC7 mode 5 rot=3 (swaps B & A): uniform red RGB=(255,0,0), a0=0, a1=255 -> false.
+            const auto m5SoftBlk = makeRawBlock((1ull << 5u) | (3ull << 6u) | (127ull << 8u) | (127ull << 15u) | (127ull << 43u), 0ull);
+            const auto m5SoftDds = makeBc7Dds8x4(m5SoftBlk, m5SoftBlk);
+            const std::string m5SoftHash = hex64(ps2gs::xxh3_64(m5SoftDds.data(), m5SoftDds.size()));
+            writeBinaryFile(tmp.dir / "m5_soft.dds", m5SoftDds);
+
+            // 9. BC7 mode 7 uniform white mixed alpha -> false; 10. mode 7 black a=0 vs red a=255 -> true.
+            auto makeMode7Block = [&](uint32_t r0, uint32_t g0, uint32_t b0, uint32_t a0, uint32_t p0,
+                                      uint32_t r1, uint32_t g1, uint32_t b1, uint32_t a1, uint32_t p1) {
+                uint64_t lo = 1ull << 7u;
+                uint64_t hi = 0ull;
+                auto putBits = [&](unsigned start, unsigned n, uint32_t v) {
+                    const uint64_t m = uint64_t(v) & ((1ull << n) - 1ull);
+                    if (start + n <= 64u) lo |= m << start;
+                    else if (start >= 64u) hi |= m << (start - 64u);
+                    else { const unsigned loN = 64u - start; lo |= (m & ((1ull << loN) - 1ull)) << start; hi |= m >> loN; }
+                };
+                for (unsigned k = 0u; k < 4u; ++k)
+                {
+                    putBits(14u + 5u * k, 5u, k == 0u ? r0 : r1);
+                    putBits(34u + 5u * k, 5u, k == 0u ? g0 : g1);
+                    putBits(54u + 5u * k, 5u, k == 0u ? b0 : b1);
+                    putBits(74u + 5u * k, 5u, k == 0u ? a0 : a1);
+                    putBits(94u + k, 1u, k == 0u ? p0 : p1);
+                }
+                return makeRawBlock(lo, hi);
+            };
+            const auto m7SoftBlk = makeMode7Block(31u, 31u, 31u, 0u, 0u, 31u, 31u, 31u, 31u, 1u);
+            const auto m7SoftDds = makeBc7Dds8x4(m7SoftBlk, m7SoftBlk);
+            const std::string m7SoftHash = hex64(ps2gs::xxh3_64(m7SoftDds.data(), m7SoftDds.size()));
+            writeBinaryFile(tmp.dir / "m7_soft.dds", m7SoftDds);
+
+            const auto m7BleedBlk = makeMode7Block(0u, 0u, 0u, 0u, 0u, 31u, 0u, 0u, 31u, 1u);
+            const auto m7BleedDds = makeBc7Dds8x4(m7BleedBlk, m7BleedBlk);
+            const std::string m7BleedHash = hex64(ps2gs::xxh3_64(m7BleedDds.data(), m7BleedDds.size()));
+            writeBinaryFile(tmp.dir / "m7_bleed.dds", m7BleedDds);
+
+            // 11. Opaque mode 1 BC7 -> fast pass-1 early return (hasLinearAlphaBleed=false, min=max=255).
+            const auto m1OpaqueBlk = makeRawBlock(1ull << 1u, 0ull);
+            const auto m1OpaqueDds = makeBc7Dds8x4(m1OpaqueBlk, m1OpaqueBlk);
+            const std::string m1OpaqueHash = hex64(ps2gs::xxh3_64(m1OpaqueDds.data(), m1OpaqueDds.size()));
+            writeBinaryFile(tmp.dir / "m1_opaque.dds", m1OpaqueDds);
+
+            // Canonical keys for real Vulkan draw of 16x8 PS2 -> 32x16 (scale=2) HD soft & cutout PNGs.
+            constexpr uint32_t kVkW = 16u, kVkH = 8u;
+            std::vector<uint8_t> ps2Soft(kVkW * kVkH * 4u, 0x22u);
+            std::vector<uint8_t> ps2Cut(kVkW * kVkH * 4u, 0x44u);
+            for (size_t i = 0u; i < kVkW * kVkH; ++i) { ps2Soft[i * 4u + 3u] = 0x80u; ps2Cut[i * 4u + 3u] = 0x80u; }
+            const uint64_t softKey = ps2gs::computeCanonicalTextureKey(kVkW, kVkH, ps2Soft.data());
+            const uint64_t cutKey = ps2gs::computeCanonicalTextureKey(kVkW, kVkH, ps2Cut.data());
+            std::vector<uint8_t> vkSoftPx(32u * 16u * 4u, 255u);
+            std::vector<uint8_t> vkCutPx(32u * 16u * 4u, 0u);
+            for (uint32_t y = 0u; y < 16u; ++y)
+                for (uint32_t x = 0u; x < 32u; ++x)
+                {
+                    const size_t o = (size_t(y) * 32u + x) * 4u;
+                    vkSoftPx[o + 3u] = (x < 16u) ? 0u : 255u;
+                    if (x >= 16u) { vkCutPx[o + 1u] = 220u; vkCutPx[o + 3u] = 255u; }
+                }
+            const auto vkSoftPng = makeTestPng(32u, 16u, vkSoftPx);
+            const auto vkCutPng = makeTestPng(32u, 16u, vkCutPx);
+            const std::string vkSoftHash = hex64(ps2gs::xxh3_64(vkSoftPng.data(), vkSoftPng.size()));
+            const std::string vkCutHash = hex64(ps2gs::xxh3_64(vkCutPng.data(), vkCutPng.size()));
+            writeBinaryFile(tmp.dir / "vk_soft.png", vkSoftPng);
+            writeBinaryFile(tmp.dir / "vk_cut.png", vkCutPng);
+
             writeTextFile(tmp.dir / "pack.toml",
                           "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
             writeTextFile(tmp.dir / "textures.tsv",
@@ -3106,7 +3198,16 @@ void register_ps2_hd_texture_tests()
                           "0000000000000001\t8\t8\t1\tpng\tct32\tfull_255\t" + softPngHash + "\tsoft.png\n"
                           "0000000000000002\t8\t8\t1\tpng\tct32\tfull_255\t" + cutPngHash + "\tcut.png\n"
                           "0000000000000003\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + softDdsHash + "\tsoft.dds\n"
-                          "0000000000000004\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + bleedDdsHash + "\tbleed.dds\n");
+                          "0000000000000004\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + bleedDdsHash + "\tbleed.dds\n"
+                          "0000000000000005\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + intraDdsHash + "\tintra.dds\n"
+                          "0000000000000006\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + m4SoftHash + "\tm4_soft.dds\n"
+                          "0000000000000007\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + m4BleedHash + "\tm4_bleed.dds\n"
+                          "0000000000000008\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + m5SoftHash + "\tm5_soft.dds\n"
+                          "0000000000000009\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + m7SoftHash + "\tm7_soft.dds\n"
+                          "000000000000000a\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + m7BleedHash + "\tm7_bleed.dds\n"
+                          "000000000000000b\t8\t4\t1\tdds_bc7\tct32\tfull_255\t" + m1OpaqueHash + "\tm1_opaque.dds\n" +
+                          hex64(softKey) + "\t16\t8\t2\tpng\tct32\tps2_128\t" + vkSoftHash + "\tvk_soft.png\n" +
+                          hex64(cutKey) + "\t16\t8\t2\tpng\tct32\tps2_128\t" + vkCutHash + "\tvk_cut.png\n");
 
             ps2gs::HdTexturePack pack;
             const auto vr = pack.load(tmp.dir, {"SLUS-20347", true});
@@ -3114,18 +3215,121 @@ void register_ps2_hd_texture_tests()
 
             ps2gs::HdDecodedImage dec{};
             std::string err;
-            const auto *e1 = pack.find(1u);
-            const auto *e2 = pack.find(2u);
-            const auto *e3 = pack.find(3u);
-            const auto *e4 = pack.find(4u);
-            t.IsTrue(e1 && pack.decodeEntry(*e1, dec, &err), "soft.png decode: " + err);
-            t.IsFalse(dec.hasLinearAlphaBleed, "Uniform-RGB soft-alpha PNG must NOT flag linear alpha bleed");
-            t.IsTrue(e2 && pack.decodeEntry(*e2, dec, &err), "cut.png decode: " + err);
-            t.IsTrue(dec.hasLinearAlphaBleed, "Black-transparent cutout PNG must flag linear alpha bleed");
-            t.IsTrue(e3 && pack.decodeEntry(*e3, dec, &err), "soft.dds decode: " + err);
-            t.IsFalse(dec.hasLinearAlphaBleed, "Uniform-RGB soft-alpha BC7 must NOT flag linear alpha bleed");
-            t.IsTrue(e4 && pack.decodeEntry(*e4, dec, &err), "bleed.dds decode: " + err);
-            t.IsTrue(dec.hasLinearAlphaBleed, "Adjacent black-transparent & green-opaque BC7 blocks must flag linear alpha bleed");
+            auto checkBleed = [&](uint64_t k, bool expected, const char *label) {
+                const auto *e = pack.find(k);
+                t.IsTrue(e && pack.decodeEntry(*e, dec, &err), std::string(label) + " decode: " + err);
+                t.Equals(dec.hasLinearAlphaBleed, expected, label);
+            };
+            checkBleed(1u, false, "Uniform-RGB soft-alpha PNG");
+            checkBleed(2u, true, "Black-transparent cutout PNG");
+            checkBleed(3u, false, "Uniform-RGB soft-alpha BC7 mode 6");
+            checkBleed(4u, true, "Cross-block black+green BC7 mode 6");
+            checkBleed(5u, true, "Intra-block black+green BC7 mode 6");
+            checkBleed(6u, false, "Uniform-green BC7 mode 4 rot=1");
+            checkBleed(7u, true, "Black+red BC7 mode 4 rot=2");
+            checkBleed(8u, false, "Uniform-red BC7 mode 5 rot=3");
+            checkBleed(9u, false, "Uniform-white BC7 mode 7");
+            checkBleed(10u, true, "Black+red BC7 mode 7");
+            checkBleed(11u, false, "Opaque BC7 mode 1 fast early-out");
+            checkBleed(softKey, false, "Vulkan test vk_soft.png");
+            checkBleed(cutKey, true, "Vulkan test vk_cut.png");
+
+            // Real Vulkan GPU check: magnified (maxGradSq <= 1.0 -> textureLod) linear HD draw of soft (fast texKind=5)
+            // vs cutout (texKind=6) over blue background.
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize");
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+            gs.setTextureFilter(GSTexFilter::Ps2, 16u);
+            vk->SetSeparateUiMode(GSSeparateUiMode::Off);
+            gs.uploadImageNative((0x1900ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, uint64_t(kVkW) | (uint64_t(kVkH) << 32), 0ull, ps2Soft.data(), static_cast<uint32_t>(ps2Soft.size()));
+            gs.uploadImageNative((0x1A00ull << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                 0ull, uint64_t(kVkW) | (uint64_t(kVkH) << 32), 0ull, ps2Cut.data(), static_cast<uint32_t>(ps2Cut.size()));
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            t.IsTrue(gs.hdTexturesEnabled(), "Vulkan HD pack enable");
+            const uint64_t vramSoftKey = ps2gs::computeCanonicalTextureKeyFromVram(
+                vram.data(), nullptr, 0x1900u, 1u, GS_PSM_CT32, kVkW, kVkH, 0u, 0u, 0u);
+            const uint64_t vramCutKey = ps2gs::computeCanonicalTextureKeyFromVram(
+                vram.data(), nullptr, 0x1A00u, 1u, GS_PSM_CT32, kVkW, kVkH, 0u, 0u, 0u);
+            t.Equals(vramSoftKey, softKey, "vramSoftKey must match softKey");
+            t.Equals(vramCutKey, cutKey, "vramCutKey must match cutKey");
+
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+
+            bool gpuOk = false;
+            std::string gpuDiag;
+            for (int iter = 0; iter < 40 && !gpuOk; ++iter)
+            {
+                gs.writeRegister(GS_REG_FRAME_1, 70ull | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.clearFramebufferContext(0u, 0x80C80000u); // solid blue (R=0,G=0,B=200)
+                gs.writeRegister(GS_REG_ZBUF_1, 140ull | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_COLCLAMP, 1ull);
+                gs.writeRegister(GS_REG_TEX1_1, (1ull << 5) | (1ull << 6)); // MMAG=linear, MMIN=linear
+                gs.writeRegister(GS_REG_ALPHA_1, 0x44ull); // (Cs - Cd) * As + Cd
+                auto drawMagnified = [&](uint32_t tbp, uint32_t x0) {
+                    const uint64_t tex0 = uint64_t(tbp) | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                          (4ull << 26) | (3ull << 30) | (1ull << 34) | (1ull << 35); // 16x8, TCC=1, DECAL
+                    gs.writeRegister(GS_REG_TEX0_1, tex0);
+                    gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 6) | (1ull << 8)); // SPRITE|TME|ABE|FST
+                    gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                    gs.writeRegister(GS_REG_UV, 0ull);
+                    gs.writeRegister(GS_REG_XYZ2, uint64_t(x0) << 4);
+                    gs.writeRegister(GS_REG_UV, (16ull << 4) | ((8ull << 4) << 16));
+                    gs.writeRegister(GS_REG_XYZ2, (uint64_t(x0 + 32u) << 4) | ((16ull << 4) << 16)); // 2x magnified
+                };
+                drawMagnified(0x1900u, 0u);  // vk_soft.png -> [0..64) at 2x HW scale (edge at x=32)
+                drawMagnified(0x1A00u, 48u); // vk_cut.png  -> [96..160) at 2x HW scale (edge at x=128)
+                PresentationFrame f = vk->Present(req);
+                if (f && f.width >= 180u && f.height >= 32u)
+                {
+                    auto pxAt = [&](uint32_t x, uint32_t y) {
+                        const size_t o = (size_t(y) * f.width + x) * 4u;
+                        return std::array<uint8_t, 4>{f.pixels[o], f.pixels[o + 1u], f.pixels[o + 2u], f.pixels[o + 3u]};
+                    };
+                    const auto softOpaque = pxAt(48u, 16u);
+                    const auto cutOpaque = pxAt(144u, 16u);
+                    gpuDiag = "soft=(" + std::to_string(softOpaque[0]) + "," + std::to_string(softOpaque[1]) + "," + std::to_string(softOpaque[2]) + ")"
+                              " cut=(" + std::to_string(cutOpaque[0]) + "," + std::to_string(cutOpaque[1]) + "," + std::to_string(cutOpaque[2]) + ")";
+                    if (softOpaque[0] > 230u && softOpaque[1] > 230u && cutOpaque[1] > 200u && cutOpaque[0] < 20u)
+                    {
+                        bool softEdgeOk = false, cutEdgeOk = false;
+                        for (uint32_t x = 28u; x <= 36u; ++x)
+                        {
+                            const auto p = pxAt(x, 16u);
+                            if (p[0] > 30u && p[0] < 225u && std::abs(int(p[0]) - int(p[1])) <= 8 && p[2] >= 180u)
+                                softEdgeOk = true;
+                        }
+                        for (uint32_t x = 124u; x <= 132u; ++x)
+                        {
+                            const auto p = pxAt(x, 16u);
+                            if (p[1] > 40u && p[1] < 190u && p[0] < 20u && (int(p[1]) + int(p[2])) >= 185)
+                                cutEdgeOk = true;
+                        }
+                        gpuOk = softEdgeOk && cutEdgeOk;
+                        gpuDiag += " softEdgeOk=" + std::to_string(softEdgeOk) + " cutEdgeOk=" + std::to_string(cutEdgeOk);
+                    }
+                }
+                if (!gpuOk)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(gpuOk, "Magnified linear HD soft/cutout draw must render clean white blend + unbled green edge (" + gpuDiag + ")");
+            gs.setRasterBackend(nullptr);
         });
     });
 }

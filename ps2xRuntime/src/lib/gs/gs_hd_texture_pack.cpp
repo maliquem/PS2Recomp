@@ -683,11 +683,79 @@ namespace ps2gs
             auto exp5 = [](uint32_t v) -> uint8_t { return static_cast<uint8_t>((v << 3u) | (v >> 2u)); };
             auto exp6 = [](uint32_t v) -> uint8_t { return static_cast<uint8_t>((v << 2u) | (v >> 4u)); };
             auto exp7 = [](uint32_t v) -> uint8_t { return static_cast<uint8_t>((v << 1u) | (v >> 6u)); };
+            const size_t totalBlocks = byteCount / 16u;
+
+            // Pass 1: lightweight alpha-only scan across all mips (zero allocation, zero RGB decode for opaque BC7).
             uint8_t mn = 255u, mx = 0u;
+            auto recordA = [&](uint8_t a) {
+                if (a < mn) mn = a;
+                if (a > mx) mx = a;
+            };
+            for (size_t bi = 0u; bi < totalBlocks; ++bi)
+            {
+                if (mn == 0u && mx == 255u)
+                    break;
+                uint64_t lo = 0u, hi = 0u;
+                std::memcpy(&lo, data + bi * 16u, 8u);
+                const uint32_t b0 = static_cast<uint32_t>(lo & 0xFFu);
+                if (b0 == 0u)
+                {
+                    recordA(0u);
+                    continue;
+                }
+                const unsigned mode = static_cast<unsigned>(std::countr_zero(b0));
+                if (mode <= 3u)
+                {
+                    recordA(255u);
+                    continue;
+                }
+                std::memcpy(&hi, data + bi * 16u + 8u, 8u);
+                if (mode == 4u)
+                {
+                    const uint32_t rot = getBits(lo, hi, 5u, 2u);
+                    if (rot == 0u)      { recordA(exp6(getBits(lo, hi, 38u, 6u))); recordA(exp6(getBits(lo, hi, 44u, 6u))); }
+                    else if (rot == 1u) { recordA(exp5(getBits(lo, hi, 8u, 5u)));  recordA(exp5(getBits(lo, hi, 13u, 5u))); }
+                    else if (rot == 2u) { recordA(exp5(getBits(lo, hi, 18u, 5u))); recordA(exp5(getBits(lo, hi, 23u, 5u))); }
+                    else                { recordA(exp5(getBits(lo, hi, 28u, 5u))); recordA(exp5(getBits(lo, hi, 33u, 5u))); }
+                }
+                else if (mode == 5u)
+                {
+                    const uint32_t rot = getBits(lo, hi, 6u, 2u);
+                    if (rot == 0u)      { recordA(static_cast<uint8_t>(getBits(lo, hi, 50u, 8u))); recordA(static_cast<uint8_t>(getBits(lo, hi, 58u, 8u))); }
+                    else if (rot == 1u) { recordA(exp7(getBits(lo, hi, 8u, 7u)));  recordA(exp7(getBits(lo, hi, 15u, 7u))); }
+                    else if (rot == 2u) { recordA(exp7(getBits(lo, hi, 22u, 7u))); recordA(exp7(getBits(lo, hi, 29u, 7u))); }
+                    else                { recordA(exp7(getBits(lo, hi, 36u, 7u))); recordA(exp7(getBits(lo, hi, 43u, 7u))); }
+                }
+                else if (mode == 6u)
+                {
+                    const uint32_t p0 = getBits(lo, hi, 63u, 1u);
+                    const uint32_t p1 = getBits(lo, hi, 64u, 1u);
+                    recordA(static_cast<uint8_t>((getBits(lo, hi, 49u, 7u) << 1u) | p0));
+                    recordA(static_cast<uint8_t>((getBits(lo, hi, 56u, 7u) << 1u) | p1));
+                }
+                else
+                {
+                    for (unsigned k = 0u; k < 4u; ++k)
+                    {
+                        const uint32_t p = getBits(lo, hi, 94u + k, 1u);
+                        recordA(exp6((getBits(lo, hi, 74u + 5u * k, 5u) << 1u) | p));
+                    }
+                }
+            }
+            outMin = mn;
+            outMax = mx;
+            if (mn > 12u || mx <= mn)
+                return;
+
+            // Pass 2: texture has low-alpha + visible pixels; inspect mip-0 RGB endpoints for transparent-edge bleed.
             const uint32_t bw = (mip0W > 0u) ? ((mip0W + 3u) / 4u) : 0u;
             const uint32_t bh = (mip0H > 0u) ? ((mip0H + 3u) / 4u) : 0u;
             const size_t mip0Blocks = static_cast<size_t>(bw) * bh;
-            const bool trackMip0 = (mip0Blocks > 0u && mip0Blocks * 16u <= byteCount);
+            if (mip0Blocks == 0u || mip0Blocks * 16u > byteCount)
+            {
+                outLinearBleed = true;
+                return;
+            }
             struct BlkStat
             {
                 uint8_t flags = 0u; // bit0: hasLowA (<=12), bit1: hasHighA (>12)
@@ -695,29 +763,16 @@ namespace ps2gs
                 uint8_t minG = 255u, maxG = 0u;
                 uint8_t minB = 255u, maxB = 0u;
             };
-            std::vector<BlkStat> stats;
-            if (trackMip0)
-                stats.resize(mip0Blocks);
-
-            const size_t totalBlocks = byteCount / 16u;
-            bool internalBleed = false;
+            std::vector<BlkStat> stats(mip0Blocks);
             constexpr int kBc7RgbTol = 16;
-            for (size_t bi = 0u; bi < totalBlocks; ++bi)
+            for (size_t bi = 0u; bi < mip0Blocks; ++bi)
             {
-                const bool inMip0 = trackMip0 && bi < mip0Blocks;
-                if (!inMip0 && mn == 0u && mx == 255u)
-                    break;
                 uint64_t lo = 0u, hi = 0u;
                 std::memcpy(&lo, data + bi * 16u, 8u);
                 std::memcpy(&hi, data + bi * 16u + 8u, 8u);
                 const uint32_t b0 = static_cast<uint32_t>(lo & 0xFFu);
                 BlkStat bs{};
-                auto addA = [&](uint8_t a) {
-                    if (a < mn) mn = a;
-                    if (a > mx) mx = a;
-                    if (a <= 12u) bs.flags |= 1u;
-                    else bs.flags |= 2u;
-                };
+                auto addA = [&](uint8_t a) { bs.flags |= (a <= 12u) ? 1u : 2u; };
                 auto addRgb = [&](uint8_t r, uint8_t g, uint8_t b) {
                     if (r < bs.minR) bs.minR = r;
                     if (r > bs.maxR) bs.maxR = r;
@@ -728,7 +783,6 @@ namespace ps2gs
                 };
                 if (b0 == 0u)
                 {
-                    // Invalid BC7 mode decodes to (0, 0, 0, 0).
                     addA(0u);
                     addRgb(0u, 0u, 0u);
                 }
@@ -738,54 +792,42 @@ namespace ps2gs
                     if (mode == 0u)
                     {
                         addA(255u);
-                        if (inMip0)
+                        for (unsigned k = 0u; k < 6u; ++k)
                         {
-                            for (unsigned k = 0u; k < 6u; ++k)
-                            {
-                                const uint32_t p = getBits(lo, hi, 77u + k, 1u);
-                                addRgb(exp5((getBits(lo, hi, 5u + 4u * k, 4u) << 1u) | p),
-                                       exp5((getBits(lo, hi, 29u + 4u * k, 4u) << 1u) | p),
-                                       exp5((getBits(lo, hi, 53u + 4u * k, 4u) << 1u) | p));
-                            }
+                            const uint32_t p = getBits(lo, hi, 77u + k, 1u);
+                            addRgb(exp5((getBits(lo, hi, 5u + 4u * k, 4u) << 1u) | p),
+                                   exp5((getBits(lo, hi, 29u + 4u * k, 4u) << 1u) | p),
+                                   exp5((getBits(lo, hi, 53u + 4u * k, 4u) << 1u) | p));
                         }
                     }
                     else if (mode == 1u)
                     {
                         addA(255u);
-                        if (inMip0)
+                        for (unsigned k = 0u; k < 4u; ++k)
                         {
-                            for (unsigned k = 0u; k < 4u; ++k)
-                            {
-                                const uint32_t p = getBits(lo, hi, 80u + (k >> 1u), 1u);
-                                addRgb(exp7((getBits(lo, hi, 8u + 6u * k, 6u) << 1u) | p),
-                                       exp7((getBits(lo, hi, 32u + 6u * k, 6u) << 1u) | p),
-                                       exp7((getBits(lo, hi, 56u + 6u * k, 6u) << 1u) | p));
-                            }
+                            const uint32_t p = getBits(lo, hi, 80u + (k >> 1u), 1u);
+                            addRgb(exp7((getBits(lo, hi, 8u + 6u * k, 6u) << 1u) | p),
+                                   exp7((getBits(lo, hi, 32u + 6u * k, 6u) << 1u) | p),
+                                   exp7((getBits(lo, hi, 56u + 6u * k, 6u) << 1u) | p));
                         }
                     }
                     else if (mode == 2u)
                     {
                         addA(255u);
-                        if (inMip0)
-                        {
-                            for (unsigned k = 0u; k < 6u; ++k)
-                                addRgb(exp5(getBits(lo, hi, 9u + 5u * k, 5u)),
-                                       exp5(getBits(lo, hi, 39u + 5u * k, 5u)),
-                                       exp5(getBits(lo, hi, 69u + 5u * k, 5u)));
-                        }
+                        for (unsigned k = 0u; k < 6u; ++k)
+                            addRgb(exp5(getBits(lo, hi, 9u + 5u * k, 5u)),
+                                   exp5(getBits(lo, hi, 39u + 5u * k, 5u)),
+                                   exp5(getBits(lo, hi, 69u + 5u * k, 5u)));
                     }
                     else if (mode == 3u)
                     {
                         addA(255u);
-                        if (inMip0)
+                        for (unsigned k = 0u; k < 4u; ++k)
                         {
-                            for (unsigned k = 0u; k < 4u; ++k)
-                            {
-                                const uint32_t p = getBits(lo, hi, 94u + k, 1u);
-                                addRgb(static_cast<uint8_t>((getBits(lo, hi, 10u + 7u * k, 7u) << 1u) | p),
-                                       static_cast<uint8_t>((getBits(lo, hi, 38u + 7u * k, 7u) << 1u) | p),
-                                       static_cast<uint8_t>((getBits(lo, hi, 66u + 7u * k, 7u) << 1u) | p));
-                            }
+                            const uint32_t p = getBits(lo, hi, 94u + k, 1u);
+                            addRgb(static_cast<uint8_t>((getBits(lo, hi, 10u + 7u * k, 7u) << 1u) | p),
+                                   static_cast<uint8_t>((getBits(lo, hi, 38u + 7u * k, 7u) << 1u) | p),
+                                   static_cast<uint8_t>((getBits(lo, hi, 66u + 7u * k, 7u) << 1u) | p));
                         }
                     }
                     else if (mode == 4u)
@@ -799,7 +841,7 @@ namespace ps2gs
                         else if (rot == 2u) { std::swap(g0, a0); std::swap(g1, a1); }
                         else if (rot == 3u) { std::swap(b0c, a0); std::swap(b1c, a1); }
                         addA(a0); addA(a1);
-                        if (inMip0) { addRgb(r0, g0, b0c); addRgb(r1, g1, b1c); }
+                        addRgb(r0, g0, b0c); addRgb(r1, g1, b1c);
                     }
                     else if (mode == 5u)
                     {
@@ -813,7 +855,7 @@ namespace ps2gs
                         else if (rot == 2u) { std::swap(g0, a0); std::swap(g1, a1); }
                         else if (rot == 3u) { std::swap(b0c, a0); std::swap(b1c, a1); }
                         addA(a0); addA(a1);
-                        if (inMip0) { addRgb(r0, g0, b0c); addRgb(r1, g1, b1c); }
+                        addRgb(r0, g0, b0c); addRgb(r1, g1, b1c);
                     }
                     else if (mode == 6u)
                     {
@@ -821,15 +863,12 @@ namespace ps2gs
                         const uint32_t p1 = getBits(lo, hi, 64u, 1u);
                         addA(static_cast<uint8_t>((getBits(lo, hi, 49u, 7u) << 1u) | p0));
                         addA(static_cast<uint8_t>((getBits(lo, hi, 56u, 7u) << 1u) | p1));
-                        if (inMip0)
-                        {
-                            addRgb(static_cast<uint8_t>((getBits(lo, hi, 7u, 7u) << 1u) | p0),
-                                   static_cast<uint8_t>((getBits(lo, hi, 21u, 7u) << 1u) | p0),
-                                   static_cast<uint8_t>((getBits(lo, hi, 35u, 7u) << 1u) | p0));
-                            addRgb(static_cast<uint8_t>((getBits(lo, hi, 14u, 7u) << 1u) | p1),
-                                   static_cast<uint8_t>((getBits(lo, hi, 28u, 7u) << 1u) | p1),
-                                   static_cast<uint8_t>((getBits(lo, hi, 42u, 7u) << 1u) | p1));
-                        }
+                        addRgb(static_cast<uint8_t>((getBits(lo, hi, 7u, 7u) << 1u) | p0),
+                               static_cast<uint8_t>((getBits(lo, hi, 21u, 7u) << 1u) | p0),
+                               static_cast<uint8_t>((getBits(lo, hi, 35u, 7u) << 1u) | p0));
+                        addRgb(static_cast<uint8_t>((getBits(lo, hi, 14u, 7u) << 1u) | p1),
+                               static_cast<uint8_t>((getBits(lo, hi, 28u, 7u) << 1u) | p1),
+                               static_cast<uint8_t>((getBits(lo, hi, 42u, 7u) << 1u) | p1));
                     }
                     else
                     {
@@ -837,31 +876,21 @@ namespace ps2gs
                         {
                             const uint32_t p = getBits(lo, hi, 94u + k, 1u);
                             addA(exp6((getBits(lo, hi, 74u + 5u * k, 5u) << 1u) | p));
-                            if (inMip0)
-                                addRgb(exp6((getBits(lo, hi, 14u + 5u * k, 5u) << 1u) | p),
-                                       exp6((getBits(lo, hi, 34u + 5u * k, 5u) << 1u) | p),
-                                       exp6((getBits(lo, hi, 54u + 5u * k, 5u) << 1u) | p));
+                            addRgb(exp6((getBits(lo, hi, 14u + 5u * k, 5u) << 1u) | p),
+                                   exp6((getBits(lo, hi, 34u + 5u * k, 5u) << 1u) | p),
+                                   exp6((getBits(lo, hi, 54u + 5u * k, 5u) << 1u) | p));
                         }
                     }
                 }
-                if (inMip0)
+                if ((bs.flags & 3u) == 3u &&
+                    (int(bs.maxR) - int(bs.minR) > kBc7RgbTol ||
+                     int(bs.maxG) - int(bs.minG) > kBc7RgbTol ||
+                     int(bs.maxB) - int(bs.minB) > kBc7RgbTol))
                 {
-                    if ((bs.flags & 3u) == 3u &&
-                        (int(bs.maxR) - int(bs.minR) > kBc7RgbTol ||
-                         int(bs.maxG) - int(bs.minG) > kBc7RgbTol ||
-                         int(bs.maxB) - int(bs.minB) > kBc7RgbTol))
-                        internalBleed = true;
-                    stats[bi] = bs;
+                    outLinearBleed = true;
+                    return;
                 }
-            }
-            outMin = mn;
-            outMax = mx;
-            if (mn > 12u || mx <= mn)
-                return;
-            if (!trackMip0 || internalBleed)
-            {
-                outLinearBleed = true;
-                return;
+                stats[bi] = bs;
             }
             // Check 8-neighbor mip-0 blocks in case an all-transparent 4x4 block borders a visible block with different RGB.
             for (uint32_t by = 0u; by < bh; ++by)
