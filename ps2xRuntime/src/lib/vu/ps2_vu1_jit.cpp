@@ -434,6 +434,7 @@ namespace
                 e.sseR(0x66, 0x76, 3, 5); // pcmpeqd xmm3, 0
             };
             const UpperForm f = upperForm(p.upperOp);
+            const bool isFmacSimpleOp = f.valid && (f.arith == A_ADD || f.arith == A_SUB || f.arith == A_MUL);
             const bool isFmacAccOp = (f.valid && (f.arith == A_MADD || f.arith == A_MSUB)) ||
                                      (p.upperOp == FU_OPMSUB && (p.uDest & 1u) == 0u);
             const bool isAccSub = (f.valid && f.arith == A_MSUB) || (p.upperOp == FU_OPMSUB);
@@ -592,8 +593,10 @@ namespace
             e.u8(0x49); e.u8(0xD3); e.u8(0xE8);                    // shr r8, cl
             e.u8(0x41); e.u8(0x83); e.u8(0xE0); e.u8(p.uDest);     // and r8d, uDest
             e.u8(0x44); e.u8(0x09); e.u8(0xC2);                    // or edx, r8d
-            if (toAcc || p.uFd != 0u)
+            const bool writesDst = toAcc || p.uFd != 0u;
+            if (writesDst)
                 e.storeMasked(toAcc ? kOffAcc : vfOff(p.uFd), r, p.uDest);
+            const size_t macPushLabel = e.b.size();
             e.movEaxM(1, kOffMacCount);                         // mov ecx, [rbx+macCount]
             e.u8(0x41); e.u8(0x89); e.u8(0xC8);                 // mov r8d, ecx
             e.u8(0x41); e.u8(0x83); e.u8(0xE0); e.u8(0x07);     // and r8d, 7
@@ -657,7 +660,134 @@ namespace
             const size_t jDone = e.jmp32();
 
             e.patch(jFallback, e.b.size());
-            if (isFmacAccOp)
+            if (!writesDst && !entryReadsStatus && (isFmacAccOp || isFmacSimpleOp))
+            {
+                // Complete inline SSE2 binary64 MAC-flag handler for discard-destination (fd==0) FMAC producers
+                // when status flags are not read (e.g. backface-cull OPMSUB.xyz vf0, vf2, vf1). Normalizes inputs
+                // identically to VU1Interpreter::normalizeOperand and computes exact Z/S/U/O in double under RZ.
+                auto normalizeVec = [&](uint32_t x) {
+                    e.broadcastImm(3, 0x7F800000u);
+                    e.movapsRR(4, x);
+                    e.sseR(0x66, 0xDB, 4, 3); // pand xmm4, 0x7F800000 (exp)
+                    e.sseR(0x66, 0xEF, 5, 5); // pxor xmm5, xmm5
+                    e.sseR(0x66, 0x76, 5, 4); // pcmpeqd xmm5, xmm4 (exp == 0)
+                    e.sseR(0x66, 0x76, 4, 3); // pcmpeqd xmm4, xmm3 (exp == 0xFF)
+                    e.sseR(0x66, 0xEB, 5, 4); // por xmm5, xmm4 (special = exp==0 | exp==0xFF)
+                    e.broadcastImm(3, 0x7FFFFFFFu);
+                    e.sseR(0x66, 0xDB, 5, 3); // pand xmm5, 0x7FFFFFFF
+                    e.sseR(0x66, 0xDF, 5, x); // pandn xmm5, x (ordinary ? x : sign(x))
+                    e.broadcastImm(3, 0x7F7FFFFFu);
+                    e.sseR(0x66, 0xDB, 4, 3); // pand xmm4, 0x7F7FFFFF (exp==0xFF ? FLT_MAX : 0)
+                    e.sseR(0x66, 0xEB, 5, 4); // por xmm5, xmm4
+                    e.movapsRR(x, 5);
+                };
+                loadFsFt();
+                normalizeVec(0);
+                normalizeVec(1);
+                if (isFmacAccOp)
+                {
+                    e.movapsLoad(2, kOffAcc);
+                    normalizeVec(2);
+                }
+
+                const uint32_t dpOp = isFmacAccOp
+                                          ? (isAccSub ? 0x5Cu : 0x58u)
+                                          : (f.arith == A_ADD ? 0x58u : (f.arith == A_SUB ? 0x5Cu : 0x59u));
+                // Evaluates 2 lanes in binary64 into r8d=S, r9d=Z0 (|exact|==0), r10d=Z (|exact|<FLT_MIN), r11d=O (|exact|>FLT_MAX).
+                // Preserves xmm0 (fs), xmm1 (ft), xmm2 (acc).
+                auto evalMacPair = [&](bool isHi) {
+                    auto collectPdMask = [&](uint32_t dstReg, uint32_t xmm) {
+                        if (!isHi)
+                        {
+                            e.u8(0x66);
+                            if (dstReg >= 8u)
+                                e.u8(0x44);
+                            e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | ((dstReg & 7u) << 3) | xmm);
+                        }
+                        else
+                        {
+                            e.u8(0x66); e.u8(0x0F); e.u8(0x50); e.u8(0xC0u | xmm); // movmskpd eax, xmm
+                            e.u8(0xC1); e.u8(0xE0); e.u8(0x02);                    // shl eax, 2
+                            if (dstReg >= 8u)
+                                e.u8(0x41);
+                            e.u8(0x09); e.u8(0xC0u | (dstReg & 7u));               // or dstReg, eax
+                        }
+                    };
+                    if (!isHi)
+                    {
+                        e.movapsRR(3, 0);
+                        e.movapsRR(4, 1);
+                    }
+                    else
+                    {
+                        e.sseR(0, 0x12, 3, 0); // movhlps xmm3, xmm0
+                        e.sseR(0, 0x12, 4, 1); // movhlps xmm4, xmm1
+                    }
+                    e.sseR(0, 0x5A, 3, 3); // cvtps2pd xmm3, xmm3
+                    e.sseR(0, 0x5A, 4, 4); // cvtps2pd xmm4, xmm4
+                    if (isFmacAccOp)
+                    {
+                        e.sseR(0x66, 0x59, 3, 4); // mulpd xmm3, xmm4 (exact product)
+                        if (!isHi)
+                            e.movapsRR(4, 2);
+                        else
+                            e.sseR(0, 0x12, 4, 2); // movhlps xmm4, xmm2
+                        e.sseR(0, 0x5A, 4, 4);     // cvtps2pd xmm4, xmm4 (acc)
+                        e.sseR(0x66, dpOp, 4, 3);  // addpd/subpd xmm4, xmm3 (exact)
+                    }
+                    else
+                    {
+                        e.sseR(0x66, dpOp, 3, 4);  // addpd/subpd/mulpd xmm3, xmm4 (exact)
+                        e.movapsRR(4, 3);
+                    }
+                    collectPdMask(8u, 4u); // r8d = S (signbit)
+                    e.broadcastImm64(3, 0x7FFFFFFFFFFFFFFFull);
+                    e.sseR(0x66, 0x54, 4, 3); // andpd xmm4, xmm3 (|exact|)
+                    e.sseR(0x66, 0x57, 3, 3); // xorpd xmm3, xmm3 (0.0)
+                    e.sseR(0x66, 0xC2, 3, 4); e.u8(0x00); // cmpeqpd xmm3, xmm4 (|exact| == 0.0)
+                    collectPdMask(9u, 3u); // r9d = Z0
+                    e.broadcastImm64(3, 0x3810000000000000ull); // FLT_MIN (2^-126)
+                    e.movapsRR(5, 4);
+                    e.sseR(0x66, 0xC2, 5, 3); e.u8(0x01); // cmpltpd xmm5, xmm3 (|exact| < FLT_MIN)
+                    collectPdMask(10u, 5u); // r10d = Z (Z0 | U)
+                    e.broadcastImm64(3, 0x47EFFFFFE0000000ull); // FLT_MAX
+                    e.sseR(0x66, 0xC2, 3, 4); e.u8(0x01); // cmpltpd xmm3, xmm4 (FLT_MAX < |exact|)
+                    collectPdMask(11u, 3u); // r11d = O
+                };
+                evalMacPair(false);
+                if ((laneMask & 0xCu) != 0u)
+                    evalMacPair(true);
+
+                // U = Z & ~Z0 (0 < |exact| < FLT_MIN)
+                e.u8(0x41); e.u8(0xF7); e.u8(0xD1); // not r9d
+                e.u8(0x45); e.u8(0x21); e.u8(0xD1); // and r9d, r10d
+
+                auto packMacNibble = [&](uint32_t srcReg, uint32_t shift, bool first) {
+                    e.u8(0x44); e.u8(0x89); e.u8(0xC1u | ((srcReg & 7u) << 3)); // mov ecx, r<src>d
+                    e.u8(0xC1); e.u8(0xE1); e.u8(0x02);                         // shl ecx, 2
+                    e.u8(0x48); e.u8(0xB8); e.u64(0xF7B3D591E6A2C480ull);       // mov rax, bitrev4_lut
+                    e.u8(0x48); e.u8(0xD3); e.u8(0xE8);                         // shr rax, cl
+                    e.u8(0x83); e.u8(0xE0); e.u8(p.uDest);                      // and eax, uDest
+                    if (shift > 0u)
+                    {
+                        e.u8(0xC1); e.u8(0xE0); e.u8(shift);                    // shl eax, shift
+                    }
+                    if (first)
+                    {
+                        e.u8(0x89); e.u8(0xC2);                                 // mov edx, eax
+                    }
+                    else
+                    {
+                        e.u8(0x09); e.u8(0xC2);                                 // or edx, eax
+                    }
+                };
+                packMacNibble(10u, 0u, true);  // Z (bits 0..3)
+                packMacNibble(8u, 4u, false);  // S (bits 4..7)
+                packMacNibble(9u, 8u, false);  // U (bits 8..11)
+                packMacNibble(11u, 12u, false); // O (bits 12..15)
+                e.patch(e.jmp32(), macPushLabel);
+            }
+            else if (isFmacAccOp)
             {
                 // Cold SSE2 double handler for exact-zero AND normal near-cancellation (|exact| >= 2^-125) without
                 // calling C++/x87. With |exact| >= 2^-125 and exp(r)==0, exp(prod_f32) >= -102 so acc and prod_f32

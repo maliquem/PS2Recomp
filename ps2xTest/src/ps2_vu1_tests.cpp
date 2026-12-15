@@ -2964,5 +2964,136 @@ void register_ps2_vu1_tests()
                 t.Equals(fastVu.state().vi[i], refVu.state().vi[i],
                          "near-cancel MAC/STATUS vi[" + std::to_string(i) + "] matches reference");
         });
+
+        tc.Run("VU1 JIT fd==0 binary64 MAC handler covers OPMSUB/MADD/MSUB/SUB/MUL underflow, overflow, subnorm and Inf/NaN", [](TestCase &t)
+        {
+            auto runProg = [&](uint32_t maxCycles, VU1Interpreter &vuOut)
+            {
+                Vu1Fixture fx;
+                t.IsTrue(fx.initialize(), "VU1 fixture should initialize");
+                const float fMax = std::bit_cast<float>(0x7F7FFFFFu);
+                const float fMin = std::bit_cast<float>(0x00800000u);      // 2^-126
+                const float f2Min = std::bit_cast<float>(0x01000000u);     // 2^-125
+                const float fMinNext = std::bit_cast<float>(0x00800001u);  // 2^-126 + 2^-149
+                const float posSub = std::bit_cast<float>(0x00000001u);    // +subnormal -> +0.0f
+                const float negSub = std::bit_cast<float>(0x80000001u);    // -subnormal -> -0.0f
+                const float posInf = std::bit_cast<float>(0x7F800000u);    // +Inf -> +FLT_MAX
+                const float negNan = std::bit_cast<float>(0xFFC12345u);    // -NaN -> -FLT_MAX
+                const float negZero = std::bit_cast<float>(0x80000000u);
+
+                // qw 1..2: OPMSUB.xyz vf0, vf2, vf1 (acc=0):
+                //   x: 0 - (q2.y * q1.z) = 0 - (1e-20 * 1e-20) -> -1e-40 (U|Z|S)
+                //   y: 0 - (q2.z * q1.x) = 0 - (-1e-20 * 1e-20) -> +1e-40 (U|Z)
+                //   z: 0 - (q2.x * q1.y) = 0 - (1e20 * -1e20) -> +1e40 (O)
+                const float q1[4] = {1e-20f, -1e20f, 1e-20f, 1.0f};
+                const float q2[4] = {1e20f, 1e-20f, -1e-20f, 1.0f};
+                // qw 3..5: MSUB.xyzw vf0, vf3, vf4 with acc=vf5:
+                //   x: 2^-125 - 2^-126 * 1.0 = +2^-126 == FLT_MIN (normal, NO Z/U!)
+                //   y: -3e38 - 3e38 * 1.0 = -6e38 (O|S)
+                //   z: -0.0 - (+0.0) * 1.0 = -0.0 (Z|S, NO U!)
+                //   w: +Inf (norm +FLT_MAX) - +FLT_MAX * 1.0 = +0.0 (Z, NO O!)
+                const float q3[4] = {fMin, 3e38f, 0.0f, fMax};
+                const float q4[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+                const float q5[4] = {f2Min, -3e38f, negZero, posInf};
+                // qw 6..8: MADD.xyzw vf0, vf6, vf7 with acc=vf8 (subnormal & -NaN inputs):
+                //   x: -sub (-0.0) + (-sub * 1.0) = -0.0 (Z|S)
+                //   y: +sub (+0.0) + (-NaN * 2.0) = -2*FLT_MAX (O|S)
+                //   z: 1.0 + (1e-20 * -1e-20) -> normal positive (0)
+                //   w: -1.0 + (1e-20 * 1e-20) -> normal negative (S)
+                const float q6[4] = {negSub, negNan, 1e-20f, 1e-20f};
+                const float q7[4] = {1.0f, 2.0f, -1e-20f, 1e-20f};
+                const float q8[4] = {negSub, posSub, 1.0f, -1.0f};
+                // qw 9..10: SUB.xyzw vf0, vf9, vf10:
+                //   x: fMin - fMinNext = -2^-149 (U|Z|S)
+                //   y: +FLT_MAX - (-FLT_MAX) = +2*FLT_MAX (O)
+                //   z: 3.5 - 3.5 = +0.0 (Z)
+                //   w: 1.0 - 2.0 = -1.0 (S)
+                const float q9[4] = {fMin, fMax, 3.5f, 1.0f};
+                const float q10[4] = {fMinNext, -fMax, 3.5f, 2.0f};
+                // qw 11..12: MUL.xy vf0, vf11, vf12 (2-lane uDest=0xC, skips hi evalMacPair):
+                //   x: 1e-20 * 1e-20 (U|Z)
+                //   y: 1e20 * -1e20 (O|S)
+                const float q11[4] = {1e-20f, 1e20f, 1.0f, 1.0f};
+                const float q12[4] = {1e-20f, -1e20f, 1.0f, 1.0f};
+
+                const float *qs[12] = {q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12};
+                for (int k = 0; k < 12; ++k)
+                    std::memcpy(fx.data + (k + 1) * 16u, qs[k], 16u);
+
+                uint32_t pc = 0u;
+                auto emit = [&](uint32_t lower, uint32_t upper) {
+                    writeVuInstructionPair(fx.code, pc, lower, upper);
+                    pc += 8u;
+                };
+                auto nops = [&](int n) { for (int i = 0; i < n; ++i) emit(0u, kVuUpperNop); };
+
+                for (int k = 1; k <= 12; ++k)
+                    emit(makeVuLq(0xFu, static_cast<uint8_t>(k), 0u, static_cast<int16_t>(k)), kVuUpperNop);
+                nops(3);
+
+                // 1) OPMSUB.xyz vf0, vf2, vf1 (ACC = 0 via SUBA vf0, vf0) -> FMOR vi1, vi0
+                emit(0u, makeVuUpperSpecial(0x2Cu, 0xFu, 0u, 0u)); // SUBA.xyzw ACC, vf0, vf0 -> 0
+                nops(3);
+                emit(0u, makeVuUpper(0x2Eu, 0xEu, 1u, 2u, 0u));    // OPMSUB.xyz vf0, vf2, vf1
+                nops(4);
+                emit(makeVuFlagRegister(0x1Bu, 1u, 0u), kVuUpperNop); // FMOR vi1, vi0
+
+                // 2) MSUB.xyzw vf0, vf3, vf4 (ACC = vf5 via SUBAx with vf0.x == +0.0, preserving -0.0) -> FMOR vi2, vi0
+                emit(0u, makeVuUpperSpecial(0x04u, 0xFu, 0u, 5u)); // SUBAx.xyzw ACC, vf5, vf0x
+                nops(3);
+                emit(0u, makeVuUpper(0x2Du, 0xFu, 4u, 3u, 0u));    // MSUB.xyzw vf0, vf3, vf4
+                nops(4);
+                emit(makeVuFlagRegister(0x1Bu, 2u, 0u), kVuUpperNop); // FMOR vi2, vi0
+
+                // 3) MADD.xyzw vf0, vf6, vf7 (ACC = vf8 via SUBAx with vf0.x == +0.0, preserving -0.0) -> FMOR vi3, vi0
+                emit(0u, makeVuUpperSpecial(0x04u, 0xFu, 0u, 8u)); // SUBAx.xyzw ACC, vf8, vf0x
+                nops(3);
+                emit(0u, makeVuUpper(0x29u, 0xFu, 7u, 6u, 0u));    // MADD.xyzw vf0, vf6, vf7
+                nops(4);
+                emit(makeVuFlagRegister(0x1Bu, 3u, 0u), kVuUpperNop); // FMOR vi3, vi0
+
+                // 4) SUB.xyzw vf0, vf9, vf10 -> FMOR vi4, vi0
+                emit(0u, makeVuUpper(0x2Cu, 0xFu, 10u, 9u, 0u));   // SUB.xyzw vf0, vf9, vf10
+                nops(4);
+                emit(makeVuFlagRegister(0x1Bu, 4u, 0u), kVuUpperNop); // FMOR vi4, vi0
+
+                // 5) MUL.xy vf0, vf11, vf12 -> FMOR vi5, vi0
+                emit(0u, makeVuUpper(0x2Au, 0xCu, 12u, 11u, 0u));  // MUL.xy vf0, vf11, vf12
+                nops(4);
+                emit(makeVuFlagRegister(0x1Bu, 5u, 0u), kVuUpperNop); // FMOR vi5, vi0
+
+                emit(0u, kVuUpperNop | 0x40000000u); // [E]
+                emit(0u, kVuUpperNop);
+
+                vuOut.execute(fx.code, PS2_VU1_CODE_SIZE, fx.data, PS2_VU1_DATA_SIZE,
+                              fx.gs, &fx.mem, 0u, 0u, 0u, maxCycles);
+            };
+
+            VU1Interpreter refVu, fastVu;
+            runProg(16383u, refVu);
+            const uint64_t jitRuns0 = ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load();
+            runProg(16384u, fastVu);
+#if defined(_WIN64)
+            t.IsTrue(ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load() > jitRuns0,
+                     "fd==0 binary64 MAC test must execute via VU1 JIT");
+#else
+            (void)jitRuns0;
+#endif
+            // Explicit sanity checks on reference 16-bit MAC values (Z=0..3, S=4..7, U=8..11, O=12..15):
+            // vi1 (OPMSUB.xyz): x=U|Z|S (0x0888), y=U|Z (0x0404), z=O (0x2000) -> 0x2C8C
+            t.Equals(static_cast<uint16_t>(refVu.state().vi[1]), uint16_t{0x2C8Cu}, "ref OPMSUB.xyz vf0 MAC flags");
+            // vi2 (MSUB.xyzw): x=0, y=O|S (0x4040), z=Z|S (0x0022), w=Z (0x0001) -> 0x4063
+            t.Equals(static_cast<uint16_t>(refVu.state().vi[2]), uint16_t{0x4063u}, "ref MSUB.xyzw vf0 MAC flags");
+            // vi3 (MADD.xyzw): x=Z|S (0x0088), y=O|S (0x4040), z=0, w=S (0x0010) -> 0x40D8
+            t.Equals(static_cast<uint16_t>(refVu.state().vi[3]), uint16_t{0x40D8u}, "ref MADD.xyzw vf0 MAC flags");
+            // vi4 (SUB.xyzw): x=U|Z|S (0x0888), y=O (0x4000), z=Z (0x0002), w=S (0x0010) -> 0x489A
+            t.Equals(static_cast<uint16_t>(refVu.state().vi[4]), uint16_t{0x489Au}, "ref SUB.xyzw vf0 MAC flags");
+            // vi5 (MUL.xy): x=U|Z (0x0808), y=O|S (0x4040) -> 0x4848
+            t.Equals(static_cast<uint16_t>(refVu.state().vi[5]), uint16_t{0x4848u}, "ref MUL.xy vf0 MAC flags");
+
+            for (int i = 1; i <= 5; ++i)
+                t.Equals(static_cast<uint16_t>(fastVu.state().vi[i]), static_cast<uint16_t>(refVu.state().vi[i]),
+                         "fd==0 binary64 MAC vi[" + std::to_string(i) + "] must match reference bit-for-bit");
+        });
     });
 }

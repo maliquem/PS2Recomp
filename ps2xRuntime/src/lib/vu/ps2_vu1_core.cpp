@@ -592,7 +592,7 @@ void VU1Interpreter::applyFmacDest(float *dst, float *result, uint8_t dest)
 {
     uint8_t laneFlags[4]{};
     normalizeFmacResult(result, dest, laneFlags);
-    updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest));
+    updateFmacFlags(laneFlags, dest, m_skipFmacProductSticky ? 0u : calculateFmacProductSticky(dest));
     applyDest(dst, result, dest);
 }
 
@@ -600,7 +600,7 @@ void VU1Interpreter::applyFmacDestAcc(float *result, uint8_t dest)
 {
     uint8_t laneFlags[4]{};
     normalizeFmacResult(result, dest, laneFlags);
-    updateFmacFlags(laneFlags, dest, calculateFmacProductSticky(dest));
+    updateFmacFlags(laneFlags, dest, m_skipFmacProductSticky ? 0u : calculateFmacProductSticky(dest));
     applyDestAcc(result, dest);
 }
 
@@ -4088,6 +4088,8 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
 #endif
         m_state.q = q;
         m_state.i = iReg;
+        const bool prevSkipSticky = m_skipFmacProductSticky;
+        m_skipFmacProductSticky = !entryReadsStatus;
 #if defined(__SSE2__) || defined(_M_X64)
         // The slow path runs with RZ and without FTZ/DAZ; a flushed denormal product could change a MADD sum.
         _mm_setcsr((mxcsrGuard.saved & ~0x6000u) | 0x6000u);
@@ -4096,6 +4098,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
 #else
         execUpper(upper);
 #endif
+        m_skipFmacProductSticky = prevSkipSticky;
         uint32_t mac = 0u;
         bool writesMac = false;
         uint32_t stVal = 0u;
