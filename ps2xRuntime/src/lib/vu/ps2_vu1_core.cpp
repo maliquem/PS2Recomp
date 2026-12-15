@@ -94,7 +94,7 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
         return false;
     if (m_stopRequested || m_state.dBitEnabled || m_state.tBitEnabled ||
         m_state.branchPending || m_state.ebit || m_state.haltAfterDelaySlot ||
-        pipelinesPending() || (m_state.pc & 7u) != 0u)
+        pipelinesPending() || m_viBranchBackupValid || (m_state.pc & 7u) != 0u)
     {
         return false;
     }
@@ -146,6 +146,7 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
     ctx.status_flags = static_cast<uint16_t>(m_state.status & 0xFFFu);
     ctx.rng_state = m_state.r;
     ctx.exit_pc = entryPair;
+    ctx.abnormal_exit = false;
 
     struct XgkickBridge
     {
@@ -167,6 +168,7 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
         {
             if (copiedBytes > XgkickPipeline::kBufferSize - 16u)
             {
+                b->self->reportReservedInstruction(false, 0xFFFFFFFBu);
                 validPacket = false;
                 break;
             }
@@ -187,6 +189,7 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
                 tagBytes += static_cast<uint64_t>(nloop) * 16u;
             if (tagBytes > XgkickPipeline::kBufferSize - copiedBytes)
             {
+                b->self->reportReservedInstruction(false, 0xFFFFFFFBu);
                 validPacket = false;
                 break;
             }
@@ -234,12 +237,20 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
     m_state.p = ctx.reg_p;
     m_state.i = ctx.reg_i;
     m_state.clip = ctx.clip_flags & 0xFFFFFFu;
+    m_workingClip = m_state.clip;
     m_state.mac = ctx.mac_flags;
     m_state.status = ctx.status_flags & 0xFFFu;
     m_state.r = ctx.rng_state;
     m_state.pc = (static_cast<uint32_t>(ctx.exit_pc) * 8u) & microAddressMask();
-    m_state.ebit = true;
+    m_state.ebit = false;
     m_viBranchBackupValid = false;
+    if (ctx.abnormal_exit)
+    {
+        // Unresolved dynamic JR/fallthrough: registers and m_state.pc are committed at the
+        // branch target, so returning false lets the interpreter/JIT continue seamlessly.
+        ps2x::prof::count(ps2x::prof::CntVu1AotFallbacks);
+        return false;
+    }
     ps2x::prof::count(ps2x::prof::CntVu1AotRuns);
     return true;
 #endif
