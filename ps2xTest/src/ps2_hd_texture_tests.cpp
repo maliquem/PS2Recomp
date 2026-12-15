@@ -1228,6 +1228,113 @@ void register_ps2_hd_texture_tests()
             gs.setRasterBackend(nullptr);
         });
 
+        tc.Run("Real Vulkan hdRgba keeps >=3 2048x2048 PNGs resident simultaneously without eviction", [](TestCase &t)
+        {
+            auto vkOwned = GSVulkanBackend::CreateIfAvailable();
+            if (!vkOwned || !vkOwned->HardwareRasterAvailable())
+                return;
+
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            PS2Memory mem;
+            t.IsTrue(mem.initialize(), "memory initialize should succeed");
+
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &mem.gs(), &mem.gsRegMutex());
+            GSVulkanBackend *vk = vkOwned.get();
+            gs.setRasterBackend(std::move(vkOwned));
+            gs.setRenderScale(2u, GSScaleMode::Hardware);
+
+            // 16x16 @ scale 128 => 2048x2048 (+16px pad = 2064x2064), forcing 1 4K layer per texture.
+            constexpr uint32_t kOrig = 16u;
+            constexpr uint32_t kHd = 2048u;
+            const std::array<uint32_t, 3> pages = {0x1900u, 0x1920u, 0x1940u};
+            const std::array<std::array<uint8_t, 3>, 3> hdColors = {{{255u, 0u, 0u}, {0u, 255u, 0u}, {0u, 0u, 255u}}};
+
+            TempDirGuard tmp("gpu_hdrgba_layers");
+            std::string tsv = "key\torig_w\torig_h\tscale\tformat\tpsm\talpha_mode\tfile_xxh3\trel_path\n";
+            for (size_t i = 0u; i < 3u; ++i)
+            {
+                std::vector<uint8_t> vramTex(kOrig * kOrig * 4u, static_cast<uint8_t>(10u + i * 20u));
+                for (size_t p = 3u; p < vramTex.size(); p += 4u)
+                    vramTex[p] = 128u;
+                const uint64_t key = ps2gs::computeCanonicalTextureKey(kOrig, kOrig, vramTex.data());
+                gs.uploadImageNative((uint64_t(pages[i]) << 32) | (1ull << 48) | (uint64_t(GS_PSM_CT32) << 56),
+                                     0ull, uint64_t(kOrig) | (uint64_t(kOrig) << 32), 0ull,
+                                     vramTex.data(), static_cast<uint32_t>(vramTex.size()));
+
+                std::vector<uint8_t> hdPx(kHd * kHd * 4u, 0u);
+                for (size_t p = 0u; p < hdPx.size(); p += 4u)
+                {
+                    hdPx[p + 0u] = hdColors[i][0];
+                    hdPx[p + 1u] = hdColors[i][1];
+                    hdPx[p + 2u] = hdColors[i][2];
+                    hdPx[p + 3u] = 255u;
+                }
+                const auto png = makeTestPng(kHd, kHd, hdPx);
+                const std::string rel = "t" + std::to_string(i) + ".png";
+                writeBinaryFile(tmp.dir / rel, png);
+                tsv += hex64(key) + "\t16\t16\t128\tpng\tct32\tfull_255\t" +
+                       hex64(ps2gs::xxh3_64(png.data(), png.size())) + "\t" + rel + "\n";
+            }
+            writeTextFile(tmp.dir / "pack.toml",
+                          "format_version = 1\ngame_id = \"SLUS-20347\"\nhash = \"ps2t-v1-xxh3-64\"\nindex = \"textures.tsv\"\n");
+            writeTextFile(tmp.dir / "textures.tsv", tsv);
+            gs.setHdTextures(true, tmp.dir.string(), "SLUS-20347");
+            vk->SetSeparateUiMode(GSSeparateUiMode::Off);
+
+            auto drawSlot = [&](size_t i, uint32_t x0) {
+                const uint64_t tex0 = uint64_t(pages[i]) | (1ull << 14) | (uint64_t(GS_PSM_CT32) << 20) |
+                                      (4ull << 26) | (4ull << 30) | (1ull << 34) | (1ull << 35);
+                gs.writeRegister(GS_REG_TEX0_1, tex0);
+                gs.writeRegister(GS_REG_PRIM, 6ull | (1ull << 4) | (1ull << 8));
+                gs.writeRegister(GS_REG_RGBAQ, 0x80808080ull | (0x3F800000ull << 32));
+                gs.writeRegister(GS_REG_UV, 0ull);
+                gs.writeRegister(GS_REG_XYZ2, (uint64_t(x0) << 4) | (0ull << 16));
+                gs.writeRegister(GS_REG_UV, (16ull << 4) | ((16ull << 4) << 16));
+                gs.writeRegister(GS_REG_XYZ2, (uint64_t(x0 + 32u) << 4) | ((64ull << 4) << 16));
+            };
+            GSPresentationRequest req{};
+            req.pmode = (1ull << 1) | (1ull << 2) | (0x80ull << 8);
+            req.smode2 = 1ull;
+            req.dispfb2 = 70ull | (10ull << 9) | (uint64_t(GS_PSM_CT32) << 15);
+            req.display2 = 636ull | (32ull << 12) | (3ull << 23) | (2559ull << 32) | (223ull << 44);
+
+            bool allThreeResident = false;
+            for (int f = 0; f < 30 && !allThreeResident; ++f)
+            {
+                gs.writeRegister(GS_REG_FRAME_1, (70ull) | (10ull << 16) | (uint64_t(GS_PSM_CT32) << 24));
+                gs.writeRegister(GS_REG_ZBUF_1, (140ull) | (uint64_t(GS_PSM_Z24) << 24) | (1ull << 32));
+                gs.writeRegister(GS_REG_SCISSOR_1, (639ull << 16) | (223ull << 48));
+                gs.writeRegister(GS_REG_XYOFFSET_1, 0ull);
+                gs.writeRegister(GS_REG_TEST_1, (1ull << 16) | (1ull << 17));
+                gs.writeRegister(GS_REG_CLAMP_1, 5ull);
+                gs.writeRegister(GS_REG_TEX1_1, 0ull);
+                gs.clearFramebufferContext(0u, 0x80000000u);
+                for (size_t i = 0u; i < 3u; ++i)
+                    drawSlot(i, static_cast<uint32_t>(i * 32u));
+                const PresentationFrame pf = vk->Present(req);
+                if (pf && pf.width > 100u && pf.height > 20u)
+                {
+                    auto pxAt = [&](uint32_t x) {
+                        const uint32_t sx = x * pf.width / 640u;
+                        const uint32_t sy = 16u * pf.height / 224u;
+                        const uint8_t *p = pf.pixels.data() + (size_t(sy) * pf.width + sx) * 4u;
+                        return std::array<uint8_t, 3>{p[0], p[1], p[2]};
+                    };
+                    const auto c0 = pxAt(16u), c1 = pxAt(48u), c2 = pxAt(80u);
+                    if (c0[0] > 240u && c0[1] < 8u && c0[2] < 8u &&
+                        c1[1] > 240u && c1[0] < 8u && c1[2] < 8u &&
+                        c2[2] > 240u && c2[0] < 8u && c2[1] < 8u)
+                        allThreeResident = true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.IsTrue(allThreeResident, "all three 2048x2048 RGBA PNGs must stay resident across >=3 hdRgba layers without eviction");
+
+            gs.setHdTextures(false, "", "");
+            gs.setRasterBackend(nullptr);
+        });
+
         tc.Run("Real Vulkan HD PS2 !linear cutout avoids dark edge bleed", [](TestCase &t)
         {
             auto vkOwned = GSVulkanBackend::CreateIfAvailable();

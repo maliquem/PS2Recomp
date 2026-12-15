@@ -1368,16 +1368,15 @@ public:
         hdMetaMapped[3] = 0u;
     }
 
-    bool allocHdPool(HdPool &p, bool isBc7, uint32_t targetDim)
+    bool allocHdPoolImg(HdPool &p, bool isBc7, uint32_t targetDim)
     {
         if (isBc7 && !bcEnabled)
             return false;
         const uint32_t dim = std::min(targetDim, maxHdTextureDim());
         const uint32_t mips = isBc7 ? 5u : 1u;
         const VkFormat fmt = isBc7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
-        // RGBA PNG UI packs share hdRgba with 4096px fonts; try up to 8 layers (fits targetLayer & 0x0F) and step down on tight VRAM.
+        // RGBA PNG UI packs share hdRgba with 4096px fonts; try up to 8 layers (fits targetLayer & 0x0F) and step down to 1 on tight VRAM.
         uint32_t layers = (dim > kHdArrayDim) ? (isBc7 ? 4u : 2u) : 8u;
-        const uint32_t minLayers = (!isBc7 && dim <= kHdArrayDim) ? 2u : 1u;
         bool ok = false;
         for (;;)
         {
@@ -1387,9 +1386,9 @@ public:
                 ok = true;
                 break;
             }
-            if (layers <= minLayers)
+            if (layers <= 1u)
                 break;
-            layers = std::max(minLayers, layers / 2u);
+            layers = std::max(1u, layers / 2u);
         }
         if (!ok)
             return false;
@@ -1401,6 +1400,13 @@ public:
         p.shelves.clear();
         p.layerLayouts.assign(layers, VK_IMAGE_LAYOUT_UNDEFINED);
         p.layerIds.assign(layers, {});
+        return true;
+    }
+
+    bool allocHdPool(HdPool &p, bool isBc7, uint32_t targetDim)
+    {
+        if (!allocHdPoolImg(p, isBc7, targetDim))
+            return false;
         writeHdPoolDimsMeta();
         ++hdGen;
         return true;
@@ -1508,6 +1514,10 @@ public:
             return false;
         if (p.valid() && p.dim >= maxDim)
             return true;
+        // Allocate the 8K pool first so any OOM leaves the active 4K pool, hdMetaMapped, and VkImageView intact.
+        HdPool next{};
+        if (!allocHdPoolImg(next, isBc7, maxDim))
+            return false;
         if (hdMetaMapped)
         {
             for (const auto &ids : p.layerIds)
@@ -1520,8 +1530,10 @@ public:
             }
         }
         destroyImage(p.img);
-        p = HdPool{};
-        return allocHdPool(p, isBc7, maxDim);
+        p = std::move(next);
+        writeHdPoolDimsMeta();
+        ++hdGen;
+        return true;
     }
 
     void uploadHdTextures(void *cmd,
