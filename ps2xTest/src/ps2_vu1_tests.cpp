@@ -3062,6 +3062,10 @@ void register_ps2_vu1_tests()
                 nops(4);
                 emit(makeVuFlagRegister(0x1Bu, 5u, 0u), kVuUpperNop); // FMOR vi5, vi0
 
+                // 6) Non-producer fd==0 FMAC: must remain collapsed to FU_NOP and never corrupt vf0 ({0,0,0,1}).
+                emit(0u, makeVuUpper(0x28u, 0xFu, 4u, 3u, 0u));    // ADD.xyzw vf0, vf3, vf4 (not a MAC producer)
+                nops(4);
+
                 emit(0u, kVuUpperNop | 0x40000000u); // [E]
                 emit(0u, kVuUpperNop);
 
@@ -3072,13 +3076,21 @@ void register_ps2_vu1_tests()
             VU1Interpreter refVu, fastVu;
             runProg(16383u, refVu);
             const uint64_t jitRuns0 = ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load();
+            const uint64_t fb0 = ps2x::prof::g_counters[ps2x::prof::CntVu1ProducerFallback].load();
             runProg(16384u, fastVu);
 #if defined(_WIN64)
             t.IsTrue(ps2x::prof::g_counters[ps2x::prof::CntVu1JitRuns].load() > jitRuns0,
                      "fd==0 binary64 MAC test must execute via VU1 JIT");
+            t.Equals(ps2x::prof::g_counters[ps2x::prof::CntVu1ProducerFallback].load() - fb0, uint64_t{0},
+                     "fd==0 binary64 MAC test must run 100% inline in JIT with zero C++ producer fallbacks");
 #else
             (void)jitRuns0;
+            (void)fb0;
 #endif
+            for (int c = 0; c < 4; ++c)
+                t.Equals(std::bit_cast<uint32_t>(fastVu.state().vf[0][c]),
+                         std::bit_cast<uint32_t>(c == 3 ? 1.0f : 0.0f),
+                         "vf[0][" + std::to_string(c) + "] must stay immutable {0,0,0,1}");
             // Explicit sanity checks on reference 16-bit MAC values (Z=0..3, S=4..7, U=8..11, O=12..15):
             // vi1 (OPMSUB.xyz): x=U|Z|S (0x0888), y=U|Z (0x0404), z=O (0x2000) -> 0x2C8C
             t.Equals(static_cast<uint16_t>(refVu.state().vi[1]), uint16_t{0x2C8Cu}, "ref OPMSUB.xyz vf0 MAC flags");

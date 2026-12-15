@@ -4074,6 +4074,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
     // A producer runs the reference upper op, so its VF result and MAC flags match the slow path bit for bit.
     auto execProducerUpper = [&](uint32_t pairIdx)
     {
+        ps2x::prof::count(ps2x::prof::CntVu1ProducerFallback);
         const uint32_t upper = m_decodedCodeCache[pairIdx].upper;
         const uint8_t dest = DEST(upper);
         const uint8_t fd = FD(upper);

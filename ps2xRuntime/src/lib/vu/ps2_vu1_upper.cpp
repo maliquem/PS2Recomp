@@ -129,8 +129,11 @@ void VU1Interpreter::execUpper(uint32_t instr)
             const double exactProduct = static_cast<double>(left) * multiplier;
             const double exactResult = static_cast<double>(acc[component]) + exactProduct;
             // The product contributes sticky flags, and only the sum supplies the current flags.
-            float discardedProduct = 0.0f;
-            extraSticky |= vuNormalizeFmacExactResult(discardedProduct, exactProduct);
+            if (!m_skipFmacProductSticky)
+            {
+                float discardedProduct = 0.0f;
+                extraSticky |= vuNormalizeFmacExactResult(discardedProduct, exactProduct);
+            }
             laneFlags[component] = vuNormalizeFmacExactResult(result[component], exactResult);
         }
         updateFmacFlags(laneFlags, dest, extraSticky);

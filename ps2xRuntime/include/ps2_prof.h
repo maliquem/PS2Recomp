@@ -43,6 +43,7 @@ namespace ps2x::prof
         CntVu1JitRuns,       // fast runs taken by the JIT
         CntVu1BudgetExits,   // fast runs that stopped on the cycle budget (not at the E-bit)
         CntVu1CheckDiff,     // PS2X_VU1_CHECK: runs where the JIT and the interpreter differ
+        CntVu1ProducerFallback, // VU1 fast/JIT MAC producer calls falling back to C++ execProducerUpper
         CntCount
     };
     extern std::atomic<uint64_t> g_counters[CntCount];

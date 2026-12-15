@@ -369,12 +369,47 @@ namespace
 
         // Inline SSE2 MAC/status producer: computes result in xmm r, checks every enabled lane has a normal
         // non-zero finite exponent (1 <= exp <= 254) or guaranteed exact zero, and falls back to exact callProducer otherwise.
-        void macProducerUpper(const VU1Interpreter::FastPair &p, uint32_t pairIdx)
+        void macProducerUpper(const VU1Interpreter::FastPair &cachedPair, uint32_t pairIdx, uint32_t rawUpper)
         {
-            if (!(inlineMask() & 2u) || p.uDest == 0u)
+            if (!(inlineMask() & 2u) || cachedPair.uDest == 0u)
             {
                 callProducer(pairIdx);
                 return;
+            }
+            // buildFastPair collapses fd==0 FMAC ops (uop <= 0x2F) to FU_NOP so non-producer fast paths skip them;
+            // restore upperOp/uAux in a local copy here (never taking its address) so fd==0 MAC producers stay inline.
+            VU1Interpreter::FastPair p = cachedPair;
+            if (p.upperOp == FU_NOP && p.uFd == 0u)
+            {
+                const uint8_t uop = static_cast<uint8_t>(rawUpper & 0x3Fu);
+                if (uop <= 0x03u)      { p.upperOp = FU_ADDbc; p.uAux = uop & 3u; }
+                else if (uop <= 0x07u) { p.upperOp = FU_SUBbc; p.uAux = uop & 3u; }
+                else if (uop <= 0x0Bu) { p.upperOp = FU_MADDbc; p.uAux = uop & 3u; }
+                else if (uop <= 0x0Fu) { p.upperOp = FU_MSUBbc; p.uAux = uop & 3u; }
+                else if (uop >= 0x18u && uop <= 0x1Bu) { p.upperOp = FU_MULbc; p.uAux = uop & 3u; }
+                else
+                {
+                    switch (uop)
+                    {
+                    case 0x1Cu: p.upperOp = FU_MULq; break;
+                    case 0x1Eu: p.upperOp = FU_MULi; break;
+                    case 0x20u: p.upperOp = FU_ADDq; break;
+                    case 0x21u: p.upperOp = FU_MADDq; break;
+                    case 0x22u: p.upperOp = FU_ADDi; break;
+                    case 0x23u: p.upperOp = FU_MADDi; break;
+                    case 0x24u: p.upperOp = FU_SUBq; break;
+                    case 0x25u: p.upperOp = FU_MSUBq; break;
+                    case 0x26u: p.upperOp = FU_SUBi; break;
+                    case 0x27u: p.upperOp = FU_MSUBi; break;
+                    case 0x28u: p.upperOp = FU_ADD; break;
+                    case 0x29u: p.upperOp = FU_MADD; break;
+                    case 0x2Au: p.upperOp = FU_MUL; break;
+                    case 0x2Cu: p.upperOp = FU_SUB; break;
+                    case 0x2Du: p.upperOp = FU_MSUB; break;
+                    case 0x2Eu: p.upperOp = FU_OPMSUB; break;
+                    default: break;
+                    }
+                }
             }
             uint32_t r = 0;
             uint32_t exactZeroOkReg = 2; // register holding mask of lanes where exp(r)==0 is guaranteed exact zero (not underflow)
@@ -1468,7 +1503,7 @@ namespace
             }
         }
 
-        void pair(const VU1Interpreter::FastPair &p, const VU1Interpreter::FastNode &n)
+        void pair(const VU1Interpreter::FastPair &p, const VU1Interpreter::FastNode &n, uint32_t rawUpper)
         {
             const bool lowerFirst = (p.flags & kFastFlagShadowLowerFirst) != 0u;
             if (n.macProducer)
@@ -1476,10 +1511,10 @@ namespace
                 if (lowerFirst)
                 {
                     lower(p);
-                    macProducerUpper(p, n.pair);
+                    macProducerUpper(p, n.pair, rawUpper);
                     return;
                 }
-                macProducerUpper(p, n.pair);
+                macProducerUpper(p, n.pair, rawUpper);
                 lower(p);
                 return;
             }
@@ -1599,7 +1634,7 @@ bool VU1Interpreter::compileFastJit(uint32_t entryPair, std::vector<uint8_t> &ou
             const FastNode &node = nodes[n];
             const FastPair &p = m_fastCodeCache[node.pair];
             budget(node.cycleStep, FastExitBudget, n, false);
-            pe.pair(p, node);
+            pe.pair(p, node, m_decodedCodeCache[node.pair].upper);
 
             if ((p.flags & (kFastFlagIsBranch | kFastFlagEBit)) == 0u)
             {
@@ -1630,7 +1665,7 @@ bool VU1Interpreter::compileFastJit(uint32_t entryPair, std::vector<uint8_t> &ou
                     e.movMEax(kOffOldVi, 0);
                 }
             }
-            pe.pair(delay, dn);
+            pe.pair(delay, dn, m_decodedCodeCache[dn.pair].upper);
             if (ebit)
             {
                 stubs.push_back({FastExitEnd, n, false, e.jmp32()});
