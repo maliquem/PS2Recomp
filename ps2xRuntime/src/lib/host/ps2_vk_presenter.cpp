@@ -279,6 +279,7 @@ struct VkPresenter::Impl
     uint32_t sceneCapW = 0, sceneCapH = 0;
     VkImage directScene = VK_NULL_HANDLE;
     VkImageView directSceneView = VK_NULL_HANDLE;
+    VkImageView directSceneViewsSeen[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     uint32_t directSceneCapW = 0, directSceneCapH = 0;
     uint32_t sceneW = 0, sceneH = 0;
     bool sceneValid = false;
@@ -1793,7 +1794,23 @@ struct VkPresenter::Impl
         const uint32_t inH = fmvImg ? fmvOutH : sceneH;
         if (lastFrameGraphView != inView)
         {
-            frameGraph.notifyInputRecreated();
+            const bool directPingPong =
+                (directScene != VK_NULL_HANDLE) && (inView == directSceneView) &&
+                (inView == directSceneViewsSeen[0] || inView == directSceneViewsSeen[1]);
+            if (!directPingPong)
+            {
+                frameGraph.notifyInputRecreated();
+                if (directScene != VK_NULL_HANDLE && inView == directSceneView)
+                {
+                    directSceneViewsSeen[1] = directSceneViewsSeen[0];
+                    directSceneViewsSeen[0] = inView;
+                }
+                else
+                {
+                    directSceneViewsSeen[0] = VK_NULL_HANDLE;
+                    directSceneViewsSeen[1] = VK_NULL_HANDLE;
+                }
+            }
             lastFrameGraphView = inView;
         }
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
@@ -3099,6 +3116,8 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     if (packet)
     {
         // A new GS present may rotate or retire prior direct PresentImage handles; clear before any early return.
+        if (p.directScene != VK_NULL_HANDLE)
+            p.sceneValid = false;
         p.directScene = VK_NULL_HANDLE;
         p.directSceneView = VK_NULL_HANDLE;
         p.directSceneCapW = 0u;

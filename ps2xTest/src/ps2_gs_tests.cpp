@@ -8908,6 +8908,41 @@ void register_ps2_gs_tests()
                     t.Equals(botPx[0], uint8_t{0x22u}, "Coalesced copy bottom strip R");
                     t.Equals(botPx[1], uint8_t{0xBBu}, "Coalesced copy bottom strip G");
                 }
+
+                // Reverse-order + horizontal Form-A merge (right half then left half) + overlapping overwrite guard:
+                // second overlapping copy over the same dst rect must NOT coalesce out-of-order and must overwrite cleanly.
+                drawBox(20u, 2u, 0.0f, 0.0f, 64.0f, 64.0f, 0x11u, 0x44u, 0xEEu);
+                drawBox(20u, 2u, 64.0f, 0.0f, 128.0f, 64.0f, 0xEEu, 0x77u, 0x11u);
+                auto sendFormA = [&](uint16_t sx, uint16_t sy, uint16_t dx, uint16_t dy, uint16_t rw, uint16_t rh) {
+                    GSTransferCommand tc{};
+                    tc.direction = 2u;
+                    tc.bitbltbuf.sbp = 20u * 32u;
+                    tc.bitbltbuf.sbw = 2u;
+                    tc.bitbltbuf.spsm = GS_PSM_CT32;
+                    tc.bitbltbuf.dbp = 30u * 32u;
+                    tc.bitbltbuf.dbw = 2u;
+                    tc.bitbltbuf.dpsm = GS_PSM_CT32;
+                    tc.trxpos = {sx, sy, dx, dy, 0u};
+                    tc.trxreg = {rw, rh};
+                    hw->BeginTransfer(tc);
+                };
+                // Reverse horizontal order (right half first, then left half -> tests b.sx < a.sx horizontal merge).
+                sendFormA(64u, 0u, 64u, 0u, 64u, 64u);
+                sendFormA(0u, 0u, 0u, 0u, 64u, 64u);
+                // Overlapping copy: overwrite right half [64..128, 0..64] with left-half blue [0..64, 0..64].
+                sendFormA(0u, 0u, 64u, 0u, 64u, 64u);
+                const PresentationFrame ovCopied = hw->Present(dstReq);
+                t.IsTrue(static_cast<bool>(ovCopied) && ovCopied.width == 256u && ovCopied.height == 128u,
+                         "Reverse horizontal + overlapping HwCopyColor present must succeed");
+                if (ovCopied && ovCopied.pixels.size() >= 256u * 128u * 4u)
+                {
+                    const uint8_t *leftPx = ovCopied.pixels.data() + (64u * 256u + 64u) * 4u;
+                    const uint8_t *rightPx = ovCopied.pixels.data() + (64u * 256u + 192u) * 4u;
+                    t.Equals(leftPx[0], uint8_t{0x11u}, "Reverse-merged left half R");
+                    t.Equals(leftPx[2], uint8_t{0xEEu}, "Reverse-merged left half B");
+                    t.Equals(rightPx[0], uint8_t{0x11u}, "Overlapping overwrite right half R");
+                    t.Equals(rightPx[2], uint8_t{0xEEu}, "Overlapping overwrite right half B");
+                }
             }
 
             // Interlaced field mode (INT=1, FFMD=0 -> push.field=1) must fall back to gs_present.comp buffer.
