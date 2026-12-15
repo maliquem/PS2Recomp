@@ -622,6 +622,10 @@ target_include_directories(ps2_runtime PRIVATE
 )
 
 target_link_libraries(ps2_runtime PUBLIC ps2_host_backend ffmpeg ps2_iop)
+if(TARGET ps2_recomp_core)
+    target_link_libraries(ps2_runtime PUBLIC ps2_recomp_core)
+    target_compile_definitions(ps2_runtime PUBLIC PS2X_HAS_RECOMP_ENGINE=1)
+endif()
 if(NOT PS2X_IS_VITA AND NOT PS2X_IS_ANDROID)
     target_sources(ps2_runtime PRIVATE
         src/lib/host/ps2_host_sdl.cpp

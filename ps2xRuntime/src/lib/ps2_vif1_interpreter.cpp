@@ -1,9 +1,13 @@
 // Based on Blackline Interactive implementation
 #include "runtime/ps2_memory.h"
 #include "ps2_prof.h"
+#include <cstdlib>
 #include <cstring>
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
+#endif
+#if defined(PS2X_HAS_RECOMP_ENGINE)
+#include "vif_vu1/vif1_unpack.hpp"
 #endif
 
 enum VIFCmd : uint8_t
@@ -711,6 +715,33 @@ uint32_t PS2Memory::processVIF1DataSpan(const uint8_t *data, uint32_t sizeBytes,
             const uint8_t *unpackData = fromNext ? nextData : (data + pos);
             const bool unpackFits = fromNext || (pos + totalBytes <= sizeBytes);
 
+#if defined(PS2X_HAS_RECOMP_ENGINE)
+            static const bool useVif1Avx2 = [] {
+                const char *v = std::getenv("PS2X_VIF1_AVX2");
+                return v && v[0] == '1';
+            }();
+            if (useVif1Avx2 && m_vu1Data && totalBytes > 0u && unpackFits && (vl != 3u || vn == 3u))
+            {
+                ps2::vif1::VIF1State avxSt{};
+                avxSt.cl   = static_cast<uint8_t>(cl);
+                avxSt.wl   = static_cast<uint8_t>(wl);
+                avxSt.mode = static_cast<uint8_t>(vif1_regs.mode & 3u);
+                avxSt.mask = vif1_regs.mask;
+                avxSt.tops = static_cast<uint16_t>(vif1_regs.tops & 0x3FFu);
+                std::memcpy(avxSt.row, vif1_regs.row, sizeof(avxSt.row));
+                std::memcpy(avxSt.col, vif1_regs.col, sizeof(avxSt.col));
+                ps2::vif1::execute_vif1_unpack(
+                    avxSt,
+                    reinterpret_cast<__m128i *>(m_vu1Data),
+                    nullptr,
+                    cmd,
+                    unpackData);
+                if (avxSt.mode == 2u || avxSt.mode == 3u)
+                    std::memcpy(vif1_regs.row, avxSt.row, sizeof(vif1_regs.row));
+                ps2x::prof::count(ps2x::prof::CntVif1Avx2Unpacks);
+            }
+            else
+#endif
             if (m_vu1Data && totalBytes > 0 && unpackFits &&
                 !maskEnable && (vif1_regs.mode & 3u) == 0u && cl >= wl && vl != 3u)
             {

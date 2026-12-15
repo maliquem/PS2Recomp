@@ -25,13 +25,224 @@
 #if defined(__SSE2__) || defined(_M_X64)
 #include <emmintrin.h>
 #endif
+#if defined(PS2X_HAS_RECOMP_ENGINE)
+#include "common/xxhash64.hpp"
+#include "vif_vu1/vu1_aot_registry.hpp"
+#include "vif_vu1/vu1_context.hpp"
+#endif
 
 namespace
 {
+    enum class Vu1BackendMode : uint8_t
+    {
+        Interp = 0,
+        Jit,
+        Aot
+    };
+
+    Vu1BackendMode resolveVu1BackendMode()
+    {
+        static const Vu1BackendMode mode = [] {
+            const char *b = std::getenv("PS2X_VU1_BACKEND");
+            if (b && *b)
+            {
+                if (std::strcmp(b, "aot") == 0)
+                    return Vu1BackendMode::Aot;
+                if (std::strcmp(b, "interp") == 0)
+                    return Vu1BackendMode::Interp;
+                if (std::strcmp(b, "jit") == 0)
+                    return Vu1BackendMode::Jit;
+            }
+            const char *jitEnv = std::getenv("PS2X_VU1_JIT");
+            return (jitEnv && jitEnv[0] == '0') ? Vu1BackendMode::Interp : Vu1BackendMode::Jit;
+        }();
+        return mode;
+    }
+
     constexpr uint8_t laneForComponent(uint32_t component)
     {
         return static_cast<uint8_t>(1u << (3u - component));
     }
+}
+
+struct VU1Interpreter::AotRuntimeState
+{
+#if defined(PS2X_HAS_RECOMP_ENGINE)
+    ps2::vu1::VU1Context ctx{};
+    const uint8_t *cachedCodePtr = nullptr;
+    const PS2Memory *cachedMemory = nullptr;
+    uint32_t cachedCodeSize = 0;
+    uint64_t cachedCodeGen = UINT64_MAX;
+    uint64_t cachedCodeHash = 0;
+#endif
+};
+
+void VU1Interpreter::AotRuntimeDeleter::operator()(AotRuntimeState *state) const
+{
+    delete state;
+}
+
+bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
+                               uint8_t *vuData, uint32_t dataSize,
+                               GS &gs, PS2Memory *memory)
+{
+#if !defined(PS2X_HAS_RECOMP_ENGINE)
+    (void)vuCode; (void)codeSize; (void)vuData; (void)dataSize; (void)gs; (void)memory;
+    return false;
+#else
+    if (m_unit != Unit::VU1 || !vuCode || !vuData || codeSize != 16384u || dataSize != 16384u)
+        return false;
+    if (m_stopRequested || m_state.dBitEnabled || m_state.tBitEnabled ||
+        m_state.branchPending || m_state.ebit || m_state.haltAfterDelaySlot ||
+        pipelinesPending() || (m_state.pc & 7u) != 0u)
+    {
+        return false;
+    }
+
+    if (!m_aotState)
+        m_aotState.reset(new AotRuntimeState());
+    auto &st = *m_aotState;
+
+    const bool trackedCode = (memory != nullptr && vuCode == memory->getVU1Code());
+    const uint64_t gen = trackedCode ? memory->getVU1CodeGeneration() : UINT64_MAX;
+    if (!trackedCode ||
+        st.cachedCodePtr != vuCode ||
+        st.cachedMemory != memory ||
+        st.cachedCodeSize != codeSize ||
+        st.cachedCodeGen != gen)
+    {
+        st.cachedCodeHash = ps2::common::xxhash64(vuCode, codeSize, 0ULL);
+        st.cachedCodePtr = vuCode;
+        st.cachedMemory = memory;
+        st.cachedCodeSize = codeSize;
+        st.cachedCodeGen = gen;
+    }
+
+    const uint16_t entryPair = static_cast<uint16_t>((m_state.pc / 8u) & 0x7FFu);
+    const auto *kernel = ps2::vu1::Vu1AotRegistry::instance().find(st.cachedCodeHash, entryPair);
+    if (!kernel || !kernel->fn)
+    {
+        ps2x::prof::count(ps2x::prof::CntVu1AotFallbacks);
+        return false;
+    }
+
+    auto &ctx = st.ctx;
+    ctx.ext_vu_mem = reinterpret_cast<__m128 *>(vuData);
+    ctx.vf_has_shadow_mask = 0u;
+    ctx.vf[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
+    for (int r = 1; r < 32; ++r)
+        ctx.vf[r] = _mm_loadu_ps(m_state.vf[r]);
+    ctx.acc = _mm_loadu_ps(m_state.acc);
+    ctx.vi[0] = 0u;
+    for (int r = 1; r < 16; ++r)
+        ctx.vi[r] = static_cast<uint16_t>(m_state.vi[r] & 0xFFFFu);
+    ctx.top = static_cast<uint16_t>(m_state.top & 0x3FFu);
+    ctx.itop = static_cast<uint16_t>(m_state.itop & 0x3FFu);
+    ctx.reg_q = m_state.q;
+    ctx.reg_p = m_state.p;
+    ctx.reg_i = m_state.i;
+    ctx.clip_flags = m_state.clip & 0xFFFFFFu;
+    ctx.mac_flags = static_cast<uint16_t>(m_state.mac & 0xFFFFu);
+    ctx.status_flags = static_cast<uint16_t>(m_state.status & 0xFFFu);
+    ctx.rng_state = m_state.r;
+    ctx.exit_pc = entryPair;
+
+    struct XgkickBridge
+    {
+        VU1Interpreter *self;
+        uint8_t *vuData;
+        uint32_t dataSize;
+        GS *gs;
+        PS2Memory *memory;
+    } bridge{this, vuData, dataSize, &gs, memory};
+
+    ctx.xgkick_user = &bridge;
+    ctx.on_xgkick = [](void *user, const ps2::vu1::VU1Context &, uint16_t kickAddr) {
+        auto *b = static_cast<XgkickBridge *>(user);
+        const uint32_t dataMask = b->dataSize - 1u;
+        const uint32_t sourceAddress = (static_cast<uint32_t>(kickAddr & 0x3FFu) * 16u) & dataMask;
+        uint32_t copiedBytes = 0u;
+        bool validPacket = true;
+        for (;;)
+        {
+            if (copiedBytes > XgkickPipeline::kBufferSize - 16u)
+            {
+                validPacket = false;
+                break;
+            }
+            const uint32_t tagSrc = (sourceAddress + copiedBytes) & dataMask;
+            uint64_t tagLo = 0u;
+            std::memcpy(&tagLo, b->vuData + tagSrc, sizeof(tagLo));
+            const uint32_t nloop = static_cast<uint32_t>(tagLo & 0x7FFFu);
+            const uint32_t format = static_cast<uint32_t>((tagLo >> 58) & 0x3u);
+            uint32_t nreg = static_cast<uint32_t>((tagLo >> 60) & 0xFu);
+            if (nreg == 0u)
+                nreg = 16u;
+            uint64_t tagBytes = 16u;
+            if (format == 0u)
+                tagBytes += static_cast<uint64_t>(nloop) * nreg * 16u;
+            else if (format == 1u)
+                tagBytes += ((static_cast<uint64_t>(nloop) * nreg + 1u) & ~1ull) * 8u;
+            else
+                tagBytes += static_cast<uint64_t>(nloop) * 16u;
+            if (tagBytes > XgkickPipeline::kBufferSize - copiedBytes)
+            {
+                validPacket = false;
+                break;
+            }
+            copiedBytes += static_cast<uint32_t>(tagBytes);
+            if (((tagLo >> 15) & 1u) != 0u)
+                break;
+        }
+        if (!validPacket || copiedBytes == 0u)
+            return;
+
+        const uint8_t *pkt = b->vuData + sourceAddress;
+        if (sourceAddress + copiedBytes > b->dataSize)
+        {
+            uint32_t remaining = copiedBytes;
+            uint32_t srcPos = sourceAddress;
+            uint8_t *dstPtr = b->self->m_xgkick.packet.data();
+            while (remaining > 0u)
+            {
+                const uint32_t chunk = std::min(remaining, b->dataSize - srcPos);
+                std::memcpy(dstPtr, b->vuData + srcPos, chunk);
+                dstPtr += chunk;
+                srcPos = (srcPos + chunk) & dataMask;
+                remaining -= chunk;
+            }
+            pkt = b->self->m_xgkick.packet.data();
+        }
+        if (b->memory)
+            b->memory->submitGifPacket(GifPathId::Path1, pkt, copiedBytes);
+        else if (b->gs)
+            b->gs->processGIFPacket(pkt, copiedBytes);
+    };
+
+    kernel->fn(ctx);
+    ctx.ext_vu_mem = nullptr;
+    ctx.on_xgkick = nullptr;
+    ctx.xgkick_user = nullptr;
+
+    for (int r = 1; r < 32; ++r)
+        _mm_storeu_ps(m_state.vf[r], ctx.vf[r]);
+    _mm_storeu_ps(m_state.acc, ctx.acc);
+    m_state.vi[0] = 0;
+    for (int r = 1; r < 16; ++r)
+        m_state.vi[r] = static_cast<int32_t>(static_cast<int16_t>(ctx.vi[r]));
+    m_state.q = ctx.reg_q;
+    m_state.p = ctx.reg_p;
+    m_state.i = ctx.reg_i;
+    m_state.clip = ctx.clip_flags & 0xFFFFFFu;
+    m_state.mac = ctx.mac_flags;
+    m_state.status = ctx.status_flags & 0xFFFu;
+    m_state.r = ctx.rng_state;
+    m_state.pc = (static_cast<uint32_t>(ctx.exit_pc) * 8u) & microAddressMask();
+    m_state.ebit = true;
+    m_viBranchBackupValid = false;
+    ps2x::prof::count(ps2x::prof::CntVu1AotRuns);
+    return true;
+#endif
 }
 
 void VU1Interpreter::addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes)
@@ -1634,6 +1845,11 @@ void VU1Interpreter::run(uint8_t *vuCode, uint32_t codeSize,
     m_activeMemory = memory;
 
     const uint64_t budgetEnd = m_cycle + maxCycles;
+    if (m_unit == Unit::VU1 && resolveVu1BackendMode() == Vu1BackendMode::Aot)
+    {
+        if (tryRunAot(vuCode, codeSize, vuData, dataSize, gs, memory))
+            return;
+    }
     const auto *decodedCode = getDecodedCodeCache(vuCode, codeSize, memory);
     const uint32_t pairCount = std::min<uint32_t>(codeSize / 8u, kMaxDecodedPairs);
 
@@ -3134,7 +3350,7 @@ void VU1Interpreter::runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t 
 {
     // PS2X_VU1_CHECK_BUDGET=<cycles> (test only): caps each fast run so the JIT's budget exits and the resume are compared.
     static const uint64_t checkBudget = [] { const char *v = std::getenv("PS2X_VU1_CHECK_BUDGET"); return v && *v ? std::strtoull(v, nullptr, 10) : 0ull; }();
-    static const bool jitOn = [] { const char *v = std::getenv("PS2X_VU1_JIT"); return !(v && *v == '0'); }();
+    static const bool jitOn = (resolveVu1BackendMode() != Vu1BackendMode::Interp);
     static const bool checkOn = [] { const char *v = std::getenv("PS2X_VU1_CHECK"); return v && *v == '1'; }();
     if (checkBudget != 0u)
         budgetEnd = std::min(budgetEnd, m_cycle + checkBudget);

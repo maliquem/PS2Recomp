@@ -362,6 +362,12 @@ private:
         void operator()(FastJitArena *arena) const;
     };
     std::unique_ptr<FastJitArena, FastJitArenaDeleter> m_fastJit;
+    struct AotRuntimeState;
+    struct AotRuntimeDeleter
+    {
+        void operator()(AotRuntimeState *state) const;
+    };
+    std::unique_ptr<AotRuntimeState, AotRuntimeDeleter> m_aotState;
     static constexpr size_t kMaxCodePrograms = 32u;
     std::vector<std::unique_ptr<CodeProgram>> m_codePrograms;
     uint64_t m_codeProgramUse = 0;
@@ -423,6 +429,7 @@ private:
     void rebuildDecodedCodeCache(const uint8_t *vuCode, uint32_t codeSize, const PS2Memory *memory, uint64_t generation);
     bool buildFastPair(const DecodedInstructionPair &decoded, uint32_t pairIndex, uint32_t pairCount, FastPair &out) const;
     bool isFastEntryEligible(uint32_t entryPair, uint32_t pairCount);
+    bool tryRunAot(const uint8_t *vuCode, uint32_t codeSize, uint8_t *vuData, uint32_t dataSize, GS &gs, PS2Memory *memory);
     void runFastDirect(uint8_t *vuData, uint32_t dataSize, uint32_t pairCount, uint64_t budgetEnd);
     void *fastJitBody(uint32_t entryPair);
     bool compileFastJit(uint32_t entryPair, std::vector<uint8_t> &out, std::vector<uint32_t> &exitJumps);

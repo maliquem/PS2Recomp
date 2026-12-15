@@ -366,7 +366,8 @@ namespace ps2x::prof
                                                            "vu1_code_rebuild", "vu1_entry_build",
                                                            "present_hold_park", "present_hold_park_us",
                                                            "vu1_jit_compile", "vu1_jit_runs", "vu1_budget_exits", "vu1_check_diff",
-                                                           "vu1_producer_fallback"};
+                                                           "vu1_producer_fallback",
+                                                           "vif1_avx2_unpacks", "vu1_aot_runs", "vu1_aot_fallbacks"};
             for (int k = 0; k < CntCount; ++k)
                 std::fprintf(f, "# counter %s %llu (%.3f per field)\n", kCounterNames[k], (unsigned long long)(c1[k] - c0[k]),
                              nFields > 0 ? double(c1[k] - c0[k]) / nFields : 0.0);
