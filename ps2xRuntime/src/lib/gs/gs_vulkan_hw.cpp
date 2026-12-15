@@ -1373,11 +1373,25 @@ public:
         if (isBc7 && !bcEnabled)
             return false;
         const uint32_t dim = std::min(targetDim, maxHdTextureDim());
-        const uint32_t layers = (dim > kHdArrayDim) ? (isBc7 ? 4u : 1u) : (isBc7 ? 8u : 2u);
         const uint32_t mips = isBc7 ? 5u : 1u;
         const VkFormat fmt = isBc7 ? VK_FORMAT_BC7_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM;
-        if (!imageEx(p.img, dim, dim, mips, layers, VK_IMAGE_VIEW_TYPE_2D_ARRAY, fmt,
-                     VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+        // RGBA PNG UI packs share hdRgba with 4096px fonts; try up to 8 layers (fits targetLayer & 0x0F) and step down on tight VRAM.
+        uint32_t layers = (dim > kHdArrayDim) ? (isBc7 ? 4u : 2u) : 8u;
+        const uint32_t minLayers = (!isBc7 && dim <= kHdArrayDim) ? 2u : 1u;
+        bool ok = false;
+        for (;;)
+        {
+            if (imageEx(p.img, dim, dim, mips, layers, VK_IMAGE_VIEW_TYPE_2D_ARRAY, fmt,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT))
+            {
+                ok = true;
+                break;
+            }
+            if (layers <= minLayers)
+                break;
+            layers = std::max(minLayers, layers / 2u);
+        }
+        if (!ok)
             return false;
         p.dim = dim;
         p.layers = layers;
