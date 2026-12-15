@@ -433,15 +433,18 @@ namespace
                 e.broadcastImm(4, 0x7F800000u);
                 e.movapsRR(5, 0);
                 e.sseR(0x66, 0xDB, 5, 4); // pand xmm5, 0x7F800000 (exp(prod))
-                if (entryReadsStatus)
-                    e.sseR(0x66, 0x76, 4, 5); // pcmpeqd xmm4, xmm5 (exp(prod) == 0xFF -> overflow)
                 e.sseR(0x66, 0xEF, 1, 1); // pxor xmm1, xmm1 (0)
-                e.sseR(0x66, 0x76, 5, 1); // pcmpeqd xmm5, 0 (exp(prod) == 0)
+                e.sseR(0x66, 0x76, 5, 1); // pcmpeqd xmm5, 0 (exp(prod) == 0, preserved for extraSticky)
                 e.sseR(0x66, 0xDF, 3, 5); // pandn xmm3, xmm5 (~eitherZero & (exp(prod)==0))
+                // Under RZ, product overflow saturates to 0x7F7FFFFF (exp==254), not 0x7F800000; reject |prod| >= 0x7F7FFFFF.
+                e.broadcastImm(4, 0x7FFFFFFFu);
+                e.sseR(0x66, 0xDB, 4, 0); // pand xmm4, xmm0 (|prod|)
+                e.broadcastImm(1, 0x7F7FFFFEu);
+                e.sseR(0x66, 0x66, 4, 1); // pcmpgtd xmm4, 0x7F7FFFFE (|prod| >= 0x7F7FFFFF)
+                e.sseR(0x66, 0xEB, 3, 4); // por xmm3, xmm4
                 e.movapsRR(1, 3);
                 if (entryReadsStatus)
                 {
-                    e.sseR(0x66, 0xEB, 1, 4); // por xmm1, xmm4 (reject exp(prod) == 0xFF too)
                     // Compute extraSticky from prod (xmm0 sign, xmm5 zero) into r9d.
                     e.u8(0x0F); e.u8(0x50); e.u8(0xC0); // movmskps eax, xmm0
                     e.u8(0xA8); e.u8(laneMask);         // test al, laneMask
@@ -456,6 +459,26 @@ namespace
                     hasProdExtraSticky = true;
                 }
                 hasSubnormProdMask = true;
+            };
+            // Flag any non-zero acc+-prod lane with exp(r)==1 (|r|<2^-125) or exp(prod) > exp(r)+20, where a 1-ULP
+            // float32 product error could mask exact underflow/overflow (matches ps2_vu1_upper.cpp:120-122).
+            // Consumes xmm0 (prod); preserves xmm2 (r) and xmm3 (exactZeroOk); ORs mask into xmm1.
+            auto trackAccGap = [&]() {
+                e.broadcastImm(4, 0x7F800000u);
+                e.sseR(0x66, 0xDB, 0, 4); // pand xmm0, 0x7F800000
+                e.u8(0x66); e.u8(0x0F); e.u8(0x72); e.u8(0xD0); e.u8(23); // psrld xmm0, 23 (exp(prod))
+                e.movapsRR(5, 2);
+                e.sseR(0x66, 0xDB, 5, 4); // pand xmm5, 0x7F800000
+                e.u8(0x66); e.u8(0x0F); e.u8(0x72); e.u8(0xD5); e.u8(23); // psrld xmm5, 23 (exp(r))
+                e.broadcastImm(4, 20u);
+                e.sseR(0x66, 0xFE, 5, 4); // paddd xmm5, 20 (exp(r) + 20)
+                e.sseR(0x66, 0x66, 0, 5); // pcmpgtd xmm0, xmm5 (exp(prod) > exp(r) + 20)
+                e.sseR(0x66, 0x76, 4, 5); // pcmpeqd xmm4, xmm5 (exp(r) == 0)
+                e.sseR(0x66, 0xDF, 4, 0); // pandn xmm4, xmm0 (~(exp(r)==0) & (exp(prod) > exp(r) + 20))
+                e.sseR(0x66, 0xEB, 1, 4); // por xmm1, xmm4
+                e.broadcastImm(4, 21u);
+                e.sseR(0x66, 0x76, 5, 4); // pcmpeqd xmm5, 21 (exp(r) == 1)
+                e.sseR(0x66, 0xEB, 1, 5); // por xmm1, xmm5
             };
             // Helper for MADD/MSUB/OPMSUB exact-zero mask: both |acc|==0 and |prod|==0 (with subnormProdMask already checked).
             auto computeAccExactZeroOk = [&]() {
@@ -541,6 +564,7 @@ namespace
                     e.movapsLoad(2, kOffAcc);
                     computeAccExactZeroOk();
                     e.sseR(0, f.arith == A_MADD ? 0x58 : 0x5C, 2, 0);
+                    trackAccGap();
                     e.movapsRR(0, 3); // move exactZeroOk into free xmm0
                     r = 2;
                     exactZeroOkReg = 0;
@@ -568,6 +592,7 @@ namespace
                     e.movapsLoad(2, kOffAcc);
                     computeAccExactZeroOk();
                     e.sseR(0, 0x5C, 2, 0);
+                    trackAccGap();
                     e.movapsRR(0, 3);
                     r = 2;
                     exactZeroOkReg = 0;
@@ -595,14 +620,17 @@ namespace
                 return;
             }
 
-            // Reject any enabled lane with exp == 0xFF (overflow/Inf/NaN), exp == 0 unless guaranteed exact zero,
-            // or a non-zero intermediate product that underflowed to exp == 0 under FTZ/DAZ.
+            // Reject any enabled lane with |r| >= maxSafeMag (catches RZ saturation to 0x7F7FFFFF as well as Inf/NaN),
+            // exp == 0 unless guaranteed exact zero, or a flagged intermediate product / exponent gap in xmm1.
             e.movapsRR(3, r);
             e.broadcastImm(4, 0x7F800000u);
             e.sseR(0x66, 0xDB, 3, 4); // pand xmm3, xmm4 (exponent bits)
-            e.sseR(0x66, 0x76, 4, 3); // pcmpeqd xmm4, xmm3 (exp == 0xFF)
             e.sseR(0x66, 0xEF, 5, 5); // pxor xmm5, xmm5 (0)
             e.sseR(0x66, 0x76, 5, 3); // pcmpeqd xmm5, xmm3 (exp == 0 -> Z lane mask, preserved for MAC flags)
+            e.broadcastImm(4, 0x7FFFFFFFu);
+            e.sseR(0x66, 0xDB, 4, r); // pand xmm4, r (|r|)
+            e.broadcastImm(3, isFmacAccOp ? 0x7EFFFFFFu : 0x7F7FFFFEu);
+            e.sseR(0x66, 0x66, 4, 3); // pcmpgtd xmm4, maxSafeMag (|r| >= 0x7F000000 or 0x7F7FFFFF)
             e.movapsRR(3, exactZeroOkReg);
             e.sseR(0x66, 0xDF, 3, 5); // pandn xmm3, xmm5 (~exactZeroOk & (exp == 0))
             e.sseR(0x66, 0xEB, 4, 3); // por xmm4, xmm3
