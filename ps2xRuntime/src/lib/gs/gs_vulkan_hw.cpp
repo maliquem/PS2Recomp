@@ -2368,8 +2368,8 @@ public:
             ci.arrayLayers = 1u;
             ci.samples = VK_SAMPLE_COUNT_1_BIT;
             ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-            // Omit STORAGE_BIT so GPU color compression (DCC) remains active during copy.
-            ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            // Omit STORAGE_BIT so GPU color compression (DCC) remains active during copy and sampling.
+            ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
             ci.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             if (vkCreateImage(dev, &ci, nullptr, &newImg) != VK_SUCCESS)
                 return false;
@@ -2383,6 +2383,7 @@ public:
             VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             ai.allocationSize = req.size;
             ai.memoryTypeIndex = type;
+            VkImageView newView = VK_NULL_HANDLE;
             if (type == UINT32_MAX || vkAllocateMemory(dev, &ai, nullptr, &newMem) != VK_SUCCESS ||
                 vkBindImageMemory(dev, newImg, newMem, 0u) != VK_SUCCESS)
             {
@@ -2392,10 +2393,22 @@ public:
                     vkFreeMemory(dev, newMem, nullptr);
                 return false;
             }
+            VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            vi.image = newImg;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+            vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, 1u, 0u, 1u};
+            if (vkCreateImageView(dev, &vi, nullptr, &newView) != VK_SUCCESS)
+            {
+                vkDestroyImage(dev, newImg, nullptr);
+                vkFreeMemory(dev, newMem, nullptr);
+                return false;
+            }
             if (dst.image)
                 retired.push_back(dst);
             dst.image = reinterpret_cast<uint64_t>(newImg);
             dst.memory = reinterpret_cast<uint64_t>(newMem);
+            dst.view = reinterpret_cast<uint64_t>(newView);
             dst.capW = newW;
             dst.capH = newH;
             dst.initialized = false;
@@ -2563,7 +2576,7 @@ public:
 
 void destroyPresentImage(void *getInstanceProcAddr, void *instance, void *device, PresentImage &img)
 {
-    if (!img.image && !img.memory)
+    if (!img.image && !img.memory && !img.view)
     {
         img = {};
         return;
@@ -2575,6 +2588,11 @@ void destroyPresentImage(void *getInstanceProcAddr, void *instance, void *device
         if (gdpa)
         {
             const VkDevice dev = static_cast<VkDevice>(device);
+            if (img.view)
+            {
+                if (const auto destroyView = reinterpret_cast<PFN_vkDestroyImageView>(gdpa(dev, "vkDestroyImageView")))
+                    destroyView(dev, reinterpret_cast<VkImageView>(img.view), nullptr);
+            }
             if (img.image)
             {
                 if (const auto destroyImg = reinterpret_cast<PFN_vkDestroyImage>(gdpa(dev, "vkDestroyImage")))

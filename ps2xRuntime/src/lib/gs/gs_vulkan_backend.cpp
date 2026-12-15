@@ -3259,7 +3259,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
                                             const UiCopyRequest *uiCopy, bool captureRedraw,
                                             const DepthResolveRequest *depthReq,
                                             const std::vector<uint64_t> *redrawClutIds,
-                                            int directImgSlot, uint64_t *outDirectImg) const
+                                            int directImgSlot, gshw::PresentImage *outDirectImg) const
 {
     if (!beginCmdUnlocked(m_presentCmdBuf))
         return false;
@@ -3330,7 +3330,7 @@ bool GSVulkanBackend::submitPresentUnlocked(const PresentPush &presentPush, uint
             }
             m_presentImgIdx ^= 1u;
             if (outDirectImg)
-                *outDirectImg = dstImg.image;
+                *outDirectImg = dstImg;
         }
         else
         {
@@ -10030,14 +10030,85 @@ bool GSVulkanBackend::tryHwLocalCopyUnlocked(const GSTransferCommand &command, c
         m_dirty1x[w] &= ~dst[w];
     }
     invalidateScaledPagesUnlocked(dst);
-    const uint32_t firstRect = static_cast<uint32_t>(m_hwCopyRects.size());
-    m_hwCopyRects.insert(m_hwCopyRects.end(), rects.begin(), rects.end());
-    PendingCmd cmd{};
-    cmd.kind = CmdKind::HwCopyColor;
-    cmd.firstTile = firstRect;
-    cmd.tileCount = static_cast<uint32_t>(rects.size());
-    cmd.hwBatch = (dstSlot << 16) | srcSlot;
-    m_cmds.push_back(cmd);
+    const int32_t copyKey = (dstSlot << 16) | srcSlot;
+    bool coalesced = false;
+    if (!m_cmds.empty() && m_cmds.back().kind == CmdKind::HwCopyColor && m_cmds.back().hwBatch == copyKey &&
+        static_cast<size_t>(m_cmds.back().firstTile) + m_cmds.back().tileCount == m_hwCopyRects.size())
+    {
+        const size_t baseIdx = m_cmds.back().firstTile;
+        bool overlap = false;
+        for (const gshw::CopyRect &nr : rects)
+        {
+            for (size_t i = baseIdx; i < m_hwCopyRects.size(); ++i)
+            {
+                const gshw::CopyRect &er = m_hwCopyRects[i];
+                if (nr.dx < er.dx + er.w && er.dx < nr.dx + nr.w && nr.dy < er.dy + er.h && er.dy < nr.dy + nr.h)
+                {
+                    overlap = true;
+                    break;
+                }
+            }
+            if (overlap)
+                break;
+        }
+        if (!overlap)
+        {
+            m_hwCopyRects.insert(m_hwCopyRects.end(), rects.begin(), rects.end());
+            // Greedily merge adjacent rectangles with matching (dx-sx, dy-sy) offset (e.g. Busin 0's 4x 64x896 strips -> 1 512x448 copy).
+            bool merged = true;
+            while (merged)
+            {
+                merged = false;
+                for (size_t i = baseIdx; i < m_hwCopyRects.size() && !merged; ++i)
+                {
+                    gshw::CopyRect &a = m_hwCopyRects[i];
+                    for (size_t j = i + 1u; j < m_hwCopyRects.size(); ++j)
+                    {
+                        const gshw::CopyRect &b = m_hwCopyRects[j];
+                        if ((a.dx - a.sx) != (b.dx - b.sx) || (a.dy - a.sy) != (b.dy - b.sy))
+                            continue;
+                        if (a.sx == b.sx && a.w == b.w && (a.sy + a.h == b.sy || b.sy + b.h == a.sy))
+                        {
+                            if (b.sy < a.sy)
+                            {
+                                a.sy = b.sy;
+                                a.dy = b.dy;
+                            }
+                            a.h += b.h;
+                            m_hwCopyRects.erase(m_hwCopyRects.begin() + static_cast<std::ptrdiff_t>(j));
+                            merged = true;
+                            break;
+                        }
+                        if (a.sy == b.sy && a.h == b.h && (a.sx + a.w == b.sx || b.sx + b.w == a.sx))
+                        {
+                            if (b.sx < a.sx)
+                            {
+                                a.sx = b.sx;
+                                a.dx = b.dx;
+                            }
+                            a.w += b.w;
+                            m_hwCopyRects.erase(m_hwCopyRects.begin() + static_cast<std::ptrdiff_t>(j));
+                            merged = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            m_cmds.back().tileCount = static_cast<uint32_t>(m_hwCopyRects.size() - baseIdx);
+            coalesced = true;
+        }
+    }
+    if (!coalesced)
+    {
+        const uint32_t firstRect = static_cast<uint32_t>(m_hwCopyRects.size());
+        m_hwCopyRects.insert(m_hwCopyRects.end(), rects.begin(), rects.end());
+        PendingCmd cmd{};
+        cmd.kind = CmdKind::HwCopyColor;
+        cmd.firstTile = firstRect;
+        cmd.tileCount = static_cast<uint32_t>(rects.size());
+        cmd.hwBatch = copyKey;
+        m_cmds.push_back(cmd);
+    }
 
     HwTarget &dstTgt = m_hwTargets[dstSlot];
     const uint32_t pKey = (GS_PSM_CT32 & 0x3Fu) | ((dstFbw & 0x3Fu) << 6u);
@@ -12846,7 +12917,7 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         depthReq = prepareDepthResolveUnlocked(frameZFbp, presentWidth, presentHeight,
                                                push.crt1.originX, push.crt1.originY,
                                                push.field, push.parity, scale, frameZ, pendingSubmitted);
-    uint64_t directPresentImg = 0u;
+    gshw::PresentImage directPresentImg{};
     const bool submitted = outputsReady &&
                            submitPresentUnlocked(push, presentWidth, presentHeight, scale, also1x, readbackScaled,
                                                  true, uiCopy.buffer ? &uiCopy : nullptr, wantRedrawSnap,
@@ -13326,16 +13397,22 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
         if (frameRedrawSnap)
             gpuOut->redraw = std::move(frameRedrawSnap);
         // Packed rows. The scaled frame stays device-local, so it has no mapped pointer.
-        if (directPresentImg != 0u)
+        if (directPresentImg.image != 0u)
         {
             gpuOut->buffer = 0u;
-            gpuOut->image = directPresentImg;
+            gpuOut->image = directPresentImg.image;
+            gpuOut->imageView = directPresentImg.view;
+            gpuOut->imageCapW = directPresentImg.capW;
+            gpuOut->imageCapH = directPresentImg.capH;
             gpuOut->mapped = nullptr;
         }
         else
         {
             gpuOut->buffer = handleBits(scale > 1u ? m_presentScaled.buffer : m_presentOut.buffer);
             gpuOut->image = 0u;
+            gpuOut->imageView = 0u;
+            gpuOut->imageCapW = 0u;
+            gpuOut->imageCapH = 0u;
             gpuOut->mapped = scale > 1u ? nullptr : static_cast<const uint8_t *>(m_presentOut.mapped);
         }
         gpuOut->rowPixels = presentWidth * scale;

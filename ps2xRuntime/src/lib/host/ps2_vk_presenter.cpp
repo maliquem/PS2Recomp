@@ -277,6 +277,9 @@ struct VkPresenter::Impl
     VkDeviceMemory sceneMemory = VK_NULL_HANDLE;
     VkImageView sceneView = VK_NULL_HANDLE;
     uint32_t sceneCapW = 0, sceneCapH = 0;
+    VkImage directScene = VK_NULL_HANDLE;
+    VkImageView directSceneView = VK_NULL_HANDLE;
+    uint32_t directSceneCapW = 0, directSceneCapH = 0;
     uint32_t sceneW = 0, sceneH = 0;
     bool sceneValid = false;
     bool sceneInitialized = false;
@@ -1455,42 +1458,8 @@ struct VkPresenter::Impl
         vk.vkCmdPipelineBarrier(cmd, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &b);
     }
 
-    void recordSceneCopy(const FramePacket &packet)
+    void recordAuxCopies(const FramePacket &packet)
     {
-        const GSGpuFrame &frame = packet.color;
-        lastPacket = packet;
-        lastPacket.color.mapped = nullptr; // avoid holding transient mapped pointer across frames
-        sceneMovie = packet.movie;
-        const VkImageLayout from = sceneInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
-        imageBarrier(vk, cmd, scene, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        if (frame.image != 0u)
-        {
-            VkImageCopy cp{};
-            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            cp.extent = {frame.width, frame.height, 1};
-            vk.vkCmdCopyImage(cmd, reinterpret_cast<VkImage>(frame.image), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                              scene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
-        }
-        else
-        {
-            VkBufferImageCopy region{};
-            region.bufferRowLength = frame.rowPixels;
-            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.imageExtent = {frame.width, frame.height, 1};
-            vk.vkCmdCopyBufferToImage(cmd, (VkBuffer)frame.buffer, scene,
-                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-        }
-        imageBarrier(vk, cmd, scene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        sceneInitialized = true;
-        sceneW = frame.width;
-        sceneH = frame.height;
-        sceneValid = true;
-
         uiValid = false;
         if (packet.ui.valid && packet.ui.buffer != 0u && packet.ui.width > 0u && packet.ui.height > 0u &&
             ensureUi(packet.ui.width, packet.ui.height))
@@ -1536,10 +1505,54 @@ struct VkPresenter::Impl
         }
     }
 
+    void recordSceneCopy(const FramePacket &packet)
+    {
+        const GSGpuFrame &frame = packet.color;
+        directScene = VK_NULL_HANDLE;
+        directSceneView = VK_NULL_HANDLE;
+        directSceneCapW = 0u;
+        directSceneCapH = 0u;
+        lastPacket = packet;
+        lastPacket.color.mapped = nullptr; // avoid holding transient mapped pointer across frames
+        sceneMovie = packet.movie;
+        const VkImageLayout from = sceneInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
+        imageBarrier(vk, cmd, scene, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (frame.image != 0u)
+        {
+            VkImageCopy cp{};
+            cp.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            cp.extent = {frame.width, frame.height, 1};
+            vk.vkCmdCopyImage(cmd, reinterpret_cast<VkImage>(frame.image), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                              scene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &cp);
+        }
+        else
+        {
+            VkBufferImageCopy region{};
+            region.bufferRowLength = frame.rowPixels;
+            region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            region.imageExtent = {frame.width, frame.height, 1};
+            vk.vkCmdCopyBufferToImage(cmd, (VkBuffer)frame.buffer, scene,
+                                      VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        }
+        imageBarrier(vk, cmd, scene, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        sceneInitialized = true;
+        sceneW = frame.width;
+        sceneH = frame.height;
+        sceneValid = true;
+        recordAuxCopies(packet);
+    }
+
     // Records the readback copies after presentation (image in PRESENT_SRC); false if no host buffer.
     bool recordDump(VkImage target)
     {
-        const VkImage scImg = dumpSceneImage ? dumpSceneImage : scene;
+        const VkImage scImg = dumpSceneImage ? dumpSceneImage : (directScene ? directScene : scene);
+        if (!scImg)
+            return false;
         const uint32_t scW = dumpSceneImage ? dumpSceneW : sceneW;
         const uint32_t scH = dumpSceneImage ? dumpSceneH : sceneH;
         const VkDeviceSize presBpp = (format.format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
@@ -1769,11 +1782,13 @@ struct VkPresenter::Impl
 
     ps2vk::FrameGraphOutput recordPostProcess(const OutputRect &r, bool fresh)
     {
-        if (!sceneValid)
+        if (!sceneValid || (!directScene && !scene))
             return {};
-        const VkImage fmvImg = recordFmvScale(r);
-        const VkImage inImg = fmvImg ? fmvImg : scene;
-        const VkImageView inView = fmvImg ? ((fmvImg == fmvSharp) ? fmvSharpView : fmvOutView) : sceneView;
+        const VkImage fmvImg = directScene ? VK_NULL_HANDLE : recordFmvScale(r);
+        const VkImage baseImg = directScene ? directScene : scene;
+        const VkImageView baseView = directScene ? directSceneView : sceneView;
+        const VkImage inImg = fmvImg ? fmvImg : baseImg;
+        const VkImageView inView = fmvImg ? ((fmvImg == fmvSharp) ? fmvSharpView : fmvOutView) : baseView;
         const uint32_t inW = fmvImg ? fmvOutW : sceneW;
         const uint32_t inH = fmvImg ? fmvOutH : sceneH;
         if (lastFrameGraphView != inView)
@@ -1783,7 +1798,7 @@ struct VkPresenter::Impl
         }
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h)));
-        const bool inHasStorage = (fmvImg != VK_NULL_HANDLE) || sceneHasStorage;
+        const bool inHasStorage = (fmvImg != VK_NULL_HANDLE) || (!directScene && sceneHasStorage);
         return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
                                   uiValid ? uiView : VK_NULL_HANDLE,
                                   (!sceneMovie && sceneDepthValid) ? sceneDepthView : VK_NULL_HANDLE,
@@ -2818,6 +2833,11 @@ struct VkPresenter::Impl
                 backingW = std::max(sceneCapW, 1u);
                 backingH = std::max(sceneCapH, 1u);
             }
+            else if (postOut.image == directScene)
+            {
+                backingW = std::max(directSceneCapW, 1u);
+                backingH = std::max(directSceneCapH, 1u);
+            }
             else if (postOut.image == redrawScene)
             {
                 backingW = std::max(redrawSceneCapW, 1u);
@@ -3076,6 +3096,14 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     if (!p.device)
         return;
     p.waitFence();
+    if (packet)
+    {
+        // A new GS present may rotate or retire prior direct PresentImage handles; clear before any early return.
+        p.directScene = VK_NULL_HANDLE;
+        p.directSceneView = VK_NULL_HANDLE;
+        p.directSceneCapW = 0u;
+        p.directSceneCapH = 0u;
+    }
     if (m_resizePending || !p.swapchain ||
         p.hdrSwapchainEpochObserved != ps2post::hdrSwapchainEpoch.load(std::memory_order_acquire))
     {
@@ -3103,8 +3131,24 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     if (fresh)
     {
         const bool needSceneStorage = packet->movie || p.frameGraph.inputNeedsStorage(*packet);
-        if (p.ensureScene(packet->color.width, packet->color.height, needSceneStorage))
+        if (!needSceneStorage && packet->color.image != 0u && packet->color.imageView != 0u)
+        {
+            p.directScene = reinterpret_cast<VkImage>(packet->color.image);
+            p.directSceneView = reinterpret_cast<VkImageView>(packet->color.imageView);
+            p.directSceneCapW = std::max(packet->color.imageCapW, packet->color.width);
+            p.directSceneCapH = std::max(packet->color.imageCapH, packet->color.height);
+            p.lastPacket = *packet;
+            p.lastPacket.color.mapped = nullptr;
+            p.sceneMovie = false;
+            p.sceneW = packet->color.width;
+            p.sceneH = packet->color.height;
+            p.sceneValid = true;
+            p.recordAuxCopies(*packet);
+        }
+        else if (p.ensureScene(packet->color.width, packet->color.height, needSceneStorage))
+        {
             p.recordSceneCopy(*packet);
+        }
         if (ps2post::smoothMotion.load(std::memory_order_relaxed) && packet->redraw)
         {
             if (packet->redraw->drawSequence != p.newerDrawSeq)
@@ -3166,7 +3210,8 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     else if (packet)
         p.sceneValid = false; // a latched tick without a field shows black, as the raylib path did
     const float targetAspect = (p.lastPacket.contentAspect > 0.1f) ? p.lastPacket.contentAspect : (4.0f / 3.0f);
-    const OutputRect rect = p.sceneValid
+    const bool hasSceneImg = p.sceneValid && (p.directScene != VK_NULL_HANDLE || p.scene != VK_NULL_HANDLE);
+    const OutputRect rect = hasSceneImg
                                 ? letterboxAspect(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height), targetAspect)
                                 : OutputRect{};
     const ps2vk::FrameGraphOutput postOut = p.recordPostProcess(rect, fresh);
@@ -3179,7 +3224,7 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     // (no scene, no host memory) stays in its file for the next one.
     const std::string request =
         (!dumpNow && p.dumpAt && !p.dumpReq.empty()) ? readDumpRequest(p.dumpReq.c_str()) : std::string();
-    const bool dump = (dumpNow || !request.empty()) && p.sceneValid && p.recordDump(p.images[index]);
+    const bool dump = (dumpNow || !request.empty()) && hasSceneImg && p.recordDump(p.images[index]);
     if (dumpNow && !dump)
         std::fprintf(stderr, "[host] present dump skipped at present %llu (no scene or no host memory)\n",
                      static_cast<unsigned long long>(p.presentCount));
@@ -3364,7 +3409,8 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
     const bool redrawn = p.recordSmoothRedraw(phaseT);
 
     const float targetAspect = (p.newerPacket.contentAspect > 0.1f) ? p.newerPacket.contentAspect : (4.0f / 3.0f);
-    const OutputRect rect = (redrawn || p.sceneValid)
+    const bool hasSceneImg = p.sceneValid && (p.directScene != VK_NULL_HANDLE || p.scene != VK_NULL_HANDLE);
+    const OutputRect rect = (redrawn || hasSceneImg)
                                 ? letterboxAspect(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height), targetAspect)
                                 : OutputRect{};
     ps2vk::FrameGraphOutput postOut{};
@@ -3423,7 +3469,7 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
     const uint32_t activeDumpW = p.dumpSceneW;
     const uint32_t activeDumpH = p.dumpSceneH;
     const VkFormat activeDumpFmt = p.dumpSceneFormat;
-    const bool dump = !request.empty() && (redrawn || p.sceneValid) && p.recordDump(p.images[index]);
+    const bool dump = !request.empty() && (redrawn || hasSceneImg) && p.recordDump(p.images[index]);
     p.dumpSceneImage = prevDumpImg;
     p.dumpSceneW = prevDumpW;
     p.dumpSceneH = prevDumpH;

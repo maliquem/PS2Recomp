@@ -8841,16 +8841,74 @@ void register_ps2_gs_tests()
             drawRect(0x20u, 0xD0u, 0x30u);
             GSGpuFrame f1{};
             t.IsTrue(hw->PresentGpu(req, f1) && static_cast<bool>(f1), "Second GPU present must succeed");
-            t.IsTrue(f1.image != 0u && f1.buffer == 0u,
-                     "Progressive single-CRT all-fresh HW present must take direct VkImage fast path");
+            t.IsTrue(f1.image != 0u && f1.imageView != 0u && f1.buffer == 0u,
+                     "Progressive single-CRT all-fresh HW present must take direct VkImage fast path with view");
             t.Equals(f1.width, 128u, "Direct VkImage present width must be 2x");
             t.Equals(f1.height, 128u, "Direct VkImage present height must be 2x");
+            t.IsTrue(f1.imageCapW >= f1.width && f1.imageCapH >= f1.height,
+                     "Direct VkImage backing capacity must cover frame dimensions");
 
             drawRect(0x30u, 0xC0u, 0x40u);
             GSGpuFrame f2{};
             t.IsTrue(hw->PresentGpu(req, f2) && static_cast<bool>(f2), "Third GPU present must succeed");
-            t.IsTrue(f2.image != 0u && f2.buffer == 0u && f2.image != f1.image,
-                     "Consecutive direct VkImage presents must alternate 2-slot ping-pong images");
+            t.IsTrue(f2.image != 0u && f2.imageView != 0u && f2.buffer == 0u &&
+                         f2.image != f1.image && f2.imageView != f1.imageView,
+                     "Consecutive direct VkImage presents must alternate 2-slot ping-pong images and views");
+
+            // Consecutive non-overlapping Form-B local->local copies (Busin 0 4-strip pattern) must coalesce cleanly
+            // and preserve exact copied RGB pixels on destination FBP.
+            {
+                auto drawBox = [&](uint32_t fbp, uint32_t fbw, float x0, float y0, float x1, float y1,
+                                   uint8_t r, uint8_t g, uint8_t b) {
+                    GSPrimitiveBatch sp{};
+                    sp.vertexCount = 2u;
+                    sp.state.prim.type = GS_PRIM_SPRITE;
+                    sp.state.context.frame = {fbp, fbw, GS_PSM_CT32, 0u};
+                    sp.state.context.zbuf = {0u, GS_PSM_Z16S, true};
+                    sp.state.context.scissor = {0u, 127u, 0u, 63u};
+                    sp.state.context.test = (1ull << 16u) | (1ull << 17u);
+                    sp.vertices[0] = {x0, y0, 0.0, r, g, b, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                    sp.vertices[1] = {x1, y1, 0.0, r, g, b, 128, 1.0f, 0.0f, 0.0f, 0u, 0u, 0};
+                    hw->Submit(sp);
+                };
+                // fbp=20 (block 640, fbw=2 -> 128x64 = 4 pages: 20..23) copied in 2 Form-B strips (pages 20..21 & 22..23) to fbp=30 (block 960).
+                drawBox(20u, 2u, 0.0f, 0.0f, 128.0f, 32.0f, 0xAAu, 0x22u, 0x33u);
+                drawBox(20u, 2u, 0.0f, 32.0f, 128.0f, 64.0f, 0x22u, 0xBBu, 0x44u);
+
+                auto sendStrip = [&](uint32_t sbp, uint32_t dbp) {
+                    GSTransferCommand tc{};
+                    tc.direction = 2u;
+                    tc.bitbltbuf.sbp = sbp;
+                    tc.bitbltbuf.sbw = 1u;
+                    tc.bitbltbuf.spsm = GS_PSM_CT32;
+                    tc.bitbltbuf.dbp = dbp;
+                    tc.bitbltbuf.dbw = 1u;
+                    tc.bitbltbuf.dpsm = GS_PSM_CT32;
+                    tc.trxpos = {0u, 0u, 0u, 0u, 0u};
+                    tc.trxreg = {64u, 64u};
+                    hw->BeginTransfer(tc);
+                };
+                sendStrip(20u * 32u, 30u * 32u);
+                sendStrip(22u * 32u, 32u * 32u);
+
+                GSPresentationRequest dstReq{};
+                dstReq.pmode = 0x1ull;
+                dstReq.dispfb1 = 30ull | (2ull << 9u) | (static_cast<uint64_t>(GS_PSM_CT32) << 15u);
+                dstReq.display1 = (3ull << 23u) | ((128ull * 4ull - 1ull) << 32u) | (63ull << 44u);
+                dstReq.smode2 = 0ull;
+                const PresentationFrame copied = hw->Present(dstReq);
+                t.IsTrue(static_cast<bool>(copied) && copied.width == 256u && copied.height == 128u,
+                         "Coalesced 2-strip Form-B HwCopyColor present must succeed");
+                if (copied && copied.pixels.size() >= 256u * 128u * 4u)
+                {
+                    const uint8_t *topPx = copied.pixels.data() + (16u * 256u + 64u) * 4u;
+                    const uint8_t *botPx = copied.pixels.data() + (96u * 256u + 192u) * 4u;
+                    t.Equals(topPx[0], uint8_t{0xAAu}, "Coalesced copy top strip R");
+                    t.Equals(topPx[1], uint8_t{0x22u}, "Coalesced copy top strip G");
+                    t.Equals(botPx[0], uint8_t{0x22u}, "Coalesced copy bottom strip R");
+                    t.Equals(botPx[1], uint8_t{0xBBu}, "Coalesced copy bottom strip G");
+                }
+            }
 
             // Interlaced field mode (INT=1, FFMD=0 -> push.field=1) must fall back to gs_present.comp buffer.
             req.smode2 = 1ull;

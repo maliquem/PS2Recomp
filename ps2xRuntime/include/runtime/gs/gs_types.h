@@ -603,6 +603,9 @@ struct GSGpuFrame
 {
     uint64_t buffer = 0;        // VkBuffer handle (0 when image != 0 on direct image present)
     uint64_t image = 0;         // Optional optimal VkImage handle (TRANSFER_SRC_OPTIMAL)
+    uint64_t imageView = 0;     // Matching VkImageView for zero-copy sampling in VkPresenter
+    uint32_t imageCapW = 0;     // Backing VkImage extent width (>= width)
+    uint32_t imageCapH = 0;     // Backing VkImage extent height (>= height)
     const uint8_t *mapped = nullptr;
     uint32_t rowPixels = 0;
     uint32_t width = 0;

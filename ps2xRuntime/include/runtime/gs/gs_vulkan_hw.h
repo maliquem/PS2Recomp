@@ -153,6 +153,7 @@ struct PresentImage
 {
     uint64_t image = 0u;
     uint64_t memory = 0u;
+    uint64_t view = 0u;
     uint32_t capW = 0u;
     uint32_t capH = 0u;
     bool initialized = false;
