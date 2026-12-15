@@ -3024,18 +3024,22 @@ void register_ps2_vu1_tests()
                 const float q13[4] = {1.0f, -3e38f, 1.0f, 1.0f};
                 const float q14[4] = {1.0f, 1.0f, 2.0f, 1.0f};
                 const float q15[4] = {2.0f, 1.0f, 3e38f, 1.0f};
-                // qw 16..18: Isolated 1-ULP product error masking exact underflow (acc=2^-103, prod_exact=2^-103 - 2^-127):
-                //   2^-103 = 0x0C000000; fs = (1 - 2^-24) = 0x3F7FFFFF, ft = 2^-103 * (1 + 2^-24)?
-                //   Simpler: fs = 2^-103 (0x0C000000), ft = 1.0 - 2^-24 (0x3F7FFFFF) -> exact prod = 2^-103 - 2^-127,
-                //   RZ prod_f32 = 2^-103 - 2^-126 (0x0BFFFFFF) -> acc - prod_f32 = +2^-126 (exp==1!), exact = +2^-127 (U|Z!).
-                const float p103 = std::bit_cast<float>(0x0C000000u);
-                const float oneMinus = std::bit_cast<float>(0x3F7FFFFFu);
-                const float q16[4] = {2.0f, 1.0f, p103, 1.0f};
-                const float q17[4] = {1.0f, 2.0f, oneMinus, 1.0f};
-                const float q18[4] = {5.0f, 1.0f, p103, 1.0f};
+                // qw 16..18: Isolated exp(prod)>exp(r)+20 underflow on z (exp(r)==2, exp(prod)==25 > 22):
+                //   fs = 0x0D000001 (2^-101 + 2^-124), ft = 0x3F7FFFFE (1 - 2^-23), acc = 0x0D000000 (2^-101):
+                //   RZ(prod) = 2^-101 - 2^-125 -> r = +2^-125 (exp==2), exact = +2^-147 (< FLT_MIN -> U|Z).
+                // qw 19..21: Isolated exp(r)==1 underflow on z (exp(prod)==21 <= exp(r)+20==21):
+                //   fs = 0x0A800001 (2^-106 + 2^-129), ft = 0x3F7FFFFF (1 - 2^-24), acc = 0x0A800008 (2^-106 + 2^-126):
+                //   RZ(prod) = 2^-106 (exp==21) -> r = +2^-126 (exp==1), exact = 2^-126 - 2^-130 + 2^-153 (< FLT_MIN -> U|Z).
+                const float q16[4] = {2.0f, 1.0f, std::bit_cast<float>(0x0D000001u), 1.0f};
+                const float q17[4] = {1.0f, 2.0f, std::bit_cast<float>(0x3F7FFFFEu), 1.0f};
+                const float q18[4] = {5.0f, 1.0f, std::bit_cast<float>(0x0D000000u), 1.0f};
+                const float q19[4] = {2.0f, 1.0f, std::bit_cast<float>(0x0A800001u), 1.0f};
+                const float q20[4] = {1.0f, 2.0f, std::bit_cast<float>(0x3F7FFFFFu), 1.0f};
+                const float q21[4] = {5.0f, 1.0f, std::bit_cast<float>(0x0A800008u), 1.0f};
 
-                const float *qs[18] = {q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15, q16, q17, q18};
-                for (int k = 0; k < 18; ++k)
+                const float *qs[21] = {q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12,
+                                       q13, q14, q15, q16, q17, q18, q19, q20, q21};
+                for (int k = 0; k < 21; ++k)
                     std::memcpy(fx.data + (k + 1) * 16u, qs[k], 16u);
 
                 uint32_t pc = 0u;
@@ -3045,7 +3049,7 @@ void register_ps2_vu1_tests()
                 };
                 auto nops = [&](int n) { for (int i = 0; i < n; ++i) emit(0u, kVuUpperNop); };
 
-                for (int k = 1; k <= 18; ++k)
+                for (int k = 1; k <= 21; ++k)
                     emit(makeVuLq(0xFu, static_cast<uint8_t>(k), 0u, static_cast<int16_t>(k)), kVuUpperNop);
                 nops(3);
 
@@ -3087,14 +3091,21 @@ void register_ps2_vu1_tests()
                 nops(4);
                 emit(makeVuFlagRegister(0x1Bu, 6u, 0u), kVuUpperNop); // FMOR vi6, vi0
 
-                // 7) Isolated exp(prod)>exp(r)+20 & exp(r)==1 underflow on z while x,y are normal -> FMOR vi7, vi0
+                // 7) Isolated exp(prod)>exp(r)+20 underflow on z (exp(r)==2, exp(prod)==25) -> FMOR vi7, vi0
                 emit(0u, makeVuUpperSpecial(0x04u, 0xFu, 0u, 18u)); // SUBAx.xyzw ACC, vf18, vf0x
                 nops(3);
                 emit(0u, makeVuUpper(0x2Du, 0xEu, 17u, 16u, 0u));   // MSUB.xyz vf0, vf16, vf17
                 nops(4);
                 emit(makeVuFlagRegister(0x1Bu, 7u, 0u), kVuUpperNop); // FMOR vi7, vi0
 
-                // 8) Non-producer fd==0 FMAC: must remain collapsed to FU_NOP and never corrupt vf0 ({0,0,0,1}).
+                // 8) Isolated exp(r)==1 underflow on z (exp(prod)==21 <= exp(r)+20) -> FMOR vi8, vi0
+                emit(0u, makeVuUpperSpecial(0x04u, 0xFu, 0u, 21u)); // SUBAx.xyzw ACC, vf21, vf0x
+                nops(3);
+                emit(0u, makeVuUpper(0x2Du, 0xEu, 20u, 19u, 0u));   // MSUB.xyz vf0, vf19, vf20
+                nops(4);
+                emit(makeVuFlagRegister(0x1Bu, 8u, 0u), kVuUpperNop); // FMOR vi8, vi0
+
+                // 9) Non-producer fd==0 FMAC: must remain collapsed to FU_NOP and never corrupt vf0 ({0,0,0,1}).
                 emit(0u, makeVuUpper(0x28u, 0xFu, 4u, 3u, 0u));    // ADD.xyzw vf0, vf3, vf4 (not a MAC producer)
                 nops(4);
 
@@ -3136,10 +3147,12 @@ void register_ps2_vu1_tests()
             t.Equals(static_cast<uint16_t>(refVu.state().vi[5]), uint16_t{0x4848u}, "ref MUL.xy vf0 MAC flags");
             // vi6 (OPMSUB.xyz RZ-saturated overflow on z): x=0, y=S (0x0040), z=O (0x2000) -> 0x2040
             t.Equals(static_cast<uint16_t>(refVu.state().vi[6]), uint16_t{0x2040u}, "ref isolated RZ-saturation OPMSUB.xyz MAC flags");
-            // vi7 (MSUB.xyz 1-ULP product underflow on z): x=0, y=S (0x0040), z=U|Z (0x0202) -> 0x0242
+            // vi7 (MSUB.xyz exp(r)==2, exp(prod)>exp(r)+20 underflow on z): x=0, y=S (0x0040), z=U|Z (0x0202) -> 0x0242
             t.Equals(static_cast<uint16_t>(refVu.state().vi[7]), uint16_t{0x0242u}, "ref isolated exp-gap underflow MSUB.xyz MAC flags");
+            // vi8 (MSUB.xyz exp(r)==1, exp(prod)<=exp(r)+20 underflow on z): x=0, y=S (0x0040), z=U|Z (0x0202) -> 0x0242
+            t.Equals(static_cast<uint16_t>(refVu.state().vi[8]), uint16_t{0x0242u}, "ref isolated exp(r)==1 underflow MSUB.xyz MAC flags");
 
-            for (int i = 1; i <= 7; ++i)
+            for (int i = 1; i <= 8; ++i)
                 t.Equals(static_cast<uint16_t>(fastVu.state().vi[i]), static_cast<uint16_t>(refVu.state().vi[i]),
                          "fd==0 binary64 MAC vi[" + std::to_string(i) + "] must match reference bit-for-bit");
         });
