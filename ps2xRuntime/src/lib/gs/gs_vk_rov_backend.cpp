@@ -1432,7 +1432,7 @@ void GSVkRovBackend::logTelemetry(bool force)
     const uint64_t asyncWake = m_async ? m_async->wakeups.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncBp = m_async ? m_async->backpressure.load(std::memory_order_relaxed) : 0u;
     std::fprintf(stderr,
-                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
+                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rp=%llu seg=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
                  static_cast<unsigned long long>(m_presentCount),
                  t.rov_gpu_ms,
                  t.uber_batch_coalescence,
@@ -1441,6 +1441,8 @@ void GSVkRovBackend::logTelemetry(bool force)
                  static_cast<unsigned long long>(t.fast_rop_draws),
                  static_cast<unsigned long long>(t.rov_fallback_draws),
                  static_cast<unsigned long long>(t.fast_rov_transitions),
+                 static_cast<unsigned long long>(t.frame_render_passes),
+                 static_cast<unsigned long long>(t.frame_segments),
                  static_cast<unsigned long long>(t.rtt_hits),
                  static_cast<unsigned long long>(t.tex_cache_hits),
                  static_cast<unsigned long long>(t.tex_cache_misses),
