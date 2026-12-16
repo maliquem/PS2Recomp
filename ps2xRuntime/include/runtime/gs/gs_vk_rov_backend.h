@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,10 @@ public:
     void Sync(GSSyncReason reason) override;
     PresentationFrame Present(const GSPresentationRequest &request) override;
     bool PresentGpu(const GSPresentationRequest &request, GSGpuFrame &out) override;
+    PresentationFrame PresentWithCommit(const GSPresentationRequest &request,
+                                        CommitCallback onCommitted, void *commitCtx) override;
+    bool PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
+                              CommitCallback onCommitted, void *commitCtx) override;
     const GSHostGpuContext *HostGpuContext() const override;
 
     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
@@ -69,6 +74,7 @@ private:
     void logTelemetry(bool force = false);
 
     std::unique_ptr<ps2::gs_vk::VkGsRenderer> m_renderer;
+    mutable std::recursive_mutex m_mutex;
     GSCpuBackend m_cpuMirror;
     GSHostGpuContext m_hostContext{};
     std::string m_deviceName;

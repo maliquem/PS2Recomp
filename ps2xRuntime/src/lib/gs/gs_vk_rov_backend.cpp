@@ -9,6 +9,10 @@
 #endif
 
 const std::vector<std::string> &ps2gsGetHostVulkanInstanceExtensions();
+namespace ps2gs_internal
+{
+    void drainAsyncForBackend(const GSRasterBackend *backend);
+}
 
 #include <algorithm>
 #include <array>
@@ -224,6 +228,14 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
         m_renderer.reset();
         return false;
     }
+    if (!m_renderer->supports_fragment_interlock())
+    {
+        if (outReason)
+            *outReason = "GPU lacks VK_EXT_fragment_shader_interlock required by vk_rov";
+        m_renderer->shutdown();
+        m_renderer.reset();
+        return false;
+    }
 
     m_deviceName = m_renderer->device_name();
     m_hostContext.instance = reinterpret_cast<void *>(m_renderer->vk_instance());
@@ -248,6 +260,7 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
 
 void GSVkRovBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_vram = vram;
     m_vramSize = vramSize;
     m_cpuMirror.Initialize(vram, vramSize);
@@ -261,6 +274,7 @@ void GSVkRovBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 
 void GSVkRovBackend::Reset()
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.Reset();
     m_uploadAccum.clear();
     m_expectedUploadBytes = 0u;
@@ -278,6 +292,7 @@ void GSVkRovBackend::Reset()
 
 void GSVkRovBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     (void)mode;
     const uint32_t clamped = std::clamp(scale, 1u, 8u);
     m_scale.store(clamped, std::memory_order_relaxed);
@@ -291,6 +306,7 @@ void GSVkRovBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
 
 void GSVkRovBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.LoadClut(tex0, texclut);
 }
 
@@ -304,6 +320,11 @@ void GSVkRovBackend::flushPendingHostUpload()
         const auto &tr = m_activeTransfer.trxreg;
         if (tr.rrw > 0u && tr.rrh > 0u)
         {
+            // Garante que gs_swizzle_upload.comp nunca leia fora dos limites em uploads parciais
+            if (m_expectedUploadBytes > m_uploadAccum.size() && m_expectedUploadBytes <= 8u * 1024u * 1024u)
+            {
+                m_uploadAccum.resize(m_expectedUploadBytes, 0u);
+            }
             (void)m_renderer->upload_vram_swizzled(
                 bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay, tr.rrw, tr.rrh,
                 m_uploadAccum.data(), m_uploadAccum.size());
@@ -316,6 +337,7 @@ void GSVkRovBackend::flushPendingHostUpload()
 
 void GSVkRovBackend::BeginTransfer(const GSTransferCommand &command)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
     m_cpuMirror.BeginTransfer(command);
     m_activeTransfer = command;
@@ -349,6 +371,7 @@ void GSVkRovBackend::BeginTransfer(const GSTransferCommand &command)
 
 void GSVkRovBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.UploadImage(data, sizeBytes);
     if (!data || sizeBytes == 0u || m_activeTransfer.direction != 0u)
         return;
@@ -366,6 +389,7 @@ void GSVkRovBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 
 void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (!m_renderer || !m_renderer->is_initialized() || batch.vertexCount == 0u)
         return;
@@ -488,6 +512,16 @@ void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
         m_renderer->submit_triangle(regs, v0, v1, v2, xyoffX, xyoffY, texId, samplerId, 0u, texW, texH);
         m_renderer->submit_triangle(regs, v0, v2, v3, xyoffX, xyoffY, texId, samplerId, 0u, texW, texH);
     }
+    else if (batch.vertexCount == 1u)
+    {
+        // GS_PRIM_POINT -> sprite 1x1 sem Geometry Shader
+        auto v0 = translateVertex(batch.vertices[0], batch.vertexSources[0], st.prim, m_useShadowFloat);
+        applyRttCoords(v0);
+        auto v1 = v0;
+        v1.pos_xy[0] += 1.0f;
+        v1.pos_xy[1] += 1.0f;
+        m_renderer->submit_sprite(regs, v0, v1, xyoffX, xyoffY, texId, samplerId, 0u, texW, texH);
+    }
 #else
     (void)batch;
 #endif
@@ -495,16 +529,19 @@ void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
 
 void GSVkRovBackend::Flush()
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
 }
 
 void GSVkRovBackend::TextureFlush()
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
 }
 
 void GSVkRovBackend::Sync(GSSyncReason reason)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (reason == GSSyncReason::Reset && m_renderer && m_renderer->is_initialized())
@@ -518,11 +555,33 @@ void GSVkRovBackend::Sync(GSSyncReason reason)
 
 PresentationFrame GSVkRovBackend::Present(const GSPresentationRequest &request)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     return m_cpuMirror.Present(request);
+}
+
+PresentationFrame GSVkRovBackend::PresentWithCommit(const GSPresentationRequest &request,
+                                                    CommitCallback onCommitted, void *commitCtx)
+{
+    ps2gs_internal::drainAsyncForBackend(this);
+    auto frame = Present(request);
+    if (onCommitted)
+        onCommitted(commitCtx);
+    return frame;
+}
+
+bool GSVkRovBackend::PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
+                                          CommitCallback onCommitted, void *commitCtx)
+{
+    ps2gs_internal::drainAsyncForBackend(this);
+    const bool ok = PresentGpu(request, out);
+    if (onCommitted)
+        onCommitted(commitCtx);
+    return ok;
 }
 
 bool GSVkRovBackend::PresentGpu(const GSPresentationRequest &request, GSGpuFrame &out)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     out = GSGpuFrame{};
 #if !defined(PS2X_HAS_RECOMP_ENGINE) || !PS2_HAS_VULKAN_HEADERS
     (void)request;
@@ -554,7 +613,10 @@ bool GSVkRovBackend::PresentGpu(const GSPresentationRequest &request, GSGpuFrame
         return false;
 
     out.image = reinterpret_cast<uint64_t>(img);
-    out.imageView = reinterpret_cast<uint64_t>(view);
+    // Deixa imageView=0 para que PS2VkPresenter faça cópia rápida GPU->GPU para seu próprio `scene`
+    // (evita empréstimo de directScene across !freshField frames enquanto o ring de 2 slots gira).
+    (void)view;
+    out.imageView = 0u;
     out.imageCapW = outW;
     out.imageCapH = outH;
     out.width = outW;
@@ -585,16 +647,40 @@ const GSHostGpuContext *GSVkRovBackend::HostGpuContext() const
 
 bool GSVkRovBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.ClearFramebuffer(context, rgba);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (m_renderer && m_renderer->is_initialized())
     {
         const uint32_t fbW = (context.frame.fbw > 0u) ? (context.frame.fbw * 64u) : m_lastDispW;
         const uint32_t fbH = std::max<uint32_t>({m_lastDispH, 448u, static_cast<uint32_t>(context.scissor.y1) + 1u});
-        if (m_renderer->select_framebuffer(context.frame.fbp * 32u, context.frame.fbw, context.frame.psm, context.zbuf.zbp * 32u, fbW, fbH))
+        if (!m_renderer->select_framebuffer(context.frame.fbp * 32u, context.frame.fbw, context.frame.psm, context.zbuf.zbp * 32u, fbW, fbH))
+            return false;
+        const bool fullScissor = (context.scissor.x0 == 0u && context.scissor.y0 == 0u &&
+                                  (context.scissor.x1 == 0u || context.scissor.x1 + 1u >= fbW) &&
+                                  (context.scissor.y1 == 0u || context.scissor.y1 + 1u >= fbH));
+        if (context.frame.fbmsk == 0u && context.frame.psm != GS_PSM_CT24 && fullScissor)
         {
             return m_renderer->clear_active_framebuffer(rgba);
         }
+        // Clear parcial respeitando SCISSOR e FBMSK via sprite ROV
+        ps2::gs_vk::GsContextRegs regs{};
+        regs.fb_mask = context.frame.fbmsk | ((context.frame.psm == GS_PSM_CT24) ? 0xFF000000u : 0u);
+        regs.zmsk = true;
+        regs.zte_enabled = false;
+        regs.colclamp_enabled = true;
+        regs.clamp_region[2] = static_cast<uint32_t>(context.scissor.x0 & 0x7FFu) |
+                               (static_cast<uint32_t>(context.scissor.x1 & 0x7FFu) << 16);
+        regs.clamp_region[3] = static_cast<uint32_t>(context.scissor.y0 & 0x7FFu) |
+                               (static_cast<uint32_t>(context.scissor.y1 & 0x7FFu) << 16);
+        ps2::gs_vk::GsVertexHighRes v0{}, v1{};
+        v0.pos_xy[0] = static_cast<float>(context.scissor.x0);
+        v0.pos_xy[1] = static_cast<float>(context.scissor.y0);
+        v1.pos_xy[0] = static_cast<float>(context.scissor.x1 + 1u);
+        v1.pos_xy[1] = static_cast<float>(context.scissor.y1 + 1u);
+        v0.rgba = v1.rgba = rgba;
+        m_renderer->submit_sprite(regs, v0, v1, 0.0f, 0.0f, 0u, 0u, 0u, 1u, 1u);
+        return true;
     }
 #endif
     return true;
@@ -602,31 +688,43 @@ bool GSVkRovBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 
 uint32_t GSVkRovBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     return m_cpuMirror.ConsumeLocalToHostBytes(dst, maxBytes);
 }
 
 uint32_t GSVkRovBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     return m_cpuMirror.ReadVram(psm, base, bw, x, y);
 }
 
 void GSVkRovBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.WriteVram(psm, base, bw, x, y, value);
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
+    {
+        (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
+    }
+#endif
 }
 
 void GSVkRovBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.SnapshotVram(out);
 }
 
 GSTransferSnapshot GSVkRovBackend::GetTransferSnapshot() const
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     return m_cpuMirror.GetTransferSnapshot();
 }
 
 void GSVkRovBackend::stateIo(ps2x::state::Archive &ar)
 {
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.stateIo(ar);
     // Match GSVulkanBackend::stateIo layout so savestates captured with legacy Vulkan load cleanly.
     std::array<uint8_t, 512u * sizeof(uint16_t)> clut{};

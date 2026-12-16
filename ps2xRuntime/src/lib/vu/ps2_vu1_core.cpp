@@ -129,6 +129,7 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
     auto &ctx = st.ctx;
     ctx.ext_vu_mem = reinterpret_cast<__m128 *>(vuData);
     ctx.vf_has_shadow_mask = 0u;
+    ctx.shadow_mask.fill(0ULL);
     ctx.vf[0] = _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f);
     for (int r = 1; r < 32; ++r)
         ctx.vf[r] = _mm_loadu_ps(m_state.vf[r]);
@@ -205,7 +206,8 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
             return v && v[0] == '1';
         }();
         bool pushedShadowSources = false;
-        if (shadowFloatOn && b->gs)
+        const bool arbiterIdle = !b->memory || !b->memory->gifArbiter() || b->memory->gifArbiter()->empty();
+        if (shadowFloatOn && b->gs && arbiterIdle)
         {
             uint64_t anyShadow = 0u;
             for (uint64_t m : vuCtx.shadow_mask)
