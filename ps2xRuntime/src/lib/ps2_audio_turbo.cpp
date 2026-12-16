@@ -14,7 +14,7 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #define PS2X_AUDIO_X86 1
 #include <immintrin.h>
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
 #include <intrin.h>
 #endif
 #else
@@ -88,9 +88,19 @@ namespace ps2x::audio
         }
 
 #if PS2X_AUDIO_X86
+#if defined(_MSC_VER)
+#if defined(__clang__)
+        __attribute__((target("xsave")))
+#endif
+        unsigned long long readXcr0()
+        {
+            return _xgetbv(0);
+        }
+#endif
+
         bool hasAvx2Fma()
         {
-#if defined(_MSC_VER) && !defined(__clang__)
+#if defined(_MSC_VER)
             int regs[4]{};
             __cpuid(regs, 0);
             if (regs[0] < 7)
@@ -99,7 +109,7 @@ namespace ps2x::audio
             constexpr int kReq1 = (1 << 12) | (1 << 27) | (1 << 28); // FMA | OSXSAVE | AVX
             if ((regs[2] & kReq1) != kReq1)
                 return false;
-            if ((_xgetbv(0) & 0x6ull) != 0x6ull)
+            if ((readXcr0() & 0x6ull) != 0x6ull)
                 return false;
             __cpuidex(regs, 7, 0);
             return (regs[1] & (1 << 5)) != 0; // AVX2
@@ -113,7 +123,7 @@ namespace ps2x::audio
 #define PS2X_AUDIO_AVX2_FN     __attribute__((target("avx2,fma")))
 #elif defined(_MSC_VER)
 #define PS2X_AUDIO_AVX2_INLINE __forceinline
-#define PS2X_AUDIO_AVX2_FN
+#define PS2X_AUDIO_AVX2_FN     __declspec(noinline)
 #else
 #define PS2X_AUDIO_AVX2_INLINE inline
 #define PS2X_AUDIO_AVX2_FN
