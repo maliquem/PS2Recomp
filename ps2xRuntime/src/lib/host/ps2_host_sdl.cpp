@@ -649,6 +649,22 @@ namespace ps2host
         g_nextFrameNs = (now > g_nextFrameNs + periodNs) ? now + periodNs : g_nextFrameNs + periodNs;
     }
 
+    void sleepMicroseconds(uint32_t us)
+    {
+        SDL_DelayPrecise(static_cast<uint64_t>(us) * 1000ull);
+    }
+
+    void setPreferImmediate(bool prefer)
+    {
+        if (g_presenter)
+            g_presenter->setPreferImmediate(prefer);
+    }
+
+    bool isMenuOpen()
+    {
+        return ps2menu::isOpen();
+    }
+
     void setWindowTitleSuffix(const char *suffix)
     {
         if (g_window)

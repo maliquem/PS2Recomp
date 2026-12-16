@@ -238,6 +238,8 @@ struct VkPresenter::Impl
     uint64_t hdrSwapchainEpochObserved = 0u;
     VkPresentModeKHR presentMode = VK_PRESENT_MODE_FIFO_KHR;
     VkPresentModeKHR unsyncedMode = VK_PRESENT_MODE_FIFO_KHR; // best non-vsync mode the surface offers
+    bool hasImmediate = false;
+    bool hasMailbox = false;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
     VkExtent2D extent{};
     std::vector<VkImage> images;
@@ -3025,13 +3027,15 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
     std::vector<VkPresentModeKHR> modes(count);
     p.vk.vkGetPhysicalDeviceSurfacePresentModesKHR(p.physicalDevice, p.surface, &count, modes.data());
     auto has = [&](VkPresentModeKHR mode) { return std::find(modes.begin(), modes.end(), mode) != modes.end(); };
+    p.hasImmediate = has(VK_PRESENT_MODE_IMMEDIATE_KHR);
+    p.hasMailbox = has(VK_PRESENT_MODE_MAILBOX_KHR);
     const char *turboEnv = std::getenv("PS2X_TURBO");
-    const bool preferImmediate = turboEnv && turboEnv[0] == '1';
-    if (preferImmediate && has(VK_PRESENT_MODE_IMMEDIATE_KHR))
+    const bool preferImmediate = (turboEnv && *turboEnv && std::strcmp(turboEnv, "0") != 0);
+    if (preferImmediate && p.hasImmediate)
         p.unsyncedMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-    else if (has(VK_PRESENT_MODE_MAILBOX_KHR))
+    else if (p.hasMailbox)
         p.unsyncedMode = VK_PRESENT_MODE_MAILBOX_KHR;
-    else if (has(VK_PRESENT_MODE_IMMEDIATE_KHR))
+    else if (p.hasImmediate)
         p.unsyncedMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
     p.presentMode = vsync ? VK_PRESENT_MODE_FIFO_KHR : p.unsyncedMode;
 
@@ -3590,6 +3594,25 @@ void VkPresenter::setVsync(bool vsync)
     m->presentMode = mode;
     m->vsync = vsync;
     m_resizePending = true; // the next present recreates the swapchain with the new mode
+}
+
+void VkPresenter::setPreferImmediate(bool prefer)
+{
+    VkPresentModeKHR nextUnsynced = VK_PRESENT_MODE_FIFO_KHR;
+    if (prefer && m->hasImmediate)
+        nextUnsynced = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    else if (m->hasMailbox)
+        nextUnsynced = VK_PRESENT_MODE_MAILBOX_KHR;
+    else if (m->hasImmediate)
+        nextUnsynced = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    if (nextUnsynced == m->unsyncedMode)
+        return;
+    m->unsyncedMode = nextUnsynced;
+    if (!m->vsync && m->presentMode != nextUnsynced)
+    {
+        m->presentMode = nextUnsynced;
+        m_resizePending = true;
+    }
 }
 
 void VkPresenter::imguiNewFrame()

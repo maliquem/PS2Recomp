@@ -54,6 +54,7 @@ public:
     const GSHostGpuContext *HostGpuContext() const override;
     // When PS2X_ASYNC_GS=1 is active, Submit/LoadClut/BeginTransfer/UploadImage/ClearFramebuffer/TextureFlush
     // follow a strict single-producer contract (serialized by GS::m_stateMutex on the EE thread).
+    // Commands are staged in batches; callers bypassing GS must call Flush() before Present/SnapshotVram/Sync.
     bool ManagesOwnAsyncWorker() const override;
 
     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
@@ -126,6 +127,7 @@ private:
     uint64_t m_presentCount = 0;
     std::chrono::steady_clock::time_point m_rateStartTime{};
     uint64_t m_rateStartTick = 0u;
+    uint64_t m_lastPresentTick = 0u;
     uint64_t m_ratePresents = 0u;
     double m_lastGuestVps = 0.0;
     double m_lastPresentsPerSec = 0.0;

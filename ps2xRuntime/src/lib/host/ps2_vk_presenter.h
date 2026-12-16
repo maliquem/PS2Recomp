@@ -78,6 +78,7 @@ public:
     void resetSmoothMotion();
     void requestResize() { m_resizePending = true; }
     void setVsync(bool vsync);
+    void setPreferImmediate(bool prefer);
 
     bool imguiInit();
     void imguiNewFrame();

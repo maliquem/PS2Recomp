@@ -2926,7 +2926,9 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         // The ImGui frame is finished every loop (input and the F1 panel stay whole); frameskip only drops the present.
-        const bool unlimitedTurbo = (ps2x::pacing::g_speedPercent.load(std::memory_order_relaxed) == 0u) && !ps2host::vsync();
+        const bool unlimitedTurbo = (ps2x::pacing::g_speedPercent.load(std::memory_order_relaxed) == 0u) &&
+                                    !ps2host::vsync() && !ps2host::isMenuOpen();
+        ps2host::setPreferImmediate(unlimitedTurbo);
         const auto nowSteady = std::chrono::steady_clock::now();
         const bool keepalivePresent = (nowSteady - lastHostPresentTime) >= std::chrono::milliseconds(100);
         const bool doPresent = !skipPresent && (!unlimitedTurbo || freshField || keepalivePresent);
@@ -2944,7 +2946,7 @@ void PS2Runtime::run()
         if (unlimitedTurbo)
         {
             if (!freshField)
-                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                ps2host::sleepMicroseconds(200u);
         }
         else
         {

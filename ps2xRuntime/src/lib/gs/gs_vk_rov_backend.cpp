@@ -1455,6 +1455,7 @@ bool GSVkRovBackend::presentGpuImpl(const GSPresentationRequest &request, GSGpuF
     out.oddField = (request.vsyncTick & 1ull) != 0ull;
 
     ++m_presentCount;
+    m_lastPresentTick = request.vsyncTick;
     const auto now = std::chrono::steady_clock::now();
     if (!m_rateInitialized)
     {
@@ -1689,11 +1690,23 @@ void GSVkRovBackend::logTelemetry(bool force)
     const uint64_t asyncEnq = m_async ? m_async->published.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncWake = m_async ? m_async->wakeups.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncBp = m_async ? m_async->backpressure.load(std::memory_order_relaxed) : 0u;
+    double guestVps = m_lastGuestVps;
+    double presentsS = m_lastPresentsPerSec;
+    if ((force || presentsS == 0.0) && m_rateInitialized && m_ratePresents > 0u)
+    {
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - m_rateStartTime).count();
+        if (secs > 1e-4)
+        {
+            presentsS = static_cast<double>(m_ratePresents) / secs;
+            const uint64_t dTick = (m_lastPresentTick >= m_rateStartTick) ? (m_lastPresentTick - m_rateStartTick) : 0u;
+            guestVps = static_cast<double>(dTick) / secs;
+        }
+    }
     std::fprintf(stderr,
                  "[gs:rov] frame=%llu guest_vps=%.2f presents_s=%.2f rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rp=%llu seg=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu vram_rb=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
                  static_cast<unsigned long long>(m_presentCount),
-                 m_lastGuestVps,
-                 m_lastPresentsPerSec,
+                 guestVps,
+                 presentsS,
                  t.rov_gpu_ms,
                  t.uber_batch_coalescence,
                  t.upload_buffer_mb,

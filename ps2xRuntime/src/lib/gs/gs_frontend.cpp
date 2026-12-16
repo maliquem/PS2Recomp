@@ -961,6 +961,8 @@ GSDebugSnapshot GS::getDebugSnapshot() const
     snapshot.bitbltbuf = m_bitbltbuf;
     snapshot.trxpos = m_trxpos;
     snapshot.trxreg = m_trxreg;
+    if (m_backend && m_backend->ManagesOwnAsyncWorker())
+        m_backend->Flush();
     const GSTransferSnapshot transfer = m_backend ? m_backend->GetTransferSnapshot() : GSTransferSnapshot{};
     snapshot.trxdir = transfer.direction;
     snapshot.transferX = transfer.x;
@@ -1036,6 +1038,8 @@ GSDebugHistoryEntry GS::makeDebugEventUnlocked(GSDebugEventKind kind) const
     entry.bitbltbuf = m_bitbltbuf;
     entry.trxpos = m_trxpos;
     entry.trxreg = m_trxreg;
+    if (m_backend && m_backend->ManagesOwnAsyncWorker())
+        m_backend->Flush();
     const GSTransferSnapshot transfer = m_backend ? m_backend->GetTransferSnapshot() : GSTransferSnapshot{};
     entry.trxdir = transfer.direction;
     entry.transferPixels = transfer.totalPixels;
@@ -1867,6 +1871,20 @@ uint64_t GS::lastBackgroundSetKey() const
     return vk ? vk->LastBackgroundSetKey() : 0u;
 }
 
+namespace
+{
+    struct ScopedBackendBatchFlush
+    {
+        GSRasterBackend *backend;
+        explicit ScopedBackendBatchFlush(GSRasterBackend *b) noexcept : backend(b) {}
+        ~ScopedBackendBatchFlush() noexcept
+        {
+            if (backend && backend->ManagesOwnAsyncWorker())
+                backend->Flush();
+        }
+    };
+}
+
 bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GSDrawTag tag)
 {
     if (sceneKey == 0u || viewH <= 0.0f)
@@ -1880,6 +1898,7 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
     std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     if (!m_backend)
         return false;
+    ScopedBackendBatchFlush batchFlush(m_backend.get());
     if (auto *vk = dynamic_cast<GSVulkanBackend *>(m_backend.get()))
         vk->TouchHdLayerTag(ws.layerTag);
 
@@ -1944,17 +1963,6 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
 namespace
 {
     std::atomic<bool> g_vu1KickSourcesEverUsed{false};
-
-    struct ScopedBackendBatchFlush
-    {
-        GSRasterBackend *backend;
-        explicit ScopedBackendBatchFlush(GSRasterBackend *b) noexcept : backend(b) {}
-        ~ScopedBackendBatchFlush() noexcept
-        {
-            if (backend && backend->ManagesOwnAsyncWorker())
-                backend->Flush();
-        }
-    };
 }
 
 void GS::setVu1KickSources(const GSVertexSource *sources, size_t count)
