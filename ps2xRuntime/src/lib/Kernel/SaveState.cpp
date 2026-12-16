@@ -390,7 +390,7 @@ namespace ps2x::savestate
             std::filesystem::path dir;
             int slot = 1;
             uint32_t turboPercent = 300u; // 0 = unlimited
-            Frameskip frameskip = Frameskip::Off;
+            Frameskip frameskip = Frameskip::Auto;
             std::string loadAtStart;
             uint64_t saveAtField = 0;
             uint64_t selftestField = 0;
@@ -551,9 +551,11 @@ namespace ps2x::savestate
         Frameskip parseFrameskip(const char *v)
         {
             if (!v || !*v)
-                return Frameskip::Off;
+                return Frameskip::Auto;
             std::string s(v);
             std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (s == "off" || s == "0" || s == "false" || s == "none")
+                return Frameskip::Off;
             if (s == "1")
                 return Frameskip::Present;
             if (s == "2")

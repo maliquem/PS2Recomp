@@ -206,10 +206,13 @@ public:
 
     // Save state (gs_backend_state.cpp): GS registers plus the backend's VRAM and CLUT.
     void stateIo(ps2x::state::Archive &ar);
-    // Turbo frameskip (gs_backend_state.cpp): true when this draw goes to a frame the host never shows.
+    // Turbo frameskip (gs_backend_state.cpp): true when this draw/clear/transfer goes to a frame the host never shows.
+    void frameskipReset() const;
     bool frameskipDropsDraw(const GSPrimitiveBatch &batch) const;
-    // Turbo frameskip: a transfer that reads the back buffer stops the dropping (the game reads that frame).
+    bool frameskipDropsClear(const GSContext &context) const;
+    // Turbo frameskip: a transfer that reads the back buffer stops the dropping unless it is intra-frame post-FX.
     void frameskipNoteTransfer(const GSTransferCommand &command) const;
+    bool frameskipDropsTransfer(const GSTransferCommand &command) const;
 
 private:
     void snapshotVRAM();

@@ -74,6 +74,8 @@ namespace ps2vk
         void registerPass(FramePass pass, const char *insertBefore = nullptr);
         // Call when an externally owned input image/view (e.g. presenter scene) was recreated.
         void notifyInputRecreated();
+        // Optional callback invoked before destroying live GPU resources mid-stream (e.g. presenter waitAllFences).
+        void setWaitIdleCallback(std::function<void()> cb);
 
         // Returns ordered names of passes that will run for `packet` under current ps2post settings.
         std::vector<std::string> activePassNames(const FramePacket &packet) const;
@@ -93,7 +95,8 @@ namespace ps2vk
                                  bool fresh,
                                  VkImageView uiView = VK_NULL_HANDLE,
                                  VkImageView depthOverride = VK_NULL_HANDLE,
-                                 bool inputHasStorage = true);
+                                 bool inputHasStorage = true,
+                                 uint32_t frameSlot = 0u);
 
     private:
         struct Impl;

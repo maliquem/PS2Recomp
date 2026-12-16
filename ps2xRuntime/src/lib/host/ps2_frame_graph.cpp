@@ -70,17 +70,18 @@ namespace
 
     struct ComputePassRes
     {
+        static constexpr uint32_t kSlots = 2u;
         VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
         VkPipelineLayout pipeLayout = VK_NULL_HANDLE;
         VkPipeline pipeline = VK_NULL_HANDLE;
         VkDescriptorPool pool = VK_NULL_HANDLE;
-        VkDescriptorSet set = VK_NULL_HANDLE;
+        VkDescriptorSet sets[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
         bool failed = false;
 
-        std::array<VkImageView, 6> boundViews{};
-        VkSampler boundSampler = VK_NULL_HANDLE;
-        VkBuffer boundBuffer = VK_NULL_HANDLE;
-        uint64_t boundGen = 0u;
+        std::array<VkImageView, 6> boundViews[kSlots]{};
+        VkSampler boundSampler[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkBuffer boundBuffer[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        uint64_t boundGen[kSlots]{0u, 0u};
     };
 
     struct DeinterlacePush
@@ -338,8 +339,17 @@ namespace ps2vk
         VkSampler linearSampler = VK_NULL_HANDLE;
         VkSampler nearestSampler = VK_NULL_HANDLE;
         std::vector<ImageRes> scratch;
+        static constexpr uint32_t kSlots = ComputePassRes::kSlots;
         uint64_t epoch = 0u;
         uint64_t resourceGen = 1u;
+        uint32_t curSlot = 0u;
+        std::function<void()> waitIdleCb;
+
+        void waitBeforeDestroy()
+        {
+            if (waitIdleCb)
+                waitIdleCb();
+        }
 
         // Adaptive deinterlacing 2-field history ring (t-1 and t-2), allocated on demand.
         ImageRes hist[2]{};
@@ -380,9 +390,9 @@ namespace ps2vk
         uint32_t hdrAdaptCur = 0u;
         bool hdrAdaptValid = false;
         uint64_t hdrAdaptLastNs = 0u;
-        VkBuffer hdrLightBuf = VK_NULL_HANDLE;
-        VkDeviceMemory hdrLightMem = VK_NULL_HANDLE;
-        void *hdrLightMapped = nullptr;
+        VkBuffer hdrLightBuf[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkDeviceMemory hdrLightMem[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        void *hdrLightMapped[kSlots]{nullptr, nullptr};
 
         ComputePassRes deinterlacePass{};
         ComputePassRes tonemapPass{};
@@ -410,9 +420,9 @@ namespace ps2vk
         VkDeviceMemory jEteStageMem = VK_NULL_HANDLE;
         void *jEteStageMapped = nullptr;
         VkDeviceSize jEteStageCap = 0u;
-        VkBuffer jLightsBuf = VK_NULL_HANDLE;
-        VkDeviceMemory jLightsMem = VK_NULL_HANDLE;
-        void *jLightsMapped = nullptr;
+        VkBuffer jLightsBuf[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        VkDeviceMemory jLightsMem[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+        void *jLightsMapped[kSlots]{nullptr, nullptr};
         bool jPreparedValid = false;
         ComputePassRes jDepthPreparePass{};
         ComputePassRes jDepthNormalsMipPass{};
@@ -574,7 +584,7 @@ namespace ps2vk
                                const std::vector<VkDescriptorType> &bindings,
                                uint32_t pushSize)
         {
-            if (r.set)
+            if (r.sets[0])
                 return true;
             if (r.failed)
                 return false;
@@ -592,9 +602,9 @@ namespace ps2vk
                 auto it = std::find_if(poolSizes.begin(), poolSizes.end(),
                                        [&](const VkDescriptorPoolSize &ps) { return ps.type == bindings[i]; });
                 if (it == poolSizes.end())
-                    poolSizes.push_back({bindings[i], 1u});
+                    poolSizes.push_back({bindings[i], ComputePassRes::kSlots});
                 else
-                    ++it->descriptorCount;
+                    it->descriptorCount += ComputePassRes::kSlots;
             }
 
             VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -634,17 +644,20 @@ namespace ps2vk
             }
 
             VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            dpi.maxSets = 1;
+            dpi.maxSets = ComputePassRes::kSlots;
             dpi.poolSizeCount = static_cast<uint32_t>(poolSizes.size());
             dpi.pPoolSizes = poolSizes.data();
             if (vk.vkCreateDescriptorPool(device, &dpi, nullptr, &r.pool) != VK_SUCCESS)
                 return false;
 
+            VkDescriptorSetLayout layouts[ComputePassRes::kSlots];
+            for (uint32_t i = 0u; i < ComputePassRes::kSlots; ++i)
+                layouts[i] = r.setLayout;
             VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = r.pool;
-            ai.descriptorSetCount = 1;
-            ai.pSetLayouts = &r.setLayout;
-            if (vk.vkAllocateDescriptorSets(device, &ai, &r.set) != VK_SUCCESS)
+            ai.descriptorSetCount = ComputePassRes::kSlots;
+            ai.pSetLayouts = layouts;
+            if (vk.vkAllocateDescriptorSets(device, &ai, r.sets) != VK_SUCCESS)
                 return false;
 
             r.failed = false;
@@ -691,15 +704,18 @@ namespace ps2vk
             hdrAdaptCur = 0u;
             hdrAdaptValid = false;
             hdrAdaptLastNs = 0u;
-            if (hdrLightBuf || hdrLightMem)
-                ++resourceGen;
-            if (hdrLightBuf)
-                vk.vkDestroyBuffer(device, hdrLightBuf, nullptr);
-            if (hdrLightMem)
-                vk.vkFreeMemory(device, hdrLightMem, nullptr);
-            hdrLightBuf = VK_NULL_HANDLE;
-            hdrLightMem = VK_NULL_HANDLE;
-            hdrLightMapped = nullptr;
+            for (uint32_t s = 0u; s < kSlots; ++s)
+            {
+                if (hdrLightBuf[s] || hdrLightMem[s])
+                    ++resourceGen;
+                if (hdrLightBuf[s])
+                    vk.vkDestroyBuffer(device, hdrLightBuf[s], nullptr);
+                if (hdrLightMem[s])
+                    vk.vkFreeMemory(device, hdrLightMem[s], nullptr);
+                hdrLightBuf[s] = VK_NULL_HANDLE;
+                hdrLightMem[s] = VK_NULL_HANDLE;
+                hdrLightMapped[s] = nullptr;
+            }
         }
 
         bool ensureZeroDummyImage(VkCommandBuffer cmd, ImageRes &img, VkFormat fmt)
@@ -726,31 +742,34 @@ namespace ps2vk
 
         bool ensureHdrLightBuffer()
         {
-            if (hdrLightBuf && hdrLightMapped)
+            VkBuffer &buf = hdrLightBuf[curSlot];
+            VkDeviceMemory &mem = hdrLightMem[curSlot];
+            void *&mapped = hdrLightMapped[curSlot];
+            if (buf && mapped)
                 return true;
             const VkDeviceSize bytes = static_cast<VkDeviceSize>(kHdrMaxLightBoxes) * 16ull;
             VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bi.size = bytes;
             bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-            if (vk.vkCreateBuffer(device, &bi, nullptr, &hdrLightBuf) != VK_SUCCESS)
+            if (vk.vkCreateBuffer(device, &bi, nullptr, &buf) != VK_SUCCESS)
                 return false;
             VkMemoryRequirements req{};
-            vk.vkGetBufferMemoryRequirements(device, hdrLightBuf, &req);
+            vk.vkGetBufferMemoryRequirements(device, buf, &req);
             const uint32_t type = findMemoryType(vk, physicalDevice, req.memoryTypeBits,
                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             ai.allocationSize = req.size;
             ai.memoryTypeIndex = type;
-            if (type == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &hdrLightMem) != VK_SUCCESS ||
-                vk.vkBindBufferMemory(device, hdrLightBuf, hdrLightMem, 0) != VK_SUCCESS ||
-                vk.vkMapMemory(device, hdrLightMem, 0, bytes, 0, &hdrLightMapped) != VK_SUCCESS)
+            if (type == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &mem) != VK_SUCCESS ||
+                vk.vkBindBufferMemory(device, buf, mem, 0) != VK_SUCCESS ||
+                vk.vkMapMemory(device, mem, 0, bytes, 0, &mapped) != VK_SUCCESS)
             {
-                vk.vkDestroyBuffer(device, hdrLightBuf, nullptr);
-                if (hdrLightMem)
-                    vk.vkFreeMemory(device, hdrLightMem, nullptr);
-                hdrLightBuf = VK_NULL_HANDLE;
-                hdrLightMem = VK_NULL_HANDLE;
-                hdrLightMapped = nullptr;
+                vk.vkDestroyBuffer(device, buf, nullptr);
+                if (mem)
+                    vk.vkFreeMemory(device, mem, nullptr);
+                buf = VK_NULL_HANDLE;
+                mem = VK_NULL_HANDLE;
+                mapped = nullptr;
                 return false;
             }
             ++resourceGen;
@@ -787,6 +806,8 @@ namespace ps2vk
                 return false;
 
             const VkDeviceSize bytes = static_cast<VkDeviceSize>(lutData.rgba.size()) * sizeof(float);
+            if (lutBuf)
+                waitBeforeDestroy();
             if (!lutBuf || bytes > lutCapacity)
             {
                 destroyLutBuffer();
@@ -833,7 +854,7 @@ namespace ps2vk
         bool hasDepthResources() const
         {
             return jEyeDepthImg.image || jHalfDepthImg.image || jNormalClassImg.image || jAoRawImg.image ||
-                   jEteDepthImg.image || jDummyR32f.image || jEteStageBuf || jLightsBuf;
+                   jEteDepthImg.image || jDummyR32f.image || jEteStageBuf || jLightsBuf[0] || jLightsBuf[1];
         }
 
         void destroyDepthResources()
@@ -846,7 +867,7 @@ namespace ps2vk
             destroyImage(jDummyR32f);
             jEteDepthKey = 0u;
             jEteDepthPtr = nullptr;
-            if (jEteStageBuf || jEteStageMem || jLightsBuf || jLightsMem)
+            if (jEteStageBuf || jEteStageMem)
                 ++resourceGen;
             if (jEteStageBuf)
                 vk.vkDestroyBuffer(device, jEteStageBuf, nullptr);
@@ -856,13 +877,18 @@ namespace ps2vk
             jEteStageMem = VK_NULL_HANDLE;
             jEteStageMapped = nullptr;
             jEteStageCap = 0u;
-            if (jLightsBuf)
-                vk.vkDestroyBuffer(device, jLightsBuf, nullptr);
-            if (jLightsMem)
-                vk.vkFreeMemory(device, jLightsMem, nullptr);
-            jLightsBuf = VK_NULL_HANDLE;
-            jLightsMem = VK_NULL_HANDLE;
-            jLightsMapped = nullptr;
+            for (uint32_t s = 0u; s < kSlots; ++s)
+            {
+                if (jLightsBuf[s] || jLightsMem[s])
+                    ++resourceGen;
+                if (jLightsBuf[s])
+                    vk.vkDestroyBuffer(device, jLightsBuf[s], nullptr);
+                if (jLightsMem[s])
+                    vk.vkFreeMemory(device, jLightsMem[s], nullptr);
+                jLightsBuf[s] = VK_NULL_HANDLE;
+                jLightsMem[s] = VK_NULL_HANDLE;
+                jLightsMapped[s] = nullptr;
+            }
             jPreparedValid = false;
         }
 
@@ -911,32 +937,35 @@ namespace ps2vk
 
         bool ensureSceneLightsBuffer()
         {
-            if (jLightsBuf && jLightsMapped)
+            VkBuffer &buf = jLightsBuf[curSlot];
+            VkDeviceMemory &mem = jLightsMem[curSlot];
+            void *&mapped = jLightsMapped[curSlot];
+            if (buf && mapped)
                 return true;
             const VkDeviceSize bytes = static_cast<VkDeviceSize>(kMaxGpuSceneLights) * sizeof(GpuSceneLight);
             VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
             bi.size = bytes;
             bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-            if (vk.vkCreateBuffer(device, &bi, nullptr, &jLightsBuf) != VK_SUCCESS)
+            if (vk.vkCreateBuffer(device, &bi, nullptr, &buf) != VK_SUCCESS)
                 return false;
             VkMemoryRequirements req{};
-            vk.vkGetBufferMemoryRequirements(device, jLightsBuf, &req);
+            vk.vkGetBufferMemoryRequirements(device, buf, &req);
             const uint32_t type = findMemoryType(vk, physicalDevice, req.memoryTypeBits,
                                                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
             VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
             ai.allocationSize = req.size;
             ai.memoryTypeIndex = type;
-            if (type == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &jLightsMem) != VK_SUCCESS ||
-                vk.vkBindBufferMemory(device, jLightsBuf, jLightsMem, 0) != VK_SUCCESS ||
-                vk.vkMapMemory(device, jLightsMem, 0, bytes, 0, &jLightsMapped) != VK_SUCCESS)
+            if (type == UINT32_MAX || vk.vkAllocateMemory(device, &ai, nullptr, &mem) != VK_SUCCESS ||
+                vk.vkBindBufferMemory(device, buf, mem, 0) != VK_SUCCESS ||
+                vk.vkMapMemory(device, mem, 0, bytes, 0, &mapped) != VK_SUCCESS)
             {
-                if (jLightsBuf)
-                    vk.vkDestroyBuffer(device, jLightsBuf, nullptr);
-                if (jLightsMem)
-                    vk.vkFreeMemory(device, jLightsMem, nullptr);
-                jLightsBuf = VK_NULL_HANDLE;
-                jLightsMem = VK_NULL_HANDLE;
-                jLightsMapped = nullptr;
+                if (buf)
+                    vk.vkDestroyBuffer(device, buf, nullptr);
+                if (mem)
+                    vk.vkFreeMemory(device, mem, nullptr);
+                buf = VK_NULL_HANDLE;
+                mem = VK_NULL_HANDLE;
+                mapped = nullptr;
                 return false;
             }
             ++resourceGen;
@@ -968,6 +997,7 @@ namespace ps2vk
                 jEteDepthImg.layout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
                 return true;
 
+            waitBeforeDestroy();
             if (!ensureImage(jEteDepthImg, ete.width, ete.height,
                              VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, fmt))
                 return false;
@@ -1141,10 +1171,10 @@ namespace ps2vk
                     // Dispatch 1: raw GS depth + optional ETE depth -> fused jEyeDepthImg.
                     const VkImageView rawDepthView = (ctx.depthOverride != VK_NULL_HANDLE) ? ctx.depthOverride : jDummyR32f.view;
                     const VkImageView eteView = eteReady ? jEteDepthImg.view : jDummyR32f.view;
-                    if (jDepthPreparePass.boundGen != resourceGen ||
-                        jDepthPreparePass.boundViews[0] != rawDepthView ||
-                        jDepthPreparePass.boundViews[1] != jEyeDepthImg.view ||
-                        jDepthPreparePass.boundViews[2] != eteView)
+                    if (jDepthPreparePass.boundGen[curSlot] != resourceGen ||
+                        jDepthPreparePass.boundViews[curSlot][0] != rawDepthView ||
+                        jDepthPreparePass.boundViews[curSlot][1] != jEyeDepthImg.view ||
+                        jDepthPreparePass.boundViews[curSlot][2] != eteView)
                     {
                         const VkDescriptorImageInfo imgs1[3] = {
                             {nearestSampler, rawDepthView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1155,7 +1185,7 @@ namespace ps2vk
                         for (uint32_t i = 0u; i < 3u; ++i)
                         {
                             wr1[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            wr1[i].dstSet = jDepthPreparePass.set;
+                            wr1[i].dstSet = jDepthPreparePass.sets[curSlot];
                             wr1[i].dstBinding = i;
                             wr1[i].descriptorCount = 1u;
                             wr1[i].descriptorType = (i == 1u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -1163,8 +1193,8 @@ namespace ps2vk
                             wr1[i].pImageInfo = &imgs1[i];
                         }
                         vk.vkUpdateDescriptorSets(device, 3u, wr1, 0u, nullptr);
-                        jDepthPreparePass.boundViews = {rawDepthView, jEyeDepthImg.view, eteView, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-                        jDepthPreparePass.boundGen = resourceGen;
+                        jDepthPreparePass.boundViews[curSlot] = {rawDepthView, jEyeDepthImg.view, eteView, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        jDepthPreparePass.boundGen[curSlot] = resourceGen;
                     }
                     const bool eyeUndef = (jEyeDepthImg.layout == VK_IMAGE_LAYOUT_UNDEFINED);
                     imageBarrier(vk, ctx.cmd, jEyeDepthImg.image, jEyeDepthImg.layout, VK_IMAGE_LAYOUT_GENERAL,
@@ -1173,7 +1203,7 @@ namespace ps2vk
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jDepthPreparePass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jDepthPreparePass.pipeLayout,
-                                               0u, 1u, &jDepthPreparePass.set, 0u, nullptr);
+                                               0u, 1u, &jDepthPreparePass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jDepthPreparePass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
@@ -1202,7 +1232,7 @@ namespace ps2vk
                     }
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jDepthNormalsMipPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jDepthNormalsMipPass.pipeLayout,
-                                               0u, 1u, &jDepthNormalsMipPass.set, 0u, nullptr);
+                                               0u, 1u, &jDepthNormalsMipPass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jDepthNormalsMipPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
@@ -1247,7 +1277,7 @@ namespace ps2vk
 
                     const uint32_t nLights = static_cast<uint32_t>(
                         std::min<size_t>(ctx.packet.sceneLights.size(), kMaxGpuSceneLights));
-                    auto *gpuLights = static_cast<GpuSceneLight *>(jLightsMapped);
+                    auto *gpuLights = static_cast<GpuSceneLight *>(jLightsMapped[curSlot]);
                     const bool hasCamView = ctx.packet.camera.valid && ctx.packet.camera.clipSpace;
                     const float *V = ctx.packet.camera.view;
                     const float *P = ctx.packet.camera.proj;
@@ -1316,12 +1346,12 @@ namespace ps2vk
                         gpuLights[i] = gl;
                     }
 
-                    if (jRelight2dShadowPass.boundGen != resourceGen ||
-                        jRelight2dShadowPass.boundViews[0] != src.view ||
-                        jRelight2dShadowPass.boundViews[1] != jEyeDepthImg.view ||
-                        jRelight2dShadowPass.boundViews[2] != jNormalClassImg.view ||
-                        jRelight2dShadowPass.boundViews[3] != dst.view ||
-                        jRelight2dShadowPass.boundBuffer != jLightsBuf)
+                    if (jRelight2dShadowPass.boundGen[curSlot] != resourceGen ||
+                        jRelight2dShadowPass.boundViews[curSlot][0] != src.view ||
+                        jRelight2dShadowPass.boundViews[curSlot][1] != jEyeDepthImg.view ||
+                        jRelight2dShadowPass.boundViews[curSlot][2] != jNormalClassImg.view ||
+                        jRelight2dShadowPass.boundViews[curSlot][3] != dst.view ||
+                        jRelight2dShadowPass.boundBuffer[curSlot] != jLightsBuf[curSlot])
                     {
                         const VkDescriptorImageInfo imgs[4] = {
                             {nearestSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1329,12 +1359,12 @@ namespace ps2vk
                             {nearestSampler, jNormalClassImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
                             {VK_NULL_HANDLE, dst.view, VK_IMAGE_LAYOUT_GENERAL},
                         };
-                        const VkDescriptorBufferInfo bufInfo{jLightsBuf, 0, VK_WHOLE_SIZE};
+                        const VkDescriptorBufferInfo bufInfo{jLightsBuf[curSlot], 0, VK_WHOLE_SIZE};
                         VkWriteDescriptorSet wr[5]{};
                         for (uint32_t i = 0u; i < 4u; ++i)
                         {
                             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            wr[i].dstSet = jRelight2dShadowPass.set;
+                            wr[i].dstSet = jRelight2dShadowPass.sets[curSlot];
                             wr[i].dstBinding = i;
                             wr[i].descriptorCount = 1u;
                             wr[i].descriptorType = (i == 3u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -1342,15 +1372,15 @@ namespace ps2vk
                             wr[i].pImageInfo = &imgs[i];
                         }
                         wr[4].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                        wr[4].dstSet = jRelight2dShadowPass.set;
+                        wr[4].dstSet = jRelight2dShadowPass.sets[curSlot];
                         wr[4].dstBinding = 4u;
                         wr[4].descriptorCount = 1u;
                         wr[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                         wr[4].pBufferInfo = &bufInfo;
                         vk.vkUpdateDescriptorSets(device, 5u, wr, 0u, nullptr);
-                        jRelight2dShadowPass.boundViews = {src.view, jEyeDepthImg.view, jNormalClassImg.view, dst.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
-                        jRelight2dShadowPass.boundBuffer = jLightsBuf;
-                        jRelight2dShadowPass.boundGen = resourceGen;
+                        jRelight2dShadowPass.boundViews[curSlot] = {src.view, jEyeDepthImg.view, jNormalClassImg.view, dst.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        jRelight2dShadowPass.boundBuffer[curSlot] = jLightsBuf[curSlot];
+                        jRelight2dShadowPass.boundGen[curSlot] = resourceGen;
                     }
 
                     float tx = 0.73f, ty = 0.55f;
@@ -1370,7 +1400,7 @@ namespace ps2vk
                     };
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jRelight2dShadowPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jRelight2dShadowPass.pipeLayout,
-                                               0u, 1u, &jRelight2dShadowPass.set, 0u, nullptr);
+                                               0u, 1u, &jRelight2dShadowPass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jRelight2dShadowPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
@@ -1442,7 +1472,7 @@ namespace ps2vk
                                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jGtaoPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jGtaoPass.pipeLayout,
-                                               0u, 1u, &jGtaoPass.set, 0u, nullptr);
+                                               0u, 1u, &jGtaoPass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jGtaoPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (hw + 15u) / 16u, (hh + 7u) / 8u, 1u);
@@ -1462,7 +1492,7 @@ namespace ps2vk
                     updateBindings(jGtaoApplyPass, applyTypes, applyViews, 5u, nearestSampler);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jGtaoApplyPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jGtaoApplyPass.pipeLayout,
-                                               0u, 1u, &jGtaoApplyPass.set, 0u, nullptr);
+                                               0u, 1u, &jGtaoApplyPass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jGtaoApplyPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
@@ -1522,7 +1552,7 @@ namespace ps2vk
                     updateBindings(jDepthFogPass, types, views, 4u, nearestSampler);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jDepthFogPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jDepthFogPass.pipeLayout,
-                                               0u, 1u, &jDepthFogPass.set, 0u, nullptr);
+                                               0u, 1u, &jDepthFogPass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jDepthFogPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
@@ -1576,7 +1606,7 @@ namespace ps2vk
                     updateBindings(jContactShadowPass, types, views, 4u, nearestSampler);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jContactShadowPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jContactShadowPass.pipeLayout,
-                                               0u, 1u, &jContactShadowPass.set, 0u, nullptr);
+                                               0u, 1u, &jContactShadowPass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jContactShadowPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
@@ -1630,9 +1660,9 @@ namespace ps2vk
 
                     const VkImageView vPrev1 = hasHist ? hist[prev1Idx].view : src.view;
                     const VkImageView vPrev2 = hasHist ? hist[prev2Idx].view : src.view;
-                    if (deinterlacePass.boundGen != resourceGen ||
-                        deinterlacePass.boundViews[0] != src.view || deinterlacePass.boundViews[1] != vPrev1 ||
-                        deinterlacePass.boundViews[2] != vPrev2 || deinterlacePass.boundViews[3] != dst.view)
+                    if (deinterlacePass.boundGen[curSlot] != resourceGen ||
+                        deinterlacePass.boundViews[curSlot][0] != src.view || deinterlacePass.boundViews[curSlot][1] != vPrev1 ||
+                        deinterlacePass.boundViews[curSlot][2] != vPrev2 || deinterlacePass.boundViews[curSlot][3] != dst.view)
                     {
                         const VkDescriptorImageInfo imgs[4] = {
                             {VK_NULL_HANDLE, src.view, VK_IMAGE_LAYOUT_GENERAL},
@@ -1644,20 +1674,20 @@ namespace ps2vk
                         for (uint32_t i = 0; i < 4u; ++i)
                         {
                             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            wr[i].dstSet = deinterlacePass.set;
+                            wr[i].dstSet = deinterlacePass.sets[curSlot];
                             wr[i].dstBinding = i;
                             wr[i].descriptorCount = 1;
                             wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                             wr[i].pImageInfo = &imgs[i];
                         }
                         vk.vkUpdateDescriptorSets(device, 4u, wr, 0, nullptr);
-                        deinterlacePass.boundViews = {src.view, vPrev1, vPrev2, dst.view};
-                        deinterlacePass.boundGen = resourceGen;
+                        deinterlacePass.boundViews[curSlot] = {src.view, vPrev1, vPrev2, dst.view};
+                        deinterlacePass.boundGen[curSlot] = resourceGen;
                     }
 
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, deinterlacePass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, deinterlacePass.pipeLayout,
-                                               0, 1, &deinterlacePass.set, 0, nullptr);
+                                               0, 1, &deinterlacePass.sets[curSlot], 0, nullptr);
                     const DeinterlacePush push{
                         static_cast<int32_t>(src.width),
                         static_cast<int32_t>(src.height),
@@ -1729,7 +1759,7 @@ namespace ps2vk
                     updateTwoImages(tonemapPass, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, src.view, dst.view, linearSampler);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemapPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, tonemapPass.pipeLayout,
-                                               0, 1, &tonemapPass.set, 0, nullptr);
+                                               0, 1, &tonemapPass.sets[curSlot], 0, nullptr);
                     const TonemapPush push{
                         static_cast<int32_t>(dst.width),
                         static_cast<int32_t>(dst.height),
@@ -1761,7 +1791,7 @@ namespace ps2vk
                     updateTwoImages(fxaaPass, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, src.view, dst.view, linearSampler);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fxaaPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fxaaPass.pipeLayout,
-                                               0, 1, &fxaaPass.set, 0, nullptr);
+                                               0, 1, &fxaaPass.sets[curSlot], 0, nullptr);
                     const FxaaPush push{
                         static_cast<int32_t>(src.width),
                         static_cast<int32_t>(src.height),
@@ -1791,7 +1821,7 @@ namespace ps2vk
                     updateTwoImages(casPass, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, src.view, dst.view, VK_NULL_HANDLE);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, casPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, casPass.pipeLayout,
-                                               0, 1, &casPass.set, 0, nullptr);
+                                               0, 1, &casPass.sets[curSlot], 0, nullptr);
                     const CasPush push{
                         static_cast<int32_t>(dst.width),
                         static_cast<int32_t>(dst.height),
@@ -1826,7 +1856,7 @@ namespace ps2vk
                     updateTwoImages(crtPass, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, src.view, dst.view, linearSampler);
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, crtPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, crtPass.pipeLayout,
-                                               0, 1, &crtPass.set, 0, nullptr);
+                                               0, 1, &crtPass.sets[curSlot], 0, nullptr);
                     const uint32_t natW = ctx.packet.nativeWidth ? ctx.packet.nativeWidth : src.width;
                     const uint32_t natH = ctx.packet.nativeHeight ? ctx.packet.nativeHeight : src.height;
                     const CrtPush push{
@@ -1860,9 +1890,9 @@ namespace ps2vk
                 [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
                     if (!ensureLutReady())
                         return false;
-                    if (lutPass.boundGen != resourceGen ||
-                        lutPass.boundViews[0] != src.view || lutPass.boundViews[1] != dst.view ||
-                        lutPass.boundSampler != linearSampler || lutPass.boundBuffer != lutBuf)
+                    if (lutPass.boundGen[curSlot] != resourceGen ||
+                        lutPass.boundViews[curSlot][0] != src.view || lutPass.boundViews[curSlot][1] != dst.view ||
+                        lutPass.boundSampler[curSlot] != linearSampler || lutPass.boundBuffer[curSlot] != lutBuf)
                     {
                         const VkDescriptorImageInfo imgs[2] = {
                             {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1871,33 +1901,33 @@ namespace ps2vk
                         const VkDescriptorBufferInfo bufInfo{lutBuf, 0, VK_WHOLE_SIZE};
                         VkWriteDescriptorSet wr[3]{};
                         wr[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                        wr[0].dstSet = lutPass.set;
+                        wr[0].dstSet = lutPass.sets[curSlot];
                         wr[0].dstBinding = 0;
                         wr[0].descriptorCount = 1;
                         wr[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                         wr[0].pImageInfo = &imgs[0];
                         wr[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                        wr[1].dstSet = lutPass.set;
+                        wr[1].dstSet = lutPass.sets[curSlot];
                         wr[1].dstBinding = 1;
                         wr[1].descriptorCount = 1;
                         wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                         wr[1].pImageInfo = &imgs[1];
                         wr[2].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                        wr[2].dstSet = lutPass.set;
+                        wr[2].dstSet = lutPass.sets[curSlot];
                         wr[2].dstBinding = 2;
                         wr[2].descriptorCount = 1;
                         wr[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                         wr[2].pBufferInfo = &bufInfo;
                         vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
-                        lutPass.boundViews = {src.view, dst.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
-                        lutPass.boundSampler = linearSampler;
-                        lutPass.boundBuffer = lutBuf;
-                        lutPass.boundGen = resourceGen;
+                        lutPass.boundViews[curSlot] = {src.view, dst.view, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                        lutPass.boundSampler[curSlot] = linearSampler;
+                        lutPass.boundBuffer[curSlot] = lutBuf;
+                        lutPass.boundGen[curSlot] = resourceGen;
                     }
 
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lutPass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, lutPass.pipeLayout,
-                                               0, 1, &lutPass.set, 0, nullptr);
+                                               0, 1, &lutPass.sets[curSlot], 0, nullptr);
                     const LutPush push{
                         static_cast<int32_t>(dst.width),
                         static_cast<int32_t>(dst.height),
@@ -1965,7 +1995,7 @@ namespace ps2vk
                                               {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER},
                                               sizeof(HdrLightsPush)))
                         {
-                            float *dstBoxes = static_cast<float *>(hdrLightMapped);
+                            float *dstBoxes = static_cast<float *>(hdrLightMapped[curSlot]);
                             for (uint32_t i = 0u; i < lightCount; ++i)
                             {
                                 const GSHdrLightBox &b = ctx.packet.hdrLights[i];
@@ -1974,29 +2004,29 @@ namespace ps2vk
                                 dstBoxes[i * 4u + 2u] = b.x1;
                                 dstBoxes[i * 4u + 3u] = b.y1;
                             }
-                            if (hdrLightsPass.boundGen != resourceGen ||
-                                hdrLightsPass.boundViews[0] != hdrLightMask.view ||
-                                hdrLightsPass.boundBuffer != hdrLightBuf)
+                            if (hdrLightsPass.boundGen[curSlot] != resourceGen ||
+                                hdrLightsPass.boundViews[curSlot][0] != hdrLightMask.view ||
+                                hdrLightsPass.boundBuffer[curSlot] != hdrLightBuf[curSlot])
                             {
                                 const VkDescriptorImageInfo img{VK_NULL_HANDLE, hdrLightMask.view, VK_IMAGE_LAYOUT_GENERAL};
-                                const VkDescriptorBufferInfo buf{hdrLightBuf, 0, VK_WHOLE_SIZE};
+                                const VkDescriptorBufferInfo buf{hdrLightBuf[curSlot], 0, VK_WHOLE_SIZE};
                                 VkWriteDescriptorSet wr[2]{};
                                 wr[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                                wr[0].dstSet = hdrLightsPass.set;
+                                wr[0].dstSet = hdrLightsPass.sets[curSlot];
                                 wr[0].dstBinding = 0;
                                 wr[0].descriptorCount = 1;
                                 wr[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                                 wr[0].pImageInfo = &img;
                                 wr[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                                wr[1].dstSet = hdrLightsPass.set;
+                                wr[1].dstSet = hdrLightsPass.sets[curSlot];
                                 wr[1].dstBinding = 1;
                                 wr[1].descriptorCount = 1;
                                 wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
                                 wr[1].pBufferInfo = &buf;
                                 vk.vkUpdateDescriptorSets(device, 2u, wr, 0, nullptr);
-                                hdrLightsPass.boundViews = {hdrLightMask.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
-                                hdrLightsPass.boundBuffer = hdrLightBuf;
-                                hdrLightsPass.boundGen = resourceGen;
+                                hdrLightsPass.boundViews[curSlot] = {hdrLightMask.view, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+                                hdrLightsPass.boundBuffer[curSlot] = hdrLightBuf[curSlot];
+                                hdrLightsPass.boundGen[curSlot] = resourceGen;
                             }
                             const bool undef = (hdrLightMask.layout == VK_IMAGE_LAYOUT_UNDEFINED);
                             imageBarrier(vk, ctx.cmd, hdrLightMask.image, hdrLightMask.layout, VK_IMAGE_LAYOUT_GENERAL,
@@ -2005,7 +2035,7 @@ namespace ps2vk
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                             vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrLightsPass.pipeline);
                             vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrLightsPass.pipeLayout,
-                                                       0, 1, &hdrLightsPass.set, 0, nullptr);
+                                                       0, 1, &hdrLightsPass.sets[curSlot], 0, nullptr);
                             const HdrLightsPush lpush{static_cast<int32_t>(lmW), static_cast<int32_t>(lmH), lightCount, 0u};
                             vk.vkCmdPushConstants(ctx.cmd, hdrLightsPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                                   0, sizeof(lpush), &lpush);
@@ -2075,10 +2105,10 @@ namespace ps2vk
                                                     VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
                                                    sizeof(HdrAdaptPush)))
                         {
-                            if (hdrStatsPass.boundGen != resourceGen ||
-                                hdrStatsPass.boundViews[0] != src.view ||
-                                hdrStatsPass.boundViews[1] != lightView ||
-                                hdrStatsPass.boundViews[2] != hdrStatsImg.view)
+                            if (hdrStatsPass.boundGen[curSlot] != resourceGen ||
+                                hdrStatsPass.boundViews[curSlot][0] != src.view ||
+                                hdrStatsPass.boundViews[curSlot][1] != lightView ||
+                                hdrStatsPass.boundViews[curSlot][2] != hdrStatsImg.view)
                             {
                                 const VkDescriptorImageInfo imgs[3] = {
                                     {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2089,7 +2119,7 @@ namespace ps2vk
                                 for (uint32_t i = 0u; i < 3u; ++i)
                                 {
                                     wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                                    wr[i].dstSet = hdrStatsPass.set;
+                                    wr[i].dstSet = hdrStatsPass.sets[curSlot];
                                     wr[i].dstBinding = i;
                                     wr[i].descriptorCount = 1;
                                     wr[i].descriptorType = (i == 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -2097,8 +2127,8 @@ namespace ps2vk
                                     wr[i].pImageInfo = &imgs[i];
                                 }
                                 vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
-                                hdrStatsPass.boundViews = {src.view, lightView, hdrStatsImg.view, VK_NULL_HANDLE};
-                                hdrStatsPass.boundGen = resourceGen;
+                                hdrStatsPass.boundViews[curSlot] = {src.view, lightView, hdrStatsImg.view, VK_NULL_HANDLE};
+                                hdrStatsPass.boundGen[curSlot] = resourceGen;
                             }
                             const bool stUndef = (hdrStatsImg.layout == VK_IMAGE_LAYOUT_UNDEFINED);
                             imageBarrier(vk, ctx.cmd, hdrStatsImg.image, hdrStatsImg.layout, VK_IMAGE_LAYOUT_GENERAL,
@@ -2107,7 +2137,7 @@ namespace ps2vk
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                             vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrStatsPass.pipeline);
                             vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrStatsPass.pipeLayout,
-                                                       0, 1, &hdrStatsPass.set, 0, nullptr);
+                                                       0, 1, &hdrStatsPass.sets[curSlot], 0, nullptr);
                             vk.vkCmdPushConstants(ctx.cmd, hdrStatsPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                                   0, sizeof(push), &push);
                             vk.vkCmdDispatch(ctx.cmd, (kHdrDynStatsW + 15u) / 16u, (kHdrDynStatsH + 7u) / 8u, 1u);
@@ -2131,10 +2161,10 @@ namespace ps2vk
                             const VkImageView prevView = hdrAdaptValid ? hdrAdaptImg[hdrAdaptCur].view : hdrDummyRgba32f.view;
                             ImageRes &dstAdapt = hdrAdaptImg[nextIdx];
 
-                            if (hdrAdaptPass.boundGen != resourceGen ||
-                                hdrAdaptPass.boundViews[0] != hdrStatsImg.view ||
-                                hdrAdaptPass.boundViews[1] != prevView ||
-                                hdrAdaptPass.boundViews[2] != dstAdapt.view)
+                            if (hdrAdaptPass.boundGen[curSlot] != resourceGen ||
+                                hdrAdaptPass.boundViews[curSlot][0] != hdrStatsImg.view ||
+                                hdrAdaptPass.boundViews[curSlot][1] != prevView ||
+                                hdrAdaptPass.boundViews[curSlot][2] != dstAdapt.view)
                             {
                                 const VkDescriptorImageInfo imgs[3] = {
                                     {nearestSampler, hdrStatsImg.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2145,7 +2175,7 @@ namespace ps2vk
                                 for (uint32_t i = 0u; i < 3u; ++i)
                                 {
                                     wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                                    wr[i].dstSet = hdrAdaptPass.set;
+                                    wr[i].dstSet = hdrAdaptPass.sets[curSlot];
                                     wr[i].dstBinding = i;
                                     wr[i].descriptorCount = 1;
                                     wr[i].descriptorType = (i == 2u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -2153,8 +2183,8 @@ namespace ps2vk
                                     wr[i].pImageInfo = &imgs[i];
                                 }
                                 vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
-                                hdrAdaptPass.boundViews = {hdrStatsImg.view, prevView, dstAdapt.view, VK_NULL_HANDLE};
-                                hdrAdaptPass.boundGen = resourceGen;
+                                hdrAdaptPass.boundViews[curSlot] = {hdrStatsImg.view, prevView, dstAdapt.view, VK_NULL_HANDLE};
+                                hdrAdaptPass.boundGen[curSlot] = resourceGen;
                             }
                             const bool adUndef = (dstAdapt.layout == VK_IMAGE_LAYOUT_UNDEFINED);
                             imageBarrier(vk, ctx.cmd, dstAdapt.image, dstAdapt.layout, VK_IMAGE_LAYOUT_GENERAL,
@@ -2163,7 +2193,7 @@ namespace ps2vk
                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
                             vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrAdaptPass.pipeline);
                             vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrAdaptPass.pipeLayout,
-                                                       0, 1, &hdrAdaptPass.set, 0, nullptr);
+                                                       0, 1, &hdrAdaptPass.sets[curSlot], 0, nullptr);
                             const HdrAdaptPush apush{k, kCut, 0.0f, 0.0f};
                             vk.vkCmdPushConstants(ctx.cmd, hdrAdaptPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                                   0, sizeof(apush), &apush);
@@ -2196,11 +2226,11 @@ namespace ps2vk
                     push.params3[0] = static_cast<int32_t>(dst.width);
                     push.params3[1] = static_cast<int32_t>(dst.height);
 
-                    if (hdrScenePass.boundGen != resourceGen ||
-                        hdrScenePass.boundViews[0] != src.view ||
-                        hdrScenePass.boundViews[1] != lightView ||
-                        hdrScenePass.boundViews[2] != adaptView ||
-                        hdrScenePass.boundViews[3] != dst.view)
+                    if (hdrScenePass.boundGen[curSlot] != resourceGen ||
+                        hdrScenePass.boundViews[curSlot][0] != src.view ||
+                        hdrScenePass.boundViews[curSlot][1] != lightView ||
+                        hdrScenePass.boundViews[curSlot][2] != adaptView ||
+                        hdrScenePass.boundViews[curSlot][3] != dst.view)
                     {
                         const VkDescriptorImageInfo imgs[4] = {
                             {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2212,7 +2242,7 @@ namespace ps2vk
                         for (uint32_t i = 0u; i < 4u; ++i)
                         {
                             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            wr[i].dstSet = hdrScenePass.set;
+                            wr[i].dstSet = hdrScenePass.sets[curSlot];
                             wr[i].dstBinding = i;
                             wr[i].descriptorCount = 1;
                             wr[i].descriptorType = (i == 3u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -2220,13 +2250,13 @@ namespace ps2vk
                             wr[i].pImageInfo = &imgs[i];
                         }
                         vk.vkUpdateDescriptorSets(device, 4u, wr, 0, nullptr);
-                        hdrScenePass.boundViews = {src.view, lightView, adaptView, dst.view};
-                        hdrScenePass.boundGen = resourceGen;
+                        hdrScenePass.boundViews[curSlot] = {src.view, lightView, adaptView, dst.view};
+                        hdrScenePass.boundGen[curSlot] = resourceGen;
                     }
 
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrScenePass.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, hdrScenePass.pipeLayout,
-                                               0, 1, &hdrScenePass.set, 0, nullptr);
+                                               0, 1, &hdrScenePass.sets[curSlot], 0, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, hdrScenePass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (dst.width + 15u) / 16u, (dst.height + 7u) / 8u, 1u);
@@ -2262,11 +2292,11 @@ namespace ps2vk
                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER},
                                            sizeof(UiComposePush)))
                         return false;
-                    if (passRes.boundGen != resourceGen ||
-                        passRes.boundViews[0] != src.view ||
-                        passRes.boundViews[1] != dst.view ||
-                        passRes.boundViews[2] != ctx.uiView ||
-                        passRes.boundSampler != linearSampler)
+                    if (passRes.boundGen[curSlot] != resourceGen ||
+                        passRes.boundViews[curSlot][0] != src.view ||
+                        passRes.boundViews[curSlot][1] != dst.view ||
+                        passRes.boundViews[curSlot][2] != ctx.uiView ||
+                        passRes.boundSampler[curSlot] != linearSampler)
                     {
                         const VkDescriptorImageInfo imgs[3] = {
                             {linearSampler, src.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2277,7 +2307,7 @@ namespace ps2vk
                         for (uint32_t i = 0; i < 3u; ++i)
                         {
                             wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                            wr[i].dstSet = passRes.set;
+                            wr[i].dstSet = passRes.sets[curSlot];
                             wr[i].dstBinding = i;
                             wr[i].descriptorCount = 1;
                             wr[i].descriptorType = (i == 1u) ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
@@ -2285,14 +2315,14 @@ namespace ps2vk
                             wr[i].pImageInfo = &imgs[i];
                         }
                         vk.vkUpdateDescriptorSets(device, 3u, wr, 0, nullptr);
-                        passRes.boundViews = {src.view, dst.view, ctx.uiView, VK_NULL_HANDLE};
-                        passRes.boundSampler = linearSampler;
-                        passRes.boundGen = resourceGen;
+                        passRes.boundViews[curSlot] = {src.view, dst.view, ctx.uiView, VK_NULL_HANDLE};
+                        passRes.boundSampler[curSlot] = linearSampler;
+                        passRes.boundGen[curSlot] = resourceGen;
                     }
 
                     vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passRes.pipeline);
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, passRes.pipeLayout,
-                                               0, 1, &passRes.set, 0, nullptr);
+                                               0, 1, &passRes.sets[curSlot], 0, nullptr);
                     const float gain = hdrOut ? (ps2post::effectiveHdrPaperNits() / 80.0f) : 1.0f;
                     const uint32_t flags = (hdrOut && ps2post::hdrGamma22.load(std::memory_order_relaxed)) ? 1u : 0u;
                     UiComposePush push{
@@ -2327,9 +2357,9 @@ namespace ps2vk
                             uint32_t count,
                             VkSampler sampler)
         {
-            bool match = (r.boundGen == resourceGen && r.boundSampler == sampler);
+            bool match = (r.boundGen[curSlot] == resourceGen && r.boundSampler[curSlot] == sampler);
             for (uint32_t i = 0u; i < count && match; ++i)
-                if (r.boundViews[i] != views[i])
+                if (r.boundViews[curSlot][i] != views[i])
                     match = false;
             if (match)
                 return;
@@ -2343,18 +2373,18 @@ namespace ps2vk
                                                  : VK_IMAGE_LAYOUT_GENERAL;
                 imgs[i] = {(types[i] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ? sampler : VK_NULL_HANDLE, views[i], layout};
                 wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                wr[i].dstSet = r.set;
+                wr[i].dstSet = r.sets[curSlot];
                 wr[i].dstBinding = i;
                 wr[i].descriptorCount = 1u;
                 wr[i].descriptorType = types[i];
                 wr[i].pImageInfo = &imgs[i];
             }
             vk.vkUpdateDescriptorSets(device, count, wr.data(), 0u, nullptr);
-            r.boundViews.fill(VK_NULL_HANDLE);
+            r.boundViews[curSlot].fill(VK_NULL_HANDLE);
             for (uint32_t i = 0u; i < count; ++i)
-                r.boundViews[i] = views[i];
-            r.boundSampler = sampler;
-            r.boundGen = resourceGen;
+                r.boundViews[curSlot][i] = views[i];
+            r.boundSampler[curSlot] = sampler;
+            r.boundGen[curSlot] = resourceGen;
         }
 
         void updateTwoImages(ComputePassRes &r,
@@ -2363,8 +2393,8 @@ namespace ps2vk
                              VkImageView dstView,
                              VkSampler sampler)
         {
-            if (r.boundGen == resourceGen && r.boundViews[0] == srcView && r.boundViews[1] == dstView &&
-                r.boundSampler == sampler)
+            if (r.boundGen[curSlot] == resourceGen && r.boundViews[curSlot][0] == srcView && r.boundViews[curSlot][1] == dstView &&
+                r.boundSampler[curSlot] == sampler)
                 return;
             const VkImageLayout srcLayout =
                 (srcType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
@@ -2375,23 +2405,23 @@ namespace ps2vk
             };
             VkWriteDescriptorSet wr[2]{};
             wr[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            wr[0].dstSet = r.set;
+            wr[0].dstSet = r.sets[curSlot];
             wr[0].dstBinding = 0;
             wr[0].descriptorCount = 1;
             wr[0].descriptorType = srcType;
             wr[0].pImageInfo = &imgs[0];
 
             wr[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            wr[1].dstSet = r.set;
+            wr[1].dstSet = r.sets[curSlot];
             wr[1].dstBinding = 1;
             wr[1].descriptorCount = 1;
             wr[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             wr[1].pImageInfo = &imgs[1];
             vk.vkUpdateDescriptorSets(device, 2u, wr, 0, nullptr);
-            r.boundViews[0] = srcView;
-            r.boundViews[1] = dstView;
-            r.boundSampler = sampler;
-            r.boundGen = resourceGen;
+            r.boundViews[curSlot][0] = srcView;
+            r.boundViews[curSlot][1] = dstView;
+            r.boundSampler[curSlot] = sampler;
+            r.boundGen[curSlot] = resourceGen;
         }
     };
 
@@ -2451,6 +2481,12 @@ namespace ps2vk
             ++m->resourceGen;
     }
 
+    void FrameGraph::setWaitIdleCallback(std::function<void()> cb)
+    {
+        if (m)
+            m->waitIdleCb = std::move(cb);
+    }
+
     void FrameGraph::registerPass(FramePass pass, const char *insertBefore)
     {
         if (insertBefore && *insertBefore)
@@ -2497,26 +2533,43 @@ namespace ps2vk
                                          bool fresh,
                                          VkImageView uiView,
                                          VkImageView depthOverride,
-                                         bool inputHasStorage)
+                                         bool inputHasStorage,
+                                         uint32_t frameSlot)
     {
         FrameGraphOutput out{inputImage, inputView, inWidth, inHeight, false};
         if (!m->device || !cmd || !inputImage || !inputView || inWidth == 0u || inHeight == 0u)
             return out;
+        m->curSlot = frameSlot % Impl::kSlots;
 
         if (static_cast<ps2post::DeinterlaceMode>(ps2post::deinterlace.load(std::memory_order_relaxed)) !=
                 ps2post::DeinterlaceMode::Adaptive &&
             (m->hist[0].image || m->hist[1].image))
+        {
+            m->waitBeforeDestroy();
             m->clearHistory();
+        }
         if (static_cast<ps2post::LutPreset>(ps2post::lut.load(std::memory_order_relaxed)) == ps2post::LutPreset::Off &&
             m->lutBuf)
+        {
+            m->waitBeforeDestroy();
             m->destroyLutBuffer();
+        }
         if (!ps2post::isHdrGradingActive() &&
-            (m->hdrLightBuf || m->hdrStatsImg.image || m->hdrLightMask.image || m->hdrDummyRgba8.image))
+            (m->hdrLightBuf[0] || m->hdrLightBuf[1] || m->hdrStatsImg.image || m->hdrLightMask.image || m->hdrDummyRgba8.image))
+        {
+            m->waitBeforeDestroy();
             m->destroyHdrResources();
+        }
         if (!ps2post::isDepthEffectActive() && m->hasDepthResources())
+        {
+            m->waitBeforeDestroy();
             m->destroyDepthResources();
+        }
         else if (ps2post::ao.load(std::memory_order_relaxed) == static_cast<int>(ps2post::AoMode::Off) && m->jAoRawImg.image)
+        {
+            m->waitBeforeDestroy();
             m->destroyImage(m->jAoRawImg);
+        }
 
         m->jPreparedValid = false;
         FramePacket effectivePacketStorage{};
@@ -2551,7 +2604,7 @@ namespace ps2vk
 
         ++m->epoch;
         if (!m->scratch.empty())
-            m->pruneScratch(active.empty());
+            m->pruneScratch(false);
 
         // Regra 1: zero passes active -> zero GPU work, zero allocations, exact bit-for-bit parity.
         if (active.empty())

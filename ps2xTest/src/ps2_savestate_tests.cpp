@@ -213,6 +213,95 @@ void register_ps2_savestate_tests()
             g_frameskipSubmitted.store(0);
         });
 
+        tc.Run("Frameskip_allows_intraframe_self_rtt_and_local_copy_after_full_clear", [](TestCase &t)
+        {
+            using namespace ps2x::pacing;
+            constexpr uint32_t kA = 0u, kB = 140u, kScratch = 280u; // 640x448 buffers (140 pages each)
+            constexpr uint64_t kFbw = 10ull << 9;                   // DISPFB FBW: 640 pixels
+            std::vector<uint8_t> vram(PS2_GS_VRAM_SIZE, 0u);
+            GSRegisters regs{};
+            regs.display1 = 447ull << 44; // 448 rows
+            regs.smode2 = 3u;             // DH+1 rows
+            GS gs;
+            gs.init(vram.data(), static_cast<uint32_t>(vram.size()), &regs);
+
+            auto clearStrips = [&](uint32_t fbp)
+            {
+                bool allDropped = true;
+                for (uint32_t s = 0u; s < 10u; ++s)
+                {
+                    GSPrimitiveBatch b{};
+                    b.vertexCount = 2u;
+                    b.state.prim.type = GS_PRIM_SPRITE;
+                    b.state.context.frame.fbp = fbp;
+                    b.state.context.frame.fbw = 10u;
+                    b.state.context.scissor = {0u, 639u, 0u, 447u};
+                    b.state.context.test = (1ull << 16) | (1ull << 17); // ZTE=1, ZTST=ALWAYS
+                    b.vertices[0].x = static_cast<float>(s * 64u);
+                    b.vertices[0].y = 0.0f;
+                    b.vertices[1].x = static_cast<float>((s + 1u) * 64u);
+                    b.vertices[1].y = 448.0f;
+                    b.vertices[1].a = 0x80u;
+                    allDropped = gs.frameskipDropsDraw(b) && allDropped;
+                }
+                return allDropped;
+            };
+            auto draw3d = [&](uint32_t fbp, bool textured, uint32_t tbp)
+            {
+                GSPrimitiveBatch b{};
+                b.vertexCount = 3u;
+                b.state.prim.type = GS_PRIM_TRIANGLE;
+                b.state.prim.tme = textured;
+                b.state.context.frame.fbp = fbp;
+                b.state.context.frame.fbw = 10u;
+                b.state.context.tex0.tbp0 = tbp;
+                return gs.frameskipDropsDraw(b);
+            };
+            auto l2lCopy = [&](uint32_t sbp, uint32_t dbp)
+            {
+                GSTransferCommand cmd{};
+                cmd.direction = 2u;
+                cmd.bitbltbuf.sbp = sbp;
+                cmd.bitbltbuf.dbp = dbp;
+                gs.frameskipNoteTransfer(cmd);
+                return gs.frameskipDropsTransfer(cmd);
+            };
+
+            g_frameskipWant.store(false);
+            g_frameskipLatched.store(false);
+            g_frameskipDraws.store(true);
+            regs.dispfb1 = kA | kFbw;
+            t.IsFalse(draw3d(kB, false, 0u), "first frame is drawn");
+
+            // Swap -> A becomes back buffer and enters Dropping
+            g_frameskipLatched.store(true);
+            regs.dispfb1 = kB | kFbw;
+            t.IsTrue(clearStrips(kA), "64px vertical clear strips are dropped on backFbp");
+            t.IsTrue(draw3d(kA, false, 0u), "3D draws on cleared backFbp are dropped");
+            t.IsTrue(l2lCopy(kA * 32u, kScratch * 32u), "intra-frame LocalToLocal post-FX copy from cleared backFbp is dropped");
+            t.IsTrue(draw3d(kA, true, kA * 32u), "intra-frame Self-RTT draw into cleared backFbp is dropped");
+            t.Equals(g_frameskipReadsBack.load(), 0, "intra-frame Self-RTT and LocalToLocal do not trigger readsBack");
+
+            // Next swap -> B becomes back buffer, cleared via ClearFramebuffer -> stays Dropping with readsBack == 0
+            regs.dispfb1 = kA | kFbw;
+            GSContext clearCtx{};
+            clearCtx.frame.fbp = kB;
+            clearCtx.frame.fbw = 10u;
+            clearCtx.scissor = {0u, 639u, 0u, 447u};
+            t.IsTrue(gs.frameskipDropsClear(clearCtx), "ClearFramebuffer on backFbp is dropped and marks cleared");
+            t.IsTrue(draw3d(kB, true, (kB + 10u) * 32u), "Self-RTT after ClearFramebuffer is dropped");
+            t.Equals(g_frameskipReadsBack.load(), 0, "readsBack remains 0 across swaps");
+
+            // External target reading a dropped backFbp must still trigger readsBack for safety
+            t.IsFalse(draw3d(kScratch, true, kB * 32u), "external RT reading dropped backFbp is not dropped");
+            t.Equals(g_frameskipReadsBack.load(), 1, "external RT reading dropped backFbp sets readsBack");
+
+            g_frameskipDraws.store(false);
+            gs.frameskipReset();
+            g_frameskipDropped.store(0);
+            g_frameskipSubmitted.store(0);
+        });
+
         tc.Run("AutoFrameskip_keeps_the_fastest_level_and_steps_down_with_spare_speed", [](TestCase &t)
         {
             namespace ss = ps2x::savestate;

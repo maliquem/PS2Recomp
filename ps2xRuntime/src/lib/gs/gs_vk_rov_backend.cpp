@@ -8,6 +8,13 @@
 #include "common/spsc_queue.hpp"
 #include "gs_vk/vk_gs_renderer.hpp"
 #include "gs_vk/vram_page_tracker.hpp"
+#else
+namespace ps2::gs_vk
+{
+    class VkGsRenderer
+    {
+    };
+}
 #endif
 
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)

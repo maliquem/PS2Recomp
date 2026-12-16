@@ -250,6 +250,17 @@ struct VkPresenter::Impl
     bool renderPassIsOverlay = false;
     VkRenderPass imguiRenderPass = VK_NULL_HANDLE;
 
+    static constexpr uint32_t kPresenterFrames = 2u;
+
+    struct PresenterFrameSlot
+    {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkSemaphore acquired = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        bool inFlight = false;
+    };
+
     // Native HDR presentation pass & offscreen RGBA8 overlay target for ImGui/RmlUi.
     VkRenderPass hdrPresentPass = VK_NULL_HANDLE;
     VkFormat hdrPresentPassFormat = VK_FORMAT_UNDEFINED;
@@ -257,7 +268,7 @@ struct VkPresenter::Impl
     VkPipelineLayout hdrPresentPipeLayout = VK_NULL_HANDLE;
     VkPipeline hdrPresentPipeline = VK_NULL_HANDLE;
     VkDescriptorPool hdrPresentPool = VK_NULL_HANDLE;
-    VkDescriptorSet hdrPresentSet = VK_NULL_HANDLE;
+    VkDescriptorSet hdrPresentSets[kPresenterFrames]{VK_NULL_HANDLE, VK_NULL_HANDLE};
     VkSampler hdrPresentSampler = VK_NULL_HANDLE;
     VkImage overlayImg = VK_NULL_HANDLE;
     VkDeviceMemory overlayMemory = VK_NULL_HANDLE;
@@ -269,11 +280,8 @@ struct VkPresenter::Impl
     VkImageView hdrDummyView = VK_NULL_HANDLE;
     bool hdrDummyInitialized = false;
 
-    VkCommandPool pool = VK_NULL_HANDLE;
-    VkCommandBuffer cmd = VK_NULL_HANDLE;
-    VkSemaphore acquired = VK_NULL_HANDLE;
-    VkFence fence = VK_NULL_HANDLE;
-    bool inFlight = false;
+    PresenterFrameSlot frames[kPresenterFrames]{};
+    uint32_t curFrame = 0u;
 
     VkImage scene = VK_NULL_HANDLE;
     VkDeviceMemory sceneMemory = VK_NULL_HANDLE;
@@ -431,16 +439,38 @@ struct VkPresenter::Impl
         return queueLock ? std::unique_lock<std::mutex>(*queueLock) : std::unique_lock<std::mutex>();
     }
 
-    void waitFence()
+    VkCommandBuffer activeCmd() const { return frames[curFrame].cmd; }
+
+    void waitCurrentSlotFence()
     {
-        if (!inFlight)
+        PresenterFrameSlot &s = frames[curFrame];
+        if (!s.inFlight)
             return;
-        vk.vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
-        inFlight = false;
+        vk.vkWaitForFences(device, 1, &s.fence, VK_TRUE, UINT64_MAX);
+        s.inFlight = false;
+    }
+
+    void waitAllFences()
+    {
+        VkFence pending[kPresenterFrames]{};
+        uint32_t count = 0u;
+        for (uint32_t i = 0u; i < kPresenterFrames; ++i)
+        {
+            if (frames[i].inFlight && frames[i].fence)
+                pending[count++] = frames[i].fence;
+        }
+        if (count > 0u)
+        {
+            vk.vkWaitForFences(device, count, pending, VK_TRUE, UINT64_MAX);
+            for (uint32_t i = 0u; i < kPresenterFrames; ++i)
+                frames[i].inFlight = false;
+        }
     }
 
     void destroySwapchainViews()
     {
+        if (!framebuffers.empty() || !views.empty() || !renderDone.empty())
+            waitAllFences();
         for (VkFramebuffer fb : framebuffers)
             if (fb)
                 vk.vkDestroyFramebuffer(device, fb, nullptr);
@@ -458,6 +488,8 @@ struct VkPresenter::Impl
 
     void destroyOverlayResources()
     {
+        if (overlayFb || overlayImg)
+            waitAllFences();
         if (overlayFb)
             vk.vkDestroyFramebuffer(device, overlayFb, nullptr);
         overlayFb = VK_NULL_HANDLE;
@@ -468,6 +500,8 @@ struct VkPresenter::Impl
 
     void destroyHdrPresentResources()
     {
+        if (hdrPresentPipeline || hdrPresentPool || hdrPresentPass || hdrDummyImg || overlayImg)
+            waitAllFences();
         destroyOverlayResources();
         destroyImage(hdrDummyImg, hdrDummyMemory, hdrDummyView);
         hdrDummyInitialized = false;
@@ -485,7 +519,8 @@ struct VkPresenter::Impl
             vk.vkDestroyRenderPass(device, hdrPresentPass, nullptr);
         hdrPresentPipeline = VK_NULL_HANDLE;
         hdrPresentPool = VK_NULL_HANDLE;
-        hdrPresentSet = VK_NULL_HANDLE;
+        for (uint32_t i = 0u; i < kPresenterFrames; ++i)
+            hdrPresentSets[i] = VK_NULL_HANDLE;
         hdrPresentPipeLayout = VK_NULL_HANDLE;
         hdrPresentSetLayout = VK_NULL_HANDLE;
         hdrPresentSampler = VK_NULL_HANDLE;
@@ -623,6 +658,7 @@ struct VkPresenter::Impl
                     float displayW,
                     float displayH)
     {
+        const VkCommandBuffer cmd = activeCmd();
         if (!cmd || displayW <= 1.0f || displayH <= 1.0f || params.radius <= 1.0f)
             return;
         auto dialSet = reinterpret_cast<VkDescriptorSet>(static_cast<uintptr_t>(params.dialTexId));
@@ -813,14 +849,22 @@ struct VkPresenter::Impl
             sub.colorAttachmentCount = 1;
             sub.pColorAttachments = &ref;
 
-            VkSubpassDependency dep{};
-            dep.srcSubpass = 0;
-            dep.dstSubpass = VK_SUBPASS_EXTERNAL;
-            dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            dep.dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-            dep.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-            dep.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            dep.dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+            VkSubpassDependency deps[2]{};
+            deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+            deps[0].dstSubpass = 0;
+            deps[0].srcStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            deps[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            deps[0].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            deps[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            deps[0].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
+
+            deps[1].srcSubpass = 0;
+            deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+            deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            deps[1].dstStageMask = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+            deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            deps[1].dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            deps[1].dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT;
 
             VkRenderPassCreateInfo rp{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
             rp.attachmentCount = 1;
@@ -829,8 +873,8 @@ struct VkPresenter::Impl
             rp.pSubpasses = &sub;
             if (wantOverlayRp)
             {
-                rp.dependencyCount = 1;
-                rp.pDependencies = &dep;
+                rp.dependencyCount = 2;
+                rp.pDependencies = deps;
             }
             if (vk.vkCreateRenderPass(device, &rp, nullptr, &renderPass) != VK_SUCCESS)
                 return false;
@@ -940,18 +984,21 @@ struct VkPresenter::Impl
         }
         if (!hdrPresentPool)
         {
-            const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u};
+            const VkDescriptorPoolSize poolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2u * kPresenterFrames};
             VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            dpi.maxSets = 1u;
+            dpi.maxSets = kPresenterFrames;
             dpi.poolSizeCount = 1u;
             dpi.pPoolSizes = &poolSize;
             if (vk.vkCreateDescriptorPool(device, &dpi, nullptr, &hdrPresentPool) != VK_SUCCESS)
                 return false;
+            VkDescriptorSetLayout layouts[kPresenterFrames];
+            for (uint32_t i = 0u; i < kPresenterFrames; ++i)
+                layouts[i] = hdrPresentSetLayout;
             VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
             ai.descriptorPool = hdrPresentPool;
-            ai.descriptorSetCount = 1u;
-            ai.pSetLayouts = &hdrPresentSetLayout;
-            if (vk.vkAllocateDescriptorSets(device, &ai, &hdrPresentSet) != VK_SUCCESS)
+            ai.descriptorSetCount = kPresenterFrames;
+            ai.pSetLayouts = layouts;
+            if (vk.vkAllocateDescriptorSets(device, &ai, hdrPresentSets) != VK_SUCCESS)
                 return false;
         }
         if (hdrPresentPipeline)
@@ -1069,6 +1116,7 @@ struct VkPresenter::Impl
         ps2post::hostWindowAspect.store(static_cast<float>(want.width) / static_cast<float>(want.height),
                                         std::memory_order_relaxed);
 
+        waitAllFences();
         {
             auto lock = lockQueue();
             vk.vkQueueWaitIdle(queue); // old renderDone semaphores may still be waited on by a present
@@ -1248,6 +1296,7 @@ struct VkPresenter::Impl
     {
         if (scene && w <= sceneCapW && h <= sceneCapH && sceneHasStorage == needStorage)
             return true;
+        waitAllFences();
         destroyImage(scene, sceneMemory, sceneView);
         frameGraph.notifyInputRecreated();
         fmvSetStale = true;
@@ -1271,6 +1320,7 @@ struct VkPresenter::Impl
     {
         if (uiImg && w == uiCapW && h == uiCapH)
             return true;
+        waitAllFences();
         destroyImage(uiImg, uiMemory, uiView);
         frameGraph.notifyInputRecreated();
         uiCapW = w;
@@ -1290,6 +1340,7 @@ struct VkPresenter::Impl
     {
         if (sceneDepthImg && w <= sceneDepthCapW && h <= sceneDepthCapH)
             return true;
+        waitAllFences();
         destroyImage(sceneDepthImg, sceneDepthMemory, sceneDepthView);
         frameGraph.notifyInputRecreated();
         sceneDepthCapW = std::max(w, sceneDepthCapW);
@@ -1380,6 +1431,7 @@ struct VkPresenter::Impl
     {
         if (fmvOut && (w != fmvOutW || h != fmvOutH))
         {
+            waitAllFences();
             destroyImage(fmvOut, fmvOutMemory, fmvOutView);
             destroyImage(fmvSharp, fmvSharpMemory, fmvSharpView);
             frameGraph.notifyInputRecreated();
@@ -1405,11 +1457,13 @@ struct VkPresenter::Impl
         }
         else if (!sharpen && fmvSharp)
         {
+            waitAllFences();
             destroyImage(fmvSharp, fmvSharpMemory, fmvSharpView); // its set is rewritten before it is used again
             frameGraph.notifyInputRecreated();
         }
         if (fmvSetStale)
         {
+            waitAllFences();
             const VkDescriptorImageInfo img[4] = {{VK_NULL_HANDLE, sceneView, VK_IMAGE_LAYOUT_GENERAL},
                                                   {VK_NULL_HANDLE, fmvOutView, VK_IMAGE_LAYOUT_GENERAL},
                                                   {VK_NULL_HANDLE, fmvOutView, VK_IMAGE_LAYOUT_GENERAL},
@@ -1463,6 +1517,7 @@ struct VkPresenter::Impl
 
     void recordAuxCopies(const FramePacket &packet)
     {
+        const VkCommandBuffer cmd = activeCmd();
         uiValid = false;
         if (packet.ui.valid && packet.ui.buffer != 0u && packet.ui.width > 0u && packet.ui.height > 0u &&
             ensureUi(packet.ui.width, packet.ui.height))
@@ -1510,6 +1565,7 @@ struct VkPresenter::Impl
 
     void recordSceneCopy(const FramePacket &packet)
     {
+        const VkCommandBuffer cmd = activeCmd();
         const GSGpuFrame &frame = packet.color;
         directScene = VK_NULL_HANDLE;
         directSceneView = VK_NULL_HANDLE;
@@ -1520,8 +1576,11 @@ struct VkPresenter::Impl
         sceneMovie = packet.movie;
         const VkImageLayout from = sceneInitialized ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED;
         imageBarrier(vk, cmd, scene, from, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                     sceneInitialized ? (VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT) : 0u,
+                     VK_ACCESS_TRANSFER_WRITE_BIT,
+                     sceneInitialized ? (VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT)
+                                      : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                     VK_PIPELINE_STAGE_TRANSFER_BIT);
         if (frame.image != 0u)
         {
             VkImageCopy cp{};
@@ -1553,6 +1612,7 @@ struct VkPresenter::Impl
     // Records the readback copies after presentation (image in PRESENT_SRC); false if no host buffer.
     bool recordDump(VkImage target)
     {
+        const VkCommandBuffer cmd = activeCmd();
         const VkImage scImg = dumpSceneImage ? dumpSceneImage : (directScene ? directScene : scene);
         if (!scImg)
             return false;
@@ -1609,7 +1669,7 @@ struct VkPresenter::Impl
     // Binary PPMs (RGB) + HDR probe telemetry when presenting HDR.
     void writeDump(const std::string &dumpPrefix)
     {
-        waitFence();
+        waitAllFences();
         void *mapped = nullptr;
         if (vk.vkMapMemory(device, dumpMemory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS)
         {
@@ -1818,10 +1878,10 @@ struct VkPresenter::Impl
         const uint32_t targetW = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.w)));
         const uint32_t targetH = static_cast<uint32_t>(std::max(1, static_cast<int32_t>(r.h)));
         const bool inHasStorage = (fmvImg != VK_NULL_HANDLE) || (!directScene && sceneHasStorage);
-        return frameGraph.execute(cmd, inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
+        return frameGraph.execute(activeCmd(), inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
                                   uiValid ? uiView : VK_NULL_HANDLE,
                                   (!sceneMovie && sceneDepthValid) ? sceneDepthView : VK_NULL_HANDLE,
-                                  inHasStorage);
+                                  inHasStorage, curFrame);
     }
 
     void destroyHostBuf(HostBuf &hb)
@@ -2107,6 +2167,7 @@ struct VkPresenter::Impl
 
     bool recordSmoothRedraw(double phaseT)
     {
+        const VkCommandBuffer cmd = activeCmd();
         if (!smoothFitReady || !newerPacket.redraw || newerPacket.movie)
             return false;
         const GSRedrawSnapshot &snap = *newerPacket.redraw;
@@ -2598,6 +2659,7 @@ struct VkPresenter::Impl
     // Returns the image holding the filtered movie frame (rect-sized, TRANSFER_SRC), or null for the plain blit.
     VkImage recordFmvScale(const OutputRect &r)
     {
+        const VkCommandBuffer cmd = activeCmd();
         const int filter = ps2fmv::scaleFilter();
         const float sharpen = ps2fmv::kSharpenAmounts[ps2fmv::sharpen.load(std::memory_order_relaxed)];
         const bool on = sceneValid && sceneMovie && sceneHasStorage && filter != ps2fmv::Pixel;
@@ -2655,6 +2717,7 @@ struct VkPresenter::Impl
 
     void recordLetterbox(VkImage target, const OutputRect &r, const ps2vk::FrameGraphOutput &postOut)
     {
+        const VkCommandBuffer cmd = activeCmd();
         imageBarrier(vk, cmd, target, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                      0, VK_ACCESS_TRANSFER_WRITE_BIT,
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
@@ -2715,6 +2778,7 @@ struct VkPresenter::Impl
                             ImDrawData *drawData,
                             ImDrawData *hudDrawData = nullptr)
     {
+        const VkCommandBuffer cmd = activeCmd();
         if (imgui)
         {
             flushImGuiTextures(hudDrawData);
@@ -2813,6 +2877,7 @@ struct VkPresenter::Impl
         }
 
         const VkImageView activeSceneView = hasScene ? postOut.view : hdrDummyView;
+        const VkDescriptorSet activeHdrSet = hdrPresentSets[curFrame];
         {
             const VkDescriptorImageInfo imgs[2] = {
                 {hdrPresentSampler, activeSceneView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -2822,7 +2887,7 @@ struct VkPresenter::Impl
             for (uint32_t i = 0u; i < 2u; ++i)
             {
                 wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                wr[i].dstSet = hdrPresentSet;
+                wr[i].dstSet = activeHdrSet;
                 wr[i].dstBinding = i;
                 wr[i].descriptorCount = 1u;
                 wr[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
@@ -2842,7 +2907,7 @@ struct VkPresenter::Impl
         vk.vkCmdSetViewport(cmd, 0u, 1u, &vp);
         vk.vkCmdSetScissor(cmd, 0u, 1u, &sc);
         vk.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hdrPresentPipeline);
-        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hdrPresentPipeLayout, 0u, 1u, &hdrPresentSet, 0u, nullptr);
+        vk.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, hdrPresentPipeLayout, 0u, 1u, &activeHdrSet, 0u, nullptr);
 
         uint32_t backingW = hasScene ? postOut.width : 1u;
         uint32_t backingH = hasScene ? postOut.height : 1u;
@@ -2909,7 +2974,8 @@ struct VkPresenter::Impl
 
     bool submitFrame(uint32_t swapIdx, bool dump)
     {
-        const VkResult endRes = vk.vkEndCommandBuffer(cmd);
+        PresenterFrameSlot &s = frames[curFrame];
+        const VkResult endRes = vk.vkEndCommandBuffer(s.cmd);
         VkResult subRes = endRes;
         if (endRes == VK_SUCCESS)
         {
@@ -2917,14 +2983,14 @@ struct VkPresenter::Impl
                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
             VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
             si.waitSemaphoreCount = 1;
-            si.pWaitSemaphores = &acquired;
+            si.pWaitSemaphores = &s.acquired;
             si.pWaitDstStageMask = &waitStage;
             si.commandBufferCount = 1;
-            si.pCommandBuffers = &cmd;
+            si.pCommandBuffers = &s.cmd;
             si.signalSemaphoreCount = 1;
             si.pSignalSemaphores = &renderDone[swapIdx];
-            vk.vkResetFences(device, 1, &fence);
-            subRes = vk.vkQueueSubmit(queue, 1, &si, fence);
+            vk.vkResetFences(device, 1, &s.fence);
+            subRes = vk.vkQueueSubmit(queue, 1, &si, s.fence);
         }
         if (endRes != VK_SUCCESS || subRes != VK_SUCCESS)
         {
@@ -2934,7 +3000,8 @@ struct VkPresenter::Impl
                 freeDump();
             return false;
         }
-        inFlight = true;
+        s.inFlight = true;
+        curFrame = (curFrame + 1u) % kPresenterFrames;
         return true;
     }
 };
@@ -3051,17 +3118,24 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
     VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
     VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-    if (p.vk.vkCreateCommandPool(p.device, &pi, nullptr, &p.pool) != VK_SUCCESS ||
-        (ci.commandPool = p.pool, ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ci.commandBufferCount = 1,
-         p.vk.vkAllocateCommandBuffers(p.device, &ci, &p.cmd) != VK_SUCCESS) ||
-        p.vk.vkCreateSemaphore(p.device, &si, nullptr, &p.acquired) != VK_SUCCESS ||
-        p.vk.vkCreateFence(p.device, &fi, nullptr, &p.fence) != VK_SUCCESS)
+    for (uint32_t i = 0u; i < Impl::kPresenterFrames; ++i)
     {
-        error = "presenter command/sync objects failed";
-        return false;
+        auto &slot = p.frames[i];
+        if (p.vk.vkCreateCommandPool(p.device, &pi, nullptr, &slot.pool) != VK_SUCCESS ||
+            (ci.commandPool = slot.pool, ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, ci.commandBufferCount = 1,
+             p.vk.vkAllocateCommandBuffers(p.device, &ci, &slot.cmd) != VK_SUCCESS) ||
+            p.vk.vkCreateSemaphore(p.device, &si, nullptr, &slot.acquired) != VK_SUCCESS ||
+            p.vk.vkCreateFence(p.device, &fi, nullptr, &slot.fence) != VK_SUCCESS)
+        {
+            error = "presenter command/sync objects failed";
+            return false;
+        }
     }
+    p.curFrame = 0u;
     if (!p.frameGraph.init(ctx))
         std::fprintf(stderr, "[host] frame graph unavailable; post-processing disabled\n");
+    else
+        p.frameGraph.setWaitIdleCallback([&p]() { p.waitAllFences(); });
     m_resizePending = true;
     std::fprintf(stderr, "[host] Vulkan swapchain format=%d colorspace=%d hdr=%d (scRGB=%d HDR10=%d disp=%d) present_mode=%d vsync=%d\n",
                  static_cast<int>(p.format.format), static_cast<int>(p.format.colorSpace), p.activeHdrFormat,
@@ -3077,7 +3151,7 @@ void VkPresenter::shutdown()
     if (!m || !m->device)
         return;
     Impl &p = *m;
-    p.waitFence();
+    p.waitAllFences();
     {
         auto lock = p.lockQueue();
         p.vk.vkQueueWaitIdle(p.queue);
@@ -3101,19 +3175,23 @@ void VkPresenter::shutdown()
     ps2post::hdrActive.store(false, std::memory_order_relaxed);
     ps2post::hdrActiveFormat.store(0, std::memory_order_relaxed);
     ps2post::swapchainOpaqueAlpha.store(true, std::memory_order_relaxed);
-    if (p.fence)
-        p.vk.vkDestroyFence(p.device, p.fence, nullptr);
-    if (p.acquired)
-        p.vk.vkDestroySemaphore(p.device, p.acquired, nullptr);
-    if (p.pool)
-        p.vk.vkDestroyCommandPool(p.device, p.pool, nullptr);
+    for (uint32_t i = 0u; i < Impl::kPresenterFrames; ++i)
+    {
+        auto &slot = p.frames[i];
+        if (slot.fence)
+            p.vk.vkDestroyFence(p.device, slot.fence, nullptr);
+        if (slot.acquired)
+            p.vk.vkDestroySemaphore(p.device, slot.acquired, nullptr);
+        if (slot.pool)
+            p.vk.vkDestroyCommandPool(p.device, slot.pool, nullptr);
+    }
     m = std::make_unique<Impl>();
 }
 
 void VkPresenter::waitFrame()
 {
     if (m && m->device)
-        m->waitFence();
+        m->waitAllFences();
 }
 
 void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawData *gameHud)
@@ -3121,7 +3199,7 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     Impl &p = *m;
     if (!p.device)
         return;
-    p.waitFence();
+    p.waitCurrentSlotFence();
     if (packet)
     {
         // A new GS present may rotate or retire prior direct PresentImage handles; clear before any early return.
@@ -3141,7 +3219,8 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     }
 
     uint32_t index = 0;
-    VkResult r = p.vk.vkAcquireNextImageKHR(p.device, p.swapchain, UINT64_MAX, p.acquired, VK_NULL_HANDLE, &index);
+    auto &slot = p.frames[p.curFrame];
+    VkResult r = p.vk.vkAcquireNextImageKHR(p.device, p.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR)
     {
         m_resizePending = true;
@@ -3154,7 +3233,7 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    p.vk.vkBeginCommandBuffer(p.cmd, &bi);
+    p.vk.vkBeginCommandBuffer(slot.cmd, &bi);
     const bool fresh = packet && *packet;
     if (fresh)
     {
@@ -3410,7 +3489,8 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
     if (!p.device || !p.smoothFitReady || !p.newerPacket.redraw)
         return false;
     const auto t0 = std::chrono::steady_clock::now();
-    p.waitFence();
+    // Smooth Motion mutates shared host redraw SSBOs / single redrawRaster; drain both slots first.
+    p.waitAllFences();
     if (m_resizePending || !p.swapchain ||
         p.hdrSwapchainEpochObserved != ps2post::hdrSwapchainEpoch.load(std::memory_order_acquire))
     {
@@ -3420,7 +3500,8 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
     }
 
     uint32_t index = 0;
-    VkResult r = p.vk.vkAcquireNextImageKHR(p.device, p.swapchain, UINT64_MAX, p.acquired, VK_NULL_HANDLE, &index);
+    auto &slot = p.frames[p.curFrame];
+    VkResult r = p.vk.vkAcquireNextImageKHR(p.device, p.swapchain, UINT64_MAX, slot.acquired, VK_NULL_HANDLE, &index);
     if (r == VK_ERROR_OUT_OF_DATE_KHR)
     {
         m_resizePending = true;
@@ -3433,7 +3514,7 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
 
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    p.vk.vkBeginCommandBuffer(p.cmd, &bi);
+    p.vk.vkBeginCommandBuffer(slot.cmd, &bi);
     const bool redrawn = p.recordSmoothRedraw(phaseT);
 
     const float targetAspect = (p.newerPacket.contentAspect > 0.1f) ? p.newerPacket.contentAspect : (4.0f / 3.0f);
@@ -3461,9 +3542,9 @@ bool VkPresenter::presentInterpolated(double phaseT, ImDrawData *imgui, double *
                 interpPacket.depth.zpsm = p.redrawDepthZpsm;
         }
         postOut = p.frameGraph.execute(
-            p.cmd, p.redrawScene, p.redrawSceneView, p.redrawSceneW, p.redrawSceneH, targetW, targetH,
+            slot.cmd, p.redrawScene, p.redrawSceneView, p.redrawSceneW, p.redrawSceneH, targetW, targetH,
             interpPacket, false, p.uiValid ? p.uiView : VK_NULL_HANDLE,
-            useRedrawDepth ? p.redrawDepthView : VK_NULL_HANDLE);
+            useRedrawDepth ? p.redrawDepthView : VK_NULL_HANDLE, true, p.curFrame);
     }
     else
     {
@@ -3626,7 +3707,7 @@ void VkPresenter::imguiShutdown()
     ps2gameui::setJudgmentRingShaderDrawFn(nullptr, nullptr);
     if (!m->imgui)
         return;
-    m->waitFence();
+    m->waitAllFences();
     m->destroyUiRingResources();
     ImGui_ImplVulkan_Shutdown();
     m->imgui = false;

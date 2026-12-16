@@ -830,6 +830,7 @@ void GS::init(uint8_t *vram, uint32_t vramSize, GSRegisters *privRegs, std::mute
     if (!m_backend)
         m_backend = std::make_unique<GSCpuBackend>();
     m_backend->Initialize(vram, vramSize);
+    frameskipReset();
     reset();
 }
 
@@ -2877,7 +2878,8 @@ void GS::writeRegisterUnlocked(uint8_t regAddr, uint64_t value)
             command.trxreg = m_trxreg;
             command.direction = m_trxdir;
             frameskipNoteTransfer(command);
-            m_backend->BeginTransfer(command);
+            if (!frameskipDropsTransfer(command))
+                m_backend->BeginTransfer(command);
         }
         recordTransferDebugEventUnlocked();
         break;
@@ -3200,16 +3202,22 @@ bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
     ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    const GSContext &ctx = m_ctx[(contextIndex != 0u) ? 1 : 0];
+    if (frameskipDropsClear(ctx))
+        return true;
     ScopedBackendBatchFlush batchFlush(m_backend.get());
-    return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
+    return m_backend && m_backend->ClearFramebuffer(ctx, rgba);
 }
 
 bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
     ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    const GSContext &ctx = activeContext();
+    if (frameskipDropsClear(ctx))
+        return true;
     ScopedBackendBatchFlush batchFlush(m_backend.get());
-    return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
+    return m_backend && m_backend->ClearFramebuffer(ctx, rgba);
 }
 
 uint32_t GS::consumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
