@@ -93,7 +93,6 @@ private:
 
     void flushPendingHostUpload() const;
     void materializeCpuVram(const std::bitset<512> &needPages) const;
-    void syncPendingClutToMirror();
     void resetLazyCpuState();
     void logTelemetry(bool force = false);
 
@@ -113,14 +112,6 @@ private:
     bool m_validationEnabled = false;
     bool m_asyncGsEnabled = false;
 
-    struct PendingClutLoad
-    {
-        GSTex0Reg tex0{};
-        GSTexClutReg texclut{};
-        uint64_t seq = 0u;
-        bool valid = false;
-    };
-
     GSTransferCommand m_activeTransfer{};
     mutable std::vector<uint8_t> m_uploadAccum;
     mutable uint32_t m_expectedUploadBytes = 0;
@@ -128,11 +119,6 @@ private:
     mutable GSTransferSnapshot m_transferState{};
     mutable std::vector<uint8_t> m_readbackScratch;
     mutable uint64_t m_vramReadbacks = 0u;
-    bool m_cpuTransferDirty = false;
-    std::array<PendingClutLoad, 3> m_pendingClut{};
-    std::array<uint32_t, 2> m_shadowClutCbp{};
-    std::array<bool, 2> m_shadowClutCbpKnown{};
-    uint64_t m_clutLoadSeq = 0u;
 
     uint32_t m_lastDispW = 512u;
     uint32_t m_lastDispH = 448u;

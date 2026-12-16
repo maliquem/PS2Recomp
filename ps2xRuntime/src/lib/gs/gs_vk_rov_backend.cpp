@@ -866,11 +866,6 @@ void GSVkRovBackend::resetLazyCpuState()
 {
     m_cpuStalePages.reset();
     m_transferState = {};
-    m_cpuTransferDirty = false;
-    m_pendingClut = {};
-    m_shadowClutCbp = {};
-    m_shadowClutCbpKnown = {};
-    m_clutLoadSeq = 0u;
 }
 
 void GSVkRovBackend::materializeCpuVram(const std::bitset<512> &needPages) const
@@ -899,70 +894,12 @@ void GSVkRovBackend::materializeCpuVram(const std::bitset<512> &needPages) const
 #endif
 }
 
-void GSVkRovBackend::syncPendingClutToMirror()
-{
-    std::array<PendingClutLoad, 3> ordered{};
-    size_t count = 0u;
-    for (const auto &entry : m_pendingClut)
-    {
-        if (entry.valid)
-            ordered[count++] = entry;
-    }
-    if (count == 0u)
-        return;
-    std::sort(ordered.begin(), ordered.begin() + static_cast<std::ptrdiff_t>(count),
-              [](const PendingClutLoad &a, const PendingClutLoad &b) { return a.seq < b.seq; });
-    for (size_t i = 0u; i < count; ++i)
-        m_cpuMirror.LoadClut(ordered[i].tex0, ordered[i].texclut);
-    m_pendingClut = {};
-}
-
 void GSVkRovBackend::loadClutImpl(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    // shortcut: VkGsRenderer reads CLUTs directly from vram_ssbo_; skip mirroring m_cpuMirror.m_clut when GPU is active, upgrade if cross-backend save into CPU backend needs cached CLUT.
     if (m_renderer && m_renderer->is_initialized())
-    {
-        const uint8_t psm = tex0.psm & 0x3Fu;
-        const bool indexed = (psm == GS_PSM_T8 || psm == GS_PSM_T8H ||
-                              psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH);
-        if (!indexed)
-            return;
-        size_t slot = 3u;
-        switch (tex0.cld)
-        {
-        case 1u:
-            slot = 2u;
-            break;
-        case 2u:
-            m_shadowClutCbp[0] = tex0.cbp;
-            m_shadowClutCbpKnown[0] = true;
-            slot = 0u;
-            break;
-        case 3u:
-            m_shadowClutCbp[1] = tex0.cbp;
-            m_shadowClutCbpKnown[1] = true;
-            slot = 1u;
-            break;
-        case 4u:
-            if (m_shadowClutCbpKnown[0] && m_shadowClutCbp[0] == tex0.cbp)
-                return;
-            m_shadowClutCbp[0] = tex0.cbp;
-            m_shadowClutCbpKnown[0] = true;
-            slot = 0u;
-            break;
-        case 5u:
-            if (m_shadowClutCbpKnown[1] && m_shadowClutCbp[1] == tex0.cbp)
-                return;
-            m_shadowClutCbp[1] = tex0.cbp;
-            m_shadowClutCbpKnown[1] = true;
-            slot = 1u;
-            break;
-        default:
-            return;
-        }
-        m_pendingClut[slot] = PendingClutLoad{tex0, texclut, ++m_clutLoadSeq, true};
         return;
-    }
 #endif
     m_cpuMirror.LoadClut(tex0, texclut);
 }
@@ -1034,11 +971,7 @@ void GSVkRovBackend::beginTransferImpl(const GSTransferCommand &command)
         m_uploadAccum.clear();
         if (m_expectedUploadBytes > 0u && m_expectedUploadBytes <= 8u * 1024u * 1024u)
             m_uploadAccum.reserve(m_expectedUploadBytes);
-        if (hasGpu)
-        {
-            m_cpuTransferDirty = true;
-        }
-        else
+        if (!hasGpu)
         {
             m_cpuMirror.BeginTransfer(command);
             m_transferState = m_cpuMirror.GetTransferSnapshot();
@@ -1052,7 +985,6 @@ void GSVkRovBackend::beginTransferImpl(const GSTransferCommand &command)
         materializeCpuVram(rectVramPages(bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay, tr.rrw, tr.rrh));
         m_cpuMirror.BeginTransfer(command);
         m_transferState = m_cpuMirror.GetTransferSnapshot();
-        m_cpuTransferDirty = false;
     }
     else if (command.direction == 2u)
     {
@@ -1063,53 +995,57 @@ void GSVkRovBackend::beginTransferImpl(const GSTransferCommand &command)
         {
             m_transferState.copiedPixels = totalPx32;
             m_transferState.direction = 3u;
-            m_cpuTransferDirty = true;
             return;
         }
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-        if (hasGpu && isLinearPageStreamCt32(command))
+        if (hasGpu)
         {
-            if (m_renderer->copy_vram_local_to_local(
-                    bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay,
-                    bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay,
-                    tr.rrw, tr.rrh))
+            const bool linearStream = isLinearPageStreamCt32(command);
+            bool handledHd = false;
+            const bool gpuOk = m_renderer->copy_vram_local_to_local(
+                bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay,
+                bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay,
+                tr.rrw, tr.rrh, &handledHd);
+            if (gpuOk && linearStream)
             {
                 m_cpuStalePages |= rectVramPages(bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay, tr.rrw, tr.rrh);
                 m_transferState.copiedPixels = totalPx32;
                 m_transferState.direction = 3u;
-                m_cpuTransferDirty = true;
+                return;
+            }
+            if (gpuOk && handledHd)
+            {
+                m_transferState.copiedPixels = totalPx32;
+                m_transferState.direction = 3u;
                 return;
             }
         }
 #endif
+        // shortcut: non-linear 1x-only TRXDIR=2 uses lazy CPU mirror + per-page GPU upload; move to compute shader if a game runs it hot.
+        const auto srcPages = rectVramPages(bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay, tr.rrw, tr.rrh);
+        const auto dstPages = rectVramPages(bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay, tr.rrw, tr.rrh);
         if (hasGpu)
-            materializeCpuVram(allVramPages());
+            materializeCpuVram(srcPages | dstPages);
         m_cpuMirror.BeginTransfer(command);
         m_transferState = m_cpuMirror.GetTransferSnapshot();
-        m_cpuTransferDirty = false;
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-        if (hasGpu)
+        if (hasGpu && m_vram && m_vramSize > 0u)
         {
-            if (m_vram && m_vramSize > 0u)
-                (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
-            (void)m_renderer->copy_vram_local_to_local(
-                bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay,
-                bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay,
-                tr.rrw, tr.rrh);
+            ps2::gs_vk::VkGsRenderer::PageMask pm{};
+            for (uint32_t p = 0u; p < 512u; ++p)
+            {
+                if (dstPages.test(p))
+                    pm.set(p);
+            }
+            if (m_renderer->upload_vram_pages(m_vram, m_vramSize, pm))
+                m_cpuStalePages &= ~dstPages;
         }
 #endif
     }
-    else
+    else if (!hasGpu)
     {
-        if (hasGpu)
-        {
-            m_cpuTransferDirty = true;
-        }
-        else
-        {
-            m_cpuMirror.BeginTransfer(command);
-            m_transferState = m_cpuMirror.GetTransferSnapshot();
-        }
+        m_cpuMirror.BeginTransfer(command);
+        m_transferState = m_cpuMirror.GetTransferSnapshot();
     }
 }
 
@@ -1412,7 +1348,6 @@ PresentationFrame GSVkRovBackend::Present(const GSPresentationRequest &request)
 {
     auto exec = [this, &request] {
         materializeCpuVram(allVramPages());
-        syncPendingClutToMirror();
         m_cpuMirror.TextureFlush();
         return m_cpuMirror.Present(request);
     };
@@ -1675,15 +1610,6 @@ void GSVkRovBackend::stateIo(ps2x::state::Archive &ar)
         if (!ar.loading())
         {
             materializeCpuVram(allVramPages());
-            syncPendingClutToMirror();
-            if (m_cpuTransferDirty)
-            {
-                GSTransferCommand done = m_activeTransfer;
-                done.direction = m_transferState.direction;
-                if (done.direction != 1u && done.direction != 2u)
-                    m_cpuMirror.BeginTransfer(done);
-                m_cpuTransferDirty = false;
-            }
         }
         m_cpuMirror.stateIo(ar);
         // Match GSVulkanBackend::stateIo layout so savestates captured with legacy Vulkan load cleanly.
@@ -1698,7 +1624,7 @@ void GSVkRovBackend::stateIo(ps2x::state::Archive &ar)
             m_uploadAccum.clear();
             m_expectedUploadBytes = 0u;
             resetLazyCpuState();
-            m_transferState = m_cpuMirror.GetTransferSnapshot();
+            m_transferState = transferState;
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
             if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
             {
