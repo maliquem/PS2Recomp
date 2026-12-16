@@ -260,7 +260,8 @@ struct GSVkRovBackend::AsyncState
     static constexpr std::size_t kQueueCap = 8192u;
     static constexpr uint32_t kArenaSize = 16u * 1024u * 1024u;
     static constexpr uint32_t kArenaMask = kArenaSize - 1u;
-    static constexpr int kMaxSpin = 16;
+    static constexpr int kMaxSpin = 128;
+    static constexpr std::size_t kBatchFlushThreshold = 128u;
 
     enum class CmdKind : uint8_t
     {
@@ -304,7 +305,6 @@ struct GSVkRovBackend::AsyncState
     alignas(64) std::atomic<uint64_t> arenaRead{0u};
     alignas(64) std::atomic<uint64_t> published{0u};
 
-    alignas(64) std::atomic<uint32_t> workerSleeping{0u};
     std::mutex wakeMtx;
     std::condition_variable wakeCv;
 
@@ -345,7 +345,7 @@ struct GSVkRovBackend::AsyncState
     void wakeWorkerIfSleeping() noexcept
     {
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (workerSleeping.load(std::memory_order_relaxed) != 0u)
+        if (queue->consumer_sleeping())
         {
             std::lock_guard<std::mutex> lk(wakeMtx);
             wakeCv.notify_one();
@@ -363,10 +363,13 @@ struct GSVkRovBackend::AsyncState
         }
     }
 
-    void publishPushed() noexcept
+    void flushPublished() noexcept
     {
-        const uint64_t n = published.load(std::memory_order_relaxed) + 1u;
-        published.store(n, std::memory_order_release);
+        const std::size_t n = queue->publish();
+        if (n == 0u)
+            return;
+        const uint64_t total = published.load(std::memory_order_relaxed) + n;
+        published.store(total, std::memory_order_release);
         wakeWorkerIfSleeping();
     }
 
@@ -375,15 +378,17 @@ struct GSVkRovBackend::AsyncState
 #ifndef NDEBUG
         ProducerGuard pg(producerActive);
 #endif
-        if (queue->try_push(cmd))
+        if (queue->try_push_staged(cmd))
         {
-            publishPushed();
+            if (queue->pending_staged() >= kBatchFlushThreshold)
+                flushPublished();
             return;
         }
+        flushPublished();
         backpressure.fetch_add(1u, std::memory_order_relaxed);
         wakeWorkerIfSleeping();
         int spins = 0;
-        while (!queue->try_push(cmd))
+        while (!queue->try_push_staged(cmd))
         {
             if (stop.load(std::memory_order_acquire))
                 return;
@@ -397,7 +402,7 @@ struct GSVkRovBackend::AsyncState
                 std::unique_lock<std::mutex> lk(spaceMtx);
                 producerWaiting.store(1u, std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (!queue->try_push(cmd))
+                if (!queue->try_push_staged(cmd))
                 {
                     spaceCv.wait_for(lk, std::chrono::microseconds(200), [this] {
                         return queue->size_approx() < (kQueueCap - 64u) ||
@@ -407,13 +412,13 @@ struct GSVkRovBackend::AsyncState
                 else
                 {
                     producerWaiting.store(0u, std::memory_order_relaxed);
-                    publishPushed();
+                    flushPublished();
                     return;
                 }
                 producerWaiting.store(0u, std::memory_order_relaxed);
             }
         }
-        publishPushed();
+        flushPublished();
     }
 
     bool enqueueUploadBytes(const uint8_t *data, uint32_t sizeBytes)
@@ -431,6 +436,7 @@ struct GSVkRovBackend::AsyncState
                 return true;
             if (spins == 0)
             {
+                flushPublished();
                 backpressure.fetch_add(1u, std::memory_order_relaxed);
                 wakeWorkerIfSleeping();
             }
@@ -466,15 +472,17 @@ struct GSVkRovBackend::AsyncState
         cmd.kind = CmdKind::UploadImage;
         cmd.u0 = off;
         cmd.u1 = sizeBytes;
-        if (queue->try_push(cmd))
+        if (queue->try_push_staged(cmd))
         {
-            publishPushed();
+            if (queue->pending_staged() >= kBatchFlushThreshold)
+                flushPublished();
             return true;
         }
+        flushPublished();
         backpressure.fetch_add(1u, std::memory_order_relaxed);
         wakeWorkerIfSleeping();
         int qSpins = 0;
-        while (!queue->try_push(cmd))
+        while (!queue->try_push_staged(cmd))
         {
             if (stop.load(std::memory_order_acquire))
                 return true;
@@ -488,7 +496,7 @@ struct GSVkRovBackend::AsyncState
                 std::unique_lock<std::mutex> lk(spaceMtx);
                 producerWaiting.store(1u, std::memory_order_relaxed);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                if (!queue->try_push(cmd))
+                if (!queue->try_push_staged(cmd))
                 {
                     spaceCv.wait_for(lk, std::chrono::microseconds(200), [this] {
                         return queue->size_approx() < (kQueueCap - 64u) ||
@@ -498,13 +506,13 @@ struct GSVkRovBackend::AsyncState
                 else
                 {
                     producerWaiting.store(0u, std::memory_order_relaxed);
-                    publishPushed();
+                    flushPublished();
                     return true;
                 }
                 producerWaiting.store(0u, std::memory_order_relaxed);
             }
         }
-        publishPushed();
+        flushPublished();
         return true;
     }
 #endif
@@ -646,7 +654,7 @@ void GSVkRovBackend::startAsyncWorker()
 
             {
                 std::unique_lock<std::mutex> lk(a.wakeMtx);
-                a.workerSleeping.store(1u, std::memory_order_relaxed);
+                a.queue->set_consumer_sleeping(true);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (a.queue->empty() &&
                     a.ctrlPending.load(std::memory_order_acquire) == 0u &&
@@ -658,7 +666,7 @@ void GSVkRovBackend::startAsyncWorker()
                                a.stop.load(std::memory_order_acquire);
                     });
                 }
-                a.workerSleeping.store(0u, std::memory_order_relaxed);
+                a.queue->set_consumer_sleeping(false);
             }
             spins = 0;
         }
@@ -671,6 +679,7 @@ void GSVkRovBackend::stopAsyncWorker()
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (!m_async)
         return;
+    m_async->flushPublished();
     m_async->stop.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(m_async->wakeMtx);
@@ -866,6 +875,9 @@ void GSVkRovBackend::resetLazyCpuState()
 {
     m_cpuStalePages.reset();
     m_transferState = {};
+    m_rateInitialized = false;
+    m_lastGuestVps = 0.0;
+    m_lastPresentsPerSec = 0.0;
 }
 
 void GSVkRovBackend::materializeCpuVram(const std::bitset<512> &needPages) const
@@ -1124,6 +1136,7 @@ void GSVkRovBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     {
         if (!m_async->enqueueUploadBytes(data, sizeBytes))
         {
+            m_async->flushPublished();
             runOnWorkerSync([this, data, sizeBytes] { uploadImageImpl(data, sizeBytes); });
         }
         return;
@@ -1292,9 +1305,13 @@ void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
 
 void GSVkRovBackend::Flush()
 {
-    // Em modo async, todos os sync/present/submit/transfer já chamam flushPendingHostUpload() na thread do worker.
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (m_asyncGsEnabled && m_async)
+    {
+        m_async->flushPublished();
         return;
+    }
+#endif
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
 }
@@ -1438,6 +1455,28 @@ bool GSVkRovBackend::presentGpuImpl(const GSPresentationRequest &request, GSGpuF
     out.oddField = (request.vsyncTick & 1ull) != 0ull;
 
     ++m_presentCount;
+    const auto now = std::chrono::steady_clock::now();
+    if (!m_rateInitialized)
+    {
+        m_rateStartTime = now;
+        m_rateStartTick = request.vsyncTick;
+        m_ratePresents = 0u;
+        m_rateInitialized = true;
+    }
+    else
+    {
+        ++m_ratePresents;
+        const double secs = std::chrono::duration<double>(now - m_rateStartTime).count();
+        if (secs >= 0.25)
+        {
+            m_lastPresentsPerSec = static_cast<double>(m_ratePresents) / secs;
+            const uint64_t dTick = (request.vsyncTick >= m_rateStartTick) ? (request.vsyncTick - m_rateStartTick) : 0u;
+            m_lastGuestVps = static_cast<double>(dTick) / secs;
+            m_rateStartTime = now;
+            m_rateStartTick = request.vsyncTick;
+            m_ratePresents = 0u;
+        }
+    }
     logTelemetry(false);
     return true;
 #endif
@@ -1651,8 +1690,10 @@ void GSVkRovBackend::logTelemetry(bool force)
     const uint64_t asyncWake = m_async ? m_async->wakeups.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncBp = m_async ? m_async->backpressure.load(std::memory_order_relaxed) : 0u;
     std::fprintf(stderr,
-                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rp=%llu seg=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu vram_rb=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
+                 "[gs:rov] frame=%llu guest_vps=%.2f presents_s=%.2f rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rp=%llu seg=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu vram_rb=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
                  static_cast<unsigned long long>(m_presentCount),
+                 m_lastGuestVps,
+                 m_lastPresentsPerSec,
                  t.rov_gpu_ms,
                  t.uber_batch_coalescence,
                  t.upload_buffer_mb,

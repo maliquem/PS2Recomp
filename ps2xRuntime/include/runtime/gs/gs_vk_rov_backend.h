@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <bitset>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -123,4 +124,10 @@ private:
     uint32_t m_lastDispW = 512u;
     uint32_t m_lastDispH = 448u;
     uint64_t m_presentCount = 0;
+    std::chrono::steady_clock::time_point m_rateStartTime{};
+    uint64_t m_rateStartTick = 0u;
+    uint64_t m_ratePresents = 0u;
+    double m_lastGuestVps = 0.0;
+    double m_lastPresentsPerSec = 0.0;
+    bool m_rateInitialized = false;
 };

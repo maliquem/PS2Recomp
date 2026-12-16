@@ -1944,6 +1944,17 @@ bool GS::submitWidescreenWings(uint64_t sceneKey, float scrollY, float viewH, GS
 namespace
 {
     std::atomic<bool> g_vu1KickSourcesEverUsed{false};
+
+    struct ScopedBackendBatchFlush
+    {
+        GSRasterBackend *backend;
+        explicit ScopedBackendBatchFlush(GSRasterBackend *b) noexcept : backend(b) {}
+        ~ScopedBackendBatchFlush() noexcept
+        {
+            if (backend && backend->ManagesOwnAsyncWorker())
+                backend->Flush();
+        }
+    };
 }
 
 void GS::setVu1KickSources(const GSVertexSource *sources, size_t count)
@@ -2070,6 +2081,7 @@ void GS::processGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!m_backend)
         return;
+    ScopedBackendBatchFlush batchFlush(m_backend.get());
 
     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
         return;
@@ -2179,6 +2191,7 @@ bool GS::processNativePackedGIFPacket(const uint8_t *data, uint32_t sizeBytes)
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
     if (!m_backend)
         return false;
+    ScopedBackendBatchFlush batchFlush(m_backend.get());
 
     if (!validatePackedGifPacket(data, sizeBytes))
         return false;
@@ -2232,6 +2245,7 @@ void GS::uploadImageNative(uint64_t bitbltbuf,
     }
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ScopedBackendBatchFlush batchFlush(m_backend.get());
     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
 }
 
@@ -2518,6 +2532,7 @@ void GS::writeRegister(uint8_t regAddr, uint64_t value)
     }
     ps2x::prof::Scope profScope(ps2x::prof::PhaseGs);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ScopedBackendBatchFlush batchFlush(m_backend.get());
     writeRegisterUnlocked(regAddr, value);
 }
 
@@ -3177,6 +3192,7 @@ bool GS::clearFramebufferContext(uint32_t contextIndex, uint32_t rgba)
 {
     ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ScopedBackendBatchFlush batchFlush(m_backend.get());
     return m_backend && m_backend->ClearFramebuffer(m_ctx[(contextIndex != 0u) ? 1 : 0], rgba);
 }
 
@@ -3184,6 +3200,7 @@ bool GS::clearActiveFramebuffer(uint32_t rgba)
 {
     ps2gs_internal::drainAsync(this);
     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
+    ScopedBackendBatchFlush batchFlush(m_backend.get());
     return m_backend && m_backend->ClearFramebuffer(activeContext(), rgba);
 }
 

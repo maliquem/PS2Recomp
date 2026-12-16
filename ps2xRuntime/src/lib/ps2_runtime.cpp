@@ -2852,6 +2852,9 @@ void PS2Runtime::run()
     const bool useFullMpegFrame = elfName == "SLUS_203.47" || elfName == "slus_203.47";
     uint64_t tick = 0;
     uint32_t undrawnHostFrames = 0u;
+#if !PS2X_HOST_RAYLIB
+    auto lastHostPresentTime = std::chrono::steady_clock::now();
+#endif
     while (!isStopRequested() && !gameThreadFinished.load(std::memory_order_acquire))
     {
         PS2_IF_AGRESSIVE_LOGS({
@@ -2923,17 +2926,30 @@ void PS2Runtime::run()
             m_debugUiDrawCallback(*this, m_debugUiUserData);
         }
         // The ImGui frame is finished every loop (input and the F1 panel stay whole); frameskip only drops the present.
+        const bool unlimitedTurbo = (ps2x::pacing::g_speedPercent.load(std::memory_order_relaxed) == 0u) && !ps2host::vsync();
+        const auto nowSteady = std::chrono::steady_clock::now();
+        const bool keepalivePresent = (nowSteady - lastHostPresentTime) >= std::chrono::milliseconds(100);
+        const bool doPresent = !skipPresent && (!unlimitedTurbo || freshField || keepalivePresent);
         ps2host::drawOverlay(m_memory.gs().vsyncTick.load(std::memory_order_relaxed),
-                             !skipPresent,
+                             doPresent,
                              freshField ? hostLatch.packet.contentAspect : 0.0f);
-        if (!skipPresent)
+        if (doPresent)
         {
             if (ps2host::gpuPresent())
                 ps2host::presentFramePacket(hostLatch.packet, freshField);
             else
                 ps2host::presentPixels(hostLatch.pixels.data(), hostLatch.width, hostLatch.width, hostLatch.height, freshField);
+            lastHostPresentTime = nowSteady;
         }
-        ps2host::waitNextFrame();
+        if (unlimitedTurbo)
+        {
+            if (!freshField)
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+        else
+        {
+            ps2host::waitNextFrame();
+        }
 #else
         uint32_t presentWidth = FB_WIDTH;
         uint32_t presentHeight = DEFAULT_DISPLAY_HEIGHT;

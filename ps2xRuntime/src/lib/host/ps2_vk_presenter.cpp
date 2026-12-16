@@ -3025,7 +3025,11 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
     std::vector<VkPresentModeKHR> modes(count);
     p.vk.vkGetPhysicalDeviceSurfacePresentModesKHR(p.physicalDevice, p.surface, &count, modes.data());
     auto has = [&](VkPresentModeKHR mode) { return std::find(modes.begin(), modes.end(), mode) != modes.end(); };
-    if (has(VK_PRESENT_MODE_MAILBOX_KHR))
+    const char *turboEnv = std::getenv("PS2X_TURBO");
+    const bool preferImmediate = turboEnv && turboEnv[0] == '1';
+    if (preferImmediate && has(VK_PRESENT_MODE_IMMEDIATE_KHR))
+        p.unsyncedMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+    else if (has(VK_PRESENT_MODE_MAILBOX_KHR))
         p.unsyncedMode = VK_PRESENT_MODE_MAILBOX_KHR;
     else if (has(VK_PRESENT_MODE_IMMEDIATE_KHR))
         p.unsyncedMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
