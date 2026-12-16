@@ -1330,6 +1330,16 @@ void GSVulkanBackend::SetHostInstanceExtensions(std::vector<std::string> extensi
     hostInstanceExtensions() = std::move(extensions);
 }
 
+const std::vector<std::string> &GSVulkanBackend::GetHostInstanceExtensions()
+{
+    return hostInstanceExtensions();
+}
+
+const std::vector<std::string> &ps2gsGetHostVulkanInstanceExtensions()
+{
+    return hostInstanceExtensions();
+}
+
 std::unique_ptr<GSVulkanBackend> GSVulkanBackend::CreateIfAvailable(std::string *outReason)
 {
     auto backend = std::make_unique<GSVulkanBackend>();

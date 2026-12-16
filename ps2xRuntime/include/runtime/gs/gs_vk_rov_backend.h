@@ -1,0 +1,91 @@
+#pragma once
+
+#include "runtime/gs/gs_backend.h"
+#include "runtime/gs/gs_cpu_backend.h"
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace ps2::gs_vk
+{
+    class VkGsRenderer;
+}
+
+class GSVkRovBackend final : public GSRasterBackend
+{
+public:
+    GSVkRovBackend();
+    ~GSVkRovBackend() override;
+
+    GSVkRovBackend(const GSVkRovBackend &) = delete;
+    GSVkRovBackend &operator=(const GSVkRovBackend &) = delete;
+
+    static std::unique_ptr<GSVkRovBackend> CreateIfAvailable(std::string *outReason = nullptr);
+
+    const std::string &deviceName() const { return m_deviceName; }
+
+    void Initialize(uint8_t *vram, uint32_t vramSize) override;
+    void Reset() override;
+
+    void Submit(const GSPrimitiveBatch &batch) override;
+    void LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut) override;
+    void BeginTransfer(const GSTransferCommand &command) override;
+    void UploadImage(const uint8_t *data, uint32_t sizeBytes) override;
+
+    void Flush() override;
+    void TextureFlush() override;
+    void Sync(GSSyncReason reason) override;
+    PresentationFrame Present(const GSPresentationRequest &request) override;
+    bool PresentGpu(const GSPresentationRequest &request, GSGpuFrame &out) override;
+    const GSHostGpuContext *HostGpuContext() const override;
+
+    bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
+    uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;
+
+    uint32_t ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const override;
+    void WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value) override;
+    void SnapshotVram(std::vector<uint8_t> &out) const override;
+    GSTransferSnapshot GetTransferSnapshot() const override;
+    void stateIo(ps2x::state::Archive &ar) override;
+
+    void SetRenderScale(uint32_t scale, GSScaleMode mode) override;
+    uint32_t RenderScale() const override { return m_scale.load(std::memory_order_relaxed); }
+    bool HardwareRasterAvailable() const override { return true; }
+
+    void SetTextureFilter(GSTexFilter filter, uint32_t anisotropy) override
+    {
+        m_texFilter = filter;
+        m_texAnisotropy = anisotropy;
+    }
+    GSTexFilter TextureFilter() const override { return m_texFilter; }
+    uint32_t TextureAnisotropy() const override { return m_texAnisotropy; }
+
+private:
+    bool initRenderer(std::string *outReason);
+    void flushPendingHostUpload();
+    void logTelemetry(bool force = false);
+
+    std::unique_ptr<ps2::gs_vk::VkGsRenderer> m_renderer;
+    GSCpuBackend m_cpuMirror;
+    GSHostGpuContext m_hostContext{};
+    std::string m_deviceName;
+
+    uint8_t *m_vram = nullptr;
+    uint32_t m_vramSize = 0;
+    std::atomic<uint32_t> m_scale{1u};
+    GSTexFilter m_texFilter = GSTexFilter::Ps2;
+    uint32_t m_texAnisotropy = 1u;
+    bool m_useShadowFloat = false;
+    bool m_validationEnabled = false;
+
+    GSTransferCommand m_activeTransfer{};
+    std::vector<uint8_t> m_uploadAccum;
+    uint32_t m_expectedUploadBytes = 0;
+
+    uint32_t m_lastDispW = 512u;
+    uint32_t m_lastDispH = 448u;
+    uint64_t m_presentCount = 0;
+};

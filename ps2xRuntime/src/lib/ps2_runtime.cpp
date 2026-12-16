@@ -8,6 +8,7 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/gs/gs_frontend.h"
 #include "runtime/gs/gs_vulkan_backend.h"
+#include "runtime/gs/gs_vk_rov_backend.h"
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_pacing.h"
@@ -796,12 +797,32 @@ bool PS2Runtime::syncCoreSubsystems()
     {
 #if PS2X_HOST_RAYLIB
         const char *backendEnv = std::getenv("PS2X_GS_BACKEND");
-        const bool forceCpu = backendEnv && (std::strcmp(backendEnv, "cpu") == 0 || std::strcmp(backendEnv, "CPU") == 0);
+        const std::string backend = (backendEnv && *backendEnv) ? std::string(backendEnv) : std::string("vulkan");
 #else
         const std::string backend = ps2cfg::envString("PS2X_GS_BACKEND", "gs.backend", "vulkan");
-        const bool forceCpu = backend == "cpu" || backend == "CPU";
 #endif
-        if (!forceCpu)
+        const bool forceCpu = (backend == "cpu" || backend == "CPU");
+        const bool wantVkRov = (backend == "vk_rov" || backend == "VK_ROV");
+        if (wantVkRov)
+        {
+            std::string rovReason;
+            if (auto rovBackend = GSVkRovBackend::CreateIfAvailable(&rovReason))
+            {
+                m_gs.setRasterBackend(std::move(rovBackend));
+            }
+            else
+            {
+                std::fprintf(stderr, "[GS] vk_rov unavailable (%s); falling back to legacy vulkan\n", rovReason.c_str());
+                std::string vkReason;
+                if (auto vkBackend = GSVulkanBackend::CreateIfAvailable(&vkReason))
+                {
+                    std::fprintf(stderr, "[GS] backend=vulkan (%s)\n", vkBackend->deviceName().c_str());
+                    vkBackend->SetMovieActiveChecker([]() { return ps2_stubs::mpegPresentationHeight() != 0u; });
+                    m_gs.setRasterBackend(std::move(vkBackend));
+                }
+            }
+        }
+        else if (!forceCpu)
         {
             std::string vkReason;
             if (auto vkBackend = GSVulkanBackend::CreateIfAvailable(&vkReason))

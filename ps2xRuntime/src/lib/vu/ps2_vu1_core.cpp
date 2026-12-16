@@ -158,7 +158,7 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
     } bridge{this, vuData, dataSize, &gs, memory};
 
     ctx.xgkick_user = &bridge;
-    ctx.on_xgkick = [](void *user, const ps2::vu1::VU1Context &, uint16_t kickAddr) {
+    ctx.on_xgkick = [](void *user, const ps2::vu1::VU1Context &vuCtx, uint16_t kickAddr) {
         auto *b = static_cast<XgkickBridge *>(user);
         const uint32_t dataMask = b->dataSize - 1u;
         const uint32_t sourceAddress = (static_cast<uint32_t>(kickAddr & 0x3FFu) * 16u) & dataMask;
@@ -200,6 +200,44 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
         if (!validPacket || copiedBytes == 0u)
             return;
 
+        static const bool shadowFloatOn = [] {
+            const char *v = std::getenv("PS2X_VU1_SHADOW_FLOAT");
+            return v && v[0] == '1';
+        }();
+        bool pushedShadowSources = false;
+        if (shadowFloatOn && b->gs)
+        {
+            uint64_t anyShadow = 0u;
+            for (uint64_t m : vuCtx.shadow_mask)
+                anyShadow |= m;
+            if (anyShadow != 0u)
+            {
+                const auto parsed = ps2::vu1::parse_xgkick_stream(vuCtx, kickAddr, 64u);
+                if (!parsed.vertices.empty())
+                {
+                    thread_local std::vector<GSVertexSource> s_shadowSources;
+                    s_shadowSources.clear();
+                    s_shadowSources.reserve(parsed.vertices.size());
+                    for (const auto &v : parsed.vertices)
+                    {
+                        GSVertexSource src{};
+                        src.pos[0] = v.x;
+                        src.pos[1] = v.y;
+                        src.pos[2] = v.z;
+                        src.screenX16 = static_cast<uint16_t>(std::clamp<long>(std::lround(v.x * 16.0f), 0L, 65535L));
+                        src.screenY16 = static_cast<uint16_t>(std::clamp<long>(std::lround(v.y * 16.0f), 0L, 65535L));
+                        src.kind = GSVertexSourceKind::Vu1ShadowFloat;
+                        s_shadowSources.push_back(src);
+                    }
+                    if (!s_shadowSources.empty())
+                    {
+                        b->gs->setVu1KickSources(s_shadowSources.data(), s_shadowSources.size());
+                        pushedShadowSources = true;
+                    }
+                }
+            }
+        }
+
         const uint8_t *pkt = b->vuData + sourceAddress;
         if (sourceAddress + copiedBytes > b->dataSize)
         {
@@ -220,6 +258,9 @@ bool VU1Interpreter::tryRunAot(const uint8_t *vuCode, uint32_t codeSize,
             b->memory->submitGifPacket(GifPathId::Path1, pkt, copiedBytes);
         else if (b->gs)
             b->gs->processGIFPacket(pkt, copiedBytes);
+
+        if (pushedShadowSources && b->gs)
+            b->gs->clearVu1KickSources();
     };
 
     kernel->fn(ctx);

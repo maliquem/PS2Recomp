@@ -291,6 +291,7 @@ enum class GSVertexSourceKind : uint8_t
     Vu1World = 1,
     Vu1Skinned = 2,
     Vu1Fx = 3,
+    Vu1ShadowFloat = 4,
 };
 
 struct GSVertexSource

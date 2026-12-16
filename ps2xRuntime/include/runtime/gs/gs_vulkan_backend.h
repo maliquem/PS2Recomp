@@ -44,6 +44,7 @@ public:
     // Instance extensions a windowed host needs for its surface (from SDL). Set before CreateIfAvailable;
     // when non-empty the device also enables VK_KHR_swapchain so the host can present from it.
     static void SetHostInstanceExtensions(std::vector<std::string> extensions);
+    static const std::vector<std::string> &GetHostInstanceExtensions();
 
     void Initialize(uint8_t *vram, uint32_t vramSize) override;
     uint64_t CpuFallbackSyncsForTests() const { return m_cpuSyncs; }
