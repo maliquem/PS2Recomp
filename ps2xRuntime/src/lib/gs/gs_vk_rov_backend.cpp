@@ -7,6 +7,7 @@
 #if defined(PS2X_HAS_RECOMP_ENGINE)
 #include "common/spsc_queue.hpp"
 #include "gs_vk/vk_gs_renderer.hpp"
+#include "gs_vk/vram_page_tracker.hpp"
 #endif
 
 #if defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
@@ -59,6 +60,64 @@ namespace
         default:
             return 4u;
         }
+    }
+
+    std::bitset<512> allVramPages() noexcept
+    {
+        std::bitset<512> bits;
+        bits.set();
+        return bits;
+    }
+
+    std::bitset<512> rectVramPages(uint32_t bp, uint32_t bw, uint32_t psm,
+                                   uint32_t ax, uint32_t ay, uint32_t rrw, uint32_t rrh) noexcept
+    {
+        std::bitset<512> bits;
+        if (rrw == 0u || rrh == 0u)
+            return bits;
+#if defined(PS2X_HAS_RECOMP_ENGINE)
+        const auto range = ps2::gs::VramBlockTracker::compute_surface_range(
+            bp, std::max<uint32_t>(bw, 1u), psm, ax + rrw, ay + rrh);
+        if (range.block_count == 0u)
+            return bits;
+        const uint32_t count = std::min<uint32_t>(range.block_count, 16384u);
+        for (uint32_t i = 0u; i < count; i += 32u)
+            bits.set(((static_cast<uint32_t>(range.first_block) + i) >> 5u) & 511u);
+        bits.set(((static_cast<uint32_t>(range.first_block) + count - 1u) >> 5u) & 511u);
+#else
+        (void)bp; (void)bw; (void)psm; (void)ax; (void)ay;
+        bits.set();
+#endif
+        return bits;
+    }
+
+    bool isLinearPageStreamCt32(const GSTransferCommand &cmd) noexcept
+    {
+        const auto &bb = cmd.bitbltbuf;
+        const auto &tp = cmd.trxpos;
+        const auto &tr = cmd.trxreg;
+        if (bb.sbw != 1u || bb.dbw != 1u || tp.ssax != 0u || tp.ssay != 0u || tp.dsax != 0u || tp.dsay != 0u)
+            return false;
+        if (tr.rrw != 64u || tr.rrh < 32u || (tr.rrh % 32u) != 0u)
+            return false;
+        if ((bb.spsm & 0x3Fu) != GS_PSM_CT32 || (bb.dpsm & 0x3Fu) != GS_PSM_CT32)
+            return false;
+        if ((bb.sbp & 31u) != 0u || (bb.dbp & 31u) != 0u)
+            return false;
+        const uint32_t np = tr.rrh / 32u;
+        if (np == 0u || np > 256u)
+            return false;
+        const uint32_t sp = (bb.sbp >> 5u) & 511u;
+        const uint32_t dp = (bb.dbp >> 5u) & 511u;
+        return ((dp - sp) & 511u) >= np && ((sp - dp) & 511u) >= np;
+    }
+
+    bool isNoopLocalToLocal(const GSTransferCommand &cmd) noexcept
+    {
+        const auto &bb = cmd.bitbltbuf;
+        const auto &tp = cmd.trxpos;
+        return bb.sbp == bb.dbp && bb.sbw == bb.dbw && bb.spsm == bb.dpsm &&
+               tp.ssax == tp.dsax && tp.ssay == tp.dsay;
     }
 
     void decodeDisplayMode(const GSPresentationRequest &req,
@@ -744,6 +803,7 @@ void GSVkRovBackend::Initialize(uint8_t *vram, uint32_t vramSize)
         m_vram = vram;
         m_vramSize = vramSize;
         m_cpuMirror.Initialize(vram, vramSize);
+        resetLazyCpuState();
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
         if (m_renderer && m_renderer->is_initialized() && vram && vramSize > 0u)
         {
@@ -765,6 +825,7 @@ void GSVkRovBackend::Reset()
         m_uploadAccum.clear();
         m_expectedUploadBytes = 0u;
         m_activeTransfer = {};
+        resetLazyCpuState();
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
         if (m_renderer && m_renderer->is_initialized())
         {
@@ -801,8 +862,108 @@ void GSVkRovBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
         exec();
 }
 
+void GSVkRovBackend::resetLazyCpuState()
+{
+    m_cpuStalePages.reset();
+    m_transferState = {};
+    m_cpuTransferDirty = false;
+    m_pendingClut = {};
+    m_shadowClutCbp = {};
+    m_shadowClutCbpKnown = {};
+    m_clutLoadSeq = 0u;
+}
+
+void GSVkRovBackend::materializeCpuVram(const std::bitset<512> &needPages) const
+{
+    flushPendingHostUpload();
+    if (!(m_cpuStalePages & needPages).any())
+        return;
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (!m_vram || m_vramSize == 0u || !m_renderer || !m_renderer->is_initialized())
+        return;
+    m_readbackScratch.resize(m_vramSize);
+    if (!m_renderer->download_vram_raw(m_readbackScratch.data(), m_vramSize))
+        return;
+    for (size_t p = 0u; p < 512u; ++p)
+    {
+        if (!m_cpuStalePages.test(p))
+            continue;
+        const size_t ofs = p * 8192u;
+        if (ofs >= m_vramSize)
+            break;
+        const size_t len = std::min<size_t>(8192u, m_vramSize - ofs);
+        std::memcpy(m_vram + ofs, m_readbackScratch.data() + ofs, len);
+    }
+    m_cpuStalePages.reset();
+    ++m_vramReadbacks;
+#endif
+}
+
+void GSVkRovBackend::syncPendingClutToMirror()
+{
+    std::array<PendingClutLoad, 3> ordered{};
+    size_t count = 0u;
+    for (const auto &entry : m_pendingClut)
+    {
+        if (entry.valid)
+            ordered[count++] = entry;
+    }
+    if (count == 0u)
+        return;
+    std::sort(ordered.begin(), ordered.begin() + static_cast<std::ptrdiff_t>(count),
+              [](const PendingClutLoad &a, const PendingClutLoad &b) { return a.seq < b.seq; });
+    for (size_t i = 0u; i < count; ++i)
+        m_cpuMirror.LoadClut(ordered[i].tex0, ordered[i].texclut);
+    m_pendingClut = {};
+}
+
 void GSVkRovBackend::loadClutImpl(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_renderer && m_renderer->is_initialized())
+    {
+        const uint8_t psm = tex0.psm & 0x3Fu;
+        const bool indexed = (psm == GS_PSM_T8 || psm == GS_PSM_T8H ||
+                              psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH);
+        if (!indexed)
+            return;
+        size_t slot = 3u;
+        switch (tex0.cld)
+        {
+        case 1u:
+            slot = 2u;
+            break;
+        case 2u:
+            m_shadowClutCbp[0] = tex0.cbp;
+            m_shadowClutCbpKnown[0] = true;
+            slot = 0u;
+            break;
+        case 3u:
+            m_shadowClutCbp[1] = tex0.cbp;
+            m_shadowClutCbpKnown[1] = true;
+            slot = 1u;
+            break;
+        case 4u:
+            if (m_shadowClutCbpKnown[0] && m_shadowClutCbp[0] == tex0.cbp)
+                return;
+            m_shadowClutCbp[0] = tex0.cbp;
+            m_shadowClutCbpKnown[0] = true;
+            slot = 0u;
+            break;
+        case 5u:
+            if (m_shadowClutCbpKnown[1] && m_shadowClutCbp[1] == tex0.cbp)
+                return;
+            m_shadowClutCbp[1] = tex0.cbp;
+            m_shadowClutCbpKnown[1] = true;
+            slot = 1u;
+            break;
+        default:
+            return;
+        }
+        m_pendingClut[slot] = PendingClutLoad{tex0, texclut, ++m_clutLoadSeq, true};
+        return;
+    }
+#endif
     m_cpuMirror.LoadClut(tex0, texclut);
 }
 
@@ -822,7 +983,7 @@ void GSVkRovBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut
     loadClutImpl(tex0, texclut);
 }
 
-void GSVkRovBackend::flushPendingHostUpload()
+void GSVkRovBackend::flushPendingHostUpload() const
 {
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (!m_uploadAccum.empty() && m_renderer && m_renderer->is_initialized() && m_activeTransfer.direction == 0u)
@@ -837,9 +998,12 @@ void GSVkRovBackend::flushPendingHostUpload()
             {
                 m_uploadAccum.resize(m_expectedUploadBytes, 0u);
             }
-            (void)m_renderer->upload_vram_swizzled(
-                bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay, tr.rrw, tr.rrh,
-                m_uploadAccum.data(), m_uploadAccum.size());
+            if (m_renderer->upload_vram_swizzled(
+                    bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay, tr.rrw, tr.rrh,
+                    m_uploadAccum.data(), m_uploadAccum.size()))
+            {
+                m_cpuStalePages |= rectVramPages(bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay, tr.rrw, tr.rrh);
+            }
         }
     }
 #endif
@@ -850,8 +1014,16 @@ void GSVkRovBackend::flushPendingHostUpload()
 void GSVkRovBackend::beginTransferImpl(const GSTransferCommand &command)
 {
     flushPendingHostUpload();
-    m_cpuMirror.BeginTransfer(command);
     m_activeTransfer = command;
+    const uint32_t totalPx32 = static_cast<uint32_t>(command.trxreg.rrw) * static_cast<uint32_t>(command.trxreg.rrh);
+    m_transferState = GSTransferSnapshot{
+        command.trxpos.dsax, command.trxpos.dsay, totalPx32, 0u, command.direction, 0u};
+
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    const bool hasGpu = (m_renderer && m_renderer->is_initialized());
+#else
+    const bool hasGpu = false;
+#endif
 
     if (command.direction == 0u)
     {
@@ -862,21 +1034,82 @@ void GSVkRovBackend::beginTransferImpl(const GSTransferCommand &command)
         m_uploadAccum.clear();
         if (m_expectedUploadBytes > 0u && m_expectedUploadBytes <= 8u * 1024u * 1024u)
             m_uploadAccum.reserve(m_expectedUploadBytes);
+        if (hasGpu)
+        {
+            m_cpuTransferDirty = true;
+        }
+        else
+        {
+            m_cpuMirror.BeginTransfer(command);
+            m_transferState = m_cpuMirror.GetTransferSnapshot();
+        }
+    }
+    else if (command.direction == 1u)
+    {
+        const auto &bb = command.bitbltbuf;
+        const auto &tp = command.trxpos;
+        const auto &tr = command.trxreg;
+        materializeCpuVram(rectVramPages(bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay, tr.rrw, tr.rrh));
+        m_cpuMirror.BeginTransfer(command);
+        m_transferState = m_cpuMirror.GetTransferSnapshot();
+        m_cpuTransferDirty = false;
     }
     else if (command.direction == 2u)
     {
-#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-        if (m_renderer && m_renderer->is_initialized())
+        const auto &bb = command.bitbltbuf;
+        const auto &tp = command.trxpos;
+        const auto &tr = command.trxreg;
+        if (totalPx32 == 0u || isNoopLocalToLocal(command))
         {
-            const auto &bb = command.bitbltbuf;
-            const auto &tp = command.trxpos;
-            const auto &tr = command.trxreg;
+            m_transferState.copiedPixels = totalPx32;
+            m_transferState.direction = 3u;
+            m_cpuTransferDirty = true;
+            return;
+        }
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+        if (hasGpu && isLinearPageStreamCt32(command))
+        {
+            if (m_renderer->copy_vram_local_to_local(
+                    bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay,
+                    bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay,
+                    tr.rrw, tr.rrh))
+            {
+                m_cpuStalePages |= rectVramPages(bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay, tr.rrw, tr.rrh);
+                m_transferState.copiedPixels = totalPx32;
+                m_transferState.direction = 3u;
+                m_cpuTransferDirty = true;
+                return;
+            }
+        }
+#endif
+        if (hasGpu)
+            materializeCpuVram(allVramPages());
+        m_cpuMirror.BeginTransfer(command);
+        m_transferState = m_cpuMirror.GetTransferSnapshot();
+        m_cpuTransferDirty = false;
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+        if (hasGpu)
+        {
+            if (m_vram && m_vramSize > 0u)
+                (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
             (void)m_renderer->copy_vram_local_to_local(
                 bb.sbp, bb.sbw, bb.spsm, tp.ssax, tp.ssay,
                 bb.dbp, bb.dbw, bb.dpsm, tp.dsax, tp.dsay,
                 tr.rrw, tr.rrh);
         }
 #endif
+    }
+    else
+    {
+        if (hasGpu)
+        {
+            m_cpuTransferDirty = true;
+        }
+        else
+        {
+            m_cpuMirror.BeginTransfer(command);
+            m_transferState = m_cpuMirror.GetTransferSnapshot();
+        }
     }
 }
 
@@ -898,9 +1131,42 @@ void GSVkRovBackend::BeginTransfer(const GSTransferCommand &command)
 
 void GSVkRovBackend::uploadImageImpl(const uint8_t *data, uint32_t sizeBytes)
 {
-    m_cpuMirror.UploadImage(data, sizeBytes);
-    if (!data || sizeBytes == 0u || m_activeTransfer.direction != 0u)
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (!m_renderer || !m_renderer->is_initialized())
+    {
+        m_cpuMirror.UploadImage(data, sizeBytes);
+        m_transferState = m_cpuMirror.GetTransferSnapshot();
         return;
+    }
+#else
+    m_cpuMirror.UploadImage(data, sizeBytes);
+    m_transferState = m_cpuMirror.GetTransferSnapshot();
+    return;
+#endif
+    if (!data || sizeBytes == 0u || m_activeTransfer.direction != 0u || m_transferState.direction != 0u)
+        return;
+
+    const uint32_t rrw = m_activeTransfer.trxreg.rrw;
+    if (rrw > 0u && m_transferState.totalPixels > 0u)
+    {
+        uint32_t den = 1u;
+        const uint32_t num = bytesPerPixelNumDen(m_activeTransfer.bitbltbuf.dpsm, den);
+        const uint64_t availPx = (static_cast<uint64_t>(sizeBytes) * den) / num;
+        const uint32_t remPx = m_transferState.totalPixels - m_transferState.copiedPixels;
+        const uint32_t stepPx = static_cast<uint32_t>(std::min<uint64_t>(availPx, remPx));
+        m_transferState.copiedPixels += stepPx;
+        if (m_transferState.copiedPixels >= m_transferState.totalPixels)
+        {
+            m_transferState.direction = 3u;
+            m_transferState.totalPixels = 0u;
+        }
+        else
+        {
+            const uint32_t rel = (m_transferState.x - m_activeTransfer.trxpos.dsax) + stepPx;
+            m_transferState.x = m_activeTransfer.trxpos.dsax + (rel % rrw);
+            m_transferState.y += rel / rrw;
+        }
+    }
 
     const size_t oldSz = m_uploadAccum.size();
     if (oldSz + sizeBytes <= 8u * 1024u * 1024u)
@@ -1144,18 +1410,20 @@ void GSVkRovBackend::Sync(GSSyncReason reason)
 
 PresentationFrame GSVkRovBackend::Present(const GSPresentationRequest &request)
 {
+    auto exec = [this, &request] {
+        materializeCpuVram(allVramPages());
+        syncPendingClutToMirror();
+        m_cpuMirror.TextureFlush();
+        return m_cpuMirror.Present(request);
+    };
     if (m_asyncGsEnabled && m_async)
     {
         PresentationFrame frame{};
-        runOnWorkerSync([this, &request, &frame] {
-            flushPendingHostUpload();
-            frame = m_cpuMirror.Present(request);
-        });
+        runOnWorkerSync([&exec, &frame] { frame = exec(); });
         return frame;
     }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    flushPendingHostUpload();
-    return m_cpuMirror.Present(request);
+    return exec();
 }
 
 PresentationFrame GSVkRovBackend::PresentWithCommit(const GSPresentationRequest &request,
@@ -1266,7 +1534,6 @@ bool GSVkRovBackend::ManagesOwnAsyncWorker() const
 
 bool GSVkRovBackend::clearFramebufferImpl(const GSContext &context, uint32_t rgba)
 {
-    m_cpuMirror.ClearFramebuffer(context, rgba);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (m_renderer && m_renderer->is_initialized())
     {
@@ -1301,6 +1568,7 @@ bool GSVkRovBackend::clearFramebufferImpl(const GSContext &context, uint32_t rgb
         return true;
     }
 #endif
+    m_cpuMirror.ClearFramebuffer(context, rgba);
     return true;
 }
 
@@ -1323,36 +1591,42 @@ bool GSVkRovBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
 
 uint32_t GSVkRovBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
+    auto exec = [this, dst, maxBytes] {
+        const uint32_t res = m_cpuMirror.ConsumeLocalToHostBytes(dst, maxBytes);
+        m_transferState = m_cpuMirror.GetTransferSnapshot();
+        return res;
+    };
     if (m_asyncGsEnabled && m_async)
     {
         uint32_t res = 0u;
-        runOnWorkerSync([this, dst, maxBytes, &res] {
-            res = m_cpuMirror.ConsumeLocalToHostBytes(dst, maxBytes);
-        });
+        runOnWorkerSync([&exec, &res] { res = exec(); });
         return res;
     }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    return m_cpuMirror.ConsumeLocalToHostBytes(dst, maxBytes);
+    return exec();
 }
 
 uint32_t GSVkRovBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
+    auto exec = [this, psm, base, bw, x, y] {
+        materializeCpuVram(rectVramPages(base, bw, psm, x, y, 1u, 1u));
+        return m_cpuMirror.ReadVram(psm, base, bw, x, y);
+    };
     if (m_asyncGsEnabled && m_async)
     {
         uint32_t res = 0u;
-        runOnWorkerSync([this, psm, base, bw, x, y, &res] {
-            res = m_cpuMirror.ReadVram(psm, base, bw, x, y);
-        });
+        runOnWorkerSync([&exec, &res] { res = exec(); });
         return res;
     }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    return m_cpuMirror.ReadVram(psm, base, bw, x, y);
+    return exec();
 }
 
 void GSVkRovBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
     auto exec = [&] {
         std::lock_guard<std::recursive_mutex> lk(m_mutex);
+        materializeCpuVram(allVramPages());
         m_cpuMirror.WriteVram(psm, base, bw, x, y, value);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
         if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
@@ -1369,13 +1643,17 @@ void GSVkRovBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_
 
 void GSVkRovBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
+    auto exec = [this, &out] {
+        materializeCpuVram(allVramPages());
+        m_cpuMirror.SnapshotVram(out);
+    };
     if (m_asyncGsEnabled && m_async)
     {
-        runOnWorkerSync([this, &out] { m_cpuMirror.SnapshotVram(out); });
+        runOnWorkerSync(exec);
         return;
     }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    m_cpuMirror.SnapshotVram(out);
+    exec();
 }
 
 GSTransferSnapshot GSVkRovBackend::GetTransferSnapshot() const
@@ -1383,29 +1661,44 @@ GSTransferSnapshot GSVkRovBackend::GetTransferSnapshot() const
     if (m_asyncGsEnabled && m_async)
     {
         GSTransferSnapshot snap{};
-        runOnWorkerSync([this, &snap] { snap = m_cpuMirror.GetTransferSnapshot(); });
+        runOnWorkerSync([this, &snap] { snap = m_transferState; });
         return snap;
     }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    return m_cpuMirror.GetTransferSnapshot();
+    return m_transferState;
 }
 
 void GSVkRovBackend::stateIo(ps2x::state::Archive &ar)
 {
     auto exec = [&] {
         std::lock_guard<std::recursive_mutex> lk(m_mutex);
+        if (!ar.loading())
+        {
+            materializeCpuVram(allVramPages());
+            syncPendingClutToMirror();
+            if (m_cpuTransferDirty)
+            {
+                GSTransferCommand done = m_activeTransfer;
+                done.direction = m_transferState.direction;
+                if (done.direction != 1u && done.direction != 2u)
+                    m_cpuMirror.BeginTransfer(done);
+                m_cpuTransferDirty = false;
+            }
+        }
         m_cpuMirror.stateIo(ar);
         // Match GSVulkanBackend::stateIo layout so savestates captured with legacy Vulkan load cleanly.
         std::array<uint8_t, 512u * sizeof(uint16_t)> clut{};
         std::array<uint32_t, 2> clutCbp{};
         GSTransferCommand transfer = m_activeTransfer;
-        GSTransferSnapshot transferState = m_cpuMirror.GetTransferSnapshot();
+        GSTransferSnapshot transferState = m_transferState;
         ar(clut, clutCbp, transfer, transferState);
         if (ar.loading())
         {
             m_activeTransfer = transfer;
             m_uploadAccum.clear();
             m_expectedUploadBytes = 0u;
+            resetLazyCpuState();
+            m_transferState = m_cpuMirror.GetTransferSnapshot();
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
             if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
             {
@@ -1432,7 +1725,7 @@ void GSVkRovBackend::logTelemetry(bool force)
     const uint64_t asyncWake = m_async ? m_async->wakeups.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncBp = m_async ? m_async->backpressure.load(std::memory_order_relaxed) : 0u;
     std::fprintf(stderr,
-                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rp=%llu seg=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
+                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rp=%llu seg=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu vram_rb=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
                  static_cast<unsigned long long>(m_presentCount),
                  t.rov_gpu_ms,
                  t.uber_batch_coalescence,
@@ -1446,6 +1739,7 @@ void GSVkRovBackend::logTelemetry(bool force)
                  static_cast<unsigned long long>(t.rtt_hits),
                  static_cast<unsigned long long>(t.tex_cache_hits),
                  static_cast<unsigned long long>(t.tex_cache_misses),
+                 static_cast<unsigned long long>(m_vramReadbacks),
                  static_cast<unsigned long long>(asyncEnq),
                  static_cast<unsigned long long>(asyncWake),
                  static_cast<unsigned long long>(asyncBp),
