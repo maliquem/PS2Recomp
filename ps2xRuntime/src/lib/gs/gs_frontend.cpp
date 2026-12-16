@@ -117,10 +117,6 @@ namespace
     bool gsAsyncEnabled()
     {
         static const bool on = [] {
-            const char *asyncGs = std::getenv("PS2X_ASYNC_GS");
-            const char *be = std::getenv("PS2X_GS_BACKEND");
-            if (asyncGs && asyncGs[0] == '1' && be && std::strcmp(be, "vk_rov") == 0)
-                return false; // GSVkRovBackend gerencia sua própria thread SPSC lock-free
             const char *v = std::getenv("PS2X_GS_ASYNC");
             return !(v && *v == '0');
         }();
@@ -701,7 +697,7 @@ namespace
 
     void startAsyncForGs(GS *gs, const GSRasterBackend *backend)
     {
-        if (!gsAsyncEnabled() || !backend || !backend->HostGpuContext())
+        if (!gsAsyncEnabled() || !backend || !backend->HostGpuContext() || backend->ManagesOwnAsyncWorker())
             return;
         auto w = std::make_shared<GsAsyncWorker>(gs, backend);
         std::lock_guard<std::mutex> lk(g_asyncRegistryMtx);

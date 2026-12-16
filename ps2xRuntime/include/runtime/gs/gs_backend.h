@@ -156,6 +156,8 @@ public:
         return PresentGpu(request, out);
     }
     virtual const GSHostGpuContext *HostGpuContext() const { return nullptr; }
+    // True when the backend runs its own internal async worker and GSFrontend must not wrap it in GsAsyncWorker.
+    virtual bool ManagesOwnAsyncWorker() const { return false; }
 
     virtual bool ClearFramebuffer(const GSContext &context, uint32_t rgba) = 0;
     virtual uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) = 0;

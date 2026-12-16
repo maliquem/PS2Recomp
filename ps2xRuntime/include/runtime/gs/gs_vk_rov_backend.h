@@ -49,6 +49,9 @@ public:
     bool PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
                               CommitCallback onCommitted, void *commitCtx) override;
     const GSHostGpuContext *HostGpuContext() const override;
+    // When PS2X_ASYNC_GS=1 is active, Submit/LoadClut/BeginTransfer/UploadImage/ClearFramebuffer/TextureFlush
+    // follow a strict single-producer contract (serialized by GS::m_stateMutex on the EE thread).
+    bool ManagesOwnAsyncWorker() const override;
 
     bool ClearFramebuffer(const GSContext &context, uint32_t rgba) override;
     uint32_t ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes) override;

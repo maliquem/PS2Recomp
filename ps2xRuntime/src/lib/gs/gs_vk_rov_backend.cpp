@@ -21,11 +21,13 @@ namespace ps2gs_internal
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <type_traits>
 
 namespace
@@ -199,7 +201,7 @@ struct GSVkRovBackend::AsyncState
     static constexpr std::size_t kQueueCap = 8192u;
     static constexpr uint32_t kArenaSize = 16u * 1024u * 1024u;
     static constexpr uint32_t kArenaMask = kArenaSize - 1u;
-    static constexpr int kMaxSpin = 64;
+    static constexpr int kMaxSpin = 16;
 
     enum class CmdKind : uint8_t
     {
@@ -211,6 +213,12 @@ struct GSVkRovBackend::AsyncState
         TextureFlush,
     };
 
+    struct ClutPayload
+    {
+        GSTex0Reg tex0;
+        GSTexClutReg texclut;
+    };
+
     struct AsyncCmd
     {
         CmdKind kind = CmdKind::Submit;
@@ -218,15 +226,12 @@ struct GSVkRovBackend::AsyncState
         uint32_t u1 = 0u;
         union Payload
         {
+            uint8_t empty;
             GSPrimitiveBatch batch;
             GSTransferCommand transfer;
-            struct
-            {
-                GSTex0Reg tex0;
-                GSTexClutReg texclut;
-            } clut;
+            ClutPayload clut;
             GSContext clearCtx;
-            Payload() noexcept {}
+            Payload() noexcept : empty(0u) {}
         } p;
     };
     static_assert(std::is_trivially_copyable_v<AsyncCmd>,
@@ -238,6 +243,7 @@ struct GSVkRovBackend::AsyncState
 
     alignas(64) std::atomic<uint64_t> arenaWrite{0u};
     alignas(64) std::atomic<uint64_t> arenaRead{0u};
+    alignas(64) std::atomic<uint64_t> published{0u};
 
     alignas(64) std::atomic<uint32_t> workerSleeping{0u};
     std::mutex wakeMtx;
@@ -253,14 +259,29 @@ struct GSVkRovBackend::AsyncState
     std::mutex ctrlMtx;
     std::condition_variable ctrlDoneCv;
     const std::function<void()> *ctrlFn = nullptr;
+    uint64_t ctrlTarget = 0u;
+    std::exception_ptr ctrlException;
     bool ctrlDone = false;
 
     std::atomic<bool> stop{false};
     std::thread worker;
 
-    alignas(64) std::atomic<uint64_t> enqueued{0u};
     alignas(64) std::atomic<uint64_t> wakeups{0u};
     alignas(64) std::atomic<uint64_t> backpressure{0u};
+#ifndef NDEBUG
+    std::atomic<uint32_t> producerActive{0u};
+    struct ProducerGuard
+    {
+        std::atomic<uint32_t> &flag;
+        explicit ProducerGuard(std::atomic<uint32_t> &f) noexcept : flag(f)
+        {
+            const uint32_t prev = flag.exchange(1u, std::memory_order_acq_rel);
+            assert(prev == 0u && "GSVkRovBackend SPSC single-producer contract violated");
+            (void)prev;
+        }
+        ~ProducerGuard() noexcept { flag.store(0u, std::memory_order_release); }
+    };
+#endif
 
     void wakeWorkerIfSleeping() noexcept
     {
@@ -283,12 +304,21 @@ struct GSVkRovBackend::AsyncState
         }
     }
 
+    void publishPushed() noexcept
+    {
+        const uint64_t n = published.load(std::memory_order_relaxed) + 1u;
+        published.store(n, std::memory_order_release);
+        wakeWorkerIfSleeping();
+    }
+
     void enqueueCmd(const AsyncCmd &cmd)
     {
-        enqueued.fetch_add(1u, std::memory_order_relaxed);
+#ifndef NDEBUG
+        ProducerGuard pg(producerActive);
+#endif
         if (queue->try_push(cmd))
         {
-            wakeWorkerIfSleeping();
+            publishPushed();
             return;
         }
         backpressure.fetch_add(1u, std::memory_order_relaxed);
@@ -306,7 +336,8 @@ struct GSVkRovBackend::AsyncState
             else
             {
                 std::unique_lock<std::mutex> lk(spaceMtx);
-                producerWaiting.store(1u, std::memory_order_seq_cst);
+                producerWaiting.store(1u, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (!queue->try_push(cmd))
                 {
                     spaceCv.wait_for(lk, std::chrono::microseconds(200), [this] {
@@ -317,20 +348,22 @@ struct GSVkRovBackend::AsyncState
                 else
                 {
                     producerWaiting.store(0u, std::memory_order_relaxed);
-                    wakeWorkerIfSleeping();
+                    publishPushed();
                     return;
                 }
                 producerWaiting.store(0u, std::memory_order_relaxed);
             }
         }
-        wakeWorkerIfSleeping();
+        publishPushed();
     }
 
     bool enqueueUploadBytes(const uint8_t *data, uint32_t sizeBytes)
     {
         if (sizeBytes > kArenaSize / 2u)
             return false;
-
+#ifndef NDEBUG
+        ProducerGuard pg(producerActive);
+#endif
         const uint64_t w = arenaWrite.load(std::memory_order_relaxed);
         int spins = 0;
         while (kArenaSize - (w - arenaRead.load(std::memory_order_acquire)) < sizeBytes)
@@ -350,7 +383,8 @@ struct GSVkRovBackend::AsyncState
             else
             {
                 std::unique_lock<std::mutex> lk(spaceMtx);
-                producerWaiting.store(1u, std::memory_order_seq_cst);
+                producerWaiting.store(1u, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (kArenaSize - (w - arenaRead.load(std::memory_order_acquire)) < sizeBytes)
                 {
                     spaceCv.wait_for(lk, std::chrono::microseconds(200), [this, w, sizeBytes] {
@@ -373,7 +407,45 @@ struct GSVkRovBackend::AsyncState
         cmd.kind = CmdKind::UploadImage;
         cmd.u0 = off;
         cmd.u1 = sizeBytes;
-        enqueueCmd(cmd);
+        if (queue->try_push(cmd))
+        {
+            publishPushed();
+            return true;
+        }
+        backpressure.fetch_add(1u, std::memory_order_relaxed);
+        wakeWorkerIfSleeping();
+        int qSpins = 0;
+        while (!queue->try_push(cmd))
+        {
+            if (stop.load(std::memory_order_acquire))
+                return true;
+            if (qSpins < kMaxSpin)
+            {
+                cpuPause();
+                ++qSpins;
+            }
+            else
+            {
+                std::unique_lock<std::mutex> lk(spaceMtx);
+                producerWaiting.store(1u, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!queue->try_push(cmd))
+                {
+                    spaceCv.wait_for(lk, std::chrono::microseconds(200), [this] {
+                        return queue->size_approx() < (kQueueCap - 64u) ||
+                               stop.load(std::memory_order_acquire);
+                    });
+                }
+                else
+                {
+                    producerWaiting.store(0u, std::memory_order_relaxed);
+                    publishPushed();
+                    return true;
+                }
+                producerWaiting.store(0u, std::memory_order_relaxed);
+            }
+        }
+        publishPushed();
         return true;
     }
 #endif
@@ -435,7 +507,6 @@ void GSVkRovBackend::startAsyncWorker()
                 }
                 const uint64_t r = a.arenaRead.load(std::memory_order_relaxed);
                 a.arenaRead.store(r + sz, std::memory_order_release);
-                a.wakeProducerIfWaiting();
                 break;
             }
             case AsyncState::CmdKind::ClearFramebuffer:
@@ -448,6 +519,7 @@ void GSVkRovBackend::startAsyncWorker()
         };
 
         AsyncState::AsyncCmd cmd{};
+        uint64_t consumed = 0u;
         int spins = 0;
         for (;;)
         {
@@ -455,12 +527,13 @@ void GSVkRovBackend::startAsyncWorker()
             while (a.queue->try_pop(cmd))
             {
                 execCmd(cmd);
+                ++consumed;
                 ++processed;
                 if ((processed & 31u) == 0u)
                 {
                     a.wakeProducerIfWaiting();
                     if (a.ctrlPending.load(std::memory_order_acquire) != 0u &&
-                        processed >= static_cast<uint32_t>(AsyncState::kQueueCap))
+                        consumed >= a.ctrlTarget)
                     {
                         break;
                     }
@@ -472,13 +545,25 @@ void GSVkRovBackend::startAsyncWorker()
                 spins = 0;
             }
 
-            if (a.ctrlPending.load(std::memory_order_acquire) != 0u)
+            if (a.ctrlPending.load(std::memory_order_acquire) != 0u &&
+                (consumed >= a.ctrlTarget || a.queue->empty()))
             {
+                std::exception_ptr ex;
                 if (a.ctrlFn)
-                    (*a.ctrlFn)();
+                {
+                    try
+                    {
+                        (*a.ctrlFn)();
+                    }
+                    catch (...)
+                    {
+                        ex = std::current_exception();
+                    }
+                }
                 a.ctrlPending.store(0u, std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lk(a.ctrlMtx);
+                    a.ctrlException = ex;
                     a.ctrlDone = true;
                 }
                 a.ctrlDoneCv.notify_one();
@@ -502,10 +587,11 @@ void GSVkRovBackend::startAsyncWorker()
 
             {
                 std::unique_lock<std::mutex> lk(a.wakeMtx);
-                a.workerSleeping.store(1u, std::memory_order_seq_cst);
+                a.workerSleeping.store(1u, std::memory_order_relaxed);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 if (a.queue->empty() &&
-                    a.ctrlPending.load(std::memory_order_seq_cst) == 0u &&
-                    !a.stop.load(std::memory_order_seq_cst))
+                    a.ctrlPending.load(std::memory_order_acquire) == 0u &&
+                    !a.stop.load(std::memory_order_acquire))
                 {
                     a.wakeCv.wait(lk, [&a] {
                         return !a.queue->empty() ||
@@ -550,14 +636,23 @@ void GSVkRovBackend::runOnWorkerSync(const std::function<void()> &fn) const
         fn();
         return;
     }
-    std::lock_guard<std::mutex> callLk(m_async->ctrlCallMtx);
-    std::unique_lock<std::mutex> lk(m_async->ctrlMtx);
-    m_async->ctrlFn = &fn;
-    m_async->ctrlDone = false;
-    m_async->ctrlPending.store(1u, std::memory_order_release);
-    m_async->wakeWorkerIfSleeping();
-    m_async->ctrlDoneCv.wait(lk, [this] { return m_async->ctrlDone; });
-    m_async->ctrlFn = nullptr;
+    std::exception_ptr ex;
+    {
+        std::lock_guard<std::mutex> callLk(m_async->ctrlCallMtx);
+        std::unique_lock<std::mutex> lk(m_async->ctrlMtx);
+        m_async->ctrlFn = &fn;
+        m_async->ctrlTarget = m_async->published.load(std::memory_order_acquire);
+        m_async->ctrlException = nullptr;
+        m_async->ctrlDone = false;
+        m_async->ctrlPending.store(1u, std::memory_order_release);
+        m_async->wakeWorkerIfSleeping();
+        m_async->ctrlDoneCv.wait(lk, [this] { return m_async->ctrlDone; });
+        ex = m_async->ctrlException;
+        m_async->ctrlException = nullptr;
+        m_async->ctrlFn = nullptr;
+    }
+    if (ex)
+        std::rethrow_exception(ex);
 #else
     fn();
 #endif
@@ -685,9 +780,9 @@ void GSVkRovBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
 {
     (void)mode;
     const uint32_t clamped = std::clamp(scale, 1u, 8u);
-    m_scale.store(clamped, std::memory_order_relaxed);
     auto exec = [&] {
         std::lock_guard<std::recursive_mutex> lk(m_mutex);
+        m_scale.store(clamped, std::memory_order_relaxed);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
         if (m_renderer && m_renderer->is_initialized())
         {
@@ -713,8 +808,7 @@ void GSVkRovBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut
     {
         AsyncState::AsyncCmd cmd{};
         cmd.kind = AsyncState::CmdKind::LoadClut;
-        cmd.p.clut.tex0 = tex0;
-        cmd.p.clut.texclut = texclut;
+        cmd.p.clut = AsyncState::ClutPayload{tex0, texclut};
         m_async->enqueueCmd(cmd);
         return;
     }
@@ -1062,7 +1156,7 @@ PresentationFrame GSVkRovBackend::Present(const GSPresentationRequest &request)
 PresentationFrame GSVkRovBackend::PresentWithCommit(const GSPresentationRequest &request,
                                                     CommitCallback onCommitted, void *commitCtx)
 {
-    if (!m_asyncGsEnabled)
+    if (!ManagesOwnAsyncWorker())
         ps2gs_internal::drainAsyncForBackend(this);
     auto frame = Present(request);
     if (onCommitted)
@@ -1073,7 +1167,7 @@ PresentationFrame GSVkRovBackend::PresentWithCommit(const GSPresentationRequest 
 bool GSVkRovBackend::PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
                                           CommitCallback onCommitted, void *commitCtx)
 {
-    if (!m_asyncGsEnabled)
+    if (!ManagesOwnAsyncWorker())
         ps2gs_internal::drainAsyncForBackend(this);
     const bool ok = PresentGpu(request, out);
     if (onCommitted)
@@ -1158,6 +1252,11 @@ bool GSVkRovBackend::PresentGpu(const GSPresentationRequest &request, GSGpuFrame
 const GSHostGpuContext *GSVkRovBackend::HostGpuContext() const
 {
     return m_hostContext.device ? &m_hostContext : nullptr;
+}
+
+bool GSVkRovBackend::ManagesOwnAsyncWorker() const
+{
+    return m_asyncGsEnabled && (m_async != nullptr);
 }
 
 bool GSVkRovBackend::clearFramebufferImpl(const GSContext &context, uint32_t rgba)
@@ -1324,7 +1423,7 @@ void GSVkRovBackend::logTelemetry(bool force)
     if (!m_renderer || (!force && m_presentCount != 25u && (m_presentCount % 60u) != 0u))
         return;
     const auto &t = m_renderer->telemetry();
-    const uint64_t asyncEnq = m_async ? m_async->enqueued.load(std::memory_order_relaxed) : 0u;
+    const uint64_t asyncEnq = m_async ? m_async->published.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncWake = m_async ? m_async->wakeups.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncBp = m_async ? m_async->backpressure.load(std::memory_order_relaxed) : 0u;
     std::fprintf(stderr,
