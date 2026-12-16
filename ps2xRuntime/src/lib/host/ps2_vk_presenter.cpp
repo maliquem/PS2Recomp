@@ -282,6 +282,7 @@ struct VkPresenter::Impl
 
     PresenterFrameSlot frames[kPresenterFrames]{};
     uint32_t curFrame = 0u;
+    bool pipelinedPresent = false;
 
     VkImage scene = VK_NULL_HANDLE;
     VkDeviceMemory sceneMemory = VK_NULL_HANDLE;
@@ -2761,14 +2762,22 @@ struct VkPresenter::Impl
                      VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
     }
 
-    static void flushImGuiTextures(ImDrawData *dd)
+    void flushImGuiTextures(ImDrawData *dd)
     {
         if (!dd || !dd->Textures)
             return;
+        bool drained = false;
         for (ImTextureData *tex : *dd->Textures)
         {
-            if (tex && tex->Status != ImTextureStatus_OK)
-                ImGui_ImplVulkan_UpdateTexture(tex);
+            if (!tex || tex->Status == ImTextureStatus_OK)
+                continue;
+            if (tex->Status == ImTextureStatus_WantDestroy && tex->UnusedFrames > 0 && !drained)
+            {
+                // Skipped-present turbo loops can age UnusedFrames while the other ring slot still samples this texture.
+                waitAllFences();
+                drained = true;
+            }
+            ImGui_ImplVulkan_UpdateTexture(tex);
         }
     }
 
@@ -3033,6 +3042,7 @@ bool VkPresenter::init(SDL_Window *window, const GSHostGpuContext &ctx, bool vsy
     p.queue = static_cast<VkQueue>(ctx.queue);
     p.queueFamily = ctx.queueFamily;
     p.queueLock = ctx.queueLock;
+    p.pipelinedPresent = ctx.pipelinedPresent;
     p.vsync = vsync;
     if (const char *dump = std::getenv("PS2X_PRESENT_DUMP"); dump && *dump)
     {
@@ -3191,7 +3201,12 @@ void VkPresenter::shutdown()
 void VkPresenter::waitFrame()
 {
     if (m && m->device)
-        m->waitAllFences();
+    {
+        if (m->pipelinedPresent)
+            m->waitCurrentSlotFence();
+        else
+            m->waitAllFences();
+    }
 }
 
 void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawData *gameHud)
@@ -3641,7 +3656,7 @@ bool VkPresenter::imguiInit()
     info.Queue = p.queue;
     info.DescriptorPoolSize = 256;
     info.MinImageCount = 2;
-    info.ImageCount = 3; // only paces ImGui's buffer/texture reuse; we keep one frame in flight
+    info.ImageCount = 2u * Impl::kPresenterFrames; // up to 2 RenderDrawData calls/frame (HUD + menu) across kPresenterFrames in flight
     info.PipelineInfoMain.RenderPass = p.renderPass;
     info.PipelineInfoMain.Subpass = 0;
     info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;

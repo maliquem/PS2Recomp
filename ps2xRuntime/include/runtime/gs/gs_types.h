@@ -764,6 +764,7 @@ struct GSHostGpuContext
     void *getInstanceProcAddr = nullptr;
     std::mutex *queueLock = nullptr;
     bool swapchainEnabled = false;
+    bool pipelinedPresent = false;
 };
 
 enum class GSSyncReason : uint8_t

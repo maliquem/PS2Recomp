@@ -794,6 +794,7 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
     m_hostContext.getInstanceProcAddr = reinterpret_cast<void *>(&vkGetInstanceProcAddr);
     m_hostContext.queueLock = &m_renderer->queue_mutex();
     m_hostContext.swapchainEnabled = m_renderer->swapchain_enabled();
+    m_hostContext.pipelinedPresent = true;
 
     if (m_asyncGsEnabled)
         startAsyncWorker();

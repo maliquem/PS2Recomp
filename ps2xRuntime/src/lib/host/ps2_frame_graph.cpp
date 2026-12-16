@@ -461,7 +461,10 @@ namespace ps2vk
         void destroyImage(ImageRes &img)
         {
             if (img.view || img.image || img.memory)
+            {
+                waitBeforeDestroy();
                 ++resourceGen;
+            }
             if (img.view)
                 vk.vkDestroyImageView(device, img.view, nullptr);
             if (img.image)
