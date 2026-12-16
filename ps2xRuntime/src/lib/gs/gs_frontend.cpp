@@ -117,6 +117,10 @@ namespace
     bool gsAsyncEnabled()
     {
         static const bool on = [] {
+            const char *asyncGs = std::getenv("PS2X_ASYNC_GS");
+            const char *be = std::getenv("PS2X_GS_BACKEND");
+            if (asyncGs && asyncGs[0] == '1' && be && std::strcmp(be, "vk_rov") == 0)
+                return false; // GSVkRovBackend gerencia sua própria thread SPSC lock-free
             const char *v = std::getenv("PS2X_GS_ASYNC");
             return !(v && *v == '0');
         }();

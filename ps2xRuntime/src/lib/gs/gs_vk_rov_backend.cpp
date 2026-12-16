@@ -5,7 +5,12 @@
 #include "ps2x/state_archive.h"
 
 #if defined(PS2X_HAS_RECOMP_ENGINE)
+#include "common/spsc_queue.hpp"
 #include "gs_vk/vk_gs_renderer.hpp"
+#endif
+
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
+#include <immintrin.h>
 #endif
 
 const std::vector<std::string> &ps2gsGetHostVulkanInstanceExtensions();
@@ -16,10 +21,12 @@ namespace ps2gs_internal
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace
 {
@@ -175,18 +182,384 @@ namespace
         return out;
     }
 #endif
+
+    inline void cpuPause() noexcept
+    {
+#if defined(__SSE2__) || defined(_M_X64) || defined(_M_IX86)
+        _mm_pause();
+#else
+        std::this_thread::yield();
+#endif
+    }
 } // namespace
+
+struct GSVkRovBackend::AsyncState
+{
+#if defined(PS2X_HAS_RECOMP_ENGINE)
+    static constexpr std::size_t kQueueCap = 8192u;
+    static constexpr uint32_t kArenaSize = 16u * 1024u * 1024u;
+    static constexpr uint32_t kArenaMask = kArenaSize - 1u;
+    static constexpr int kMaxSpin = 64;
+
+    enum class CmdKind : uint8_t
+    {
+        Submit = 0,
+        LoadClut,
+        BeginTransfer,
+        UploadImage,
+        ClearFramebuffer,
+        TextureFlush,
+    };
+
+    struct AsyncCmd
+    {
+        CmdKind kind = CmdKind::Submit;
+        uint32_t u0 = 0u;
+        uint32_t u1 = 0u;
+        union Payload
+        {
+            GSPrimitiveBatch batch;
+            GSTransferCommand transfer;
+            struct
+            {
+                GSTex0Reg tex0;
+                GSTexClutReg texclut;
+            } clut;
+            GSContext clearCtx;
+            Payload() noexcept {}
+        } p;
+    };
+    static_assert(std::is_trivially_copyable_v<AsyncCmd>,
+                  "AsyncCmd must be trivially copyable for lock-free SpscRingQueue");
+
+    std::unique_ptr<ps2::runtime::SpscRingQueue<AsyncCmd, kQueueCap>> queue;
+    std::vector<uint8_t> arena;
+    std::vector<uint8_t> wrapScratch;
+
+    alignas(64) std::atomic<uint64_t> arenaWrite{0u};
+    alignas(64) std::atomic<uint64_t> arenaRead{0u};
+
+    alignas(64) std::atomic<uint32_t> workerSleeping{0u};
+    std::mutex wakeMtx;
+    std::condition_variable wakeCv;
+
+    alignas(64) std::atomic<uint32_t> producerWaiting{0u};
+    std::mutex spaceMtx;
+    std::condition_variable spaceCv;
+
+    // Control mailbox for sync/host calls (keeps SPSC strictly single-producer EE -> GS)
+    alignas(64) std::atomic<uint32_t> ctrlPending{0u};
+    std::mutex ctrlCallMtx;
+    std::mutex ctrlMtx;
+    std::condition_variable ctrlDoneCv;
+    const std::function<void()> *ctrlFn = nullptr;
+    bool ctrlDone = false;
+
+    std::atomic<bool> stop{false};
+    std::thread worker;
+
+    alignas(64) std::atomic<uint64_t> enqueued{0u};
+    alignas(64) std::atomic<uint64_t> wakeups{0u};
+    alignas(64) std::atomic<uint64_t> backpressure{0u};
+
+    void wakeWorkerIfSleeping() noexcept
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (workerSleeping.load(std::memory_order_relaxed) != 0u)
+        {
+            std::lock_guard<std::mutex> lk(wakeMtx);
+            wakeCv.notify_one();
+            wakeups.fetch_add(1u, std::memory_order_relaxed);
+        }
+    }
+
+    void wakeProducerIfWaiting() noexcept
+    {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (producerWaiting.load(std::memory_order_relaxed) != 0u)
+        {
+            std::lock_guard<std::mutex> lk(spaceMtx);
+            spaceCv.notify_one();
+        }
+    }
+
+    void enqueueCmd(const AsyncCmd &cmd)
+    {
+        enqueued.fetch_add(1u, std::memory_order_relaxed);
+        if (queue->try_push(cmd))
+        {
+            wakeWorkerIfSleeping();
+            return;
+        }
+        backpressure.fetch_add(1u, std::memory_order_relaxed);
+        wakeWorkerIfSleeping();
+        int spins = 0;
+        while (!queue->try_push(cmd))
+        {
+            if (stop.load(std::memory_order_acquire))
+                return;
+            if (spins < kMaxSpin)
+            {
+                cpuPause();
+                ++spins;
+            }
+            else
+            {
+                std::unique_lock<std::mutex> lk(spaceMtx);
+                producerWaiting.store(1u, std::memory_order_seq_cst);
+                if (!queue->try_push(cmd))
+                {
+                    spaceCv.wait_for(lk, std::chrono::microseconds(200), [this] {
+                        return queue->size_approx() < (kQueueCap - 64u) ||
+                               stop.load(std::memory_order_acquire);
+                    });
+                }
+                else
+                {
+                    producerWaiting.store(0u, std::memory_order_relaxed);
+                    wakeWorkerIfSleeping();
+                    return;
+                }
+                producerWaiting.store(0u, std::memory_order_relaxed);
+            }
+        }
+        wakeWorkerIfSleeping();
+    }
+
+    bool enqueueUploadBytes(const uint8_t *data, uint32_t sizeBytes)
+    {
+        if (sizeBytes > kArenaSize / 2u)
+            return false;
+
+        const uint64_t w = arenaWrite.load(std::memory_order_relaxed);
+        int spins = 0;
+        while (kArenaSize - (w - arenaRead.load(std::memory_order_acquire)) < sizeBytes)
+        {
+            if (stop.load(std::memory_order_acquire))
+                return true;
+            if (spins == 0)
+            {
+                backpressure.fetch_add(1u, std::memory_order_relaxed);
+                wakeWorkerIfSleeping();
+            }
+            if (spins < kMaxSpin)
+            {
+                cpuPause();
+                ++spins;
+            }
+            else
+            {
+                std::unique_lock<std::mutex> lk(spaceMtx);
+                producerWaiting.store(1u, std::memory_order_seq_cst);
+                if (kArenaSize - (w - arenaRead.load(std::memory_order_acquire)) < sizeBytes)
+                {
+                    spaceCv.wait_for(lk, std::chrono::microseconds(200), [this, w, sizeBytes] {
+                        return (kArenaSize - (w - arenaRead.load(std::memory_order_acquire)) >= sizeBytes) ||
+                               stop.load(std::memory_order_acquire);
+                    });
+                }
+                producerWaiting.store(0u, std::memory_order_relaxed);
+            }
+        }
+
+        const uint32_t off = static_cast<uint32_t>(w & kArenaMask);
+        const uint32_t first = std::min(sizeBytes, kArenaSize - off);
+        std::memcpy(arena.data() + off, data, first);
+        if (first < sizeBytes)
+            std::memcpy(arena.data(), data + first, sizeBytes - first);
+        arenaWrite.store(w + sizeBytes, std::memory_order_release);
+
+        AsyncCmd cmd{};
+        cmd.kind = CmdKind::UploadImage;
+        cmd.u0 = off;
+        cmd.u1 = sizeBytes;
+        enqueueCmd(cmd);
+        return true;
+    }
+#endif
+};
 
 GSVkRovBackend::GSVkRovBackend() = default;
 
 GSVkRovBackend::~GSVkRovBackend()
 {
+    stopAsyncWorker();
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (m_renderer && m_renderer->is_initialized())
     {
         logTelemetry(true);
         m_renderer->shutdown();
     }
+#endif
+}
+
+void GSVkRovBackend::startAsyncWorker()
+{
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_async)
+        return;
+    auto st = std::make_unique<AsyncState>();
+    st->queue = std::make_unique<ps2::runtime::SpscRingQueue<AsyncState::AsyncCmd, AsyncState::kQueueCap>>();
+    st->arena.resize(AsyncState::kArenaSize);
+    m_async = std::move(st);
+
+    m_async->worker = std::thread([this] {
+        AsyncState &a = *m_async;
+        auto execCmd = [this, &a](const AsyncState::AsyncCmd &cmd) {
+            switch (cmd.kind)
+            {
+            case AsyncState::CmdKind::Submit:
+                submitImpl(cmd.p.batch);
+                break;
+            case AsyncState::CmdKind::LoadClut:
+                loadClutImpl(cmd.p.clut.tex0, cmd.p.clut.texclut);
+                break;
+            case AsyncState::CmdKind::BeginTransfer:
+                beginTransferImpl(cmd.p.transfer);
+                break;
+            case AsyncState::CmdKind::UploadImage:
+            {
+                const uint32_t off = cmd.u0;
+                const uint32_t sz = cmd.u1;
+                if (off + sz <= AsyncState::kArenaSize)
+                {
+                    uploadImageImpl(a.arena.data() + off, sz);
+                }
+                else
+                {
+                    a.wrapScratch.resize(sz);
+                    const uint32_t first = AsyncState::kArenaSize - off;
+                    std::memcpy(a.wrapScratch.data(), a.arena.data() + off, first);
+                    std::memcpy(a.wrapScratch.data() + first, a.arena.data(), sz - first);
+                    uploadImageImpl(a.wrapScratch.data(), sz);
+                }
+                const uint64_t r = a.arenaRead.load(std::memory_order_relaxed);
+                a.arenaRead.store(r + sz, std::memory_order_release);
+                a.wakeProducerIfWaiting();
+                break;
+            }
+            case AsyncState::CmdKind::ClearFramebuffer:
+                (void)clearFramebufferImpl(cmd.p.clearCtx, cmd.u0);
+                break;
+            case AsyncState::CmdKind::TextureFlush:
+                flushPendingHostUpload();
+                break;
+            }
+        };
+
+        AsyncState::AsyncCmd cmd{};
+        int spins = 0;
+        for (;;)
+        {
+            uint32_t processed = 0u;
+            while (a.queue->try_pop(cmd))
+            {
+                execCmd(cmd);
+                ++processed;
+                if ((processed & 31u) == 0u)
+                {
+                    a.wakeProducerIfWaiting();
+                    if (a.ctrlPending.load(std::memory_order_acquire) != 0u &&
+                        processed >= static_cast<uint32_t>(AsyncState::kQueueCap))
+                    {
+                        break;
+                    }
+                }
+            }
+            if (processed > 0u)
+            {
+                a.wakeProducerIfWaiting();
+                spins = 0;
+            }
+
+            if (a.ctrlPending.load(std::memory_order_acquire) != 0u)
+            {
+                if (a.ctrlFn)
+                    (*a.ctrlFn)();
+                a.ctrlPending.store(0u, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(a.ctrlMtx);
+                    a.ctrlDone = true;
+                }
+                a.ctrlDoneCv.notify_one();
+                spins = 0;
+                continue;
+            }
+
+            if (a.stop.load(std::memory_order_acquire))
+            {
+                if (a.queue->empty() && a.ctrlPending.load(std::memory_order_acquire) == 0u)
+                    break;
+                continue;
+            }
+
+            if (spins < AsyncState::kMaxSpin)
+            {
+                cpuPause();
+                ++spins;
+                continue;
+            }
+
+            {
+                std::unique_lock<std::mutex> lk(a.wakeMtx);
+                a.workerSleeping.store(1u, std::memory_order_seq_cst);
+                if (a.queue->empty() &&
+                    a.ctrlPending.load(std::memory_order_seq_cst) == 0u &&
+                    !a.stop.load(std::memory_order_seq_cst))
+                {
+                    a.wakeCv.wait(lk, [&a] {
+                        return !a.queue->empty() ||
+                               a.ctrlPending.load(std::memory_order_acquire) != 0u ||
+                               a.stop.load(std::memory_order_acquire);
+                    });
+                }
+                a.workerSleeping.store(0u, std::memory_order_relaxed);
+            }
+            spins = 0;
+        }
+    });
+#endif
+}
+
+void GSVkRovBackend::stopAsyncWorker()
+{
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (!m_async)
+        return;
+    m_async->stop.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(m_async->wakeMtx);
+        m_async->wakeCv.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lk(m_async->spaceMtx);
+        m_async->spaceCv.notify_all();
+    }
+    if (m_async->worker.joinable())
+        m_async->worker.join();
+    m_async.reset();
+#endif
+}
+
+void GSVkRovBackend::runOnWorkerSync(const std::function<void()> &fn) const
+{
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (!m_async || !m_async->worker.joinable() ||
+        std::this_thread::get_id() == m_async->worker.get_id())
+    {
+        fn();
+        return;
+    }
+    std::lock_guard<std::mutex> callLk(m_async->ctrlCallMtx);
+    std::unique_lock<std::mutex> lk(m_async->ctrlMtx);
+    m_async->ctrlFn = &fn;
+    m_async->ctrlDone = false;
+    m_async->ctrlPending.store(1u, std::memory_order_release);
+    m_async->wakeWorkerIfSleeping();
+    m_async->ctrlDoneCv.wait(lk, [this] { return m_async->ctrlDone; });
+    m_async->ctrlFn = nullptr;
+#else
+    fn();
 #endif
 }
 
@@ -209,6 +582,8 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
     m_useShadowFloat = (shEnv && shEnv[0] == '1');
     const char *valEnv = std::getenv("PS2X_VK_VALIDATION");
     m_validationEnabled = (valEnv && valEnv[0] == '1');
+    const char *asyncEnv = std::getenv("PS2X_ASYNC_GS");
+    m_asyncGsEnabled = (asyncEnv && asyncEnv[0] == '1');
 
     ps2::gs_vk::VkGsRendererConfig cfg{};
     cfg.fb_width = 640u;
@@ -247,12 +622,16 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
     m_hostContext.queueLock = &m_renderer->queue_mutex();
     m_hostContext.swapchainEnabled = m_renderer->swapchain_enabled();
 
+    if (m_asyncGsEnabled)
+        startAsyncWorker();
+
     std::fprintf(stderr,
-                 "[GS] backend=vk_rov (%s, interlock=%d, swapchain=%d, shadow_float=%d, validation=%d)\n",
+                 "[GS] backend=vk_rov (%s, interlock=%d, swapchain=%d, shadow_float=%d, async_gs=%d, validation=%d)\n",
                  m_deviceName.c_str(),
                  m_renderer->supports_fragment_interlock() ? 1 : 0,
                  m_renderer->swapchain_enabled() ? 1 : 0,
                  m_useShadowFloat ? 1 : 0,
+                 m_asyncGsEnabled ? 1 : 0,
                  m_validationEnabled ? 1 : 0);
     return true;
 #endif
@@ -260,54 +639,88 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
 
 void GSVkRovBackend::Initialize(uint8_t *vram, uint32_t vramSize)
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    m_vram = vram;
-    m_vramSize = vramSize;
-    m_cpuMirror.Initialize(vram, vramSize);
+    auto exec = [&] {
+        std::lock_guard<std::recursive_mutex> lk(m_mutex);
+        m_vram = vram;
+        m_vramSize = vramSize;
+        m_cpuMirror.Initialize(vram, vramSize);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-    if (m_renderer && m_renderer->is_initialized() && vram && vramSize > 0u)
-    {
-        (void)m_renderer->upload_vram_raw(vram, vramSize);
-    }
+        if (m_renderer && m_renderer->is_initialized() && vram && vramSize > 0u)
+        {
+            (void)m_renderer->upload_vram_raw(vram, vramSize);
+        }
 #endif
+    };
+    if (m_asyncGsEnabled && m_async)
+        runOnWorkerSync(exec);
+    else
+        exec();
 }
 
 void GSVkRovBackend::Reset()
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    m_cpuMirror.Reset();
-    m_uploadAccum.clear();
-    m_expectedUploadBytes = 0u;
-    m_activeTransfer = {};
+    auto exec = [&] {
+        std::lock_guard<std::recursive_mutex> lk(m_mutex);
+        m_cpuMirror.Reset();
+        m_uploadAccum.clear();
+        m_expectedUploadBytes = 0u;
+        m_activeTransfer = {};
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-    if (m_renderer && m_renderer->is_initialized())
-    {
-        m_renderer->reset_hd_caches();
-        m_renderer->begin_batch();
-        if (m_vram && m_vramSize > 0u)
-            (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
-    }
+        if (m_renderer && m_renderer->is_initialized())
+        {
+            m_renderer->reset_hd_caches();
+            m_renderer->begin_batch();
+            if (m_vram && m_vramSize > 0u)
+                (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
+        }
 #endif
+    };
+    if (m_asyncGsEnabled && m_async)
+        runOnWorkerSync(exec);
+    else
+        exec();
 }
 
 void GSVkRovBackend::SetRenderScale(uint32_t scale, GSScaleMode mode)
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     (void)mode;
     const uint32_t clamped = std::clamp(scale, 1u, 8u);
     m_scale.store(clamped, std::memory_order_relaxed);
+    auto exec = [&] {
+        std::lock_guard<std::recursive_mutex> lk(m_mutex);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-    if (m_renderer && m_renderer->is_initialized())
-    {
-        m_renderer->set_upscale_factor(static_cast<float>(clamped));
-    }
+        if (m_renderer && m_renderer->is_initialized())
+        {
+            m_renderer->set_upscale_factor(static_cast<float>(clamped));
+        }
 #endif
+    };
+    if (m_asyncGsEnabled && m_async)
+        runOnWorkerSync(exec);
+    else
+        exec();
+}
+
+void GSVkRovBackend::loadClutImpl(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+{
+    m_cpuMirror.LoadClut(tex0, texclut);
 }
 
 void GSVkRovBackend::LoadClut(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
 {
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_asyncGsEnabled && m_async)
+    {
+        AsyncState::AsyncCmd cmd{};
+        cmd.kind = AsyncState::CmdKind::LoadClut;
+        cmd.p.clut.tex0 = tex0;
+        cmd.p.clut.texclut = texclut;
+        m_async->enqueueCmd(cmd);
+        return;
+    }
+#endif
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    m_cpuMirror.LoadClut(tex0, texclut);
+    loadClutImpl(tex0, texclut);
 }
 
 void GSVkRovBackend::flushPendingHostUpload()
@@ -335,9 +748,8 @@ void GSVkRovBackend::flushPendingHostUpload()
     m_expectedUploadBytes = 0u;
 }
 
-void GSVkRovBackend::BeginTransfer(const GSTransferCommand &command)
+void GSVkRovBackend::beginTransferImpl(const GSTransferCommand &command)
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
     m_cpuMirror.BeginTransfer(command);
     m_activeTransfer = command;
@@ -369,9 +781,24 @@ void GSVkRovBackend::BeginTransfer(const GSTransferCommand &command)
     }
 }
 
-void GSVkRovBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
+void GSVkRovBackend::BeginTransfer(const GSTransferCommand &command)
 {
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_asyncGsEnabled && m_async)
+    {
+        AsyncState::AsyncCmd cmd{};
+        cmd.kind = AsyncState::CmdKind::BeginTransfer;
+        cmd.p.transfer = command;
+        m_async->enqueueCmd(cmd);
+        return;
+    }
+#endif
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
+    beginTransferImpl(command);
+}
+
+void GSVkRovBackend::uploadImageImpl(const uint8_t *data, uint32_t sizeBytes)
+{
     m_cpuMirror.UploadImage(data, sizeBytes);
     if (!data || sizeBytes == 0u || m_activeTransfer.direction != 0u)
         return;
@@ -387,9 +814,26 @@ void GSVkRovBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
     }
 }
 
-void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
+void GSVkRovBackend::UploadImage(const uint8_t *data, uint32_t sizeBytes)
 {
+    if (!data || sizeBytes == 0u)
+        return;
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_asyncGsEnabled && m_async)
+    {
+        if (!m_async->enqueueUploadBytes(data, sizeBytes))
+        {
+            runOnWorkerSync([this, data, sizeBytes] { uploadImageImpl(data, sizeBytes); });
+        }
+        return;
+    }
+#endif
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
+    uploadImageImpl(data, sizeBytes);
+}
+
+void GSVkRovBackend::submitImpl(const GSPrimitiveBatch &batch)
+{
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (!m_renderer || !m_renderer->is_initialized() || batch.vertexCount == 0u)
         return;
@@ -431,7 +875,7 @@ void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
         const uint32_t wms = static_cast<uint32_t>(st.context.clamp & 3ull);
         const uint32_t wmt = static_cast<uint32_t>((st.context.clamp >> 2) & 3ull);
         const bool repeat = !isRtt && (wms == 0u || wmt == 0u);
-        const bool linear = st.linearFilter && (m_texFilter != GSTexFilter::Nearest);
+        const bool linear = st.linearFilter && (m_texFilter.load(std::memory_order_relaxed) != GSTexFilter::Nearest);
         samplerId = (repeat ? 2u : 0u) | (linear ? 1u : 0u);
     }
 
@@ -527,20 +971,66 @@ void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
 #endif
 }
 
+void GSVkRovBackend::Submit(const GSPrimitiveBatch &batch)
+{
+    if (batch.vertexCount == 0u)
+        return;
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_asyncGsEnabled && m_async)
+    {
+        AsyncState::AsyncCmd cmd{};
+        cmd.kind = AsyncState::CmdKind::Submit;
+        cmd.p.batch = batch;
+        m_async->enqueueCmd(cmd);
+        return;
+    }
+#endif
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
+    submitImpl(batch);
+}
+
 void GSVkRovBackend::Flush()
 {
+    // Em modo async, todos os sync/present/submit/transfer já chamam flushPendingHostUpload() na thread do worker.
+    if (m_asyncGsEnabled && m_async)
+        return;
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
 }
 
 void GSVkRovBackend::TextureFlush()
 {
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_asyncGsEnabled && m_async)
+    {
+        AsyncState::AsyncCmd cmd{};
+        cmd.kind = AsyncState::CmdKind::TextureFlush;
+        m_async->enqueueCmd(cmd);
+        return;
+    }
+#endif
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
 }
 
 void GSVkRovBackend::Sync(GSSyncReason reason)
 {
+    if (m_asyncGsEnabled && m_async)
+    {
+        // Presentation chama Present/PresentGpu logo em seguida, que já drena via runOnWorkerSync.
+        if (reason == GSSyncReason::Presentation)
+            return;
+        runOnWorkerSync([this, reason] {
+            flushPendingHostUpload();
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+            if (reason == GSSyncReason::Reset && m_renderer && m_renderer->is_initialized())
+                m_renderer->wait_idle();
+#else
+            (void)reason;
+#endif
+        });
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     flushPendingHostUpload();
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
@@ -555,14 +1045,25 @@ void GSVkRovBackend::Sync(GSSyncReason reason)
 
 PresentationFrame GSVkRovBackend::Present(const GSPresentationRequest &request)
 {
+    if (m_asyncGsEnabled && m_async)
+    {
+        PresentationFrame frame{};
+        runOnWorkerSync([this, &request, &frame] {
+            flushPendingHostUpload();
+            frame = m_cpuMirror.Present(request);
+        });
+        return frame;
+    }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
+    flushPendingHostUpload();
     return m_cpuMirror.Present(request);
 }
 
 PresentationFrame GSVkRovBackend::PresentWithCommit(const GSPresentationRequest &request,
                                                     CommitCallback onCommitted, void *commitCtx)
 {
-    ps2gs_internal::drainAsyncForBackend(this);
+    if (!m_asyncGsEnabled)
+        ps2gs_internal::drainAsyncForBackend(this);
     auto frame = Present(request);
     if (onCommitted)
         onCommitted(commitCtx);
@@ -572,16 +1073,16 @@ PresentationFrame GSVkRovBackend::PresentWithCommit(const GSPresentationRequest 
 bool GSVkRovBackend::PresentGpuWithCommit(const GSPresentationRequest &request, GSGpuFrame &out,
                                           CommitCallback onCommitted, void *commitCtx)
 {
-    ps2gs_internal::drainAsyncForBackend(this);
+    if (!m_asyncGsEnabled)
+        ps2gs_internal::drainAsyncForBackend(this);
     const bool ok = PresentGpu(request, out);
     if (onCommitted)
         onCommitted(commitCtx);
     return ok;
 }
 
-bool GSVkRovBackend::PresentGpu(const GSPresentationRequest &request, GSGpuFrame &out)
+bool GSVkRovBackend::presentGpuImpl(const GSPresentationRequest &request, GSGpuFrame &out)
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     out = GSGpuFrame{};
 #if !defined(PS2X_HAS_RECOMP_ENGINE) || !PS2_HAS_VULKAN_HEADERS
     (void)request;
@@ -640,14 +1141,27 @@ bool GSVkRovBackend::PresentGpu(const GSPresentationRequest &request, GSGpuFrame
 #endif
 }
 
+bool GSVkRovBackend::PresentGpu(const GSPresentationRequest &request, GSGpuFrame &out)
+{
+    if (m_asyncGsEnabled && m_async)
+    {
+        bool ok = false;
+        runOnWorkerSync([this, &request, &out, &ok] {
+            ok = presentGpuImpl(request, out);
+        });
+        return ok;
+    }
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
+    return presentGpuImpl(request, out);
+}
+
 const GSHostGpuContext *GSVkRovBackend::HostGpuContext() const
 {
     return m_hostContext.device ? &m_hostContext : nullptr;
 }
 
-bool GSVkRovBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+bool GSVkRovBackend::clearFramebufferImpl(const GSContext &context, uint32_t rgba)
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.ClearFramebuffer(context, rgba);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
     if (m_renderer && m_renderer->is_initialized())
@@ -686,66 +1200,122 @@ bool GSVkRovBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
     return true;
 }
 
+bool GSVkRovBackend::ClearFramebuffer(const GSContext &context, uint32_t rgba)
+{
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+    if (m_asyncGsEnabled && m_async)
+    {
+        AsyncState::AsyncCmd cmd{};
+        cmd.kind = AsyncState::CmdKind::ClearFramebuffer;
+        cmd.u0 = rgba;
+        cmd.p.clearCtx = context;
+        m_async->enqueueCmd(cmd);
+        return true;
+    }
+#endif
+    std::lock_guard<std::recursive_mutex> lk(m_mutex);
+    return clearFramebufferImpl(context, rgba);
+}
+
 uint32_t GSVkRovBackend::ConsumeLocalToHostBytes(uint8_t *dst, uint32_t maxBytes)
 {
+    if (m_asyncGsEnabled && m_async)
+    {
+        uint32_t res = 0u;
+        runOnWorkerSync([this, dst, maxBytes, &res] {
+            res = m_cpuMirror.ConsumeLocalToHostBytes(dst, maxBytes);
+        });
+        return res;
+    }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     return m_cpuMirror.ConsumeLocalToHostBytes(dst, maxBytes);
 }
 
 uint32_t GSVkRovBackend::ReadVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y) const
 {
+    if (m_asyncGsEnabled && m_async)
+    {
+        uint32_t res = 0u;
+        runOnWorkerSync([this, psm, base, bw, x, y, &res] {
+            res = m_cpuMirror.ReadVram(psm, base, bw, x, y);
+        });
+        return res;
+    }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     return m_cpuMirror.ReadVram(psm, base, bw, x, y);
 }
 
 void GSVkRovBackend::WriteVram(uint32_t psm, uint32_t base, uint32_t bw, uint32_t x, uint32_t y, uint32_t value)
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    m_cpuMirror.WriteVram(psm, base, bw, x, y, value);
+    auto exec = [&] {
+        std::lock_guard<std::recursive_mutex> lk(m_mutex);
+        m_cpuMirror.WriteVram(psm, base, bw, x, y, value);
 #if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-    if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
-    {
-        (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
-    }
+        if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
+        {
+            (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
+        }
 #endif
+    };
+    if (m_asyncGsEnabled && m_async)
+        runOnWorkerSync(exec);
+    else
+        exec();
 }
 
 void GSVkRovBackend::SnapshotVram(std::vector<uint8_t> &out) const
 {
+    if (m_asyncGsEnabled && m_async)
+    {
+        runOnWorkerSync([this, &out] { m_cpuMirror.SnapshotVram(out); });
+        return;
+    }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     m_cpuMirror.SnapshotVram(out);
 }
 
 GSTransferSnapshot GSVkRovBackend::GetTransferSnapshot() const
 {
+    if (m_asyncGsEnabled && m_async)
+    {
+        GSTransferSnapshot snap{};
+        runOnWorkerSync([this, &snap] { snap = m_cpuMirror.GetTransferSnapshot(); });
+        return snap;
+    }
     std::lock_guard<std::recursive_mutex> lk(m_mutex);
     return m_cpuMirror.GetTransferSnapshot();
 }
 
 void GSVkRovBackend::stateIo(ps2x::state::Archive &ar)
 {
-    std::lock_guard<std::recursive_mutex> lk(m_mutex);
-    m_cpuMirror.stateIo(ar);
-    // Match GSVulkanBackend::stateIo layout so savestates captured with legacy Vulkan load cleanly.
-    std::array<uint8_t, 512u * sizeof(uint16_t)> clut{};
-    std::array<uint32_t, 2> clutCbp{};
-    GSTransferCommand transfer = m_activeTransfer;
-    GSTransferSnapshot transferState = m_cpuMirror.GetTransferSnapshot();
-    ar(clut, clutCbp, transfer, transferState);
-    if (ar.loading())
-    {
-        m_activeTransfer = transfer;
-        m_uploadAccum.clear();
-        m_expectedUploadBytes = 0u;
-#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
-        if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
+    auto exec = [&] {
+        std::lock_guard<std::recursive_mutex> lk(m_mutex);
+        m_cpuMirror.stateIo(ar);
+        // Match GSVulkanBackend::stateIo layout so savestates captured with legacy Vulkan load cleanly.
+        std::array<uint8_t, 512u * sizeof(uint16_t)> clut{};
+        std::array<uint32_t, 2> clutCbp{};
+        GSTransferCommand transfer = m_activeTransfer;
+        GSTransferSnapshot transferState = m_cpuMirror.GetTransferSnapshot();
+        ar(clut, clutCbp, transfer, transferState);
+        if (ar.loading())
         {
-            m_renderer->reset_hd_caches();
-            m_renderer->begin_batch();
-            (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
-        }
+            m_activeTransfer = transfer;
+            m_uploadAccum.clear();
+            m_expectedUploadBytes = 0u;
+#if defined(PS2X_HAS_RECOMP_ENGINE) && PS2_HAS_VULKAN_HEADERS
+            if (m_renderer && m_renderer->is_initialized() && m_vram && m_vramSize > 0u)
+            {
+                m_renderer->reset_hd_caches();
+                m_renderer->begin_batch();
+                (void)m_renderer->upload_vram_raw(m_vram, m_vramSize);
+            }
 #endif
-    }
+        }
+    };
+    if (m_asyncGsEnabled && m_async)
+        runOnWorkerSync(exec);
+    else
+        exec();
 }
 
 void GSVkRovBackend::logTelemetry(bool force)
@@ -754,8 +1324,11 @@ void GSVkRovBackend::logTelemetry(bool force)
     if (!m_renderer || (!force && m_presentCount != 25u && (m_presentCount % 60u) != 0u))
         return;
     const auto &t = m_renderer->telemetry();
+    const uint64_t asyncEnq = m_async ? m_async->enqueued.load(std::memory_order_relaxed) : 0u;
+    const uint64_t asyncWake = m_async ? m_async->wakeups.load(std::memory_order_relaxed) : 0u;
+    const uint64_t asyncBp = m_async ? m_async->backpressure.load(std::memory_order_relaxed) : 0u;
     std::fprintf(stderr,
-                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f rtt_hits=%llu tex_hits=%llu tex_miss=%llu val_errors=%u\n",
+                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f rtt_hits=%llu tex_hits=%llu tex_miss=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
                  static_cast<unsigned long long>(m_presentCount),
                  t.rov_gpu_ms,
                  t.uber_batch_coalescence,
@@ -764,6 +1337,9 @@ void GSVkRovBackend::logTelemetry(bool force)
                  static_cast<unsigned long long>(t.rtt_hits),
                  static_cast<unsigned long long>(t.tex_cache_hits),
                  static_cast<unsigned long long>(t.tex_cache_misses),
+                 static_cast<unsigned long long>(asyncEnq),
+                 static_cast<unsigned long long>(asyncWake),
+                 static_cast<unsigned long long>(asyncBp),
                  m_renderer->validation_error_count());
     std::fflush(stderr);
 #else

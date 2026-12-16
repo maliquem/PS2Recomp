@@ -4,10 +4,13 @@
 #include "runtime/gs/gs_cpu_backend.h"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace ps2::gs_vk
@@ -62,18 +65,32 @@ public:
 
     void SetTextureFilter(GSTexFilter filter, uint32_t anisotropy) override
     {
-        m_texFilter = filter;
-        m_texAnisotropy = anisotropy;
+        m_texFilter.store(filter, std::memory_order_relaxed);
+        m_texAnisotropy.store(anisotropy, std::memory_order_relaxed);
     }
-    GSTexFilter TextureFilter() const override { return m_texFilter; }
-    uint32_t TextureAnisotropy() const override { return m_texAnisotropy; }
+    GSTexFilter TextureFilter() const override { return m_texFilter.load(std::memory_order_relaxed); }
+    uint32_t TextureAnisotropy() const override { return m_texAnisotropy.load(std::memory_order_relaxed); }
 
 private:
+    struct AsyncState;
+
     bool initRenderer(std::string *outReason);
+    void startAsyncWorker();
+    void stopAsyncWorker();
+    void runOnWorkerSync(const std::function<void()> &fn) const;
+
+    void submitImpl(const GSPrimitiveBatch &batch);
+    void loadClutImpl(const GSTex0Reg &tex0, const GSTexClutReg &texclut);
+    void beginTransferImpl(const GSTransferCommand &command);
+    void uploadImageImpl(const uint8_t *data, uint32_t sizeBytes);
+    bool clearFramebufferImpl(const GSContext &context, uint32_t rgba);
+    bool presentGpuImpl(const GSPresentationRequest &request, GSGpuFrame &out);
+
     void flushPendingHostUpload();
     void logTelemetry(bool force = false);
 
     std::unique_ptr<ps2::gs_vk::VkGsRenderer> m_renderer;
+    mutable std::unique_ptr<AsyncState> m_async;
     mutable std::recursive_mutex m_mutex;
     GSCpuBackend m_cpuMirror;
     GSHostGpuContext m_hostContext{};
@@ -82,10 +99,11 @@ private:
     uint8_t *m_vram = nullptr;
     uint32_t m_vramSize = 0;
     std::atomic<uint32_t> m_scale{1u};
-    GSTexFilter m_texFilter = GSTexFilter::Ps2;
-    uint32_t m_texAnisotropy = 1u;
+    std::atomic<GSTexFilter> m_texFilter{GSTexFilter::Ps2};
+    std::atomic<uint32_t> m_texAnisotropy{1u};
     bool m_useShadowFloat = false;
     bool m_validationEnabled = false;
+    bool m_asyncGsEnabled = false;
 
     GSTransferCommand m_activeTransfer{};
     std::vector<uint8_t> m_uploadAccum;
