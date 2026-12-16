@@ -679,6 +679,8 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
     m_validationEnabled = (valEnv && valEnv[0] == '1');
     const char *asyncEnv = std::getenv("PS2X_ASYNC_GS");
     m_asyncGsEnabled = (asyncEnv && asyncEnv[0] == '1');
+    const char *fastRopEnv = std::getenv("PS2X_GS_FAST_ROP");
+    const bool fastRopEnabled = !(fastRopEnv && fastRopEnv[0] == '0');
 
     ps2::gs_vk::VkGsRendererConfig cfg{};
     cfg.fb_width = 640u;
@@ -686,6 +688,7 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
     cfg.upscale_factor = 1.0f;
     cfg.widescreen_aspect = 1.0f;
     cfg.enable_validation = m_validationEnabled;
+    cfg.enable_fast_rop = fastRopEnabled;
     cfg.host_instance_extensions = ps2gsGetHostVulkanInstanceExtensions();
     cfg.enable_swapchain = !cfg.host_instance_extensions.empty();
     cfg.headless = !cfg.enable_swapchain;
@@ -721,9 +724,11 @@ bool GSVkRovBackend::initRenderer(std::string *outReason)
         startAsyncWorker();
 
     std::fprintf(stderr,
-                 "[GS] backend=vk_rov (%s, interlock=%d, swapchain=%d, shadow_float=%d, async_gs=%d, validation=%d)\n",
+                 "[GS] backend=vk_rov (%s, interlock=%d, fast_rop=%d, dual_src=%d, swapchain=%d, shadow_float=%d, async_gs=%d, validation=%d)\n",
                  m_deviceName.c_str(),
                  m_renderer->supports_fragment_interlock() ? 1 : 0,
+                 m_renderer->fast_rop_enabled() ? 1 : 0,
+                 m_renderer->supports_dual_src_blend() ? 1 : 0,
                  m_renderer->swapchain_enabled() ? 1 : 0,
                  m_useShadowFloat ? 1 : 0,
                  m_asyncGsEnabled ? 1 : 0,
@@ -940,7 +945,7 @@ void GSVkRovBackend::submitImpl(const GSPrimitiveBatch &batch)
     const uint32_t fbW = (fr.fbw > 0u) ? (fr.fbw * 64u) : m_lastDispW;
     const uint32_t fbH = std::max<uint32_t>({m_lastDispH, 448u, static_cast<uint32_t>(st.context.scissor.y1) + 1u});
 
-    if (!m_renderer->select_framebuffer(fr.fbp * 32u, fr.fbw, fr.psm, zb.zbp * 32u, fbW, fbH))
+    if (!m_renderer->select_framebuffer(fr.fbp * 32u, fr.fbw, fr.psm, zb.zbp * 32u, fbW, fbH, zb.psm))
         return;
 
     uint32_t texId = 0u;
@@ -1267,7 +1272,7 @@ bool GSVkRovBackend::clearFramebufferImpl(const GSContext &context, uint32_t rgb
     {
         const uint32_t fbW = (context.frame.fbw > 0u) ? (context.frame.fbw * 64u) : m_lastDispW;
         const uint32_t fbH = std::max<uint32_t>({m_lastDispH, 448u, static_cast<uint32_t>(context.scissor.y1) + 1u});
-        if (!m_renderer->select_framebuffer(context.frame.fbp * 32u, context.frame.fbw, context.frame.psm, context.zbuf.zbp * 32u, fbW, fbH))
+        if (!m_renderer->select_framebuffer(context.frame.fbp * 32u, context.frame.fbw, context.frame.psm, context.zbuf.zbp * 32u, fbW, fbH, context.zbuf.psm))
             return false;
         const bool fullScissor = (context.scissor.x0 == 0u && context.scissor.y0 == 0u &&
                                   (context.scissor.x1 == 0u || context.scissor.x1 + 1u >= fbW) &&
@@ -1427,12 +1432,15 @@ void GSVkRovBackend::logTelemetry(bool force)
     const uint64_t asyncWake = m_async ? m_async->wakeups.load(std::memory_order_relaxed) : 0u;
     const uint64_t asyncBp = m_async ? m_async->backpressure.load(std::memory_order_relaxed) : 0u;
     std::fprintf(stderr,
-                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f rtt_hits=%llu tex_hits=%llu tex_miss=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
+                 "[gs:rov] frame=%llu rov_gpu_ms=%.3f uber_batch_coalescence=%.2f upload_buffer_mb=%.3f semaphore_wait_ms=%.3f fast_rop_draws=%llu rov_fallback_draws=%llu fast_rov_transitions=%llu rtt_hits=%llu tex_hits=%llu tex_miss=%llu async_enq=%llu async_wake=%llu async_bp=%llu val_errors=%u\n",
                  static_cast<unsigned long long>(m_presentCount),
                  t.rov_gpu_ms,
                  t.uber_batch_coalescence,
                  t.upload_buffer_mb,
                  t.semaphore_wait_ms,
+                 static_cast<unsigned long long>(t.fast_rop_draws),
+                 static_cast<unsigned long long>(t.rov_fallback_draws),
+                 static_cast<unsigned long long>(t.fast_rov_transitions),
                  static_cast<unsigned long long>(t.rtt_hits),
                  static_cast<unsigned long long>(t.tex_cache_hits),
                  static_cast<unsigned long long>(t.tex_cache_misses),
