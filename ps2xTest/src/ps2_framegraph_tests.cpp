@@ -1674,7 +1674,7 @@ void register_ps2_framegraph_tests()
             ps2post::contactShadows.store(true);
             ps2post::tonemap.store(static_cast<int>(ps2post::TonemapMode::Aces));
             const auto names = vk.fg.activePassNames(pkt);
-            const std::vector<std::string> expected{"j_depth_prepare", "j_gtao", "j_depth_fog", "j_contact_shadow", "tonemap"};
+            const std::vector<std::string> expected{"j_depth_prepare", "j_gtao", "j_contact_shadow", "j_depth_fog", "tonemap"};
             t.Equals(names.size(), expected.size(), "Etapa J registers 4 pre-tonemap passes + tonemap");
             for (size_t i = 0u; i < std::min(names.size(), expected.size()); ++i)
                 t.Equals(names[i], expected[i], "Pass order before tonemap matches design");

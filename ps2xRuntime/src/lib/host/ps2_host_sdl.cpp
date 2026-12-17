@@ -91,6 +91,8 @@ namespace
     ps2host::PointerOverlayState g_pointerState{};
     ps2host::PointerOverlayDrawFn g_pointerDrawFn = nullptr;
     void *g_pointerUserData = nullptr;
+    ps2host::HudOverlayDrawFn g_hudDrawFn = nullptr;
+    void *g_hudUserData = nullptr;
 
     void publishViewportInfo(float contentAspect)
     {
@@ -443,7 +445,7 @@ namespace ps2host
             case SDL_EVENT_KEY_DOWN:
                 if (e.key.repeat)
                     break;
-                if (ps2menu::isOpen())
+                if (ps2menu::isOpen() || ps2input::isCaptureActive())
                     break; // F3/F11 are bindable: the menu (key capture) gets them
                 if (e.key.scancode == SDL_SCANCODE_F11)
                     toggleFullscreen(false);
@@ -774,15 +776,20 @@ namespace ps2host
         PointerOverlayState ptrState{};
         PointerOverlayDrawFn ptrDraw = nullptr;
         void *ptrUser = nullptr;
+        HudOverlayDrawFn hudDraw = nullptr;
+        void *hudUser = nullptr;
         {
             std::lock_guard<std::mutex> lock(g_pointerMutex);
             ptrState = g_pointerState;
             ptrDraw = g_pointerDrawFn;
             ptrUser = g_pointerUserData;
+            hudDraw = g_hudDrawFn;
+            hudUser = g_hudUserData;
         }
         const bool menu = ps2menu::isOpen();
         const bool drawPointer = !menu && ptrState.visible;
-        if (g_imguiFrameBegun || g_showRate || menu || drawPointer)
+        const bool drawHud = !menu && (hudDraw != nullptr);
+        if (g_imguiFrameBegun || g_showRate || menu || drawPointer || drawHud)
         {
             if (imguiBeginFrame())
             {
@@ -795,6 +802,12 @@ namespace ps2host
                                      ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
                     ImGui::Text("%.0f FPS  %.0f VPS", g_fps, g_vps);
                     ImGui::End();
+                }
+                if (drawHud)
+                {
+                    ImDrawList *fg = ImGui::GetForegroundDrawList();
+                    if (fg)
+                        hudDraw(viewportInfo(), fg, hudUser);
                 }
                 if (drawPointer)
                 {
@@ -856,6 +869,26 @@ namespace ps2host
             SDL_SetRenderVSync(g_renderer, on ? 1 : 0);
     }
 
+    bool isFullscreen()
+    {
+        return g_window && ((SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0);
+    }
+
+    void setFullscreen(bool on)
+    {
+        if (!g_window)
+            return;
+        const bool cur = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN) != 0;
+        if (cur == on)
+            return;
+        if (on)
+            SDL_SetWindowFullscreenMode(g_window, nullptr); // borderless desktop fullscreen
+        SDL_SetWindowFullscreen(g_window, on);
+        ps2post::requestHdrSwapchainRefresh();
+        if (g_presenter)
+            g_presenter->requestResize();
+    }
+
     ViewportInfo viewportInfo()
     {
         std::lock_guard<std::mutex> lock(g_viewportMutex);
@@ -888,5 +921,12 @@ namespace ps2host
         std::lock_guard<std::mutex> lock(g_pointerMutex);
         g_pointerDrawFn = fn;
         g_pointerUserData = userData;
+    }
+
+    void setHudOverlayDrawCallback(HudOverlayDrawFn fn, void *userData)
+    {
+        std::lock_guard<std::mutex> lock(g_pointerMutex);
+        g_hudDrawFn = fn;
+        g_hudUserData = userData;
     }
 }

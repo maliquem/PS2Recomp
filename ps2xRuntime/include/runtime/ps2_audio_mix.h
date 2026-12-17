@@ -89,6 +89,12 @@ namespace ps2x::audio
         [[nodiscard]] size_t buffered(int bus) const;
         [[nodiscard]] uint64_t underruns() const { return m_underruns; }
 
+        // Optional IEEE Float32 stereo tap captured pre-limiter and pre-clamp at 48 kHz.
+        // Zero overhead when null; safe to arm/disarm across threads.
+        using PreclampTapFn = void (*)(const float *interleavedStereo, size_t frames, void *user);
+        static void setPreclampTap(PreclampTapFn fn, void *user);
+        [[nodiscard]] static uint64_t totalUnderruns();
+
     private:
         struct Bus
         {
@@ -101,6 +107,7 @@ namespace ps2x::audio
         std::array<Bus, kBusCount> m_bus;
         std::vector<int16_t> m_scratch;
         std::vector<float> m_sum;
+        std::vector<float> m_tapScratch;
         bool m_direct = true; // last pull was at normal speed
         double m_level = 0.0; // smoothed fill of the default bus, frames
         double m_rate = 1.0;

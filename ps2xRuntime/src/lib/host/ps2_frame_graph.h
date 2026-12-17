@@ -23,6 +23,46 @@ namespace ps2vk
         VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
     };
 
+    // Optional intermediate pass references captured when --qa-dump is active (zero cost when nullptr).
+    struct FrameGraphQaSnapshot
+    {
+        bool preUiValid = false;
+        VkImage preUiImage = VK_NULL_HANDLE;
+        VkImageLayout preUiLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        uint32_t preUiWidth = 0u;
+        uint32_t preUiHeight = 0u;
+        VkFormat preUiFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        bool uiComposeRan = false;
+
+        bool eyeDepthValid = false;
+        VkImage eyeDepthImage = VK_NULL_HANDLE;
+        VkImageLayout eyeDepthLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        uint32_t eyeDepthWidth = 0u;
+        uint32_t eyeDepthHeight = 0u;
+        VkFormat eyeDepthFormat = VK_FORMAT_R32_SFLOAT;
+        float depthNear = 0.5f;
+        float depthFar = 50.0f;
+        bool depthReverseZ = false;
+
+        bool normalClassValid = false;
+        VkImage normalClassImage = VK_NULL_HANDLE;
+        VkImageLayout normalClassLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        uint32_t normalClassWidth = 0u;
+        uint32_t normalClassHeight = 0u;
+
+        bool aoRawValid = false;
+        VkImage aoRawImage = VK_NULL_HANDLE;
+        VkImageLayout aoRawLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        uint32_t aoRawWidth = 0u;
+        uint32_t aoRawHeight = 0u;
+
+        bool depthFogRan = false;
+        uint32_t fogSceneClass = 0u;
+        float fogNearZ = 0.5f;
+        float fogFarZ = 50.0f;
+        float fogStrength = 0.30f;
+    };
+
     struct FrameGraphImageRef
     {
         VkImage image = VK_NULL_HANDLE;
@@ -96,7 +136,8 @@ namespace ps2vk
                                  VkImageView uiView = VK_NULL_HANDLE,
                                  VkImageView depthOverride = VK_NULL_HANDLE,
                                  bool inputHasStorage = true,
-                                 uint32_t frameSlot = 0u);
+                                 uint32_t frameSlot = 0u,
+                                 FrameGraphQaSnapshot *qaOut = nullptr);
 
     private:
         struct Impl;

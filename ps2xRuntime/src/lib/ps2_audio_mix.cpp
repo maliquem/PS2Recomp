@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
 #include <string>
 
 namespace ps2x::audio
@@ -29,12 +30,17 @@ namespace ps2x::audio
     namespace
     {
         constexpr const char *kVolumeKeys[1 + kBusCount] = {"audio.volume", "audio.effects", "audio.music", "audio.voice", "audio.video"};
-        std::array<int, 1 + kBusCount> g_volumePercent{100, 100, 100, 100, 100};
+        std::array<std::atomic<int>, 1 + kBusCount> g_volumePercent{{{100}, {100}, {100}, {100}, {100}}};
+
+        std::mutex g_preclampTapMutex;
+        std::atomic<OutputMixer::PreclampTapFn> g_preclampTapFn{nullptr};
+        std::atomic<void *> g_preclampTapUser{nullptr};
+        std::atomic<uint64_t> g_totalUnderruns{0u};
 
         void applyVolume(int index, int percent)
         {
             percent = std::clamp(percent, 0, 100);
-            g_volumePercent[static_cast<size_t>(index)] = percent;
+            g_volumePercent[static_cast<size_t>(index)].store(percent, std::memory_order_relaxed);
             const float gain = static_cast<float>(percent * percent) / 10000.0f; // squared: 50 % sounds like half
             (index == 0 ? g_masterGain : g_busGain[static_cast<size_t>(index - 1)]).store(gain, std::memory_order_relaxed);
         }
@@ -49,7 +55,7 @@ namespace ps2x::audio
 
     int volumePercent(int index)
     {
-        return index >= 0 && index <= kBusCount ? g_volumePercent[static_cast<size_t>(index)] : 0;
+        return index >= 0 && index <= kBusCount ? g_volumePercent[static_cast<size_t>(index)].load(std::memory_order_relaxed) : 0;
     }
 
     void setVolumePercent(int index, int percent)
@@ -57,7 +63,7 @@ namespace ps2x::audio
         if (index < 0 || index > kBusCount)
             return;
         applyVolume(index, percent);
-        ps2cfg::setInt(kVolumeKeys[index], g_volumePercent[static_cast<size_t>(index)]);
+        ps2cfg::setInt(kVolumeKeys[index], g_volumePercent[static_cast<size_t>(index)].load(std::memory_order_relaxed));
         ps2cfg::save();
     }
 
@@ -71,6 +77,18 @@ namespace ps2x::audio
     bool musicOnWallClock(uint32_t speedPercent)
     {
         return g_musicWallClock.load(std::memory_order_relaxed) && (speedPercent == 0u || speedPercent > 100u);
+    }
+
+    void OutputMixer::setPreclampTap(PreclampTapFn fn, void *user)
+    {
+        std::lock_guard<std::mutex> lock(g_preclampTapMutex);
+        g_preclampTapUser.store(user, std::memory_order_relaxed);
+        g_preclampTapFn.store(fn, std::memory_order_release);
+    }
+
+    uint64_t OutputMixer::totalUnderruns()
+    {
+        return g_totalUnderruns.load(std::memory_order_relaxed);
     }
 
     OutputMixer::OutputMixer()
@@ -185,7 +203,10 @@ namespace ps2x::audio
                         b.last = {0, 0};
                         b.playing = false;
                         if (bi == kBusEffects)
+                        {
                             ++m_underruns;
+                            g_totalUnderruns.fetch_add(1u, std::memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -206,10 +227,19 @@ namespace ps2x::audio
         // shortcut: no look-ahead, the first peak of a loud passage is flattened once; add a 1 ms
         // delay line if that is ever heard.
         const float master = g_masterGain.load(std::memory_order_relaxed);
+        const bool hasTap = (g_preclampTapFn.load(std::memory_order_acquire) != nullptr);
+        if (hasTap)
+            m_tapScratch.resize(frames * 2u);
+        constexpr float kInvInt16Scale = 1.0f / 32768.0f;
         for (size_t f = 0; f < frames; ++f)
         {
             const float l = m_sum[f * 2u] * master;
             const float r = m_sum[f * 2u + 1u] * master;
+            if (hasTap)
+            {
+                m_tapScratch[f * 2u] = l * kInvInt16Scale;
+                m_tapScratch[f * 2u + 1u] = r * kInvInt16Scale;
+            }
             const float peak = std::max(std::fabs(l), std::fabs(r));
             if (m_limiterHold != 0u)
                 --m_limiterHold;
@@ -222,6 +252,12 @@ namespace ps2x::audio
             }
             out[f * 2u] = static_cast<int16_t>(std::lrintf(std::clamp(l * m_limiterGain, -32768.0f, 32767.0f)));
             out[f * 2u + 1u] = static_cast<int16_t>(std::lrintf(std::clamp(r * m_limiterGain, -32768.0f, 32767.0f)));
+        }
+        if (hasTap && frames > 0u)
+        {
+            std::lock_guard<std::mutex> lock(g_preclampTapMutex);
+            if (const PreclampTapFn fn = g_preclampTapFn.load(std::memory_order_relaxed))
+                fn(m_tapScratch.data(), frames, g_preclampTapUser.load(std::memory_order_relaxed));
         }
     }
 }

@@ -107,6 +107,7 @@ public:
     }
     virtual bool HdTexturesEnabled() const { return false; }
     virtual size_t HdTextureCount() const { return 0u; }
+    virtual void SetPromptVariant(const std::string &variant) { (void)variant; }
 
     virtual void SetSeparateUiMode(GSSeparateUiMode mode) { (void)mode; }
     virtual GSSeparateUiMode SeparateUiMode() const { return GSSeparateUiMode::Auto; }

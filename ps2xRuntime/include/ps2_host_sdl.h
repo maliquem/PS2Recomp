@@ -135,6 +135,8 @@ namespace ps2host
     void setShowFps(bool on);
     bool vsync();
     void setVsync(bool on);
+    bool isFullscreen();
+    void setFullscreen(bool on);
 
     // DualShock 2 state for one port, built on the main thread from the bindings (ps2_input.cpp).
     struct PadInput
@@ -190,4 +192,10 @@ namespace ps2host
                                           void *userData);
     void setPointerOverlayState(const PointerOverlayState &state);
     void setPointerOverlayDrawCallback(PointerOverlayDrawFn fn, void *userData = nullptr);
+
+    // Optional per-frame ImGui foreground HUD overlay callback (drawn below pointer & ps2_menu).
+    using HudOverlayDrawFn = void (*)(const ViewportInfo &vp,
+                                      void *imguiDrawList,
+                                      void *userData);
+    void setHudOverlayDrawCallback(HudOverlayDrawFn fn, void *userData = nullptr);
 }

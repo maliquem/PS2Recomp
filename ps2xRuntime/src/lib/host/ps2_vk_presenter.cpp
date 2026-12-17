@@ -16,6 +16,7 @@
 #include "runtime/gs/gs_hd_texture_pack.h"
 #include "runtime/gs/gs_vulkan_hw.h"
 #include "runtime/gs/gs_vulkan_shaders.h"
+#include "runtime/ps2_qa_dump.h"
 
 #include <algorithm>
 #include <array>
@@ -403,6 +404,58 @@ struct VkPresenter::Impl
     HostBuf redrawClutStageBuf{};
     HostBuf redrawDummyBuf{};
     HostBuf redrawColorCopyBuf{};
+    // agy-vision --qa-dump staging buffer and per-frame readback plan (allocated only when --qa-dump is active).
+    bool qaSwapchainTransferSrc = false;
+    HostBuf qaStagingBuf{};
+    struct QaCapturePlan
+    {
+        uint32_t frameIdx = 0u;
+        OutputRect rect{};
+        uint32_t postOutW = 0u;
+        uint32_t postOutH = 0u;
+        bool hasImGui = false;
+        ps2vk::FrameGraphQaSnapshot snap{};
+
+        VkDeviceSize finalOffset = 0u;
+        VkFormat finalFormat = VK_FORMAT_UNDEFINED;
+        uint32_t finalW = 0u;
+        uint32_t finalH = 0u;
+
+        VkDeviceSize sceneRawOffset = 0u;
+        uint32_t sceneRawW = 0u;
+        uint32_t sceneRawH = 0u;
+
+        bool hasPreUi = false;
+        VkDeviceSize preUiOffset = 0u;
+        VkFormat preUiFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        uint32_t preUiW = 0u;
+        uint32_t preUiH = 0u;
+
+        bool hasUi = false;
+        VkDeviceSize uiOffset = 0u;
+        uint32_t uiW = 0u;
+        uint32_t uiH = 0u;
+
+        bool hasDepth = false;
+        bool depthIsEye = false;
+        VkDeviceSize depthOffset = 0u;
+        uint32_t depthW = 0u;
+        uint32_t depthH = 0u;
+        float depthNear = 0.5f;
+        float depthFar = 50.0f;
+        bool depthReverseZ = false;
+
+        bool hasAoRaw = false;
+        VkDeviceSize aoRawOffset = 0u;
+        uint32_t aoRawW = 0u;
+        uint32_t aoRawH = 0u;
+
+        bool hasNormalClass = false;
+        VkDeviceSize normalClassOffset = 0u;
+        uint32_t normalClassW = 0u;
+        uint32_t normalClassH = 0u;
+    };
+    QaCapturePlan qaPlan{};
     std::vector<GSRedrawDraw> placedDraws;
     ps2gs::HdTexturePack hdPack;
     std::string hdPackDir;
@@ -1140,10 +1193,16 @@ struct VkPresenter::Impl
             alpha = static_cast<VkCompositeAlphaFlagBitsKHR>(caps.supportedCompositeAlpha & (~caps.supportedCompositeAlpha + 1u));
         ps2post::swapchainOpaqueAlpha.store(alpha == VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, std::memory_order_relaxed);
 
-        if (dumpAt && !(caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        const bool wantTransferSrc = (dumpAt != 0u) || ps2qa::isEnabled();
+        qaSwapchainTransferSrc = (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) != 0u;
+        if (dumpAt && !qaSwapchainTransferSrc)
         {
             std::fprintf(stderr, "[host] present dump disabled: swapchain cannot be a transfer source\n");
             dumpAt = 0;
+        }
+        if (ps2qa::isEnabled() && !qaSwapchainTransferSrc)
+        {
+            ps2qa::fail("Vulkan swapchain does not support VK_IMAGE_USAGE_TRANSFER_SRC_BIT");
         }
         VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
         ci.surface = surface;
@@ -1154,7 +1213,7 @@ struct VkPresenter::Impl
         ci.imageArrayLayers = 1;
         ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                         (activeHdrFormat == 0 ? VK_IMAGE_USAGE_TRANSFER_DST_BIT : 0u) |
-                        (dumpAt ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
+                        ((wantTransferSrc && qaSwapchainTransferSrc) ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u);
         ci.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
         ci.preTransform = caps.currentTransform;
         ci.compositeAlpha = alpha;
@@ -1328,7 +1387,8 @@ struct VkPresenter::Impl
         uiCapH = h;
         uiInitialized = false;
         if (createImage(uiCapW, uiCapH,
-                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                            (ps2qa::isEnabled() ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
                         uiImg, uiMemory, uiView))
             return true;
         destroyImage(uiImg, uiMemory, uiView);
@@ -1348,7 +1408,8 @@ struct VkPresenter::Impl
         sceneDepthCapH = std::max(h, sceneDepthCapH);
         sceneDepthInitialized = false;
         if (createImage(sceneDepthCapW, sceneDepthCapH,
-                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+                            (ps2qa::isEnabled() ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0u),
                         sceneDepthImg, sceneDepthMemory, sceneDepthView, VK_FORMAT_R32_SFLOAT))
             return true;
         destroyImage(sceneDepthImg, sceneDepthMemory, sceneDepthView);
@@ -1541,7 +1602,7 @@ struct VkPresenter::Impl
         }
 
         sceneDepthValid = false;
-        if (packet.depth.valid && !packet.movie && ps2post::isDepthEffectActive() &&
+        if (packet.depth.valid && !packet.movie && (ps2post::isDepthEffectActive() || ps2qa::isEnabled()) &&
             packet.depth.buffer != 0u && packet.depth.width > 0u && packet.depth.height > 0u &&
             ensureSceneDepth(packet.depth.width, packet.depth.height))
         {
@@ -1844,7 +1905,606 @@ struct VkPresenter::Impl
         dumpMemory = VK_NULL_HANDLE;
     }
 
-    ps2vk::FrameGraphOutput recordPostProcess(const OutputRect &r, bool fresh)
+    bool recordQaDump(VkImage swapTarget,
+                      const OutputRect &rect,
+                      const ps2vk::FrameGraphOutput &postOut,
+                      const ps2vk::FrameGraphQaSnapshot &snap,
+                      uint32_t frameIdx,
+                      bool hasImGui)
+    {
+        const VkImage baseImg = directScene ? directScene : scene;
+        if (!qaSwapchainTransferSrc)
+        {
+            ps2qa::fail("Vulkan swapchain does not support VK_IMAGE_USAGE_TRANSFER_SRC_BIT");
+            return false;
+        }
+        if (!swapTarget || !baseImg ||
+            extent.width == 0u || extent.height == 0u || sceneW == 0u || sceneH == 0u)
+        {
+            ps2qa::fail("QA dump capture failed: invalid swapchain or scene image dimensions");
+            return false;
+        }
+
+        qaPlan = {};
+        qaPlan.frameIdx = frameIdx;
+        qaPlan.rect = rect;
+        qaPlan.postOutW = postOut.width;
+        qaPlan.postOutH = postOut.height;
+        qaPlan.hasImGui = hasImGui;
+        qaPlan.snap = snap;
+
+        auto align16 = [](VkDeviceSize v) -> VkDeviceSize { return (v + 15u) & ~VkDeviceSize(15u); };
+        VkDeviceSize cursor = 0u;
+
+        const VkDeviceSize finalBpp = (format.format == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
+        qaPlan.finalOffset = cursor;
+        qaPlan.finalFormat = format.format;
+        qaPlan.finalW = extent.width;
+        qaPlan.finalH = extent.height;
+        cursor = align16(cursor + VkDeviceSize(extent.width) * extent.height * finalBpp);
+
+        qaPlan.sceneRawOffset = cursor;
+        qaPlan.sceneRawW = sceneW;
+        qaPlan.sceneRawH = sceneH;
+        cursor = align16(cursor + VkDeviceSize(sceneW) * sceneH * 4u);
+
+        VkImage preUiImg = VK_NULL_HANDLE;
+        VkImageLayout preUiLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        if (snap.preUiValid && snap.preUiImage && snap.preUiWidth > 0u && snap.preUiHeight > 0u)
+        {
+            preUiImg = snap.preUiImage;
+            preUiLayout = snap.preUiLayout;
+            qaPlan.preUiW = snap.preUiWidth;
+            qaPlan.preUiH = snap.preUiHeight;
+            qaPlan.preUiFormat = snap.preUiFormat;
+        }
+        else if (postOut.image && postOut.width > 0u && postOut.height > 0u)
+        {
+            preUiImg = postOut.image;
+            preUiLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+            qaPlan.preUiW = postOut.width;
+            qaPlan.preUiH = postOut.height;
+            qaPlan.preUiFormat = postOut.format;
+        }
+
+        bool copyPreUi = false;
+        if (preUiImg != VK_NULL_HANDLE)
+        {
+            qaPlan.hasPreUi = true;
+            if (preUiImg == baseImg && qaPlan.preUiW == sceneW && qaPlan.preUiH == sceneH &&
+                qaPlan.preUiFormat == VK_FORMAT_R8G8B8A8_UNORM)
+            {
+                qaPlan.preUiOffset = qaPlan.sceneRawOffset;
+            }
+            else
+            {
+                const VkDeviceSize bpp = (qaPlan.preUiFormat == VK_FORMAT_R16G16B16A16_SFLOAT) ? 8u : 4u;
+                qaPlan.preUiOffset = cursor;
+                cursor = align16(cursor + VkDeviceSize(qaPlan.preUiW) * qaPlan.preUiH * bpp);
+                copyPreUi = true;
+            }
+        }
+
+        if (activeHdrFormat == 0 && !hasImGui && uiValid && uiImg && snap.uiComposeRan &&
+            uiCapW > 0u && uiCapH > 0u)
+        {
+            qaPlan.hasUi = true;
+            qaPlan.uiW = uiCapW;
+            qaPlan.uiH = uiCapH;
+            qaPlan.uiOffset = cursor;
+            cursor = align16(cursor + VkDeviceSize(uiCapW) * uiCapH * 4u);
+        }
+
+        VkImage depthImg = VK_NULL_HANDLE;
+        VkImageLayout depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        if (snap.eyeDepthValid && snap.eyeDepthImage && snap.eyeDepthWidth > 0u && snap.eyeDepthHeight > 0u)
+        {
+            qaPlan.hasDepth = true;
+            qaPlan.depthIsEye = true;
+            depthImg = snap.eyeDepthImage;
+            depthLayout = snap.eyeDepthLayout;
+            qaPlan.depthW = snap.eyeDepthWidth;
+            qaPlan.depthH = snap.eyeDepthHeight;
+            qaPlan.depthNear = snap.depthNear;
+            qaPlan.depthFar = snap.depthFar;
+            qaPlan.depthReverseZ = snap.depthReverseZ;
+        }
+        else if (!sceneMovie && sceneDepthValid && sceneDepthImg &&
+                 lastPacket.depth.width > 0u && lastPacket.depth.height > 0u)
+        {
+            qaPlan.hasDepth = true;
+            qaPlan.depthIsEye = false;
+            depthImg = sceneDepthImg;
+            depthLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            qaPlan.depthW = lastPacket.depth.width;
+            qaPlan.depthH = lastPacket.depth.height;
+            qaPlan.depthNear = (lastPacket.camera.nearZ > 0.0f && std::isfinite(lastPacket.camera.nearZ))
+                                   ? lastPacket.camera.nearZ
+                                   : 0.5f;
+            qaPlan.depthFar = (lastPacket.camera.farZ > qaPlan.depthNear && std::isfinite(lastPacket.camera.farZ))
+                                  ? lastPacket.camera.farZ
+                                  : 50.0f;
+            qaPlan.depthReverseZ = lastPacket.depth.isReverseZ;
+        }
+        if (qaPlan.hasDepth)
+        {
+            qaPlan.depthOffset = cursor;
+            cursor = align16(cursor + VkDeviceSize(qaPlan.depthW) * qaPlan.depthH * 4u);
+        }
+
+        if (snap.aoRawValid && snap.aoRawImage && snap.aoRawWidth > 0u && snap.aoRawHeight > 0u)
+        {
+            qaPlan.hasAoRaw = true;
+            qaPlan.aoRawW = snap.aoRawWidth;
+            qaPlan.aoRawH = snap.aoRawHeight;
+            qaPlan.aoRawOffset = cursor;
+            cursor = align16(cursor + VkDeviceSize(qaPlan.aoRawW) * qaPlan.aoRawH);
+        }
+
+        if (snap.depthFogRan && qaPlan.hasDepth && qaPlan.depthIsEye &&
+            snap.fogSceneClass == 2u && snap.normalClassValid && snap.normalClassImage &&
+            snap.normalClassWidth > 0u && snap.normalClassHeight > 0u)
+        {
+            qaPlan.hasNormalClass = true;
+            qaPlan.normalClassW = snap.normalClassWidth;
+            qaPlan.normalClassH = snap.normalClassHeight;
+            qaPlan.normalClassOffset = cursor;
+            cursor = align16(cursor + VkDeviceSize(qaPlan.normalClassW) * qaPlan.normalClassH * 8u);
+        }
+
+        if (!ensureHostBuf(qaStagingBuf, cursor, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true))
+        {
+            ps2qa::fail("QA dump capture failed: unable to allocate host staging buffer");
+            return false;
+        }
+
+        const VkCommandBuffer cmd = activeCmd();
+        auto copyImageWithRestore = [&](VkImage img, VkImageLayout origLayout, uint32_t w, uint32_t h, VkDeviceSize offset) {
+            if (origLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            {
+                const VkAccessFlags srcAccess = (origLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+                                                    ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT
+                                                    : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+                const VkPipelineStageFlags srcStage = (origLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+                                                          ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT
+                                                          : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                imageBarrier(vk, cmd, img, origLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             srcAccess, VK_ACCESS_TRANSFER_READ_BIT,
+                             srcStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            }
+            VkBufferImageCopy reg{};
+            reg.bufferOffset = offset;
+            reg.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            reg.imageExtent = {w, h, 1};
+            vk.vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, qaStagingBuf.buf, 1, &reg);
+            if (origLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL)
+            {
+                const VkAccessFlags dstAccess = (origLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+                                                    ? 0u
+                                                    : (origLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
+                                                           ? VK_ACCESS_SHADER_READ_BIT
+                                                           : (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT));
+                const VkPipelineStageFlags dstStage = (origLayout == VK_IMAGE_LAYOUT_PRESENT_SRC_KHR)
+                                                          ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT
+                                                          : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                imageBarrier(vk, cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, origLayout,
+                             VK_ACCESS_TRANSFER_READ_BIT, dstAccess,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage);
+            }
+        };
+
+        copyImageWithRestore(swapTarget, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, qaPlan.finalW, qaPlan.finalH, qaPlan.finalOffset);
+        copyImageWithRestore(baseImg, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, qaPlan.sceneRawW, qaPlan.sceneRawH, qaPlan.sceneRawOffset);
+        if (copyPreUi)
+            copyImageWithRestore(preUiImg, preUiLayout, qaPlan.preUiW, qaPlan.preUiH, qaPlan.preUiOffset);
+        if (qaPlan.hasUi)
+            copyImageWithRestore(uiImg, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, qaPlan.uiW, qaPlan.uiH, qaPlan.uiOffset);
+        if (qaPlan.hasDepth)
+            copyImageWithRestore(depthImg, depthLayout, qaPlan.depthW, qaPlan.depthH, qaPlan.depthOffset);
+        if (qaPlan.hasAoRaw)
+            copyImageWithRestore(snap.aoRawImage, snap.aoRawLayout, qaPlan.aoRawW, qaPlan.aoRawH, qaPlan.aoRawOffset);
+        if (qaPlan.hasNormalClass)
+            copyImageWithRestore(snap.normalClassImage, snap.normalClassLayout, qaPlan.normalClassW, qaPlan.normalClassH, qaPlan.normalClassOffset);
+
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        vk.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                0, 1, &host, 0, nullptr, 0, nullptr);
+        return true;
+    }
+
+    bool writeQaDump()
+    {
+        waitAllFences();
+        if (!qaStagingBuf.mapped)
+        {
+            ps2qa::fail("QA dump capture failed: staging buffer is not mapped");
+            return false;
+        }
+
+        std::vector<std::string> order;
+        order.push_back("gs_raster");
+        for (const auto &passName : frameGraph.activePassNames(lastPacket))
+            order.push_back(passName);
+        if (qaPlan.hasImGui)
+            order.push_back("imgui_overlay");
+        order.push_back("present_swap");
+        ps2qa::setFrameGraphOrder(std::move(order));
+
+        const auto *base = static_cast<const uint8_t *>(qaStagingBuf.mapped);
+        const uint32_t fIdx = qaPlan.frameIdx;
+        const float gsScale = static_cast<float>(std::max(1u, lastPacket.scale));
+        const float dNear = qaPlan.hasDepth ? qaPlan.depthNear : 0.5f;
+        const float dFar = qaPlan.hasDepth ? qaPlan.depthFar : 50.0f;
+
+        auto sampleRgba8Bilinear = [](const uint8_t *src, uint32_t sw, uint32_t sh, float u, float v, uint8_t out[4]) {
+            const float fx = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(sw) - 0.5f;
+            const float fy = std::clamp(v, 0.0f, 1.0f) * static_cast<float>(sh) - 0.5f;
+            const int32_t x0 = std::clamp(static_cast<int32_t>(std::floor(fx)), 0, static_cast<int32_t>(sw) - 1);
+            const int32_t y0 = std::clamp(static_cast<int32_t>(std::floor(fy)), 0, static_cast<int32_t>(sh) - 1);
+            const int32_t x1 = std::min(x0 + 1, static_cast<int32_t>(sw) - 1);
+            const int32_t y1 = std::min(y0 + 1, static_cast<int32_t>(sh) - 1);
+            const float tx = std::clamp(fx - static_cast<float>(x0), 0.0f, 1.0f);
+            const float ty = std::clamp(fy - static_cast<float>(y0), 0.0f, 1.0f);
+            const uint8_t *p00 = src + (size_t(y0) * sw + size_t(x0)) * 4u;
+            const uint8_t *p10 = src + (size_t(y0) * sw + size_t(x1)) * 4u;
+            const uint8_t *p01 = src + (size_t(y1) * sw + size_t(x0)) * 4u;
+            const uint8_t *p11 = src + (size_t(y1) * sw + size_t(x1)) * 4u;
+            for (int c = 0; c < 4; ++c)
+            {
+                const float top = static_cast<float>(p00[c]) * (1.0f - tx) + static_cast<float>(p10[c]) * tx;
+                const float bot = static_cast<float>(p01[c]) * (1.0f - tx) + static_cast<float>(p11[c]) * tx;
+                out[c] = static_cast<uint8_t>(std::clamp(std::lround(top * (1.0f - ty) + bot * ty), 0l, 255l));
+            }
+        };
+
+        auto sampleRgba8Nearest = [](const uint8_t *src, uint32_t sw, uint32_t sh, float u, float v, uint8_t out[4]) {
+            const uint32_t sx = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, u * static_cast<float>(sw))), sw - 1u);
+            const uint32_t sy = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, v * static_cast<float>(sh))), sh - 1u);
+            const uint8_t *p = src + (size_t(sy) * sw + sx) * 4u;
+            std::memcpy(out, p, 4u);
+        };
+
+        // 1. final (swapchain image)
+        const uint8_t *finalRaw = base + qaPlan.finalOffset;
+        if (qaPlan.finalFormat == VK_FORMAT_R16G16B16A16_SFLOAT)
+        {
+            const size_t bytes = size_t(qaPlan.finalW) * qaPlan.finalH * 8u;
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_FINAL, RQA_FMT_RGBA16F, qaPlan.finalW, qaPlan.finalH,
+                                    qaPlan.finalW * 8u, gsScale, dNear, dFar, RQA_FLAG_TOP_LEFT_ORIGIN,
+                                    finalRaw, bytes))
+                return false;
+        }
+        else if (qaPlan.finalFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32)
+        {
+            const float paper = std::max(ps2post::effectiveHdrPaperNits() / 80.0f, 1.0f);
+            std::vector<uint8_t> rgba(size_t(qaPlan.finalW) * qaPlan.finalH * 4u);
+            const auto *words = reinterpret_cast<const uint32_t *>(finalRaw);
+            for (size_t i = 0; i < size_t(qaPlan.finalW) * qaPlan.finalH; ++i)
+            {
+                const uint32_t w = words[i];
+                const float lR = pqToLinear(static_cast<float>(w & 0x3FFu) / 1023.0f) * (10000.0f / 80.0f);
+                const float lG = pqToLinear(static_cast<float>((w >> 10u) & 0x3FFu) / 1023.0f) * (10000.0f / 80.0f);
+                const float lB = pqToLinear(static_cast<float>((w >> 20u) & 0x3FFu) / 1023.0f) * (10000.0f / 80.0f);
+                float r = 0.0f, g = 0.0f, b = 0.0f;
+                rec2020ToRec709(lR, lG, lB, r, g, b);
+                rgba[i * 4u + 0u] = linearToSrgbByte(r / paper);
+                rgba[i * 4u + 1u] = linearToSrgbByte(g / paper);
+                rgba[i * 4u + 2u] = linearToSrgbByte(b / paper);
+                rgba[i * 4u + 3u] = 255u;
+            }
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_FINAL, RQA_FMT_RGBA8_UNORM, qaPlan.finalW, qaPlan.finalH,
+                                    qaPlan.finalW * 4u, gsScale, dNear, dFar,
+                                    RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_SRGB, rgba.data(), rgba.size()))
+                return false;
+        }
+        else
+        {
+            const bool isBgra = (qaPlan.finalFormat == VK_FORMAT_B8G8R8A8_UNORM ||
+                                 qaPlan.finalFormat == VK_FORMAT_B8G8R8A8_SRGB);
+            const bool opaqueA = ps2post::swapchainOpaqueAlpha.load(std::memory_order_relaxed);
+            std::vector<uint8_t> rgba(size_t(qaPlan.finalW) * qaPlan.finalH * 4u);
+            const size_t nPx = size_t(qaPlan.finalW) * qaPlan.finalH;
+            for (size_t i = 0; i < nPx; ++i)
+            {
+                const uint8_t *s = finalRaw + i * 4u;
+                rgba[i * 4u + 0u] = isBgra ? s[2] : s[0];
+                rgba[i * 4u + 1u] = s[1];
+                rgba[i * 4u + 2u] = isBgra ? s[0] : s[2];
+                rgba[i * 4u + 3u] = opaqueA ? 255u : s[3];
+            }
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_FINAL, RQA_FMT_RGBA8_UNORM, qaPlan.finalW, qaPlan.finalH,
+                                    qaPlan.finalW * 4u, gsScale, dNear, dFar,
+                                    RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_SRGB, rgba.data(), rgba.size()))
+                return false;
+        }
+
+        const int32_t rx0 = static_cast<int32_t>(qaPlan.rect.x);
+        const int32_t ry0 = static_cast<int32_t>(qaPlan.rect.y);
+        const int32_t rdw = std::max(1, static_cast<int32_t>(qaPlan.rect.w));
+        const int32_t rdh = std::max(1, static_cast<int32_t>(qaPlan.rect.h));
+        const bool wideScaled = (lastPacket.contentAspect > (4.0f / 3.0f) + 0.01f) &&
+                                (qaPlan.postOutW != static_cast<uint32_t>(rdw) ||
+                                 qaPlan.postOutH != static_cast<uint32_t>(rdh));
+
+        // 2. scene_postfx & ui_plane (aligned to extent.width x extent.height in SDR so VIS_UI_POSTFX_BLEED ensure_same_dims holds)
+        const bool emitSdrPostFx = (activeHdrFormat == 0) && qaPlan.hasPreUi &&
+                                   (qaPlan.preUiFormat == VK_FORMAT_R8G8B8A8_UNORM);
+        if (emitSdrPostFx)
+        {
+            const uint8_t *prePtr = base + qaPlan.preUiOffset;
+            // In 4:3, ui_compose writes postOut at preUi/postOut resolution using linear sampling,
+            // and recordLetterbox then blits postOut to the swapchain with VK_FILTER_NEAREST.
+            // Snap swapchain UVs to postOut texel centers so both stages match final bit-for-bit.
+            const bool snapToPostOut = qaPlan.snap.uiComposeRan && !wideScaled &&
+                                       qaPlan.postOutW > 0u && qaPlan.postOutH > 0u;
+            const bool useLinear = qaPlan.snap.uiComposeRan || wideScaled;
+            std::vector<uint8_t> postCanvas(size_t(qaPlan.finalW) * qaPlan.finalH * 4u, 0u);
+            for (size_t i = 0; i < size_t(qaPlan.finalW) * qaPlan.finalH; ++i)
+                postCanvas[i * 4u + 3u] = 255u;
+
+            const int32_t yBeg = std::max(0, ry0);
+            const int32_t yEnd = std::min(static_cast<int32_t>(qaPlan.finalH), ry0 + rdh);
+            const int32_t xBeg = std::max(0, rx0);
+            const int32_t xEnd = std::min(static_cast<int32_t>(qaPlan.finalW), rx0 + rdw);
+            for (int32_t py = yBeg; py < yEnd; ++py)
+            {
+                float dv = (static_cast<float>(py - ry0) + 0.5f) / static_cast<float>(rdh);
+                if (snapToPostOut)
+                {
+                    const uint32_t oy = std::min<uint32_t>(
+                        static_cast<uint32_t>(std::max(0.0f, dv * static_cast<float>(qaPlan.postOutH))),
+                        qaPlan.postOutH - 1u);
+                    dv = (static_cast<float>(oy) + 0.5f) / static_cast<float>(qaPlan.postOutH);
+                }
+                for (int32_t px = xBeg; px < xEnd; ++px)
+                {
+                    float du = (static_cast<float>(px - rx0) + 0.5f) / static_cast<float>(rdw);
+                    if (snapToPostOut)
+                    {
+                        const uint32_t ox = std::min<uint32_t>(
+                            static_cast<uint32_t>(std::max(0.0f, du * static_cast<float>(qaPlan.postOutW))),
+                            qaPlan.postOutW - 1u);
+                        du = (static_cast<float>(ox) + 0.5f) / static_cast<float>(qaPlan.postOutW);
+                    }
+                    uint8_t *dst = postCanvas.data() + (size_t(py) * qaPlan.finalW + size_t(px)) * 4u;
+                    if (useLinear)
+                        sampleRgba8Bilinear(prePtr, qaPlan.preUiW, qaPlan.preUiH, du, dv, dst);
+                    else
+                        sampleRgba8Nearest(prePtr, qaPlan.preUiW, qaPlan.preUiH, du, dv, dst);
+                    dst[3] = 255u;
+                }
+            }
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_SCENE_POSTFX, RQA_FMT_RGBA8_UNORM, qaPlan.finalW, qaPlan.finalH,
+                                    qaPlan.finalW * 4u, gsScale, dNear, dFar,
+                                    RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_SRGB, postCanvas.data(), postCanvas.size()))
+                return false;
+
+            if (qaPlan.hasUi)
+            {
+                const uint8_t *uiPtr = base + qaPlan.uiOffset;
+                float anchor[4]{0.0f, 0.0f, 1.0f, 1.0f};
+                computeUiAnchorRect(lastPacket.contentAspect, anchor);
+                const float invAW = 1.0f / std::max(anchor[2], 1e-5f);
+                const float invAH = 1.0f / std::max(anchor[3], 1e-5f);
+                std::vector<uint8_t> uiCanvas(size_t(qaPlan.finalW) * qaPlan.finalH * 4u, 0u);
+                for (int32_t py = yBeg; py < yEnd; ++py)
+                {
+                    float dv = (static_cast<float>(py - ry0) + 0.5f) / static_cast<float>(rdh);
+                    if (snapToPostOut)
+                    {
+                        const uint32_t oy = std::min<uint32_t>(
+                            static_cast<uint32_t>(std::max(0.0f, dv * static_cast<float>(qaPlan.postOutH))),
+                            qaPlan.postOutH - 1u);
+                        dv = (static_cast<float>(oy) + 0.5f) / static_cast<float>(qaPlan.postOutH);
+                    }
+                    const float uvY = (dv - anchor[1]) * invAH;
+                    if (uvY < 0.0f || uvY > 1.0f)
+                        continue;
+                    for (int32_t px = xBeg; px < xEnd; ++px)
+                    {
+                        float du = (static_cast<float>(px - rx0) + 0.5f) / static_cast<float>(rdw);
+                        if (snapToPostOut)
+                        {
+                            const uint32_t ox = std::min<uint32_t>(
+                                static_cast<uint32_t>(std::max(0.0f, du * static_cast<float>(qaPlan.postOutW))),
+                                qaPlan.postOutW - 1u);
+                            du = (static_cast<float>(ox) + 0.5f) / static_cast<float>(qaPlan.postOutW);
+                        }
+                        const float uvX = (du - anchor[0]) * invAW;
+                        if (uvX < 0.0f || uvX > 1.0f)
+                            continue;
+                        uint8_t *dst = uiCanvas.data() + (size_t(py) * qaPlan.finalW + size_t(px)) * 4u;
+                        sampleRgba8Bilinear(uiPtr, qaPlan.uiW, qaPlan.uiH, uvX, uvY, dst);
+                    }
+                }
+                if (!ps2qa::writeBuffer(fIdx, RQA_SEM_UI_PLANE, RQA_FMT_RGBA8_UNORM, qaPlan.finalW, qaPlan.finalH,
+                                        qaPlan.finalW * 4u, gsScale, dNear, dFar,
+                                        RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_PREMULTIPLIED_ALPHA | RQA_FLAG_SRGB,
+                                        uiCanvas.data(), uiCanvas.size()))
+                    return false;
+            }
+        }
+
+        // 3. scene_raw, ao_raw, and fog_trans (aligned to scene_postfx / extent when fog_trans is active)
+        const uint8_t *sceneRawPtr = base + qaPlan.sceneRawOffset;
+        const bool emitFog = qaPlan.snap.depthFogRan && qaPlan.hasDepth && qaPlan.depthIsEye;
+        if (emitFog)
+        {
+            const uint32_t alignW = emitSdrPostFx ? qaPlan.finalW : qaPlan.depthW;
+            const uint32_t alignH = emitSdrPostFx ? qaPlan.finalH : qaPlan.depthH;
+            const auto *eyeDepth = reinterpret_cast<const float *>(base + qaPlan.depthOffset);
+            const auto *normClass = qaPlan.hasNormalClass ? reinterpret_cast<const uint16_t *>(base + qaPlan.normalClassOffset) : nullptr;
+            const uint8_t *aoPtr = qaPlan.hasAoRaw ? (base + qaPlan.aoRawOffset) : nullptr;
+
+            const float fogStart = (qaPlan.snap.fogNearZ > 0.0f) ? std::max(qaPlan.snap.fogNearZ * 3.0f, 1.5f) : 1.5f;
+            const float fogEnd = (qaPlan.snap.fogFarZ > fogStart + 1.0f)
+                                     ? std::min(qaPlan.snap.fogFarZ * 0.65f, fogStart * 12.0f + 40.0f)
+                                     : (fogStart + 20.0f);
+            const float invSpan = 1.0f / std::max(fogEnd - fogStart, 1.0f);
+            const float fogStrength = std::clamp(qaPlan.snap.fogStrength, 0.0f, 0.45f);
+
+            std::vector<float> fogBuf(size_t(alignW) * alignH, 1.0f);
+            std::vector<uint8_t> rawAligned(size_t(alignW) * alignH * 4u, 0u);
+            for (size_t i = 0; i < size_t(alignW) * alignH; ++i)
+                rawAligned[i * 4u + 3u] = 255u;
+            std::vector<uint8_t> aoAligned(qaPlan.hasAoRaw ? size_t(alignW) * alignH : 0u, 255u);
+
+            const int32_t yBeg = emitSdrPostFx ? std::max(0, ry0) : 0;
+            const int32_t yEnd = emitSdrPostFx ? std::min(static_cast<int32_t>(alignH), ry0 + rdh) : static_cast<int32_t>(alignH);
+            const int32_t xBeg = emitSdrPostFx ? std::max(0, rx0) : 0;
+            const int32_t xEnd = emitSdrPostFx ? std::min(static_cast<int32_t>(alignW), rx0 + rdw) : static_cast<int32_t>(alignW);
+
+            for (int32_t py = yBeg; py < yEnd; ++py)
+            {
+                const float dv = emitSdrPostFx
+                                     ? ((static_cast<float>(py - ry0) + 0.5f) / static_cast<float>(rdh))
+                                     : ((static_cast<float>(py) + 0.5f) / static_cast<float>(alignH));
+                const uint32_t dy = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, dv * static_cast<float>(qaPlan.depthH))), qaPlan.depthH - 1u);
+                const uint32_t ay = qaPlan.hasAoRaw
+                                        ? std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, dv * static_cast<float>(qaPlan.aoRawH))), qaPlan.aoRawH - 1u)
+                                        : 0u;
+                for (int32_t px = xBeg; px < xEnd; ++px)
+                {
+                    const float du = emitSdrPostFx
+                                         ? ((static_cast<float>(px - rx0) + 0.5f) / static_cast<float>(rdw))
+                                         : ((static_cast<float>(px) + 0.5f) / static_cast<float>(alignW));
+                    const size_t dstIdx = size_t(py) * alignW + size_t(px);
+                    sampleRgba8Nearest(sceneRawPtr, qaPlan.sceneRawW, qaPlan.sceneRawH, du, dv, rawAligned.data() + dstIdx * 4u);
+                    rawAligned[dstIdx * 4u + 3u] = 255u;
+
+                    const uint32_t dx = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, du * static_cast<float>(qaPlan.depthW))), qaPlan.depthW - 1u);
+                    const float zC = eyeDepth[size_t(dy) * qaPlan.depthW + dx];
+                    float trans = 1.0f;
+                    if (std::isfinite(zC) && zC > 0.0f)
+                    {
+                        float ncW = 1.0f;
+                        if (qaPlan.snap.fogSceneClass == 2u && normClass)
+                        {
+                            const uint32_t nx = std::min(dx, qaPlan.normalClassW - 1u);
+                            const uint32_t ny = std::min(dy, qaPlan.normalClassH - 1u);
+                            ncW = halfToFloat(normClass[(size_t(ny) * qaPlan.normalClassW + nx) * 4u + 3u]);
+                        }
+                        if (!(qaPlan.snap.fogSceneClass == 2u && ncW <= 0.02f))
+                        {
+                            const float t = std::clamp((zC - fogStart) * invSpan, 0.0f, 1.0f);
+                            float fogFactor = t * t * (3.0f - 2.0f * t) * fogStrength;
+                            if (qaPlan.snap.fogSceneClass == 2u)
+                                fogFactor *= ncW * 0.65f;
+                            trans = std::clamp(1.0f - fogFactor, 0.0f, 1.0f);
+                        }
+                    }
+                    fogBuf[dstIdx] = trans;
+
+                    if (qaPlan.hasAoRaw)
+                    {
+                        const uint32_t ax = std::min<uint32_t>(static_cast<uint32_t>(std::max(0.0f, du * static_cast<float>(qaPlan.aoRawW))), qaPlan.aoRawW - 1u);
+                        aoAligned[dstIdx] = aoPtr[size_t(ay) * qaPlan.aoRawW + ax];
+                    }
+                }
+            }
+
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_SCENE_RAW, RQA_FMT_RGBA8_UNORM, alignW, alignH,
+                                    alignW * 4u, gsScale, dNear, dFar,
+                                    RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_SRGB, rawAligned.data(), rawAligned.size()))
+                return false;
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_FOG_TRANS, RQA_FMT_R32F, alignW, alignH,
+                                    alignW * 4u, gsScale, dNear, dFar,
+                                    RQA_FLAG_TOP_LEFT_ORIGIN, fogBuf.data(), fogBuf.size() * sizeof(float)))
+                return false;
+            if (qaPlan.hasAoRaw)
+            {
+                if (!ps2qa::writeBuffer(fIdx, RQA_SEM_AO_RAW, RQA_FMT_R8_UNORM, alignW, alignH,
+                                        alignW, gsScale, dNear, dFar,
+                                        RQA_FLAG_TOP_LEFT_ORIGIN, aoAligned.data(), aoAligned.size()))
+                    return false;
+            }
+        }
+        else
+        {
+            const size_t rawBytes = size_t(qaPlan.sceneRawW) * qaPlan.sceneRawH * 4u;
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_SCENE_RAW, RQA_FMT_RGBA8_UNORM, qaPlan.sceneRawW, qaPlan.sceneRawH,
+                                    qaPlan.sceneRawW * 4u, gsScale, dNear, dFar,
+                                    RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_SRGB, sceneRawPtr, rawBytes))
+                return false;
+            if (qaPlan.hasAoRaw)
+            {
+                const uint8_t *aoPtr = base + qaPlan.aoRawOffset;
+                if (!ps2qa::writeBuffer(fIdx, RQA_SEM_AO_RAW, RQA_FMT_R8_UNORM, qaPlan.aoRawW, qaPlan.aoRawH,
+                                        qaPlan.aoRawW, gsScale, dNear, dFar,
+                                        RQA_FLAG_TOP_LEFT_ORIGIN, aoPtr, size_t(qaPlan.aoRawW) * qaPlan.aoRawH))
+                    return false;
+            }
+        }
+
+        // 4. native_1x (box-filtered 1x reference when scaled above native resolution)
+        const bool wantNative1x = (lastPacket.scale > 1u) || (qaPlan.sceneRawW > 640u) ||
+                                  (qaPlan.postOutW != qaPlan.sceneRawW) ||
+                                  (qaPlan.sceneRawW <= 640u && qaPlan.finalW > qaPlan.sceneRawW);
+        if (wantNative1x)
+        {
+            const uint32_t sc = std::max(1u, lastPacket.scale);
+            const uint32_t natW = std::clamp(lastPacket.nativeWidth > 0u ? lastPacket.nativeWidth : (qaPlan.sceneRawW / sc), 1u, qaPlan.sceneRawW);
+            const uint32_t natH = std::clamp(lastPacket.nativeHeight > 0u ? lastPacket.nativeHeight : (qaPlan.sceneRawH / sc), 1u, qaPlan.sceneRawH);
+            if (natW == qaPlan.sceneRawW && natH == qaPlan.sceneRawH)
+            {
+                if (!ps2qa::writeBuffer(fIdx, RQA_SEM_NATIVE_1X, RQA_FMT_RGBA8_UNORM, natW, natH,
+                                        natW * 4u, 1.0f, dNear, dFar,
+                                        RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_SRGB, sceneRawPtr, size_t(natW) * natH * 4u))
+                    return false;
+            }
+            else
+            {
+                std::vector<uint8_t> nat1x(size_t(natW) * natH * 4u);
+                for (uint32_t y = 0u; y < natH; ++y)
+                {
+                    const uint32_t sy0 = (y * qaPlan.sceneRawH) / natH;
+                    const uint32_t sy1 = std::max(sy0 + 1u, ((y + 1u) * qaPlan.sceneRawH) / natH);
+                    for (uint32_t x = 0u; x < natW; ++x)
+                    {
+                        const uint32_t sx0 = (x * qaPlan.sceneRawW) / natW;
+                        const uint32_t sx1 = std::max(sx0 + 1u, ((x + 1u) * qaPlan.sceneRawW) / natW);
+                        uint32_t sumR = 0u, sumG = 0u, sumB = 0u, count = 0u;
+                        for (uint32_t sy = sy0; sy < sy1; ++sy)
+                        {
+                            for (uint32_t sx = sx0; sx < sx1; ++sx)
+                            {
+                                const uint8_t *p = sceneRawPtr + (size_t(sy) * qaPlan.sceneRawW + sx) * 4u;
+                                sumR += p[0];
+                                sumG += p[1];
+                                sumB += p[2];
+                                ++count;
+                            }
+                        }
+                        uint8_t *dst = nat1x.data() + (size_t(y) * natW + x) * 4u;
+                        dst[0] = static_cast<uint8_t>((sumR + count / 2u) / count);
+                        dst[1] = static_cast<uint8_t>((sumG + count / 2u) / count);
+                        dst[2] = static_cast<uint8_t>((sumB + count / 2u) / count);
+                        dst[3] = 255u;
+                    }
+                }
+                if (!ps2qa::writeBuffer(fIdx, RQA_SEM_NATIVE_1X, RQA_FMT_RGBA8_UNORM, natW, natH,
+                                        natW * 4u, 1.0f, dNear, dFar,
+                                        RQA_FLAG_TOP_LEFT_ORIGIN | RQA_FLAG_SRGB, nat1x.data(), nat1x.size()))
+                    return false;
+            }
+        }
+
+        // 5. depth (R32F linearized eye depth or raw GS depth)
+        if (qaPlan.hasDepth)
+        {
+            const uint32_t dFlags = RQA_FLAG_TOP_LEFT_ORIGIN | (qaPlan.depthReverseZ ? RQA_FLAG_REVERSED_Z : 0u);
+            const size_t dBytes = size_t(qaPlan.depthW) * qaPlan.depthH * sizeof(float);
+            if (!ps2qa::writeBuffer(fIdx, RQA_SEM_DEPTH, RQA_FMT_R32F, qaPlan.depthW, qaPlan.depthH,
+                                    qaPlan.depthW * 4u, gsScale, qaPlan.depthNear, qaPlan.depthFar,
+                                    dFlags, base + qaPlan.depthOffset, dBytes))
+                return false;
+        }
+        return !ps2qa::hasFailed();
+    }
+
+    ps2vk::FrameGraphOutput recordPostProcess(const OutputRect &r, bool fresh, ps2vk::FrameGraphQaSnapshot *qaOut = nullptr)
     {
         if (!sceneValid || (!directScene && !scene))
             return {};
@@ -1882,7 +2542,7 @@ struct VkPresenter::Impl
         return frameGraph.execute(activeCmd(), inImg, inView, inW, inH, targetW, targetH, lastPacket, fresh,
                                   uiValid ? uiView : VK_NULL_HANDLE,
                                   (!sceneMovie && sceneDepthValid) ? sceneDepthView : VK_NULL_HANDLE,
-                                  inHasStorage, curFrame);
+                                  inHasStorage, curFrame, qaOut);
     }
 
     void destroyHostBuf(HostBuf &hb)
@@ -3176,6 +3836,7 @@ void VkPresenter::shutdown()
     p.destroySmoothMotion();
     p.destroyHdrPresentResources();
     p.destroyUiRingResources();
+    p.destroyHostBuf(p.qaStagingBuf);
     p.frameGraph.shutdown();
     p.destroyImage(p.scene, p.sceneMemory, p.sceneView);
     p.destroyImage(p.uiImg, p.uiMemory, p.uiView);
@@ -3336,7 +3997,10 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     const OutputRect rect = hasSceneImg
                                 ? letterboxAspect(static_cast<float>(p.extent.width), static_cast<float>(p.extent.height), targetAspect)
                                 : OutputRect{};
-    const ps2vk::FrameGraphOutput postOut = p.recordPostProcess(rect, fresh);
+    uint32_t qaFrameIdx = 0u;
+    const bool wantQaVideo = hasSceneImg && ps2qa::wantsVideoFrame(qaFrameIdx);
+    ps2vk::FrameGraphQaSnapshot qaSnap{};
+    const ps2vk::FrameGraphOutput postOut = p.recordPostProcess(rect, fresh, wantQaVideo ? &qaSnap : nullptr);
 
     // Shared queue: ImGui's texture uploads submit on it too, so hold the lock from here.
     auto lock = p.lockQueue();
@@ -3350,8 +4014,16 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
     if (dumpNow && !dump)
         std::fprintf(stderr, "[host] present dump skipped at present %llu (no scene or no host memory)\n",
                      static_cast<unsigned long long>(p.presentCount));
+    const bool hasImGuiOverlay = p.imgui && ((gameHud && gameHud->TotalVtxCount > 0) || (imgui && imgui->TotalVtxCount > 0));
+    const bool qaRecorded = wantQaVideo && p.recordQaDump(p.images[index], rect, postOut, qaSnap, qaFrameIdx, hasImGuiOverlay);
+    if (wantQaVideo && !qaRecorded && !ps2qa::hasFailed())
+        ps2qa::fail("QA dump capture failed while recording GPU readback");
     if (!p.submitFrame(index, dump))
+    {
+        if (qaRecorded)
+            ps2qa::fail("QA dump capture failed: vkQueueSubmit failed");
         return;
+    }
 
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
@@ -3366,6 +4038,16 @@ void VkPresenter::present(const FramePacket *packet, ImDrawData *imgui, ImDrawDa
         p.writeDump(request.empty() ? p.dumpPrefix : request);
         if (!request.empty())
             std::remove(p.dumpReq.c_str());
+    }
+    if (qaRecorded)
+    {
+        const bool qaOk = p.writeQaDump();
+        if (qaOk && !ps2qa::hasFailed())
+            ps2qa::onFramePresented(true);
+    }
+    else if (hasSceneImg && ps2qa::isEnabled())
+    {
+        ps2qa::onFramePresented(false);
     }
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR)
         m_resizePending = true;

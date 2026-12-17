@@ -1593,6 +1593,7 @@ const GSHostGpuContext *GS::hostGpuContext() const
 void GS::setRenderScale(uint32_t scale, GSScaleMode mode)
 {
     ps2gs_internal::drainAsync(this);
+    m_scaleMode.store(static_cast<uint8_t>(mode), std::memory_order_relaxed);
     std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     if (m_backend)
         m_backend->SetRenderScale(scale < 1u ? 1u : (scale > 8u ? 8u : scale), mode);
@@ -1602,6 +1603,11 @@ uint32_t GS::renderScale() const
 {
     std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend ? m_backend->RenderScale() : 1u;
+}
+
+GSScaleMode GS::renderScaleMode() const
+{
+    return static_cast<GSScaleMode>(m_scaleMode.load(std::memory_order_relaxed));
 }
 
 bool GS::hardwareRasterAvailable() const
@@ -1673,6 +1679,22 @@ size_t GS::hdTextureCount() const
 {
     std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
     return m_backend ? m_backend->HdTextureCount() : 0u;
+}
+
+void GS::setPromptVariant(const std::string &variant)
+{
+    {
+        std::shared_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
+        if (m_promptVariant == variant)
+            return;
+    }
+    ps2gs_internal::drainAsync(this);
+    std::unique_lock<std::shared_mutex> backendLock(m_backendLifetimeMutex);
+    if (m_promptVariant == variant)
+        return;
+    m_promptVariant = variant;
+    if (m_backend)
+        m_backend->SetPromptVariant(m_promptVariant);
 }
 
 void GS::setSeparateUiMode(GSSeparateUiMode mode)
@@ -3259,6 +3281,8 @@ void GS::setRasterBackend(std::unique_ptr<GSRasterBackend> backend)
         m_backend->Initialize(m_localMemoryStorage, m_localMemorySize);
         m_backend->SetTextureFilter(m_texFilter, m_texAnisotropy);
         m_backend->SetHdTextures(m_hdEnabled, m_hdPackDir, m_hdGameId);
+        if (!m_promptVariant.empty())
+            m_backend->SetPromptVariant(m_promptVariant);
         m_backend->SetSeparateUiMode(m_separateUiMode);
         m_backend->SetSeparateUiChecker(m_separateUiChecker);
         m_backend->SetUiFallbackHeuristic(m_uiFallbackHeuristic);

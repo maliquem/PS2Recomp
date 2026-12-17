@@ -5482,6 +5482,30 @@ size_t GSVulkanBackend::HdTextureCount() const
 #endif
 }
 
+void GSVulkanBackend::SetPromptVariant(const std::string &variant)
+{
+    std::lock_guard<std::mutex> lock(m_mutex);
+#if PS2X_GS_HW
+    if (!m_hdMgr)
+        m_hdMgr = std::make_unique<ps2gs::GsHdTextureManager>();
+    std::vector<uint64_t> invalidated;
+    if (!m_hdMgr->setPromptVariant(variant, &invalidated) || invalidated.empty())
+        return;
+    std::unordered_set<uint64_t> invSet(invalidated.begin(), invalidated.end());
+    for (auto it = m_hwTexCache.begin(); it != m_hwTexCache.end();)
+    {
+        if (it->second.canonicalKey != 0u && invSet.find(it->second.canonicalKey) != invSet.end())
+            it = m_hwTexCache.erase(it);
+        else
+            ++it;
+    }
+    m_hwTexSeen.clear();
+    m_hwTexLastValid = false;
+#else
+    (void)variant;
+#endif
+}
+
 bool GSVulkanBackend::uploadRectTrackingUnlocked() const
 {
 #if PS2X_GS_HW
@@ -8216,8 +8240,25 @@ bool GSVulkanBackend::canRouteToUiPlaneUnlocked(const GSDrawState &st, uint32_t 
         return false;
     if (c.frame.fbw == 0u || c.frame.fbmsk == 0xFFFFFFFFu)
         return false;
-    if (st.prim.tme && c.tex0.tbp0 == fbpBlock)
-        return false;
+    if (st.prim.tme)
+    {
+        if (c.tex0.tbp0 == fbpBlock || isKnownDisplayFbpUnlocked(c.tex0.tbp0))
+            return false;
+        // Full-frame RTT post-passes (e.g. Busin 0's Local->Local copy to 0x3000 + 2-pass deflicker)
+        // sample a live GPU render-target copy of the scene and must stay on the scene plane so they
+        // never overwrite separated UI draws on m_uiTargets.
+        if (m_hwRaster && (c.tex0.psm == GS_PSM_CT32 || c.tex0.psm == GS_PSM_CT24))
+        {
+            const uint32_t texPage = (c.tex0.tbp0 >> 5u) & 511u;
+            const uint64_t pageBit = 1ull << (texPage & 63u);
+            for (int i = 0; i < gshw::kTargets; ++i)
+            {
+                const HwTarget &t = m_hwTargets[i];
+                if (t.used && t.bp == c.tex0.tbp0 && (t.fresh[texPage >> 6u] & pageBit) != 0ull)
+                    return false;
+            }
+        }
+    }
     const uint32_t minAllowlist = st.drawTagExplicit ? 2u : 1u;
     if (m_displayFbpCount >= minAllowlist && !isKnownDisplayFbpUnlocked(fbpBlock))
         return false;
@@ -8639,19 +8680,46 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
     int key = gsHwKey(st, true);
     if (key < 0)
     {
-        // UI draws outside gsHwKey (e.g. partial fbmsk / colclamp=0 / Ad) still route to the UI layer.
+        // UI draws outside gsHwKey (e.g. partial fbmsk / colclamp=0 / Ad / dthe / z32) still route to the UI layer.
         const uint64_t t = c.test;
         const bool zte = ((t >> 16u) & 1u) != 0u;
         const uint32_t ztst = zte ? static_cast<uint32_t>((t >> 17u) & 3u) : 1u;
         const bool zwrt = !c.zbuf.zmask && ztst != 0u;
-        const bool ate = (t & 1u) != 0u && ((t >> 1u) & 7u) != 1u;
-        const uint32_t afail = ate ? static_cast<uint32_t>((t >> 12u) & 3u) : 0u;
+        uint32_t mask = (c.frame.psm == GS_PSM_CT24) ? 0x7u : 0xFu;
+        bool ate = false;
+        uint32_t afail = 0u;
+        bool zw = zwrt;
+        if ((t & 1u) != 0u)
+        {
+            const uint32_t atst = static_cast<uint32_t>((t >> 1u) & 7u);
+            const uint32_t rawAfail = static_cast<uint32_t>((t >> 12u) & 3u);
+            if (atst == 0u) // ATST NEVER
+            {
+                if (rawAfail == 0u || rawAfail == 2u)
+                    mask = 0u;
+                if (rawAfail == 3u)
+                    mask &= 0x7u;
+                if (rawAfail != 2u)
+                    zw = false;
+            }
+            else if (atst != 1u) // not ALWAYS
+            {
+                // On the premultiplied UI plane, RGB_ONLY without Z write writes RGBA just like FB_ONLY.
+                const bool asPass = (rawAfail == 1u || rawAfail == 3u) && !zwrt;
+                ate = !asPass;
+                if (rawAfail != 0u && !asPass && !(rawAfail == 2u && !zwrt))
+                    afail = rawAfail;
+            }
+        }
         const uint32_t a = c.alpha & 3u, b = (c.alpha >> 2u) & 3u, d = (c.alpha >> 6u) & 3u;
         const int blend = st.prim.abe ? ((b == 2u && d == 1u) ? 2 : (a == 2u && b == 0u && d == 1u) ? 3 : 1) : 0;
-        key = blend | (0xFu << 2) | (static_cast<int>(ztst) << 6) | ((zwrt ? 1 : 0) << 8) |
+        key = blend | (static_cast<int>(mask) << 2) | (static_cast<int>(ztst) << 6) | ((zw ? 1 : 0) << 8) |
               ((ate ? 1 : 0) << 9) | (static_cast<int>(afail) << 12);
     }
     key &= ~(gshw::kKeyMsk | gshw::kKeyFail);
+    // On the premultiplied UI plane, AFAIL RGB_ONLY without Z write preserves color+alpha like a normal pass.
+    if (((key >> 12) & 3) == 3 && ((key >> 8) & 1) == 0)
+        key &= ~((1 << 9) | (3 << 12));
     key |= gshw::kKeyUi;
     if ((key & 3) == 2 && ((c.alpha >> 2u) & 3u) == 2u && ((c.alpha >> 6u) & 3u) == 1u)
     {
@@ -8669,7 +8737,7 @@ int GSVulkanBackend::hwBeginUiDrawUnlocked(const GSDrawState &st, bool isFade, i
         key |= gshw::kKeyUiFade;
     if (st.prim.tme)
         key |= gshw::kKeyTex;
-    if (!uiR->pipeline(key))
+    if (!uiR->pipeline(key) || (((key >> 12) & 3) != 0 && !uiR->pipeline(key | gshw::kKeyFail)))
         return -1;
 
     if (m_batchHw != 2 || m_activeUiTarget != uiIdx)
@@ -12847,7 +12915,9 @@ PresentationFrame GSVulkanBackend::presentImpl(const GSPresentationRequest &requ
     }
     const bool uiSepActive = !request.movie && uiSeparationActiveUnlocked();
     const uint32_t displayFbpBlock = GSInternal::framePageBaseToBlock(activeDf.fbp);
-    const int uiIdx = uiTargetForFbpUnlocked(displayFbpBlock, false);
+    int uiIdx = uiTargetForFbpUnlocked(displayFbpBlock, false);
+    if (uiIdx < 0 && usedPreferred && push.crt1.baseBlock != displayFbpBlock)
+        uiIdx = uiTargetForFbpUnlocked(push.crt1.baseBlock, false);
     const UiTarget *const uiTgt = (uiIdx >= 0) ? &m_uiTargets[uiIdx] : nullptr;
     const int uiSlot = (uiIdx >= 0) ? (gshw::kUiColorSlot + uiIdx) : -1;
     const bool hasUiDraws = uiTgt && (uiTgt->hasDraws || (!uiTgt->sceneHasDraws && uiTgt->valid));

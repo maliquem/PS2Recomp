@@ -85,6 +85,7 @@ namespace
     bool g_builtins = false;
 
     SDL_Window *g_window = nullptr;
+    GS *g_gs = nullptr;
     Rml::Context *g_ctx = nullptr;
     Rml::ElementDocument *g_doc = nullptr;
     bool g_rmlReady = false;
@@ -92,13 +93,182 @@ namespace
     // EE side: scePadRead parks in waitWhileMenuOpen while the menu is open.
     std::atomic<bool> g_open{false};
     std::atomic<bool> g_pcHotkeyMode{false};
+    std::atomic<bool> g_nativeMenuMode{false};
+    std::atomic<bool> g_nativeToggleRequested{false};
     bool g_comboHeld = false; // opened by Back+Start: the partner button's press must not close it again
     std::atomic<bool> g_parked{false};
     std::mutex g_pauseMutex;
     std::condition_variable g_pauseCv;
     bool g_audioPaused = false;
 
-    bool g_quit = false;
+    std::atomic<bool> g_quit{false};
+
+    // Thread-safe EE <-> SDL/GS bridge state (mirrored atomics + main-thread pending command queue).
+    constexpr uint32_t kBridgeAnisoValues[5] = {1u, 2u, 4u, 8u, 16u};
+    std::atomic<bool> g_bridgeGpuPresent{false};
+    std::atomic<bool> g_bridgeHwRasterAvailable{false};
+    std::atomic<bool> g_bridgeFullscreen{false};
+    std::atomic<bool> g_bridgeVsync{true};
+    std::atomic<bool> g_bridgeShowFps{false};
+    std::atomic<int> g_bridgeRenderScale{1};
+    std::atomic<int> g_bridgeRasterMode{0};
+    std::atomic<int> g_bridgeTexFilter{0};
+    std::atomic<int> g_bridgeTexAnisoIdx{0};
+    std::atomic<bool> g_bridgeHdTextures{false};
+
+    std::mutex g_bridgeMutex;
+    struct BridgePending
+    {
+        bool fullscreen = false;
+        bool wantFullscreen = false;
+        bool vsync = false;
+        bool wantVsync = true;
+        bool showFps = false;
+        bool wantShowFps = false;
+        bool scaleOrRaster = false;
+        int wantScale = 1;
+        int wantRaster = 0;
+        bool texFilterOrAniso = false;
+        int wantTexFilter = 0;
+        int wantAnisoIdx = 0;
+        bool hdTextures = false;
+        bool wantHdTextures = false;
+    } g_bridgePending{};
+    std::string g_bridgeHdPackPath; // Main thread only
+
+    int anisotropyToIndex(uint32_t aniso)
+    {
+        return aniso >= 16u ? 4 : aniso >= 8u ? 3 : aniso >= 4u ? 2 : aniso >= 2u ? 1 : 0;
+    }
+
+    void initBridge(GS &gs)
+    {
+        const bool gpu = ps2host::gpuPresent();
+        const bool hwAvail = (gs.hostGpuContext() != nullptr) && gs.hardwareRasterAvailable();
+        g_bridgeGpuPresent.store(gpu, std::memory_order_relaxed);
+        g_bridgeHwRasterAvailable.store(hwAvail, std::memory_order_relaxed);
+        g_bridgeFullscreen.store(ps2host::isFullscreen(), std::memory_order_relaxed);
+        g_bridgeVsync.store(ps2host::vsync(), std::memory_order_relaxed);
+        g_bridgeShowFps.store(ps2host::showFps(), std::memory_order_relaxed);
+
+        const int scale = std::clamp(static_cast<int>(gs.renderScale()), 1, 8);
+        const int raster = (hwAvail && gs.renderScaleMode() == GSScaleMode::Hardware) ? 1 : 0;
+        const int texFilter = std::clamp(static_cast<int>(gs.textureFilter()), 0, 6);
+        const int anisoIdx = anisotropyToIndex(gs.textureAnisotropy());
+        const bool hdTex = gs.hdTexturesEnabled();
+
+        g_bridgeRenderScale.store(scale, std::memory_order_relaxed);
+        g_bridgeRasterMode.store(raster, std::memory_order_relaxed);
+        g_bridgeTexFilter.store(texFilter, std::memory_order_relaxed);
+        g_bridgeTexAnisoIdx.store(anisoIdx, std::memory_order_relaxed);
+        g_bridgeHdTextures.store(hdTex, std::memory_order_relaxed);
+        g_bridgeHdPackPath = ps2cfg::envString("PS2X_HD_TEXTURES_PATH", "video.hd_textures_path", "");
+
+        std::lock_guard<std::mutex> lock(g_bridgeMutex);
+        g_bridgePending = {};
+        g_bridgePending.wantFullscreen = g_bridgeFullscreen.load(std::memory_order_relaxed);
+        g_bridgePending.wantVsync = g_bridgeVsync.load(std::memory_order_relaxed);
+        g_bridgePending.wantShowFps = g_bridgeShowFps.load(std::memory_order_relaxed);
+        g_bridgePending.wantScale = scale;
+        g_bridgePending.wantRaster = raster;
+        g_bridgePending.wantTexFilter = texFilter;
+        g_bridgePending.wantAnisoIdx = anisoIdx;
+        g_bridgePending.wantHdTextures = hdTex;
+    }
+
+    void drainAndSyncBridge()
+    {
+        BridgePending p{};
+        {
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            p = g_bridgePending;
+            g_bridgePending.fullscreen = false;
+            g_bridgePending.vsync = false;
+            g_bridgePending.showFps = false;
+            g_bridgePending.scaleOrRaster = false;
+            g_bridgePending.texFilterOrAniso = false;
+            g_bridgePending.hdTextures = false;
+        }
+
+        if (p.fullscreen && g_window)
+        {
+            ps2host::setFullscreen(p.wantFullscreen);
+        }
+        if (p.vsync)
+        {
+            ps2host::setVsync(p.wantVsync);
+            ps2cfg::setBool("display.vsync", p.wantVsync);
+            ps2cfg::save();
+        }
+        if (p.showFps)
+        {
+            ps2host::setShowFps(p.wantShowFps);
+        }
+        if (p.scaleOrRaster && g_gs && g_gs->hostGpuContext())
+        {
+            const int scale = std::clamp(p.wantScale, 1, 8);
+            const bool hwAvail = g_gs->hardwareRasterAvailable();
+            const GSScaleMode mode = (p.wantRaster == 1 && hwAvail) ? GSScaleMode::Hardware : GSScaleMode::Sample;
+            g_gs->setRenderScale(static_cast<uint32_t>(scale), mode);
+            g_bridgeRenderScale.store(scale, std::memory_order_relaxed);
+            g_bridgeRasterMode.store(mode == GSScaleMode::Hardware ? 1 : 0, std::memory_order_relaxed);
+            ps2cfg::setInt("video.gs_scale", scale);
+            ps2cfg::setString("video.gs_scale_mode", mode == GSScaleMode::Hardware ? "hw" : "sample");
+            ps2cfg::save();
+        }
+        if (p.texFilterOrAniso && g_gs && g_gs->hostGpuContext())
+        {
+            const int tf = std::clamp(p.wantTexFilter, 0, 6);
+            const int ai = std::clamp(p.wantAnisoIdx, 0, 4);
+            const auto filter = static_cast<GSTexFilter>(tf);
+            g_gs->setTextureFilter(filter, kBridgeAnisoValues[ai]);
+            ps2cfg::setString("video.tex_filter", gsTexFilterName(filter));
+            ps2cfg::setInt("video.tex_anisotropy", static_cast<int>(kBridgeAnisoValues[ai]));
+            ps2cfg::save();
+        }
+        if (p.hdTextures && g_gs)
+        {
+            g_gs->setHdTextures(p.wantHdTextures, g_bridgeHdPackPath, g_gs->hdGameId());
+            const bool actual = g_gs->hdTexturesEnabled();
+            g_bridgeHdTextures.store(actual, std::memory_order_relaxed);
+            ps2cfg::setBool("video.hd_textures", actual);
+            ps2cfg::save();
+        }
+
+        // Refresh mirrored host & GS state (captures external shortcuts like F11/F3 and
+        // post-init GS mutations such as loadELF() / ensureHdPackAndHwRasterBoot()).
+        g_bridgeGpuPresent.store(ps2host::gpuPresent(), std::memory_order_relaxed);
+        const bool hwAvail = g_gs && (g_gs->hostGpuContext() != nullptr) && g_gs->hardwareRasterAvailable();
+        g_bridgeHwRasterAvailable.store(hwAvail, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            if (!g_bridgePending.fullscreen && g_window)
+                g_bridgeFullscreen.store(ps2host::isFullscreen(), std::memory_order_relaxed);
+            if (!g_bridgePending.vsync)
+                g_bridgeVsync.store(ps2host::vsync(), std::memory_order_relaxed);
+            if (!g_bridgePending.showFps)
+                g_bridgeShowFps.store(ps2host::showFps(), std::memory_order_relaxed);
+            if (g_gs)
+            {
+                if (!g_bridgePending.scaleOrRaster)
+                {
+                    g_bridgeRenderScale.store(std::clamp(static_cast<int>(g_gs->renderScale()), 1, 8),
+                                              std::memory_order_relaxed);
+                    g_bridgeRasterMode.store((hwAvail && g_gs->renderScaleMode() == GSScaleMode::Hardware) ? 1 : 0,
+                                             std::memory_order_relaxed);
+                }
+                if (!g_bridgePending.texFilterOrAniso)
+                {
+                    g_bridgeTexFilter.store(std::clamp(static_cast<int>(g_gs->textureFilter()), 0, 6),
+                                            std::memory_order_relaxed);
+                    g_bridgeTexAnisoIdx.store(anisotropyToIndex(g_gs->textureAnisotropy()),
+                                              std::memory_order_relaxed);
+                }
+                if (!g_bridgePending.hdTextures)
+                    g_bridgeHdTextures.store(g_gs->hdTexturesEnabled(), std::memory_order_relaxed);
+            }
+        }
+    }
     bool g_dirty = true;
     bool g_scrollToSelection = false;
     int g_tab = 0, g_row = 0, g_col = 0, g_parentRow = 0;
@@ -829,7 +999,7 @@ namespace
             sys.items.push_back(std::move(it));
         }
         sys.items.push_back(action({"Resume", "Continuar"}, [] { ps2menu::close(); }));
-        sys.items.push_back(action({"Quit game", "Sair do jogo"}, [] { g_quit = true; }));
+        sys.items.push_back(action({"Quit game", "Sair do jogo"}, [] { g_quit.store(true, std::memory_order_relaxed); }));
         g_sections.push_back(std::move(sys));
     }
 
@@ -1393,6 +1563,118 @@ namespace ps2menu
     void close() { setOpen(false); }
     void setPcHotkeyMode(bool on) { g_pcHotkeyMode.store(on, std::memory_order_relaxed); }
     bool pcHotkeyMode() { return g_pcHotkeyMode.load(std::memory_order_relaxed); }
+
+    void setNativeMenuMode(bool enabled)
+    {
+        g_nativeMenuMode.store(enabled, std::memory_order_relaxed);
+        if (enabled)
+            setOpen(false);
+    }
+
+    bool nativeMenuMode()
+    {
+        return g_nativeMenuMode.load(std::memory_order_relaxed);
+    }
+
+    bool consumeNativeToggleRequest()
+    {
+        return g_nativeToggleRequested.exchange(false, std::memory_order_relaxed);
+    }
+
+    void requestQuit()
+    {
+        g_quit.store(true, std::memory_order_relaxed);
+    }
+
+    namespace bridge
+    {
+        bool gpuPresent() { return g_bridgeGpuPresent.load(std::memory_order_relaxed); }
+        bool hardwareRasterAvailable() { return g_bridgeHwRasterAvailable.load(std::memory_order_relaxed); }
+
+        bool isFullscreen() { return g_bridgeFullscreen.load(std::memory_order_relaxed); }
+        void setFullscreen(bool on)
+        {
+            g_bridgeFullscreen.store(on, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            g_bridgePending.fullscreen = true;
+            g_bridgePending.wantFullscreen = on;
+        }
+
+        bool vsync() { return g_bridgeVsync.load(std::memory_order_relaxed); }
+        void setVsync(bool on)
+        {
+            g_bridgeVsync.store(on, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            g_bridgePending.vsync = true;
+            g_bridgePending.wantVsync = on;
+        }
+
+        bool showFps() { return g_bridgeShowFps.load(std::memory_order_relaxed); }
+        void setShowFps(bool on)
+        {
+            g_bridgeShowFps.store(on, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            g_bridgePending.showFps = true;
+            g_bridgePending.wantShowFps = on;
+        }
+
+        int renderScale() { return g_bridgeRenderScale.load(std::memory_order_relaxed); }
+        void setRenderScale(int scale)
+        {
+            const int clamped = std::clamp(scale, 1, 8);
+            g_bridgeRenderScale.store(clamped, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            if (!g_bridgePending.scaleOrRaster)
+                g_bridgePending.wantRaster = g_bridgeRasterMode.load(std::memory_order_relaxed);
+            g_bridgePending.scaleOrRaster = true;
+            g_bridgePending.wantScale = clamped;
+        }
+
+        int rasterizerMode() { return g_bridgeRasterMode.load(std::memory_order_relaxed); }
+        void setRasterizerMode(int idx)
+        {
+            const int clamped = (idx != 0) ? 1 : 0;
+            g_bridgeRasterMode.store(clamped, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            if (!g_bridgePending.scaleOrRaster)
+                g_bridgePending.wantScale = g_bridgeRenderScale.load(std::memory_order_relaxed);
+            g_bridgePending.scaleOrRaster = true;
+            g_bridgePending.wantRaster = clamped;
+        }
+
+        int textureFilter() { return g_bridgeTexFilter.load(std::memory_order_relaxed); }
+        void setTextureFilter(int idx)
+        {
+            const int clamped = std::clamp(idx, 0, 6);
+            g_bridgeTexFilter.store(clamped, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            if (!g_bridgePending.texFilterOrAniso)
+                g_bridgePending.wantAnisoIdx = g_bridgeTexAnisoIdx.load(std::memory_order_relaxed);
+            g_bridgePending.texFilterOrAniso = true;
+            g_bridgePending.wantTexFilter = clamped;
+        }
+
+        int textureAnisotropyIndex() { return g_bridgeTexAnisoIdx.load(std::memory_order_relaxed); }
+        void setTextureAnisotropyIndex(int idx)
+        {
+            const int clamped = std::clamp(idx, 0, 4);
+            g_bridgeTexAnisoIdx.store(clamped, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            if (!g_bridgePending.texFilterOrAniso)
+                g_bridgePending.wantTexFilter = g_bridgeTexFilter.load(std::memory_order_relaxed);
+            g_bridgePending.texFilterOrAniso = true;
+            g_bridgePending.wantAnisoIdx = clamped;
+        }
+
+        bool hdTextures() { return g_bridgeHdTextures.load(std::memory_order_relaxed); }
+        void setHdTextures(bool on)
+        {
+            g_bridgeHdTextures.store(on, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(g_bridgeMutex);
+            g_bridgePending.hdTextures = true;
+            g_bridgePending.wantHdTextures = on;
+        }
+    }
 }
 
 namespace ps2menu::host
@@ -1400,6 +1682,13 @@ namespace ps2menu::host
     void init(SDL_Window *window, GS &gs)
     {
         g_window = window;
+        g_gs = &gs;
+        g_quit.store(false, std::memory_order_relaxed);
+        g_nativeToggleRequested.store(false, std::memory_order_relaxed);
+        g_comboHeld = false;
+        initBridge(gs);
+        if (g_nativeMenuMode.load(std::memory_order_relaxed))
+            return;
         ensureBuiltins();
         bindRenderScale(gs);
         int w = 1280, h = 720;
@@ -1428,6 +1717,8 @@ namespace ps2menu::host
     void shutdown()
     {
         setOpen(false);
+        g_gs = nullptr;
+        g_window = nullptr;
         g_doc = nullptr;
         if (g_ctx)
         {
@@ -1448,6 +1739,23 @@ namespace ps2menu::host
 
     bool handleEvent(const SDL_Event &e)
     {
+        if (g_nativeMenuMode.load(std::memory_order_relaxed))
+        {
+            if (g_comboHeld && (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN || e.type == SDL_EVENT_GAMEPAD_BUTTON_UP) &&
+                (e.gbutton.button == SDL_GAMEPAD_BUTTON_BACK || e.gbutton.button == SDL_GAMEPAD_BUTTON_START))
+            {
+                if (e.type == SDL_EVENT_GAMEPAD_BUTTON_UP)
+                    g_comboHeld = false;
+                return true;
+            }
+            if (openShortcut(e))
+            {
+                g_nativeToggleRequested.store(true, std::memory_order_relaxed);
+                g_comboHeld = (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && e.gbutton.button != SDL_GAMEPAD_BUTTON_GUIDE);
+                return true;
+            }
+            return false;
+        }
         if (!g_doc)
             return false;
         if (!g_open.load())
@@ -1560,6 +1868,25 @@ namespace ps2menu::host
 
     void update()
     {
+        drainAndSyncBridge();
+        if (g_nativeMenuMode.load(std::memory_order_relaxed))
+        {
+            if (g_ctx || g_doc || g_rmlReady)
+            {
+                g_doc = nullptr;
+                if (g_ctx)
+                {
+                    Rml::RemoveContext("pause");
+                    g_ctx = nullptr;
+                }
+                if (g_rmlReady)
+                {
+                    ps2gameui::releaseRmlHost();
+                    g_rmlReady = false;
+                }
+            }
+            return;
+        }
         // Pause the audio device only while the EE is really parked (an FMV keeps playing behind the menu).
         const bool wantPaused = g_open.load() && g_parked.load();
         if (wantPaused != g_audioPaused && ps2host::audioDevice())
@@ -1644,6 +1971,8 @@ namespace ps2menu::host
 
     void render()
     {
+        if (g_nativeMenuMode.load(std::memory_order_relaxed))
+            return;
         if (!g_open.load() || !g_ctx || !g_doc)
             return;
         const ImVec2 size = ImGui::GetIO().DisplaySize;
@@ -1668,7 +1997,7 @@ namespace ps2menu::host
             traceState();
     }
 
-    bool quitRequested() { return g_quit; }
+    bool quitRequested() { return g_quit.load(std::memory_order_relaxed); }
 }
 
 namespace ps2host

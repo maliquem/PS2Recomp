@@ -12,11 +12,19 @@ layout(push_constant, std430) uniform JContactShadowPush
     int w;
     int h;
     uint sceneClass;
-    uint pad;
+    uint fogEnabled;
     float tanHalfFovX;
     float tanHalfFovY;
     float strength;
     float maxPxRadius;
+    float nearZ;
+    float farZ;
+    float fogR;
+    float fogG;
+    float fogB;
+    float pad0;
+    float pad1;
+    float pad2;
 } cs;
 
 float ign(vec2 p)
@@ -69,6 +77,21 @@ void main()
         }
     }
 
-    float darken = 1.0 - clamp(shadow * cs.strength * nc.w, 0.0, 0.35);
+    float fogStart = (cs.nearZ > 0.0) ? max(cs.nearZ * 2.5, 1.2) : 1.5;
+    float fogEnd = (cs.farZ > fogStart + 1.0) ? max(min(cs.farZ * 0.45, fogStart * 8.0 + 24.0), fogStart + 1.0) : (fogStart + 15.0);
+    float distFade = 1.0 - smoothstep(fogStart, fogEnd, zC);
+    float fogColorFade = 1.0;
+    if (cs.fogEnabled != 0u)
+    {
+        vec3 fogCol = clamp(vec3(cs.fogR, cs.fogG, cs.fogB), 0.0, 1.0);
+        float beyondNear = smoothstep(fogStart * 0.35, fogStart * 1.25, zC);
+        float colorConv = smoothstep(0.03, 0.24, length(col.rgb - fogCol));
+        fogColorFade = mix(1.0, colorConv, beyondNear);
+    }
+    float luma = dot(col.rgb, vec3(0.299, 0.587, 0.114));
+    float darkFloorFade = smoothstep(0.035, 0.18, luma);
+    float fogTransmittance = distFade * fogColorFade * darkFloorFade;
+
+    float darken = 1.0 - clamp(shadow * cs.strength * nc.w * fogTransmittance, 0.0, 0.35);
     imageStore(colorOut, px, vec4(clamp(col.rgb * darken, 0.0, 1.0), col.a));
 }

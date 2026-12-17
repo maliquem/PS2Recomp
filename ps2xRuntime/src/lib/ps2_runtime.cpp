@@ -12,6 +12,7 @@
 #include "runtime/gs/ps2_gif_arbiter.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_pacing.h"
+#include "runtime/ps2_qa_dump.h"
 #include "runtime/ps2_savestate.h"
 #include "ThreadNaming.h"
 #include "Kernel/Stubs/Audio.h"
@@ -19,6 +20,7 @@
 #include "Kernel/Stubs/MPEG.h"
 #include "ps2_host_backend.h"
 #if !PS2X_HOST_RAYLIB
+#include "ps2_postprocess.h"
 #include "ps2_user_config.h"
 #endif
 #include "ps2_iop_host.h"
@@ -2824,6 +2826,25 @@ void PS2Runtime::run()
 
     std::atomic<bool> gameThreadFinished{false};
     ps2x::savestate::install(*this);
+#if !PS2X_HOST_RAYLIB
+    if (ps2qa::isEnabled())
+    {
+        ps2post::smoothMotion.store(false, std::memory_order_relaxed);
+        if (!ps2host::gpuPresent())
+        {
+            ps2qa::fail("Vulkan presenter unavailable (software backend cannot capture --qa-dump)");
+            return;
+        }
+        if (ps2qa::hasFailed())
+            return;
+    }
+#else
+    if (ps2qa::isEnabled())
+    {
+        ps2qa::fail("Vulkan presenter unavailable (raylib host cannot capture --qa-dump)");
+        return;
+    }
+#endif
 
     std::thread gameThread([&]()
                            {
@@ -2942,6 +2963,21 @@ void PS2Runtime::run()
             else
                 ps2host::presentPixels(hostLatch.pixels.data(), hostLatch.width, hostLatch.width, hostLatch.height, freshField);
             lastHostPresentTime = nowSteady;
+        }
+        if (ps2qa::isEnabled())
+        {
+            ps2post::smoothMotion.store(false, std::memory_order_relaxed);
+            if (ps2qa::hasFailed())
+            {
+                requestStop();
+                break;
+            }
+            if (ps2qa::isReadyToFinalize())
+            {
+                (void)ps2qa::finalize();
+                requestStop();
+                break;
+            }
         }
         if (unlimitedTurbo)
         {

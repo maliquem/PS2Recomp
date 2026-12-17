@@ -86,6 +86,7 @@ public:
     void SetHdTextures(bool enabled, const std::string &packDir, const std::string &gameId) override;
     bool HdTexturesEnabled() const override { return m_hdEnabled; }
     size_t HdTextureCount() const override;
+    void SetPromptVariant(const std::string &variant) override;
     void SetSeparateUiMode(GSSeparateUiMode mode) override;
     GSSeparateUiMode SeparateUiMode() const override { return m_separateUiMode.load(std::memory_order_relaxed); }
     void SetSeparateUiChecker(bool (*fn)()) override;

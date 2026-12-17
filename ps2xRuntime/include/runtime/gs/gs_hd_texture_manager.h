@@ -63,6 +63,8 @@ namespace ps2gs
         bool isSameLoadedPack(const std::string &packDir, const std::string &gameId) const;
         static std::filesystem::path resolvePackDir(const std::string &packDir, const std::string &gameId);
         void shutdown();
+        bool setPromptVariant(const std::string &variant, std::vector<uint64_t> *outInvalidatedKeys = nullptr);
+        std::string promptVariant() const;
 
         bool active() const { return m_active.load(std::memory_order_acquire); }
         size_t entryCount() const { return m_pack.size() + m_pack.widescreenSize() + m_pack.depthSize(); }
@@ -141,6 +143,7 @@ namespace ps2gs
             HdTextureEntry tex{};
             HdWidescreenEntry ws{};
             HdDepthEntry depth{};
+            std::string variant;
         };
 
         struct CachedDepthEntry
@@ -163,5 +166,7 @@ namespace ps2gs
         std::unordered_set<uint64_t> m_depthFailed;
         std::unordered_map<uint64_t, CachedDepthEntry> m_depthCache;
         uint64_t m_depthTouchTick = 0u;
+        std::string m_promptVariant;
+        std::unordered_set<uint64_t> m_variantKeys;
     };
 } // namespace ps2gs

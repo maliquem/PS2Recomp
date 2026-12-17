@@ -956,7 +956,8 @@ namespace ps2gs
                                  uint32_t expectedW,
                                  uint32_t expectedH,
                                  HdDecodedImage &out,
-                                 std::string *err)
+                                 std::string *err,
+                                 bool verifyHash = true)
         {
             out = {};
             if (packDir.empty())
@@ -970,7 +971,7 @@ namespace ps2gs
             if (!readFileBounded(fullPath, kHdPackMaxFileBytes, fileBytes, err))
                 return false;
 
-            if (xxh3_64(fileBytes.data(), fileBytes.size()) != expectedXxh3)
+            if (verifyHash && xxh3_64(fileBytes.data(), fileBytes.size()) != expectedXxh3)
                 return setErr(err, "file_xxh3 mismatch on decode");
 
             if (format == HdTexFormat::Png)
@@ -1700,7 +1701,112 @@ namespace ps2gs
                                    static_cast<uint32_t>(entry.origW) * entry.scale,
                                    static_cast<uint32_t>(entry.origH) * entry.scale,
                                    out,
-                                   err);
+                                   err,
+                                   true);
+    }
+
+    bool HdTexturePack::decodeEntryWithVariant(const HdTextureEntry &entry,
+                                               std::string_view variant,
+                                               HdDecodedImage &out,
+                                               std::string *err) const
+    {
+        if (!variant.empty() && !m_packDir.empty())
+        {
+            bool safeVariant = true;
+            for (char ch : variant)
+            {
+                const bool okChar = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+                if (!okChar)
+                {
+                    safeVariant = false;
+                    break;
+                }
+            }
+            if (safeVariant)
+            {
+                std::string varRel = "variants/";
+                varRel.append(variant.data(), variant.size());
+                varRel.push_back('/');
+                varRel.append(entry.relPath);
+                fs::path fullPath;
+                std::error_code ec;
+                if (resolveNoSymlinkPath(m_packDir, varRel, fullPath, nullptr) && fs::is_regular_file(fullPath, ec) && !ec)
+                {
+                    if (decodePackImageFile(m_packDir,
+                                            varRel,
+                                            entry.format,
+                                            entry.alphaMode,
+                                            0u,
+                                            static_cast<uint32_t>(entry.origW) * entry.scale,
+                                            static_cast<uint32_t>(entry.origH) * entry.scale,
+                                            out,
+                                            nullptr,
+                                            false))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return decodeEntry(entry, out, err);
+    }
+
+    void HdTexturePack::collectVariantKeys(std::unordered_set<uint64_t> &outKeys) const
+    {
+        outKeys.clear();
+        if (m_packDir.empty() || m_entries.empty())
+            return;
+        const fs::path variantsRoot = m_packDir / "variants";
+        std::error_code rootEc;
+        if (!fs::is_directory(variantsRoot, rootEc) || rootEc)
+            return;
+        if (!isSafePathComponent(variantsRoot, true, nullptr))
+            return;
+
+        std::unordered_set<std::string> relsLower;
+        std::error_code dirIterEc;
+        fs::directory_iterator dirIt(variantsRoot, fs::directory_options::skip_permission_denied, dirIterEc);
+        for (const fs::directory_iterator dirEnd; !dirIterEc && dirIt != dirEnd; dirIt.increment(dirIterEc))
+        {
+            const fs::directory_entry &varEntry = *dirIt;
+            std::error_code dirEc;
+            if (varEntry.is_symlink(dirEc) || dirEc)
+                continue;
+            if (!isSafePathComponent(varEntry.path(), true, nullptr))
+                continue;
+            std::error_code isDirEc;
+            if (!varEntry.is_directory(isDirEc) || isDirEc)
+                continue;
+
+            const fs::path varBase = varEntry.path();
+            std::error_code recIterEc;
+            fs::recursive_directory_iterator recIt(varBase, fs::directory_options::skip_permission_denied, recIterEc);
+            for (const fs::recursive_directory_iterator recEnd; !recIterEc && recIt != recEnd; recIt.increment(recIterEc))
+            {
+                const fs::directory_entry &entry = *recIt;
+                std::error_code symEc;
+                if (entry.is_symlink(symEc) || symEc || !isSafePathComponent(entry.path(), true, nullptr))
+                {
+                    recIt.disable_recursion_pending();
+                    continue;
+                }
+                std::error_code fileEc;
+                if (!entry.is_regular_file(fileEc) || fileEc)
+                    continue;
+                std::error_code relEc;
+                const fs::path rel = fs::relative(entry.path(), varBase, relEc);
+                if (relEc || rel.empty())
+                    continue;
+                relsLower.insert(asciiLower(rel.generic_string()));
+            }
+        }
+        if (relsLower.empty())
+            return;
+        for (const HdTextureEntry &e : m_entries)
+        {
+            if (relsLower.find(asciiLower(e.relPath)) != relsLower.end())
+                outKeys.insert(e.key);
+        }
     }
 
     bool HdTexturePack::decodeWidescreenEntry(const HdWidescreenEntry &entry, HdDecodedImage &out, std::string *err) const

@@ -46,6 +46,14 @@ namespace ps2gs
 #endif
         }
 
+        bool hasPackManifest(const fs::path &dir, bool requireIndex)
+        {
+            std::error_code ec;
+            if (!fs::is_directory(dir, ec) || !fs::is_regular_file(dir / "pack.toml", ec))
+                return false;
+            return !requireIndex || fs::is_regular_file(dir / "textures.tsv", ec);
+        }
+
         fs::path resolvePackDirectory(const std::string &packDir, const std::string &gameId)
         {
             if (!packDir.empty())
@@ -53,6 +61,25 @@ namespace ps2gs
             const fs::path base = resolveExecutableDir();
             if (!gameId.empty())
             {
+                std::error_code cwdEc;
+                const fs::path cwd = fs::current_path(cwdEc);
+                const fs::path candidates[] = {
+                    base / "textures" / gameId,
+                    base / ".." / "textures" / gameId,
+                    base / "Release" / "textures" / gameId,
+                    cwdEc ? fs::path{} : (cwd / "textures" / gameId),
+                    cwdEc ? fs::path{} : (cwd / "build" / "textures" / gameId),
+                };
+                for (const fs::path &cand : candidates)
+                {
+                    if (!cand.empty() && hasPackManifest(cand, true))
+                        return cand;
+                }
+                for (const fs::path &cand : candidates)
+                {
+                    if (!cand.empty() && hasPackManifest(cand, false))
+                        return cand;
+                }
                 const fs::path byId = base / "textures" / gameId;
                 std::error_code ec;
                 if (fs::is_directory(byId, ec))
@@ -98,7 +125,47 @@ namespace ps2gs
         m_depthFailed.clear();
         m_depthCache.clear();
         m_depthTouchTick = 0u;
+        m_variantKeys.clear();
         m_pack.clear();
+    }
+
+    bool GsHdTextureManager::setPromptVariant(const std::string &variant, std::vector<uint64_t> *outInvalidatedKeys)
+    {
+        if (outInvalidatedKeys)
+            outInvalidatedKeys->clear();
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_promptVariant == variant)
+            return false;
+        m_promptVariant = variant;
+        if (m_variantKeys.empty())
+            return true;
+
+        if (outInvalidatedKeys)
+            outInvalidatedKeys->reserve(m_variantKeys.size());
+        for (uint64_t key : m_variantKeys)
+        {
+            m_resident.erase(key);
+            m_pending.erase(key);
+            m_failed.erase(key);
+            if (outInvalidatedKeys)
+                outInvalidatedKeys->push_back(key);
+        }
+        m_queue.erase(std::remove_if(m_queue.begin(), m_queue.end(), [&](const QueueItem &qi) {
+                          return qi.kind == QueueItem::Kind::Texture &&
+                                 m_variantKeys.find(qi.tex.key) != m_variantKeys.end();
+                      }),
+                      m_queue.end());
+        m_completed.erase(std::remove_if(m_completed.begin(), m_completed.end(), [&](const CompletedHdImage &c) {
+                              return !c.isWidescreen && m_variantKeys.find(c.key) != m_variantKeys.end();
+                          }),
+                          m_completed.end());
+        return true;
+    }
+
+    std::string GsHdTextureManager::promptVariant() const
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        return m_promptVariant;
     }
 
     std::filesystem::path GsHdTextureManager::resolvePackDir(const std::string &packDir, const std::string &gameId)
@@ -143,10 +210,13 @@ namespace ps2gs
         }
 
         m_loadedDir = resolvedDir;
+        std::unordered_set<uint64_t> varKeys;
+        m_pack.collectVariantKeys(varKeys);
         const unsigned hc = std::thread::hardware_concurrency();
         const uint32_t workerCount = std::clamp(hc / 4u, 2u, 4u);
         {
             std::lock_guard<std::mutex> lock(m_mutex);
+            m_variantKeys = std::move(varKeys);
             m_stop = false;
             m_workers.reserve(workerCount);
             for (uint32_t i = 0u; i < workerCount; ++i)
@@ -245,6 +315,8 @@ namespace ps2gs
             QueueItem qi{};
             qi.kind = QueueItem::Kind::Texture;
             qi.tex = *entry;
+            if (!m_promptVariant.empty() && m_variantKeys.find(canonicalKey) != m_variantKeys.end())
+                qi.variant = m_promptVariant;
             m_queue.push_back(std::move(qi));
         }
         m_cv.notify_one();
@@ -614,7 +686,7 @@ namespace ps2gs
             std::string err;
             const bool ok = isWs
                                 ? m_pack.decodeWidescreenEntry(item.ws, decoded, &err)
-                                : m_pack.decodeEntry(item.tex, decoded, &err);
+                                : m_pack.decodeEntryWithVariant(item.tex, item.variant, decoded, &err);
             const uint64_t key = isWs ? item.ws.key : item.tex.key;
             const uint16_t origW = isWs ? item.ws.wideW : item.tex.origW;
             const uint16_t origH = isWs ? item.ws.origH : item.tex.origH;
@@ -623,6 +695,9 @@ namespace ps2gs
             std::lock_guard<std::mutex> lock(m_mutex);
             if (m_stop)
                 return;
+            // Discard stale variant decodes if prompt variant changed while the worker was decoding.
+            if (!isWs && m_variantKeys.find(key) != m_variantKeys.end() && item.variant != m_promptVariant)
+                continue;
             if (ok)
             {
                 m_completed.push_back(CompletedHdImage{key, origW, origH, isWs, std::move(decoded)});

@@ -625,7 +625,8 @@ public:
         {
             const int depthBits = extDynState1 ? 0 : (key & ((3 << 6) | (1 << 8)));
             if (s.isUi)
-                ck = kKeyUi | depthBits | (s.uiMode == 2u ? kKeyUiAdd : 0) | (key & ((1 << 9) | kKeyTex));
+                ck = kKeyUi | depthBits | (s.uiMode == 2u ? kKeyUiAdd : 0) | (s.fail ? kKeyFail : 0) |
+                     (key & ((1 << 9) | kKeyTex));
             else
             {
                 const int outBits = (!s.useSingleMod) ? 1 : (s.single ? (1 | kKeySingle) : 0);

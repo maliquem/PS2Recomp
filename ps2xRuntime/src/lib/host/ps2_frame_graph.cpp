@@ -187,6 +187,9 @@ namespace
         int32_t w, h, halfW, halfH;
         uint32_t quality, sceneClass;
         float tanHalfFovX, tanHalfFovY;
+        float nearZ, farZ;
+        uint32_t fogEnabled, pad0;
+        float fogR, fogG, fogB, pad1;
     };
 
     struct JDepthFogPush
@@ -199,8 +202,10 @@ namespace
     struct JContactShadowPush
     {
         int32_t w, h;
-        uint32_t sceneClass, pad;
+        uint32_t sceneClass, fogEnabled;
         float tanHalfFovX, tanHalfFovY, strength, maxPxRadius;
+        float nearZ, farZ, fogR, fogG;
+        float fogB, pad0, pad1, pad2;
     };
 
     bool hasValidEteDepth(const FramePacket &pkt)
@@ -424,6 +429,15 @@ namespace ps2vk
         VkDeviceMemory jLightsMem[kSlots]{VK_NULL_HANDLE, VK_NULL_HANDLE};
         void *jLightsMapped[kSlots]{nullptr, nullptr};
         bool jPreparedValid = false;
+        float jLastNearZ = 0.5f;
+        float jLastFarZ = 50.0f;
+        bool jLastReverseZ = false;
+        bool jAoRawRan = false;
+        bool jDepthFogRan = false;
+        uint32_t jLastFogSceneClass = 0u;
+        float jLastFogNearZ = 0.5f;
+        float jLastFogFarZ = 50.0f;
+        float jLastFogStrength = 0.30f;
         ComputePassRes jDepthPreparePass{};
         ComputePassRes jDepthNormalsMipPass{};
         ComputePassRes jRelight2dShadowPass{};
@@ -1087,9 +1101,9 @@ namespace ps2vk
                     if (!ensureSampler() ||
                         !ensureZeroDummyImage(ctx.cmd, jDummyR32f, VK_FORMAT_R32_SFLOAT) ||
                         !ensureImage(jEyeDepthImg, src.width, src.height,
-                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_FORMAT_R32_SFLOAT) ||
+                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_FORMAT_R32_SFLOAT) ||
                         !ensureImage(jNormalClassImg, src.width, src.height,
-                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_FORMAT_R16G16B16A16_SFLOAT) ||
+                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_FORMAT_R16G16B16A16_SFLOAT) ||
                         !ensureImage(jHalfDepthImg, hw, hh,
                                      VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_FORMAT_R32G32_SFLOAT) ||
                         !ensureComputePass(jDepthPreparePass, ps2vk_shaders::kPpJDepthPrepareSpv,
@@ -1248,6 +1262,9 @@ namespace ps2vk
                     }
 
                     jPreparedValid = true;
+                    jLastNearZ = nearZ;
+                    jLastFarZ = farZ;
+                    jLastReverseZ = ctx.packet.depth.isReverseZ;
                     return debugMode != 0u;
                 },
             });
@@ -1429,7 +1446,7 @@ namespace ps2vk
                     const uint32_t hh = std::max(1u, src.height / 2u);
                     if (!ensureSampler() ||
                         !ensureImage(jAoRawImg, hw, hh,
-                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_FORMAT_R8_UNORM) ||
+                                     VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, VK_FORMAT_R8_UNORM) ||
                         !ensureComputePass(jGtaoPass, ps2vk_shaders::kPpJGtaoSpv, sizeof(ps2vk_shaders::kPpJGtaoSpv),
                                            {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1445,6 +1462,8 @@ namespace ps2vk
                                            sizeof(JGtaoPush)))
                         return false;
 
+                    float nearZ = 0.5f, farZ = 50.0f;
+                    (void)computeCameraNearFar(ctx.packet.camera, ctx.packet.depth.zpsm, ctx.packet.depth.isReverseZ, nearZ, farZ);
                     float tx = 0.73f, ty = 0.55f;
                     computeTanHalfFov(ctx.packet.camera, tx, ty);
                     const uint32_t quality = static_cast<uint32_t>(
@@ -1458,6 +1477,14 @@ namespace ps2vk
                         sceneClass,
                         tx,
                         ty,
+                        nearZ,
+                        farZ,
+                        ctx.packet.fogEnabled ? 1u : 0u,
+                        0u,
+                        ctx.packet.fogR,
+                        ctx.packet.fogG,
+                        ctx.packet.fogB,
+                        0.0f,
                     };
 
                     const VkDescriptorType rawTypes[4] = {
@@ -1497,6 +1524,71 @@ namespace ps2vk
                     vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jGtaoApplyPass.pipeLayout,
                                                0u, 1u, &jGtaoApplyPass.sets[curSlot], 0u, nullptr);
                     vk.vkCmdPushConstants(ctx.cmd, jGtaoApplyPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
+                                          0u, sizeof(push), &push);
+                    vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
+                    jAoRawRan = true;
+                    return true;
+                },
+            });
+
+            insertBeforeTonemap(FramePass{
+                "j_contact_shadow",
+                true,
+                [hasJDepthReady](const FramePacket &pkt) {
+                    return hasJDepthReady(pkt) &&
+                           classifyJScene(pkt) != 0u &&
+                           ps2post::contactShadows.load(std::memory_order_relaxed) &&
+                           ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
+                },
+                nullptr,
+                [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
+                    const uint32_t sceneClass = classifyJScene(ctx.packet);
+                    if (!jPreparedValid || sceneClass == 0u)
+                        return false;
+                    if (!ensureSampler() ||
+                        !ensureComputePass(jContactShadowPass, ps2vk_shaders::kPpJContactShadowSpv,
+                                           sizeof(ps2vk_shaders::kPpJContactShadowSpv),
+                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
+                                           sizeof(JContactShadowPush)))
+                        return false;
+
+                    float nearZ = 0.5f, farZ = 50.0f;
+                    (void)computeCameraNearFar(ctx.packet.camera, ctx.packet.depth.zpsm, ctx.packet.depth.isReverseZ, nearZ, farZ);
+                    float tx = 0.73f, ty = 0.55f;
+                    computeTanHalfFov(ctx.packet.camera, tx, ty);
+                    const JContactShadowPush push{
+                        static_cast<int32_t>(src.width),
+                        static_cast<int32_t>(src.height),
+                        sceneClass,
+                        ctx.packet.fogEnabled ? 1u : 0u,
+                        tx,
+                        ty,
+                        0.28f,
+                        12.0f,
+                        nearZ,
+                        farZ,
+                        ctx.packet.fogR,
+                        ctx.packet.fogG,
+                        ctx.packet.fogB,
+                        0.0f,
+                        0.0f,
+                        0.0f,
+                    };
+                    const VkDescriptorType types[4] = {
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+                    };
+                    const VkImageView views[4] = {src.view, jEyeDepthImg.view, jNormalClassImg.view, dst.view};
+                    updateBindings(jContactShadowPass, types, views, 4u, nearestSampler);
+                    vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jContactShadowPass.pipeline);
+                    vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jContactShadowPass.pipeLayout,
+                                               0u, 1u, &jContactShadowPass.sets[curSlot], 0u, nullptr);
+                    vk.vkCmdPushConstants(ctx.cmd, jContactShadowPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
                     return true;
@@ -1559,60 +1651,11 @@ namespace ps2vk
                     vk.vkCmdPushConstants(ctx.cmd, jDepthFogPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
                                           0u, sizeof(push), &push);
                     vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
-                    return true;
-                },
-            });
-
-            insertBeforeTonemap(FramePass{
-                "j_contact_shadow",
-                true,
-                [hasJDepthReady](const FramePacket &pkt) {
-                    return hasJDepthReady(pkt) &&
-                           classifyJScene(pkt) != 0u &&
-                           ps2post::contactShadows.load(std::memory_order_relaxed) &&
-                           ps2post::debugDepth.load(std::memory_order_relaxed) == static_cast<int>(ps2post::DebugDepthMode::Off);
-                },
-                nullptr,
-                [this](const FramePassContext &ctx, const FrameGraphImageRef &src, const FrameGraphImageRef &dst) {
-                    const uint32_t sceneClass = classifyJScene(ctx.packet);
-                    if (!jPreparedValid || sceneClass == 0u)
-                        return false;
-                    if (!ensureSampler() ||
-                        !ensureComputePass(jContactShadowPass, ps2vk_shaders::kPpJContactShadowSpv,
-                                           sizeof(ps2vk_shaders::kPpJContactShadowSpv),
-                                           {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE},
-                                           sizeof(JContactShadowPush)))
-                        return false;
-
-                    float tx = 0.73f, ty = 0.55f;
-                    computeTanHalfFov(ctx.packet.camera, tx, ty);
-                    const JContactShadowPush push{
-                        static_cast<int32_t>(src.width),
-                        static_cast<int32_t>(src.height),
-                        sceneClass,
-                        0u,
-                        tx,
-                        ty,
-                        0.28f,
-                        12.0f,
-                    };
-                    const VkDescriptorType types[4] = {
-                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                    };
-                    const VkImageView views[4] = {src.view, jEyeDepthImg.view, jNormalClassImg.view, dst.view};
-                    updateBindings(jContactShadowPass, types, views, 4u, nearestSampler);
-                    vk.vkCmdBindPipeline(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jContactShadowPass.pipeline);
-                    vk.vkCmdBindDescriptorSets(ctx.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, jContactShadowPass.pipeLayout,
-                                               0u, 1u, &jContactShadowPass.sets[curSlot], 0u, nullptr);
-                    vk.vkCmdPushConstants(ctx.cmd, jContactShadowPass.pipeLayout, VK_SHADER_STAGE_COMPUTE_BIT,
-                                          0u, sizeof(push), &push);
-                    vk.vkCmdDispatch(ctx.cmd, (src.width + 15u) / 16u, (src.height + 7u) / 8u, 1u);
+                    jDepthFogRan = true;
+                    jLastFogSceneClass = sceneClass;
+                    jLastFogNearZ = nearZ;
+                    jLastFogFarZ = farZ;
+                    jLastFogStrength = push.strength;
                     return true;
                 },
             });
@@ -2537,8 +2580,11 @@ namespace ps2vk
                                          VkImageView uiView,
                                          VkImageView depthOverride,
                                          bool inputHasStorage,
-                                         uint32_t frameSlot)
+                                         uint32_t frameSlot,
+                                         FrameGraphQaSnapshot *qaOut)
     {
+        if (qaOut)
+            *qaOut = {};
         FrameGraphOutput out{inputImage, inputView, inWidth, inHeight, false};
         if (!m->device || !cmd || !inputImage || !inputView || inWidth == 0u || inHeight == 0u)
             return out;
@@ -2575,6 +2621,8 @@ namespace ps2vk
         }
 
         m->jPreparedValid = false;
+        m->jAoRawRan = false;
+        m->jDepthFogRan = false;
         FramePacket effectivePacketStorage{};
         const FramePacket *execPacket = &packet;
         if (!packet.movie && depthOverride != VK_NULL_HANDLE && !packet.depth.valid)
@@ -2620,6 +2668,8 @@ namespace ps2vk
 
         const FramePassContext ctx{cmd, inWidth, inHeight, targetWidth, targetHeight, *execPacket, fresh, uiView, depthOverride};
         m->fusedTonemapMode = 0u;
+        size_t preUiIdx = SIZE_MAX;
+        FrameGraphImageRef preUiRef{};
         for (size_t ai = 0u; ai < active.size(); ++ai)
         {
             const FramePass *pass = active[ai];
@@ -2732,6 +2782,12 @@ namespace ps2vk
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 
             const FrameGraphImageRef dstRef{dstRes.image, dstRes.view, dstRes.w, dstRes.h, dstRes.format};
+            const bool isUiCompose = (pass->name == "ui_compose");
+            if (qaOut && isUiCompose)
+            {
+                preUiRef = cur;
+                preUiIdx = curIdx;
+            }
             const bool ran = pass->record && pass->record(ctx, cur, dstRef);
             if (pass->name == "color_grade")
                 m->fusedTonemapMode = 0u;
@@ -2739,6 +2795,15 @@ namespace ps2vk
             {
                 dstRes.layout = VK_IMAGE_LAYOUT_GENERAL;
                 continue;
+            }
+            if (qaOut && isUiCompose)
+            {
+                qaOut->uiComposeRan = true;
+                qaOut->preUiValid = (preUiRef.image != VK_NULL_HANDLE);
+                qaOut->preUiImage = preUiRef.image;
+                qaOut->preUiWidth = preUiRef.width;
+                qaOut->preUiHeight = preUiRef.height;
+                qaOut->preUiFormat = preUiRef.format;
             }
             dstRes.layout = VK_IMAGE_LAYOUT_GENERAL;
             cur = dstRef;
@@ -2760,6 +2825,54 @@ namespace ps2vk
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             if (curIdx != SIZE_MAX && curIdx < m->scratch.size())
                 m->scratch[curIdx].layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        }
+
+        if (qaOut)
+        {
+            if (qaOut->preUiValid)
+            {
+                qaOut->preUiLayout = (qaOut->preUiImage == inputImage)
+                                         ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL
+                                         : ((preUiIdx != SIZE_MAX && preUiIdx < m->scratch.size())
+                                                ? m->scratch[preUiIdx].layout
+                                                : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+            if (m->jPreparedValid && m->jEyeDepthImg.image)
+            {
+                qaOut->eyeDepthValid = true;
+                qaOut->eyeDepthImage = m->jEyeDepthImg.image;
+                qaOut->eyeDepthLayout = m->jEyeDepthImg.layout;
+                qaOut->eyeDepthWidth = m->jEyeDepthImg.w;
+                qaOut->eyeDepthHeight = m->jEyeDepthImg.h;
+                qaOut->eyeDepthFormat = m->jEyeDepthImg.format;
+                qaOut->depthNear = m->jLastNearZ;
+                qaOut->depthFar = m->jLastFarZ;
+                qaOut->depthReverseZ = m->jLastReverseZ;
+                if (m->jNormalClassImg.image)
+                {
+                    qaOut->normalClassValid = true;
+                    qaOut->normalClassImage = m->jNormalClassImg.image;
+                    qaOut->normalClassLayout = m->jNormalClassImg.layout;
+                    qaOut->normalClassWidth = m->jNormalClassImg.w;
+                    qaOut->normalClassHeight = m->jNormalClassImg.h;
+                }
+            }
+            if (m->jAoRawRan && m->jAoRawImg.image)
+            {
+                qaOut->aoRawValid = true;
+                qaOut->aoRawImage = m->jAoRawImg.image;
+                qaOut->aoRawLayout = m->jAoRawImg.layout;
+                qaOut->aoRawWidth = m->jAoRawImg.w;
+                qaOut->aoRawHeight = m->jAoRawImg.h;
+            }
+            if (m->jDepthFogRan)
+            {
+                qaOut->depthFogRan = true;
+                qaOut->fogSceneClass = m->jLastFogSceneClass;
+                qaOut->fogNearZ = m->jLastFogNearZ;
+                qaOut->fogFarZ = m->jLastFogFarZ;
+                qaOut->fogStrength = m->jLastFogStrength;
+            }
         }
 
         out.image = cur.image;

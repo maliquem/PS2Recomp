@@ -113,6 +113,7 @@ public:
     // Etapa C2: forwards to the backend (1..8, mode A or B); 1 when the backend has no scaled planes.
     void setRenderScale(uint32_t scale, GSScaleMode mode);
     uint32_t renderScale() const;
+    GSScaleMode renderScaleMode() const;
     bool hardwareRasterAvailable() const;
     void setTextureFilter(GSTexFilter filter, uint32_t anisotropy);
     GSTexFilter textureFilter() const;
@@ -122,6 +123,7 @@ public:
     void setHdTextures(bool enabled, const std::string &packDir, const std::string &gameId);
     bool hdTexturesEnabled() const;
     size_t hdTextureCount() const;
+    void setPromptVariant(const std::string &variant);
     // Game option, see GSDrawState::spriteFieldBlend. Set it before the game starts drawing.
     void setSpriteFieldBlend(bool on) { m_spriteFieldBlend = on; }
 
@@ -326,11 +328,13 @@ private:
     uint64_t m_debugLastVsyncTick = UINT64_MAX;
     bool m_debugHistoryPaused = true;
 
+    std::atomic<uint8_t> m_scaleMode{static_cast<uint8_t>(GSScaleMode::Sample)};
     GSTexFilter m_texFilter = GSTexFilter::Ps2;
     uint32_t m_texAnisotropy = 1u;
     bool m_hdEnabled = false;
     std::string m_hdPackDir;
     std::string m_hdGameId;
+    std::string m_promptVariant;
 
     GSCameraData m_frameCamera{};
     float m_frameContentAspect = 0.0f;

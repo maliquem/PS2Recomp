@@ -68,10 +68,11 @@ namespace
     SDL_Window *g_window = nullptr;
     bool g_keyDown[SDL_SCANCODE_COUNT]{};
     std::vector<SDL_Gamepad *> g_pads; // connection order: g_pads[p] drives port p
+    std::mutex g_bindingsMutex;
     SDL_Scancode g_keys[ps2input::kActions][ps2input::kKeysPerAction]{};
     PadSource g_padSrc[ps2input::kButtons];
-    bool g_rumbleOn = true;
-    int g_rampMs = 0;
+    std::atomic<bool> g_rumbleOn{true};
+    std::atomic<int> g_rampMs{0};
 
     uint64_t g_pressStart[ps2input::kPorts][12]{};
     uint16_t g_suppress[ps2input::kPorts]{};
@@ -158,6 +159,7 @@ namespace
 
     void loadBindings()
     {
+        std::lock_guard<std::mutex> lock(g_bindingsMutex);
         for (int a = 0; a < ps2input::kActions; ++a)
         {
             std::vector<std::string> def;
@@ -183,8 +185,8 @@ namespace
         }
         for (int b = 0; b < ps2input::kButtons; ++b)
             g_padSrc[b] = parsePad(ps2cfg::getString(configKey("gamepad", b).c_str(), kDefs[b].pad));
-        g_rumbleOn = ps2cfg::getBool("input.rumble", true);
-        g_rampMs = std::clamp(ps2cfg::getInt("input.pressure_ramp_ms", 0), 0, 2000);
+        g_rumbleOn.store(ps2cfg::getBool("input.rumble", true), std::memory_order_relaxed);
+        g_rampMs.store(std::clamp(ps2cfg::getInt("input.pressure_ramp_ms", 0), 0, 2000), std::memory_order_relaxed);
     }
 
     void saveKeys(int action)
@@ -225,36 +227,39 @@ namespace
         SDL_Gamepad *pad = port < static_cast<int>(g_pads.size()) ? g_pads[port] : nullptr;
         const bool keyboard = (port == 0) && !g_gameOwnsKeyboard.load(std::memory_order_relaxed);
         int analog[ps2input::kButtons];
-        for (int b = 0; b < ps2input::kButtons; ++b)
         {
-            analog[b] = -1;
-            bool down = keyboard && keyHeld(b);
-            const PadSource &src = g_padSrc[b];
-            if (pad && src.button >= 0 && SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(src.button)))
-                down = true;
-            if (pad && src.axis >= 0)
+            std::lock_guard<std::mutex> lock(g_bindingsMutex);
+            for (int b = 0; b < ps2input::kButtons; ++b)
             {
-                const Sint16 v = SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>(src.axis));
-                if (v > kTriggerPress)
-                {
+                analog[b] = -1;
+                bool down = keyboard && keyHeld(b);
+                const PadSource &src = g_padSrc[b];
+                if (pad && src.button >= 0 && SDL_GetGamepadButton(pad, static_cast<SDL_GamepadButton>(src.button)))
                     down = true;
-                    analog[b] = std::clamp(v * 255 / 32767, 1, 255);
+                if (pad && src.axis >= 0)
+                {
+                    const Sint16 v = SDL_GetGamepadAxis(pad, static_cast<SDL_GamepadAxis>(src.axis));
+                    if (v > kTriggerPress)
+                    {
+                        down = true;
+                        analog[b] = std::clamp(v * 255 / 32767, 1, 255);
+                    }
                 }
+                if (down)
+                    in.held |= kDefs[b].mask;
             }
-            if (down)
-                in.held |= kDefs[b].mask;
+            if (pad)
+            {
+                in.lx = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX));
+                in.ly = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
+                in.rx = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX));
+                in.ry = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
+            }
+            in.ly = stickByte(in.ly, keyboard, 16, 17);
+            in.lx = stickByte(in.lx, keyboard, 18, 19);
+            in.ry = stickByte(in.ry, keyboard, 20, 21);
+            in.rx = stickByte(in.rx, keyboard, 22, 23);
         }
-        if (pad)
-        {
-            in.lx = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX));
-            in.ly = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
-            in.rx = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX));
-            in.ry = axisByte(SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
-        }
-        in.ly = stickByte(in.ly, keyboard, 16, 17);
-        in.lx = stickByte(in.lx, keyboard, 18, 19);
-        in.ry = stickByte(in.ry, keyboard, 20, 21);
-        in.rx = stickByte(in.rx, keyboard, 22, 23);
 
         rawHeld = in.held;
         in.held &= static_cast<uint16_t>(~g_suppress[port]);
@@ -284,6 +289,7 @@ namespace
                 }
             }
         }
+        const int rampMs = g_rampMs.load(std::memory_order_relaxed);
         for (int b = 0; b < ps2input::kButtons; ++b)
         {
             const int p = kDefs[b].pressure;
@@ -296,11 +302,11 @@ namespace
             }
             if (analog[b] >= 0)
                 in.pressure[p] = static_cast<uint8_t>(analog[b]);
-            else if (g_rampMs > 0)
+            else if (rampMs > 0)
             {
                 if (!g_pressStart[port][p])
                     g_pressStart[port][p] = now;
-                const uint64_t ramp = static_cast<uint64_t>(g_rampMs) * 1000000ull;
+                const uint64_t ramp = static_cast<uint64_t>(rampMs) * 1000000ull;
                 const uint64_t t = std::min(now - g_pressStart[port][p], ramp);
                 in.pressure[p] = static_cast<uint8_t>(32 + t * 223 / ramp); // a light press still registers
             }
@@ -320,7 +326,7 @@ namespace
             }
             if (!pad)
                 continue;
-            const uint16_t want = (menuOpen || !g_rumbleOn) ? 0 : g_rumbleWanted[p].load(std::memory_order_relaxed);
+            const uint16_t want = (menuOpen || !g_rumbleOn.load(std::memory_order_relaxed)) ? 0 : g_rumbleWanted[p].load(std::memory_order_relaxed);
             if (want == g_rumbleSent[p] && (!want || now - g_rumbleAt[p] < kRumbleRefreshNs))
                 continue;
             const Uint16 low = static_cast<Uint16>((want & 0xFF) * 257);   // large motor
@@ -799,49 +805,69 @@ namespace ps2input
         g_uiPulses.clear();
     }
 
-    SDL_Scancode keyBinding(int action, int slot) { return g_keys[action][slot]; }
+    SDL_Scancode keyBinding(int action, int slot)
+    {
+        std::lock_guard<std::mutex> lock(g_bindingsMutex);
+        return g_keys[action][slot];
+    }
 
     void setKeyBinding(int action, int slot, SDL_Scancode sc)
     {
-        if (sc != SDL_SCANCODE_UNKNOWN) // one key drives one action
-            for (int a = 0; a < kActions; ++a)
-                for (int s = 0; s < kKeysPerAction; ++s)
-                    if (g_keys[a][s] == sc && !(a == action && s == slot))
-                    {
-                        g_keys[a][s] = SDL_SCANCODE_UNKNOWN;
-                        saveKeys(a);
-                    }
-        g_keys[action][slot] = sc;
-        saveKeys(action);
+        {
+            std::lock_guard<std::mutex> lock(g_bindingsMutex);
+            if (sc != SDL_SCANCODE_UNKNOWN) // one key drives one action
+                for (int a = 0; a < kActions; ++a)
+                    for (int s = 0; s < kKeysPerAction; ++s)
+                        if (g_keys[a][s] == sc && !(a == action && s == slot))
+                        {
+                            g_keys[a][s] = SDL_SCANCODE_UNKNOWN;
+                            saveKeys(a);
+                        }
+            g_keys[action][slot] = sc;
+            saveKeys(action);
+        }
         ps2cfg::save();
     }
 
-    std::string padBinding(int button) { return g_padSrc[button].name; }
+    std::string padBinding(int button)
+    {
+        std::lock_guard<std::mutex> lock(g_bindingsMutex);
+        return g_padSrc[button].name;
+    }
 
     void setPadBinding(int button, const std::string &name)
     {
-        g_padSrc[button] = parsePad(name);
-        ps2cfg::setString(configKey("gamepad", button).c_str(), g_padSrc[button].name);
+        {
+            std::lock_guard<std::mutex> lock(g_bindingsMutex);
+            g_padSrc[button] = parsePad(name);
+            ps2cfg::setString(configKey("gamepad", button).c_str(), g_padSrc[button].name);
+        }
         ps2cfg::save();
     }
 
     void resetKeyboard()
     {
-        for (int a = 0; a < kActions; ++a)
         {
-            for (int s = 0; s < kKeysPerAction; ++s)
-                g_keys[a][s] = *kDefs[a].key[s] ? SDL_GetScancodeFromName(kDefs[a].key[s]) : SDL_SCANCODE_UNKNOWN;
-            saveKeys(a);
+            std::lock_guard<std::mutex> lock(g_bindingsMutex);
+            for (int a = 0; a < kActions; ++a)
+            {
+                for (int s = 0; s < kKeysPerAction; ++s)
+                    g_keys[a][s] = *kDefs[a].key[s] ? SDL_GetScancodeFromName(kDefs[a].key[s]) : SDL_SCANCODE_UNKNOWN;
+                saveKeys(a);
+            }
         }
         ps2cfg::save();
     }
 
     void resetGamepad()
     {
-        for (int b = 0; b < kButtons; ++b)
         {
-            g_padSrc[b] = parsePad(kDefs[b].pad);
-            ps2cfg::setString(configKey("gamepad", b).c_str(), g_padSrc[b].name);
+            std::lock_guard<std::mutex> lock(g_bindingsMutex);
+            for (int b = 0; b < kButtons; ++b)
+            {
+                g_padSrc[b] = parsePad(kDefs[b].pad);
+                ps2cfg::setString(configKey("gamepad", b).c_str(), g_padSrc[b].name);
+            }
         }
         ps2cfg::save();
     }
@@ -902,21 +928,22 @@ namespace ps2input
         return "";
     }
 
-    bool rumbleEnabled() { return g_rumbleOn; }
+    bool rumbleEnabled() { return g_rumbleOn.load(std::memory_order_relaxed); }
 
     void setRumbleEnabled(bool on)
     {
-        g_rumbleOn = on;
+        g_rumbleOn.store(on, std::memory_order_relaxed);
         ps2cfg::setBool("input.rumble", on);
         ps2cfg::save();
     }
 
-    int pressureRampMs() { return g_rampMs; }
+    int pressureRampMs() { return g_rampMs.load(std::memory_order_relaxed); }
 
     void setPressureRampMs(int ms)
     {
-        g_rampMs = std::clamp(ms, 0, 2000);
-        ps2cfg::setInt("input.pressure_ramp_ms", g_rampMs);
+        const int clamped = std::clamp(ms, 0, 2000);
+        g_rampMs.store(clamped, std::memory_order_relaxed);
+        ps2cfg::setInt("input.pressure_ramp_ms", clamped);
         ps2cfg::save();
     }
 
@@ -1013,7 +1040,7 @@ namespace ps2input
                 finish(CapturedInput{CapturedKind::Cancelled});
                 return true;
             }
-            if (e.key.scancode == SDL_SCANCODE_DELETE)
+            if (e.key.scancode == SDL_SCANCODE_DELETE || e.key.scancode == SDL_SCANCODE_BACKSPACE)
             {
                 finish(CapturedInput{CapturedKind::Cleared});
                 return true;

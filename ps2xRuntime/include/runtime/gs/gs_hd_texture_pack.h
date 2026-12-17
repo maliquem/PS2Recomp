@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ps2gs
@@ -228,6 +229,11 @@ namespace ps2gs
 
         const HdTextureEntry *find(uint64_t canonicalKey) const;
         bool decodeEntry(const HdTextureEntry &entry, HdDecodedImage &out, std::string *err = nullptr) const;
+        bool decodeEntryWithVariant(const HdTextureEntry &entry,
+                                    std::string_view variant,
+                                    HdDecodedImage &out,
+                                    std::string *err = nullptr) const;
+        void collectVariantKeys(std::unordered_set<uint64_t> &outKeys) const;
 
         const HdWidescreenEntry *findWidescreen(uint64_t canonicalKey) const;
         bool decodeWidescreenEntry(const HdWidescreenEntry &entry, HdDecodedImage &out, std::string *err = nullptr) const;

@@ -10,6 +10,7 @@
 #include "runtime/ee_scheduler.h"
 #include "runtime/ps2_memory.h"
 #include "runtime/ps2_pacing.h"
+#include "runtime/ps2_qa_dump.h"
 #include "runtime/ps2_savestate.h"
 #include "runtime/ps2_vfs.h"
 #include "runtime/ps2_vu1.h"
@@ -584,6 +585,18 @@ namespace ps2x::savestate
             }
         }
 
+        std::mutex &startupLoadOverrideMutex()
+        {
+            static std::mutex m;
+            return m;
+        }
+
+        std::string &startupLoadOverrideValue()
+        {
+            static std::string v;
+            return v;
+        }
+
         Options readOptions()
         {
             Options o;
@@ -601,6 +614,11 @@ namespace ps2x::savestate
             o.frameskip = parseFrameskip(std::getenv("PS2X_FRAMESKIP"));
             if (const char *l = std::getenv("PS2X_SAVESTATE_LOAD"); l && *l)
                 o.loadAtStart = l;
+            {
+                std::lock_guard<std::mutex> lock(startupLoadOverrideMutex());
+                if (!startupLoadOverrideValue().empty())
+                    o.loadAtStart = startupLoadOverrideValue();
+            }
             o.saveAtField = envU64("PS2X_SAVESTATE_SAVE_AT", 0);
             if (const char *t = std::getenv("PS2X_SAVESTATE_SELFTEST"); t && *t)
             {
@@ -970,10 +988,16 @@ namespace ps2x::savestate
                             s.hashFrom = rt.eeScheduler().currentVSyncTick();
                             s.hashTo = s.hashFrom + s.opt.hashFields;
                         }
+                        ps2qa::onStateLoaded();
                     }
                     catch (const std::exception &e)
                     {
                         say(std::string("Load failed: ") + e.what());
+                        if (ps2qa::isEnabled())
+                        {
+                            ps2qa::onStateFailed(e.what());
+                            rt.requestStop();
+                        }
                     }
                 }
             }
@@ -1128,6 +1152,12 @@ namespace ps2x::savestate
         if (!in || hashBytes(payload.data(), payload.size()) != h.payloadHash)
             throw std::runtime_error("save state corrupt (checksum)");
         return payload;
+    }
+
+    void setStartupLoadOverride(std::string path)
+    {
+        std::lock_guard<std::mutex> lock(startupLoadOverrideMutex());
+        startupLoadOverrideValue() = std::move(path);
     }
 
     void install(PS2Runtime &runtime)

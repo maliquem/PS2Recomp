@@ -12,6 +12,9 @@ class PS2Runtime;
 // scheduler safe point.
 namespace ps2x::savestate
 {
+    // Optional CLI override for startup state load (--state <path>); takes precedence over PS2X_SAVESTATE_LOAD.
+    void setStartupLoadOverride(std::string path);
+
     // Before the game thread starts: reads the options and registers the safe-point hook.
     void install(PS2Runtime &runtime);
     // Main thread, once per host frame after pumpEvents: hotkeys, turbo, messages.
